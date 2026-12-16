@@ -173,7 +173,7 @@ The [model](examples/train_layouts.rs) scores the table and access pattern. A sc
 
 ## Rebuilding the models
 
-The trainers use synthetic examples. [Role benchmark](tests/role_benchmark.rs) · [Concept tests](tests/concepts.rs) · [Topic trainer](examples/train_topics.rs)
+The four weight files under `models/` live in Git LFS. Run `git lfs pull` before building if your clone only contains pointers. Rust embeds the weights at compile time. The trainers use synthetic examples. [Role benchmark](tests/role_benchmark.rs) · [Concept tests](tests/concepts.rs) · [Topic trainer](examples/train_topics.rs)
 
 ```sh
 for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts; do

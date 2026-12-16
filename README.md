@@ -2,17 +2,31 @@
 
 Leave your IR exposed to 0xidise and it starts to Rust.
 
-Give it a 32-bit x86 binary or [bring your own IR](REFERENCE.md#from-a-lift). Both go through the same Rust generator. I built it for the Halo 2 recompiler.
+Give it a binary or [bring your own IR](REFERENCE.md#from-a-lift). 0xidise turns the bits it can make sense of into Rust and tells you where it got stuck.
+
+Wish I'd thought of this before rewriting Halo 2 the hard way.
+
+## Give it a go
+
+You'll need Rust and [Git LFS](https://git-lfs.com/). The four model files get compiled into the binary.
 
 ```sh
+git lfs pull
 cargo run --release -- binary app.exe --report entries.tsv > app.rs
 ```
 
-It reads PE32, ELF32 and XBE. The report lists each candidate, what it became or why it got skipped.
+| Input | Support |
+|---|---|
+| Windows, x86 (PE32) | Reads `.exe` and `.dll` files, including exported functions |
+| Windows, x86-64 (PE32+) | No Win64 lifter yet |
+| Linux, x86 (ELF32) | Reads executables and shared objects |
+| Original Xbox (XBE) | Reads the extracted executable |
+
+A call through the Windows import table still stops translation of that function.
 
 ## From this
 
-Two functions in Halo 2. Here's the lift in pseudocode.
+Two Halo 2 functions, in pseudocode.
 
 ```text
 sub_0009ebe0: eax = 0x451e7c; ret
@@ -86,19 +100,23 @@ flowchart TD
 
 ## How much gets through?
 
-Same build, two Xbox executables. Both are shooters from the same series. That's a pretty narrow sample.
+I run the same build against both original Xbox executables.
 
 | Original XBE | Candidates | Rust emitted | Acyclic replay | Loop replay | Multiple iterations |
 |---|---:|---:|---:|---:|---:|
 | Halo 1 | 7,920 | 1,024 | 617 | 210 / 256 | 93 |
 | Halo 2 | 15,354 | 3,176 | 1,823 | 511 / 627 | 192 |
 
-Replay compares the compiled Rust with a separate lift and interpreter. The acyclic fixtures cover 64 inputs per function. Loops get a bounded run. A match needs at least one usable input. The last column counts functions where we actually saw more than one iteration.
+Replay checks the generated Rust against a separate lift and interpreter. We compare EAX and memory accesses, then fail each access in turn. The [x86 checks](REFERENCE.md#from-a-binary) cover a limited set of outputs. The last column counts functions we actually saw go round more than once.
 
-The [x86 contract](REFERENCE.md#from-a-binary) covers EAX, data accesses and injected faults. [x87](src/binary/lift/x87.rs) skips arithmetic that needs an extended-precision intermediate. A separate x87 check matched 26 of 29 selected functions, including six in the loop column.
+| Other checks | Result |
+|---|---|
+| [x87](src/binary/lift/x87.rs) | 26 of 29 selected functions matched, six also in the loop column |
+| Handwritten Halo 2 code | Four node mask routines matched on EAX and the final eight words across 4,096 calls |
+| Handwritten Halo 1 code | Still blocked on extended precision and an unsupported callee |
+| zlib, Linux ELF32 | 3 of 12 functions emitted. Both CRC routines matched across 2,048 calls |
+| Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-I also check handwritten rewrites separately. Four Halo 2 node mask routines agreed on EAX and the final eight words across 4,096 calls. Of the three Halo 1 physics routines I picked, two still need extended precision and one calls an unsupported function. None of this tells us whether the names are any good.
-
-I also built zlib's checksum routines as a 32-bit Linux ELF. 0xidise emitted 3 of 12 functions. `crc32` and `crc32_z` matched an independent CRC implementation across 2,048 calls. The other nine still hit unsupported multiplication or loops.
+A function can match every input we try and still have a terrible name.
 
 [Binary and IR reference](REFERENCE.md) · [Synthetic binary tests](tests/binary.rs) · [Try it without a binary](examples/names.rs)

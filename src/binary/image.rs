@@ -159,8 +159,17 @@ impl<'a> Image<'a> {
     fn pe(bytes: &'a [u8]) -> Parse<Self> {
         let pe = dword(bytes, 0x3c)?;
         let coff = span(bytes, pe, 24)?;
-        if !coff.starts_with(b"PE\0\0") || word(coff, 4)? != 0x14c {
-            return Err("expected i386 PE signature and machine".into());
+        if !coff.starts_with(b"PE\0\0") {
+            return Err("invalid PE signature".into());
+        }
+        match word(coff, 4)? {
+            0x14c => {}
+            0x8664 => {
+                return Err(
+                    "Win64 (x86-64) requires a 64-bit lifter. Only x86 PE32 is supported".into(),
+                );
+            }
+            _ => return Err("expected an i386 PE image".into()),
         }
         let size = word(coff, 20)?;
         let opt = span(bytes, add(pe, 24)?, size)?;
@@ -372,6 +381,18 @@ mod tests {
         put(&mut f, 0x128, 0x11001 ^ 0xa8fc_57ab);
         put(&mut f, 0x11c, u32::MAX);
         assert!(Image::parse(&f).is_err());
+    }
+
+    #[test]
+    fn win64_is_identified_before_reading_any_address_as_32_bit() {
+        let mut f = [0; 0x200];
+        f[..2].copy_from_slice(b"MZ");
+        put(&mut f, 0x3c, 0x80);
+        put(&mut f, 0x80, 0x4550);
+        put(&mut f, 0x84, 0x0001_8664);
+        put(&mut f, 0x94, 240);
+        put(&mut f, 0x98, 0x20b);
+        assert!(Image::parse(&f).err().unwrap().contains("Win64"));
     }
 
     #[test]
