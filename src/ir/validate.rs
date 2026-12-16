@@ -6,6 +6,7 @@ pub(super) struct Plan {
     pub uses: Vec<usize>,
     pub output: Type,
     pub reads: bool,
+    pub writes: bool,
     pub children: Option<Box<[Plan; 2]>>,
 }
 
@@ -104,6 +105,13 @@ fn infer(op: Op, scope: &[Type]) -> Check {
     use Type::*;
     let get = |v| ty(v, scope);
     match op {
+        Op::Store { address, value } => {
+            let t = get(value)?;
+            if get(address)? != U32 || !matches!(t, U8 | U16 | U32) {
+                return Err("store requires a u32 address and a u8, u16 or u32 value");
+            }
+            Ok(t)
+        }
         Op::Load { address, ty } => {
             if get(address)? != U32 || !matches!(ty, U8 | U16 | U32) {
                 return Err("load requires a u32 address and a u8, u16 or u32 result");
@@ -177,10 +185,14 @@ fn block(body: &Block, outer: &[Type], path: &mut Vec<bool>) -> Result<Plan, Err
     }
     let mut types = outer.to_vec();
     for (i, &op) in body.ops.iter().enumerate() {
-        types.push(infer(op, &types).map_err(|why| error(Some(i), why))?);
+        let t = infer(op, &types).map_err(|why| error(Some(i), why))?;
+        if op.produces_value() {
+            types.push(t);
+        }
     }
     let mut uses = vec![0; types.len()];
     let mut reads = false;
+    let mut writes = false;
     let (output, children) = match &body.exit {
         Exit::Return(value) => {
             let t = ty(*value, &types).map_err(|why| error(None, why))?;
@@ -208,6 +220,7 @@ fn block(body: &Block, outer: &[Type], path: &mut Vec<bool>) -> Result<Plan, Err
             }
             for child in children.iter() {
                 reads |= child.reads;
+                writes |= child.writes;
                 for (n, m) in uses.iter_mut().zip(&child.uses) {
                     *n += m;
                 }
@@ -215,13 +228,22 @@ fn block(body: &Block, outer: &[Type], path: &mut Vec<bool>) -> Result<Plan, Err
             (children[0].output, Some(children))
         }
     };
-    // Mark loads as roots even when no descendant uses their value.
-    for (i, &op) in body.ops.iter().enumerate().rev() {
-        if uses[outer.len() + i] == 0 && !matches!(op, Op::Load { .. }) {
+    // Both kinds of access remain live. A store has no result slot.
+    let mut slot = types.len();
+    for &op in body.ops.iter().rev() {
+        if op.produces_value() {
+            slot -= 1;
+        }
+        if !op.touches_memory() && uses[slot] == 0 {
             continue;
         }
         let mut mark = |v| used(&mut uses, v);
         match op {
+            Op::Store { address, value } => {
+                writes = true;
+                mark(address);
+                mark(value);
+            }
             Op::Load { address, .. } => {
                 reads = true;
                 mark(address);
@@ -243,6 +265,7 @@ fn block(body: &Block, outer: &[Type], path: &mut Vec<bool>) -> Result<Plan, Err
         uses,
         output,
         reads,
+        writes,
         children,
     })
 }

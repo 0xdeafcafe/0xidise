@@ -1,3 +1,5 @@
+mod common;
+
 use oxidise::ir::{
     Binary::*,
     Block,
@@ -347,22 +349,5 @@ fn main(){
     }
 }
 "#);
-    let dir = std::env::temp_dir().join(format!("oxidise-ir-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let exe = dir.join("check");
-    let file = dir.join("check.rs");
-    std::fs::write(&file, src).unwrap();
-    let status =
-        std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-            .arg("--edition=2024")
-            .arg(&file)
-            .arg("-o")
-            .arg(&exe)
-            .status()
-            .unwrap();
-    assert!(status.success());
-    assert!(std::process::Command::new(&exe).status().unwrap().success());
-    std::fs::remove_file(file).unwrap();
-    std::fs::remove_file(exe).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+    common::compile_and_run("ir", &src);
 }

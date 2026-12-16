@@ -12,9 +12,29 @@ Run the [standalone example](examples/ir.rs) to emit a Rust function that reads 
 cargo run --offline --example ir
 ```
 
-Inputs occupy the first slots. Each operation appends one result. A block ends in a return or a branch. Child blocks inherit the parent slots and have separate local slots. Use branches for conditional reads. A select chooses between values that have already been computed.
+Inputs occupy the first slots. Each operation except a store appends one result. A block ends in a return or a branch. Child blocks inherit the parent slots and have separate local slots. Use branches for conditional memory access. A select chooses between values that have already been computed.
 
-The compiler checks types, literal widths, slot availability and return types on both paths. It supports booleans and 8-, 16-, 32- and 64-bit integers. Arithmetic wraps at the operand width. The generated function drops unused inputs and pure computations. Its `used_inputs` metadata lists the retained parameter indices in order. A fallible `read(address, width_in_bytes)` callback handles 1-, 2- and 4-byte reads at 32-bit addresses. Reads execute in order even if unused, and the first error propagates. Loops, stores and external calls are outside this IR.
+The compiler checks types, literal widths, slot availability and return types on both paths. It supports booleans and 8-, 16-, 32- and 64-bit integers. Arithmetic wraps at the operand width. The generated function drops unused inputs and pure computations. Its `used_inputs` metadata lists the retained parameter indices in order. Loops, atomic operations and external calls are outside this IR.
+
+### Reading and writing memory
+
+Run the [increment example](examples/store.rs) to emit a standalone trait and a function that reads, increments and writes a word.
+
+```sh
+cargo run --offline --example store
+```
+
+`Op::Store { address, value }` takes a `u32` address. The value type selects the access width, with `u8`, `u16` and `u32` writing 1, 2 and 4 bytes respectively. A store allocates no slot. Use the compiled function's metadata to supply its final argument.
+
+| writes_memory | reads_memory | Extra argument |
+|---|---|---|
+| false | false | None |
+| false | true | A fallible `read(address, width_in_bytes)` callback |
+| true | either | A mutable [`Memory`](src/ir/memory.rs) shared by all reads and writes |
+
+Import `oxidise::ir::Memory` in the generated module or prepend `oxidise::ir::MEMORY_SOURCE` once for a standalone module. The adapter defines byte order, address mapping and failure behavior. Values crossing this interface are zero-extended to `u32`.
+
+Accesses on the chosen path execute in order, including repeated stores and unused reads. The first error propagates immediately. Earlier writes remain committed. Oxidise performs no rollback and makes no atomicity guarantee for an individual access or a sequence of accesses.
 
 ### Simplifying lifted operations
 
@@ -26,7 +46,7 @@ The compiler checks the simplified IR again and derives the signature from the r
 
 When only observations are available, record inputs, ordered reads and outputs. The trace engine searches for small programs that match the samples and can use integer constants from the lift. The separate arithmetic synthesizer has an optional neural ranker. Unsolved searches report `unsupported`.
 
-For either route, compile the emitted source and compare it with independent reference executions, including read failures. Type checking and finite replay cannot prove that the adapter or the generated program preserves every observable effect for all inputs.
+For either route, compile the emitted source and compare it with independent reference executions. Check access order, write values and committed bytes when each access fails in turn. Type checking and finite replay cannot prove that the adapter or the generated program preserves every observable effect for all inputs.
 
 ## Two inputs and conditional reads
 

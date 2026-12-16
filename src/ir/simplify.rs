@@ -1,5 +1,5 @@
 //! Fold validated, fixed-width values before computing final liveness.
-//! Never reuse a load, move it across a branch or discard it as dead.
+//! Keep accesses in order. Only pure values participate in expression reuse.
 use super::{validate::Plan, *};
 use Value::{Literal, Slot};
 use std::collections::HashMap;
@@ -49,6 +49,13 @@ impl Scope {
         for op in &mut block.ops {
             let i = self.aliases.len();
             let mapped = match *op {
+                Op::Store { address, value } => {
+                    *op = Op::Store {
+                        address: self.resolve(address),
+                        value: self.resolve(value),
+                    };
+                    continue;
+                }
                 Op::Unary(k, a) => Op::Unary(k, self.resolve(a)),
                 Op::Binary(k, a, b) => Op::Binary(k, self.resolve(a), self.resolve(b)),
                 Op::Cast(k, a, t) => Op::Cast(k, self.resolve(a), t),
@@ -67,7 +74,7 @@ impl Scope {
                 Fold::Alias(v) => v,
                 Fold::Keep(new) => {
                     *op = new;
-                    if matches!(new, Op::Load { .. }) {
+                    if new.touches_memory() {
                         Slot(i)
                     } else if let Some(&v) = self.available.get(&new) {
                         v

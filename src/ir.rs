@@ -1,11 +1,17 @@
 //! Portable input for adapters that can supply operations directly.
 //!
-//! Slots start with function parameters. Each operation appends one slot.
+//! Slots start with function parameters. Each operation except a store appends one slot.
 //! Branches inherit the enclosing slots and have separate local scopes.
-//! Loads execute in order, even when their results are dead.
+//! Loads and stores execute in order, even when their results are dead.
 mod emit;
+mod memory;
 mod simplify;
 mod validate;
+pub use memory::Memory;
+
+/// Include this once in a standalone module containing generated writers.
+/// A caller linked to Oxidise can instead import [Memory].
+pub const MEMORY_SOURCE: &str = include_str!("ir/memory.rs");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -98,6 +104,21 @@ pub enum Op {
         address: Value,
         ty: Type,
     },
+    /// Write 1, 2 or 4 bytes according to the value type. Produces no slot.
+    Store {
+        address: Value,
+        value: Value,
+    },
+}
+
+impl Op {
+    pub fn produces_value(self) -> bool {
+        !matches!(self, Self::Store { .. })
+    }
+
+    fn touches_memory(self) -> bool {
+        matches!(self, Self::Load { .. } | Self::Store { .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +184,8 @@ pub struct RustFunction {
     pub used_inputs: Vec<usize>,
     pub output: Type,
     pub reads_memory: bool,
+    /// Writers take one mutable [Memory] for all accesses, including loads.
+    pub writes_memory: bool,
 }
 
 impl Function {

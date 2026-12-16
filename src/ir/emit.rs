@@ -52,12 +52,31 @@ fn literal(t: Type, n: u64) -> Expr {
     }
 }
 
-fn expression(op: Op, ty: Type, get: impl Fn(Value) -> Expr) -> Expr {
+// The whole function shares one calling convention, including arms that
+// contain no effects or only reads.
+enum Access {
+    Pure,
+    Reader,
+    Memory(String),
+}
+
+impl Access {
+    fn read(&self, address: &str, width: u32) -> String {
+        match self {
+            Self::Memory(name) => format!("{name}.read({address}, {width})"),
+            Self::Reader => format!("read({address}, {width})"),
+            Self::Pure => unreachable!(),
+        }
+    }
+}
+
+fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
     use Binary::*;
     let (text, atomic) = match op {
+        Op::Store { .. } => unreachable!("a store has no result"),
         Op::Load { address, .. } => {
             let addr = get(address).text;
-            let load = format!("read({addr}, {})?", ty.bits() / 8);
+            let load = format!("{}?", access.read(&addr, ty.bits() / 8));
             if ty == Type::U32 {
                 (load, true)
             } else {
@@ -202,7 +221,7 @@ fn block(
     body: &Block,
     plan: &Plan,
     outer: &[Option<Expr>],
-    fallible: bool,
+    access: &Access,
     indent: &str,
     out: &mut String,
 ) {
@@ -211,11 +230,23 @@ fn block(
         Value::Slot(i) => scope[i].as_ref().expect("live dependency").clone(),
         Value::Literal(t, n) => literal(t, n),
     };
-    let last_load = body
-        .ops
-        .iter()
-        .rposition(|op| matches!(op, Op::Load { .. }));
+    let last_access = body.ops.iter().rposition(|op| op.touches_memory());
     for (index, &op) in body.ops.iter().enumerate() {
+        if let Op::Store { address, value } = op {
+            let Access::Memory(name) = access else {
+                unreachable!()
+            };
+            let address = resolve(address, &scope).text;
+            let value = resolve(value, &scope);
+            let width = value.ty.bits() / 8;
+            let word = if value.ty == Type::U32 {
+                value.text
+            } else {
+                format!("u32::from({})", value.text)
+            };
+            writeln!(out, "{indent}{name}.write({address}, {width}, {word})?;").unwrap();
+            continue;
+        }
         let i = scope.len();
         let ty = plan.types[i];
         let load = matches!(op, Op::Load { .. });
@@ -227,17 +258,17 @@ fn block(
         // All remaining operations are pure and unused if this load is
         // returned directly. Earlier reads must still run in order.
         if returned
-            && last_load == Some(index)
+            && last_access == Some(index)
             && let Op::Load {
                 address,
                 ty: Type::U32,
             } = op
         {
             let address = resolve(address, &scope).text;
-            writeln!(out, "{indent}read({address}, 4)").unwrap();
+            writeln!(out, "{indent}{}", access.read(&address, 4)).unwrap();
             return;
         }
-        let mut expr = expression(op, ty, |v| resolve(v, &scope));
+        let mut expr = expression(op, ty, access, |v| resolve(v, &scope));
         if load && plan.uses[i] == 0 {
             writeln!(out, "{indent}let _ = {};", expr.text).unwrap();
             scope.push(None);
@@ -269,7 +300,7 @@ fn block(
     match &body.exit {
         Exit::Return(value) => {
             let text = resolve(*value, &scope).text;
-            if fallible {
+            if !matches!(access, Access::Pure) {
                 writeln!(out, "{indent}Ok({text})").unwrap();
             } else {
                 writeln!(out, "{indent}{text}").unwrap();
@@ -279,9 +310,9 @@ fn block(
             let [a, b] = plan.children.as_deref().unwrap();
             let inner = format!("{indent}    ");
             writeln!(out, "{indent}if {} {{", resolve(*condition, &scope).text).unwrap();
-            block(yes, a, &scope, fallible, &inner, out);
+            block(yes, a, &scope, access, &inner, out);
             writeln!(out, "{indent}}} else {{").unwrap();
-            block(no, b, &scope, fallible, &inner, out);
+            block(no, b, &scope, access, &inner, out);
             writeln!(out, "{indent}}}").unwrap();
         }
     }
@@ -303,8 +334,20 @@ pub(super) fn render(f: &Function, plan: &Plan) -> RustFunction {
         }));
     }
     let ret = plan.output.rust();
-    let mut source = if plan.reads {
+    let access = if plan.writes {
+        let mut name = "memory".to_owned();
+        while f.inputs.iter().any(|(param, _)| param == &name) {
+            name.push('_');
+        }
+        args.push(format!("{name}: &mut impl Memory<Error = E>"));
+        Access::Memory(name)
+    } else if plan.reads {
         args.push("mut read: impl FnMut(u32, u8) -> Result<u32, E>".into());
+        Access::Reader
+    } else {
+        Access::Pure
+    };
+    let mut source = if !matches!(access, Access::Pure) {
         format!(
             "pub fn candidate<E>(\n    {},\n) -> Result<{ret}, E> {{\n",
             args.join(",\n    ")
@@ -312,12 +355,13 @@ pub(super) fn render(f: &Function, plan: &Plan) -> RustFunction {
     } else {
         format!("pub fn candidate({}) -> {ret} {{\n", args.join(", "))
     };
-    block(&f.body, plan, &scope, plan.reads, "    ", &mut source);
+    block(&f.body, plan, &scope, &access, "    ", &mut source);
     source.push('}');
     RustFunction {
         source,
         used_inputs,
         output: plan.output,
         reads_memory: plan.reads,
+        writes_memory: plan.writes,
     }
 }
