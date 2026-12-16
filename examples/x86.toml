@@ -1,0 +1,22 @@
+[target]
+architecture = "x86"
+bits = 32
+abi = "auto"
+result = "eax"
+direction = "forward"
+
+[target.x87]
+precision = "extended"
+rounding = "nearest-even"
+exceptions = "masked"
+
+[target.sse]
+rounding = "nearest-even"
+exceptions = "masked"
+flush_to_zero = false
+denormals_are_zero = false
+
+[analysis]
+max_call_depth = 24
+max_branch_depth = 24
+max_expanded_instructions = 2048

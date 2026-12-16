@@ -1,9 +1,10 @@
 //! Close the direct call graph before handing it to the IR linker.
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
 use super::{
-    STACK,
+    Profile, STACK,
     discover::Discovery,
     lift::{self, Abi, Context, PRIMARY},
+    profile::ResultRegisters,
 };
 use crate::ir::{self, Function, Linker};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +17,7 @@ pub(super) struct Batch {
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
 }
 
-pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
+pub(super) fn lower(d: &Discovery, profile: &Profile) -> Result<Batch, String> {
     let mut headers = BTreeMap::new();
     for i in d.code.values() {
         if lift::direct_branch(i) && i.near_branch32() <= i.ip32() {
@@ -40,7 +41,7 @@ pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
                 continue;
             }
             active.insert(id);
-            let mut cx = Context::new(&abis, [true; 7]);
+            let mut cx = Context::new(&abis, [true; 7], profile);
             cx.headers = Some(&headers);
             let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
                 ir::check_stack(&f, STACK).map_err(|e| e.message)?;
@@ -81,7 +82,9 @@ pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
 
     // Every entry exposes EAX. A caller may also consume a changed register,
     // including via another call's inputs. Grow demands until none are new.
-    let mut needed: BTreeMap<_, _> = order.iter().map(|&id| (id, PRIMARY)).collect();
+    let mut entry_outputs = PRIMARY;
+    entry_outputs[2] = profile.target.result == ResultRegisters::EaxEdx;
+    let mut needed: BTreeMap<_, _> = order.iter().map(|&id| (id, entry_outputs)).collect();
     loop {
         let mut links = Linker::default();
         let mut changed = false;
@@ -122,7 +125,7 @@ pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
         }
     }
     for (id, f) in &mut batch.functions {
-        let mut cx = Context::new(&abis, needed[id]);
+        let mut cx = Context::new(&abis, needed[id], profile);
         cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;

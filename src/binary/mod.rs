@@ -4,6 +4,9 @@ mod calls;
 mod discover;
 mod image;
 mod lift;
+pub mod profile;
+use profile::ControlChange;
+pub use profile::Profile;
 
 use crate::ir::{LinkedGraph, Linker, MEMORY_SOURCE, StackLayout, Symbols};
 use image::Image;
@@ -17,6 +20,9 @@ const STACK: StackLayout = StackLayout {
 };
 
 pub struct Translation {
+    pub profile: Profile,
+    /// Address, instruction and effect of decoded execution-mode writes.
+    pub controls: BTreeMap<u32, (String, ControlChange)>,
     pub format: &'static str,
     pub entry: u32,
     pub instructions: usize,
@@ -34,12 +40,27 @@ impl Translation {
     pub fn source(&self) -> String {
         let mut out =
             String::from("// 32-bit x86. Results project EAX and ordered data memory effects.\n");
+        if self.profile.target != profile::Target::default() {
+            writeln!(out, "// Entry assumptions: {:?}", self.profile.target).unwrap();
+        }
         if self.graph.functions.values().any(|f| f.writes_memory) {
             out.push_str(MEMORY_SOURCE);
             out.push('\n');
         }
         out.push_str(&self.graph.source());
         out
+    }
+
+    pub fn control_report(&self) -> String {
+        let mut report = String::from("address\tinstruction\teffect\n");
+        for (address, (instruction, change)) in &self.controls {
+            let effect = match change {
+                ControlChange::Direction(d) => format!("direction {d:?}"),
+                other => other.blocker().unwrap().to_string(),
+            };
+            writeln!(report, "{address:08x}\t{instruction}\t{effect}").unwrap();
+        }
+        report
     }
 
     /// Keep diagnostic detail separate from the Rust.
@@ -118,6 +139,12 @@ impl Translation {
 /// Translate supported candidates from a file image. Detection is heuristic.
 /// A successful translation may still contain skipped functions.
 pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
+    translate_with_profile(bytes, &Profile::default())
+}
+
+/// Translate using explicit target assumptions. The image must still be x86.
+pub fn translate_with_profile(bytes: &[u8], profile: &Profile) -> Result<Translation, String> {
+    profile.validate()?;
     let image = Image::parse(bytes)?;
     let discovery = image.discover()?;
     let calls::Batch {
@@ -125,7 +152,15 @@ pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
         blocked_at,
         skipped,
         extra_registers,
-    } = calls::lower(&discovery)?;
+    } = calls::lower(&discovery, profile)?;
+    let controls = discovery
+        .code
+        .iter()
+        .filter_map(|(&pc, i)| {
+            let change = ControlChange::detect(i.mnemonic())?;
+            Some((pc, (format!("{:?}", i.code()), change)))
+        })
+        .collect();
     let mut symbols = Symbols {
         strings: discovery.strings,
         ..Symbols::default()
@@ -152,6 +187,8 @@ pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
         })
         .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
     Ok(Translation {
+        profile: *profile,
+        controls,
         format: image.format,
         entry: image.entry,
         instructions: discovery.code.len(),

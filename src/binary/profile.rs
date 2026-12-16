@@ -1,0 +1,192 @@
+//! Entry assumptions and translation budgets. These are never inferred from
+//! the build host. Each decoded instruction still has its architectural meaning.
+use iced_x86::Mnemonic;
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Profile {
+    pub target: Target,
+    pub analysis: Analysis,
+}
+
+impl Profile {
+    pub fn from_toml(input: &str) -> Result<Self, String> {
+        let profile: Self = toml::from_str(input).map_err(|e| e.to_string())?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.target.bits != 32 {
+            return Err("only 32-bit x86 images are supported".into());
+        }
+        let limits = self.analysis;
+        // Nested blocks use the compiler stack and the IR validates to depth 64.
+        // A REP can add two blocks for a single source nesting level.
+        if limits.max_branch_depth > 32 {
+            return Err("max_branch_depth must be between 0 and 32".into());
+        }
+        if !(1..=65536).contains(&limits.max_expanded_instructions) {
+            return Err("max_expanded_instructions must be between 1 and 65536".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Analysis {
+    pub max_call_depth: usize,
+    pub max_branch_depth: usize,
+    pub max_expanded_instructions: usize,
+}
+
+impl Default for Analysis {
+    fn default() -> Self {
+        Self {
+            max_call_depth: 24,
+            max_branch_depth: 24,
+            max_expanded_instructions: 2048,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Target {
+    pub architecture: Architecture,
+    pub bits: u8,
+    pub abi: Abi,
+    pub result: ResultRegisters,
+    pub direction: Direction,
+    pub x87: X87,
+    pub sse: Sse,
+}
+
+impl Default for Target {
+    fn default() -> Self {
+        Self {
+            architecture: Architecture::X86,
+            bits: 32,
+            abi: Abi::Auto,
+            result: ResultRegisters::Eax,
+            direction: Direction::Forward,
+            x87: X87::default(),
+            sse: Sse::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Architecture {
+    X86,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Abi {
+    /// Follow the cleanup immediate on each RET.
+    Auto,
+    /// Only accept caller cleanup.
+    Cdecl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResultRegisters {
+    Eax,
+    EaxEdx,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Forward,
+    Backward,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Precision {
+    #[default]
+    Extended,
+    Double,
+    Single,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Rounding {
+    #[default]
+    NearestEven,
+    Down,
+    Up,
+    TowardZero,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Exceptions {
+    #[default]
+    Masked,
+    Unmasked,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct X87 {
+    pub precision: Precision,
+    pub rounding: Rounding,
+    pub exceptions: Exceptions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sse {
+    pub rounding: Rounding,
+    pub exceptions: Exceptions,
+    pub flush_to_zero: bool,
+    pub denormals_are_zero: bool,
+}
+
+/// Decoded writes, including those past an earlier translation blocker.
+/// A load from memory doesn't establish the value that will be read at runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlChange {
+    Direction(Direction),
+    X87,
+    Mxcsr,
+    Restore,
+}
+
+impl ControlChange {
+    pub(super) fn detect(m: Mnemonic) -> Option<Self> {
+        use Mnemonic::*;
+        Some(match m {
+            Cld => Self::Direction(Direction::Forward),
+            Std => Self::Direction(Direction::Backward),
+            Fldcw | Fldenv | Frstor | Finit | Fninit | Fnsave | Fsave | Fnstenv | Fstenv => {
+                Self::X87
+            }
+            Ldmxcsr | Vldmxcsr => Self::Mxcsr,
+            Fxrstor | Fxrstor64 | Xrstor | Xrstor64 | Xrstors | Xrstors64 => Self::Restore,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn blocker(self) -> Option<&'static str> {
+        match self {
+            Self::Direction(_) => None,
+            Self::X87 => Some("runtime x87 control change"),
+            Self::Mxcsr => Some("runtime MXCSR change"),
+            Self::Restore => Some("runtime floating-point state restore"),
+        }
+    }
+}

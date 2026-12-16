@@ -7,3 +7,6 @@ description = "Local Rust candidate synthesis and differential checking for lift
 
 [dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
+
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

@@ -4,14 +4,13 @@
 mod loops;
 mod scalar;
 mod x87;
+use super::profile::{self, ControlChange, Direction, Profile, Target};
 use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
 use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, &'static str>;
 pub(super) const INPUTS: [&str; 8] = ["eax", "ecx", "edx", "ebx", "stack", "ebp", "esi", "edi"];
-const MAX_DEPTH: usize = 24;
-const MAX_EXPANDED: usize = 2048;
 
 // ESP is accounted for by the checked frame and RET immediate. The
 // remaining registers have a fixed slot order during liveness analysis.
@@ -23,10 +22,12 @@ pub(super) struct Abi {
     pub outputs: [bool; 7],
     changed: [bool; 7],
     cleanup: Option<u16>,
+    direction: Direction,
     depth: usize,
 }
 
 pub(super) struct Context<'a> {
+    profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
     pub pc: u32,
@@ -37,8 +38,9 @@ pub(super) struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub fn new(callees: &'a BTreeMap<u32, Abi>, outputs: [bool; 7]) -> Self {
+    pub fn new(callees: &'a BTreeMap<u32, Abi>, outputs: [bool; 7], profile: &'a Profile) -> Self {
         Self {
+            profile,
             callees,
             missing: None,
             pc: 0,
@@ -48,7 +50,7 @@ impl<'a> Context<'a> {
                 ..Abi::default()
             },
             saw_return: false,
-            budget: MAX_EXPANDED,
+            budget: profile.analysis.max_expanded_instructions,
         }
     }
 
@@ -57,6 +59,11 @@ impl<'a> Context<'a> {
             self.abi.cleanup.filter(|&n| n == cleanup)
         } else {
             Some(cleanup)
+        };
+        self.abi.direction = if self.saw_return && self.abi.direction != state.direction {
+            Direction::Unknown
+        } else {
+            state.direction
         };
         self.saw_return = true;
         let mut values = Vec::new();
@@ -89,6 +96,7 @@ pub(super) fn lift(
 ) -> Result<Function> {
     let state = State {
         regs: std::array::from_fn(Value::Slot),
+        direction: cx.profile.target.direction,
         xmm: [None; 8],
         fp: x87::Stack::default(),
         region: None,
@@ -105,6 +113,7 @@ pub(super) fn lift(
 #[derive(Clone, Copy)]
 struct State {
     regs: [Value; 8],
+    direction: Direction,
     xmm: [Option<Value>; 8],
     fp: x87::Stack,
     region: Option<loops::Region>,
@@ -134,7 +143,7 @@ impl State {
         depth: usize,
         cx: &mut Context<'_>,
     ) -> Result<Block> {
-        if depth > MAX_DEPTH {
+        if depth > cx.profile.analysis.max_branch_depth {
             return Err("branch nesting limit");
         }
         let mut b = Builder {
@@ -171,7 +180,15 @@ impl State {
             {
                 break region.lower(b.state, code, path, depth, cx)?;
             }
+            if let Some(reason) =
+                ControlChange::detect(i.mnemonic()).and_then(ControlChange::blocker)
+            {
+                return Err(reason);
+            }
             if let Some((copy, ty)) = loops::string_op(i) {
+                if b.state.direction == Direction::Unknown {
+                    return Err("unknown string direction");
+                }
                 if i.has_rep_prefix() {
                     break b
                         .state
@@ -191,6 +208,9 @@ impl State {
                 } else {
                     i.immediate16()
                 };
+                if cleanup != 0 && cx.profile.target.abi == profile::Abi::Cdecl {
+                    return Err("callee cleanup conflicts with cdecl");
+                }
                 b.state.fp.balanced()?;
                 break cx.finish(b.state, cleanup);
             }
@@ -204,9 +224,15 @@ impl State {
                     cx.missing = Some(target);
                     return Err("unavailable callee");
                 };
+                // The linked callee was compiled under the same entry assumptions.
+                let expected = cx.profile.target.direction;
+                if expected != Direction::Unknown && b.state.direction != expected {
+                    return Err("callee direction assumption differs");
+                }
+                b.state.direction = callee.direction;
                 let cleanup = callee.cleanup.ok_or("inconsistent callee cleanup")?;
                 cx.abi.depth = cx.abi.depth.max(callee.depth + 1);
-                if cx.abi.depth > MAX_DEPTH {
+                if cx.abi.depth > cx.profile.analysis.max_call_depth {
                     return Err("call depth limit");
                 }
 
@@ -286,7 +312,7 @@ impl State {
                     no: Box::new(no),
                 };
             }
-            b.instruction(i)?;
+            b.instruction(i, &cx.profile.target)?;
             pc = i.next_ip32();
         };
         Ok(Block { ops: b.ops, exit })
@@ -553,10 +579,12 @@ impl Builder {
         Ok(value)
     }
 
-    fn instruction(&mut self, i: &Instruction) -> Result<()> {
+    fn instruction(&mut self, i: &Instruction, target: &Target) -> Result<()> {
         let m = i.mnemonic();
         match m {
-            M::Nop | M::Cld => {}
+            M::Nop => {}
+            M::Cld => self.state.direction = Direction::Forward,
+            M::Std => self.state.direction = Direction::Backward,
             M::Movss
             | M::Movaps
             | M::Movups
@@ -565,7 +593,7 @@ impl Builder {
             | M::Subss
             | M::Mulss
             | M::Divss
-            | M::Sqrtss => self.scalar(i)?,
+            | M::Sqrtss => self.scalar(i, target.sse)?,
             M::Push
                 if matches!(
                     i.code(),
@@ -761,7 +789,7 @@ impl Builder {
                     self.write(dst, result);
                 }
             }
-            _ => self.x87(i)?,
+            _ => self.x87(i, target.x87)?,
         }
         Ok(())
     }
@@ -796,7 +824,11 @@ mod tests {
             let ins = decoder.decode();
             code.insert(ins.ip32(), ins);
         }
-        lift(0x1000, &code, &mut Context::new(&BTreeMap::new(), PRIMARY))
+        lift(
+            0x1000,
+            &code,
+            &mut Context::new(&BTreeMap::new(), PRIMARY, &Profile::default()),
+        )
     }
 
     #[test]
@@ -989,11 +1021,11 @@ mod tests {
         ] {
             assert!(lower(bytes).is_err(), "{bytes:x?}");
         }
-        let mut long = vec![0x90; MAX_EXPANDED];
+        let mut long = vec![0x90; Profile::default().analysis.max_expanded_instructions];
         long.push(0xc3);
         assert_eq!(lower(&long).unwrap_err(), "expanded instruction limit");
         let mut nested = vec![0x85, 0xc0];
-        nested.extend([0x74, 0].repeat(MAX_DEPTH + 1));
+        nested.extend([0x74, 0].repeat(Profile::default().analysis.max_branch_depth + 1));
         nested.push(0xc3);
         assert_eq!(lower(&nested).unwrap_err(), "branch nesting limit");
     }

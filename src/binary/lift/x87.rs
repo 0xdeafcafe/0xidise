@@ -89,11 +89,25 @@ impl Builder {
         })
     }
 
-    pub(super) fn x87(&mut self, i: &Instruction) -> Result<()> {
+    pub(super) fn x87(&mut self, i: &Instruction, mode: profile::X87) -> Result<()> {
         use Code::*;
+        // Loading binary32 and moving it through the stack are exact. Do
+        // not let a host cast or arithmetic op choose the guest rounding.
+        let arithmetic = || {
+            if mode != profile::X87::default() {
+                return Err("unsupported x87 arithmetic mode");
+            }
+            Ok(())
+        };
         let mut stack = self.state.fp;
         match i.code() {
             Fld_m32fp | Fld1 | Fldz | Fild_m16int | Fild_m32int => {
+                if mode.exceptions != profile::Exceptions::Masked {
+                    return Err("unsupported x87 exception mode");
+                }
+                if i.code() == Fild_m32int && mode.rounding != profile::Rounding::NearestEven {
+                    return Err("unsupported x87 conversion mode");
+                }
                 let bits = match i.code() {
                     Fld1 => 1.0f32.to_bits().into(),
                     Fldz => 0u32.into(),
@@ -152,6 +166,7 @@ impl Builder {
                 stack.slots[0] = Some(top);
             }
             Fsqrt => {
+                arithmetic()?;
                 let input = stack.get(0)?.operand()?;
                 let result = self.emit(Op::Unary(Unary::F32Sqrt, input));
                 let bits = self.float_result(result, input, None);
@@ -162,6 +177,7 @@ impl Builder {
             | Fdivr_st0_sti | Fadd_sti_st0 | Fmul_sti_st0 | Fsub_sti_st0 | Fsubr_sti_st0
             | Fdiv_sti_st0 | Fdivr_sti_st0 | Faddp_sti_st0 | Fmulp_sti_st0 | Fsubp_sti_st0
             | Fsubrp_sti_st0 | Fdivp_sti_st0 | Fdivrp_sti_st0 => {
+                arithmetic()?;
                 let (dst, mut right) = if i.op0_kind() == OpKind::Memory {
                     (0, self.operand(i, 0)?)
                 } else {

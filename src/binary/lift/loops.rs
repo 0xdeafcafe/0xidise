@@ -1,5 +1,5 @@
 //! Explicit loop parameters avoid replaying the preheader or unrolling a
-//! guessed trip count. The flat x86 ABI requires DF clear on entry.
+//! guessed trip count. String operations need a known direction.
 use super::*;
 use iced_x86::{FlowControl, InstructionInfoFactory, OpAccess};
 
@@ -21,6 +21,11 @@ pub(super) fn string_op(i: &Instruction) -> Option<(bool, Type)> {
 impl Builder {
     pub(super) fn transfer(&mut self, copy: bool, ty: Type) {
         let bytes = ty.bits() / 8;
+        let advance = match self.state.direction {
+            Direction::Forward => B::Add,
+            Direction::Backward => B::Sub,
+            Direction::Unknown => unreachable!("checked before lowering"),
+        };
         let source = if copy {
             Place::Mem {
                 address: self.state.regs[6],
@@ -39,9 +44,9 @@ impl Builder {
             value,
         });
         if copy {
-            self.state.regs[6] = self.bin(B::Add, self.state.regs[6], bytes.into());
+            self.state.regs[6] = self.bin(advance, self.state.regs[6], bytes.into());
         }
-        self.state.regs[7] = self.bin(B::Add, self.state.regs[7], bytes.into());
+        self.state.regs[7] = self.bin(advance, self.state.regs[7], bytes.into());
     }
 }
 
@@ -164,7 +169,9 @@ pub(super) fn discover(
     while let Some((pc, mut defined)) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
         let i = code.get(&pc)?;
-        if i.has_rep_prefix() || i.has_repne_prefix() {
+        // DF isn't a loop parameter. A direction write could change the
+        // next iteration even if the first iteration was well defined.
+        if i.has_rep_prefix() || i.has_repne_prefix() || matches!(i.mnemonic(), M::Cld | M::Std) {
             return None;
         }
         // RET consumes ESP after leaving the loop. Its implicit stack

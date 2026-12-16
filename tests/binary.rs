@@ -366,7 +366,6 @@ fn main(){
     for code in [
         &body[4..],
         &[0x0f, 0x28, 0x00, 0xc3],
-        &[0xfd, 0xf3, 0xa5, 0xc3],
         &[0x67, 0xf3, 0xa5, 0xc3],
     ] {
         let t = translate(&caller(code, &[])).unwrap();
@@ -575,5 +574,184 @@ fn x87_rejects_lost_precision_and_unmodelled_stack_effects() {
     ] {
         let t = translate(&caller(code, &[])).unwrap();
         assert_eq!(t.skipped[&0x1000], reason, "{code:x?}");
+    }
+}
+
+fn profiled(config: &str, code: &[u8], callee: &[u8]) -> oxidise::binary::Translation {
+    use oxidise::binary::{Profile, translate_with_profile};
+    translate_with_profile(&caller(code, callee), &Profile::from_toml(config).unwrap()).unwrap()
+}
+
+#[test]
+fn profiles_are_strict_and_defaults_preserve_existing_output() {
+    use oxidise::binary::{Profile, translate_with_profile};
+    for text in [
+        "[target]\narchitecture='arm'",
+        "[target]\nbits=64",
+        "[analysis]\nmax_branch_depth=33",
+        "[analysis]\nmax_expanded_instructions=0",
+        "[target.sse]\nflush_to_zreo=true",
+        "[target.x87]\nrounding='arbitrary'",
+        "[verification]\nignore_faults=true",
+    ] {
+        assert!(Profile::from_toml(text).is_err(), "{text}");
+    }
+    let bytes = caller(&[0x01, 0xc8, 0xc3], &[]);
+    let mut profile = Profile::from_toml(include_str!("../examples/x86.toml")).unwrap();
+    assert_eq!(profile, Profile::default());
+    let t = translate(&bytes).unwrap();
+    assert_eq!(
+        t.source(),
+        translate_with_profile(&bytes, &profile).unwrap().source()
+    );
+    profile.target.bits = 64;
+    assert!(translate_with_profile(&bytes, &profile).is_err());
+}
+
+#[test]
+fn a_profile_constrains_cleanup_projected_registers_and_expansion() {
+    let cdecl = "[target]\nabi='cdecl'";
+    let t = profiled(cdecl, &[0xc2, 4, 0], &[]);
+    assert_eq!(t.skipped[&0x1000], "callee cleanup conflicts with cdecl");
+    assert!(profiled("", &[0xc2, 4, 0], &[]).skipped.is_empty());
+    let t = profiled("[target]\nresult='eax-edx'", &[0x99, 0xc3], &[]);
+    assert_eq!(t.extra_registers[&0x1000], ["edx"]);
+    let name = &t.graph.functions[&0x1000].symbol;
+    common::compile_and_run(
+        "return-pair",
+        &format!(
+            "{}fn main(){{assert_eq!({name}(0x80000000),(0x80000000,u32::MAX));}}",
+            t.source()
+        ),
+    );
+
+    for (limit, code, why) in [
+        (
+            "max_expanded_instructions=1",
+            &[0x90, 0xc3][..],
+            "expanded instruction limit",
+        ),
+        (
+            "max_call_depth=0",
+            &[0xe8, 27, 0, 0, 0, 0xc3],
+            "call depth limit",
+        ),
+        (
+            "max_branch_depth=0",
+            &[0x85, 0xc0, 0x74, 1, 0xc3, 0xc3],
+            "branch nesting limit",
+        ),
+    ] {
+        let t = profiled(&format!("[analysis]\n{limit}"), code, &[0xc3]);
+        assert_eq!(t.skipped[&0x1000], why);
+    }
+}
+
+#[test]
+fn incompatible_float_modes_do_not_disable_integer_or_bitwise_paths() {
+    let x87 = &[0xd9, 0, 0xd9, 0xfa, 0xd9, 0x19, 0xc3];
+    let sse = &[0xf3, 0x0f, 0x51, 0, 0xf3, 0x0f, 0x11, 1, 0xc3];
+    for key in [
+        "precision='double'",
+        "rounding='toward-zero'",
+        "exceptions='unknown'",
+    ] {
+        let cfg = format!("[target.x87]\n{key}");
+        assert!(profiled(&cfg, x87, &[]).skipped[&0x1000].contains("x87"));
+        assert!(profiled(&cfg, sse, &[]).skipped.is_empty());
+    }
+    for key in [
+        "flush_to_zero=true",
+        "denormals_are_zero=true",
+        "rounding='up'",
+        "exceptions='unmasked'",
+    ] {
+        let cfg = format!("[target.sse]\n{key}");
+        assert_eq!(
+            profiled(&cfg, sse, &[]).skipped[&0x1000],
+            "unsupported SSE arithmetic mode"
+        );
+        assert!(profiled(&cfg, x87, &[]).skipped.is_empty());
+        assert!(
+            profiled(&cfg, &[0xf3, 0x0f, 0x10, 0, 0xf3, 0x0f, 0x11, 1, 0xc3], &[])
+                .skipped
+                .is_empty()
+        );
+    }
+    let cfg = "[target.x87]\nrounding='up'";
+    assert!(
+        profiled(cfg, &[0xd9, 0, 0xd9, 0x19, 0xc3], &[])
+            .skipped
+            .is_empty()
+    );
+    assert!(profiled(cfg, &[0x40, 0xc3], &[]).skipped.is_empty());
+    assert_eq!(
+        profiled(cfg, &[0xdb, 0, 0xd9, 0x19, 0xc3], &[]).skipped[&0x1000],
+        "unsupported x87 conversion mode"
+    );
+}
+
+#[test]
+fn runtime_control_changes_are_reported_even_after_an_earlier_blocker() {
+    let t = profiled("", &[0xd9, 0x28, 0x0f, 0xae, 0x10, 0xc3], &[]);
+    assert_eq!(t.skipped[&0x1000], "runtime x87 control change");
+    assert_eq!(t.controls.len(), 2);
+    assert!(
+        t.control_report()
+            .contains("00001002\tLdmxcsr_m32\truntime MXCSR change")
+    );
+    let t = profiled("", &[0xe8, 27, 0, 0, 0, 0xc3], &[0x0f, 0xae, 0x10, 0xc3]);
+    assert_eq!(t.skipped[&0x1020], "runtime MXCSR change");
+    assert_eq!(t.skipped[&0x1000], "unsupported callee");
+}
+
+#[test]
+fn direction_is_flow_sensitive_and_crosses_calls() {
+    let unknown = "[target]\ndirection='unknown'";
+    assert_eq!(
+        profiled(unknown, &[0xa4, 0xc3], &[]).skipped[&0x1000],
+        "unknown string direction"
+    );
+    assert!(
+        profiled(unknown, &[0xfc, 0xa4, 0xc3], &[])
+            .skipped
+            .is_empty()
+    );
+    // callee sets DF on one path only, so the caller cannot guess a direction
+    let caller_code = &[0xe8, 27, 0, 0, 0, 0xaa, 0xc3];
+    assert_eq!(
+        profiled("", caller_code, &[0x85, 0xc0, 0x74, 1, 0xfd, 0xc3]).skipped[&0x1000],
+        "unknown string direction"
+    );
+    assert_eq!(
+        profiled("", &[0xfd, 0xe8, 26, 0, 0, 0, 0xc3], &[0xaa, 0xc3]).skipped[&0x1000],
+        "callee direction assumption differs"
+    );
+    for (cfg, code) in [
+        ("[target]\ndirection='backward'", &[0xf3, 0xaa, 0xc3][..]),
+        (unknown, &[0xfd, 0xf3, 0xaa, 0xc3]),
+    ] {
+        let t = profiled(cfg, code, &[]);
+        let name = &t.graph.functions[&0x1000].symbol;
+        common::compile_and_run(
+            "reverse-fill",
+            &format!(
+                r#"{}
+struct Bus(Vec<u32>);
+impl Memory for Bus {{
+    type Error=();
+    fn read(&mut self,_:u32,_:u8)->Result<u32,()> {{ unreachable!() }}
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()> {{
+        assert_eq!((w,x),(1,9)); self.0.push(a);Ok(())
+    }}
+}}
+fn main(){{
+    let mut ram=Bus(vec![]);
+    assert_eq!({name}(9,3,1,&mut ram),Ok(9));
+    assert_eq!(ram.0,[1,0,u32::MAX]);
+}}"#,
+                t.source()
+            ),
+        );
     }
 }

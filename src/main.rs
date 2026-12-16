@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--report FILE] > output.rs\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--profile FILE] [--report FILE] [--controls FILE] > output.rs\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -56,18 +56,33 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--report FILE] > output.rs";
+    let usage = "Usage: oxidise binary IMAGE [--profile FILE] [--report FILE] [--controls FILE] > output.rs";
     let path = args.next().ok_or(usage)?;
-    let report = match args.next() {
-        None => None,
-        Some(flag) if flag == "--report" => Some(args.next().ok_or(usage)?),
-        _ => return Err(usage.into()),
-    };
-    if args.next().is_some() {
-        return Err(usage.into());
+    let (mut config, mut report, mut controls) = (None, None, None);
+    while let Some(flag) = args.next() {
+        let slot = if flag == "--profile" {
+            &mut config
+        } else if flag == "--report" {
+            &mut report
+        } else if flag == "--controls" {
+            &mut controls
+        } else {
+            return Err(usage.into());
+        };
+        if slot.replace(args.next().ok_or(usage)?).is_some() {
+            return Err(format!("duplicate option {}", flag.display()));
+        }
     }
+    let profile = if let Some(file) = config {
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        oxidise::binary::Profile::from_toml(&text)
+            .map_err(|e| format!("{}: {e}", file.display()))?
+    } else {
+        oxidise::binary::Profile::default()
+    };
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let result = oxidise::binary::translate(&bytes)?;
+    let result = oxidise::binary::translate_with_profile(&bytes, &profile)?;
     let count = result.graph.functions.len();
     eprintln!(
         "{} entry {:#x}, {} instructions, {count}/{} candidates emitted, {} views, {} skipped",
@@ -78,11 +93,23 @@ fn binary() -> Result<(), String> {
         result.graph.structs.len(),
         result.skipped.len()
     );
-    if let Some(path) = report {
+    if !result.controls.is_empty() {
+        eprintln!(
+            "{} control writes discovered (--controls FILE for details)",
+            result.controls.len()
+        );
+    }
+    for (path, contents) in [
+        report.map(|path| (path, result.report())),
+        controls.map(|path| (path, result.control_report())),
+    ]
+    .into_iter()
+    .flatten()
+    {
         use std::io::Write;
         let mut file =
             std::fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        file.write_all(result.report().as_bytes())
+        file.write_all(contents.as_bytes())
             .map_err(|e| e.to_string())?;
     }
     if count == 0 {

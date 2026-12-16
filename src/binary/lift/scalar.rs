@@ -14,8 +14,13 @@ impl Builder {
         self.state.xmm[lane(reg)?].ok_or("unknown XMM input")
     }
 
-    pub(super) fn scalar(&mut self, i: &Instruction) -> Result<()> {
+    pub(super) fn scalar(&mut self, i: &Instruction, mode: profile::Sse) -> Result<()> {
         let m = i.mnemonic();
+        if matches!(m, M::Addss | M::Subss | M::Mulss | M::Divss | M::Sqrtss)
+            && mode != profile::Sse::default()
+        {
+            return Err("unsupported SSE arithmetic mode");
+        }
         if i.op0_kind() == OpKind::Memory {
             if m != M::Movss {
                 return Err("packed memory access");
