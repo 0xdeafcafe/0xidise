@@ -1,0 +1,293 @@
+use super::{validate::Plan, *};
+use std::fmt::Write;
+
+impl Type {
+    fn rust(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+        }
+    }
+    fn signed(self) -> &'static str {
+        match self {
+            Self::U8 => "i8",
+            Self::U16 => "i16",
+            Self::U32 => "i32",
+            Self::U64 => "i64",
+            Self::Bool => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Expr {
+    text: String,
+    ty: Type,
+    atomic: bool,
+}
+impl Expr {
+    fn atom(&self) -> String {
+        if self.atomic {
+            self.text.clone()
+        } else {
+            format!("({})", self.text)
+        }
+    }
+}
+
+fn literal(t: Type, n: u64) -> Expr {
+    let text = match t {
+        Type::Bool => (n != 0).to_string(),
+        _ if n == t.mask() => format!("{}::MAX", t.rust()),
+        _ if n < 256 => format!("{n}{}", t.rust()),
+        _ => format!("{n:#x}_{}", t.rust()),
+    };
+    Expr {
+        text,
+        ty: t,
+        atomic: true,
+    }
+}
+
+fn expression(op: Op, ty: Type, get: impl Fn(Value) -> Expr) -> Expr {
+    use Binary::*;
+    let (text, atomic) = match op {
+        Op::Load { address, .. } => {
+            let addr = get(address).text;
+            let load = format!("read({addr}, {})?", ty.bits() / 8);
+            if ty == Type::U32 {
+                (load, true)
+            } else {
+                (format!("{load} as {}", ty.rust()), false)
+            }
+        }
+        Op::Unary(op, a) => {
+            let v = get(a);
+            let x = v.atom();
+            let count = |method: &str| {
+                let s = format!("{x}.{method}()");
+                if ty == Type::U32 {
+                    (s, true)
+                } else {
+                    (format!("{s} as {}", ty.rust()), false)
+                }
+            };
+            match op {
+                Unary::Not => (format!("!{x}"), false),
+                Unary::Neg => (format!("{x}.wrapping_neg()"), true),
+                Unary::SwapBytes => (format!("{x}.swap_bytes()"), true),
+                Unary::CountOnes => count("count_ones"),
+                Unary::TrailingZeros => count("trailing_zeros"),
+                Unary::LeadingZeros => count("leading_zeros"),
+                Unary::EvenParity8 => (format!("({x} as u8).count_ones() & 1 == 0"), false),
+            }
+        }
+        Op::Cast(kind, a, to) => {
+            let v = get(a);
+            let x = v.atom();
+            let target = to.rust();
+            if v.ty == to {
+                return v;
+            }
+            match kind {
+                Cast::Truncate if to == Type::Bool => (format!("{x} & 1 != 0"), false),
+                Cast::Truncate => (format!("{x} as {target}"), false),
+                Cast::ZeroExtend => (format!("{target}::from({})", v.text), true),
+                Cast::SignExtend if v.ty == Type::Bool => {
+                    (format!("{target}::from({}).wrapping_neg()", v.text), true)
+                }
+                Cast::SignExtend => (format!("{x} as {} as {target}", v.ty.signed()), false),
+            }
+        }
+        Op::Select { condition, yes, no } => (
+            format!(
+                "if {} {{ {} }} else {{ {} }}",
+                get(condition).text,
+                get(yes).text,
+                get(no).text
+            ),
+            false,
+        ),
+        Op::Binary(op, a, b) => {
+            let (left, right) = (get(a), get(b));
+            let (x, y) = (left.atom(), right.atom());
+            let method = |m: &str| (format!("{x}.{m}({})", right.text), true);
+            match op {
+                Add => method("wrapping_add"),
+                Sub => method("wrapping_sub"),
+                Mul => method("wrapping_mul"),
+                Shl | Shr | Sar | RotateLeft | RotateRight => {
+                    let width = left.ty.bits();
+                    let count = match b {
+                        Value::Literal(_, n) => match op {
+                            Shl | Shr if n >= u64::from(width) => return literal(ty, 0),
+                            Sar => n.min(u64::from(width - 1)).to_string(),
+                            _ => (n % u64::from(width)).to_string(),
+                        },
+                        _ if right.ty == Type::U64 && !matches!(op, RotateLeft | RotateRight) => {
+                            format!("{y}.min({width}) as u32")
+                        }
+                        _ if right.ty == Type::U32 => right.text.clone(),
+                        _ => format!("{y} as u32"),
+                    };
+                    match op {
+                        RotateLeft => (format!("{x}.rotate_left({count})"), true),
+                        RotateRight => (format!("{x}.rotate_right({count})"), true),
+                        Sar => {
+                            let n = if matches!(b, Value::Literal(..)) {
+                                count
+                            } else {
+                                format!("({count}).min({})", width - 1)
+                            };
+                            (
+                                format!("(({x} as {}) >> {n}) as {}", ty.signed(), ty.rust()),
+                                false,
+                            )
+                        }
+                        _ if matches!(b, Value::Literal(..)) => {
+                            let symbol = if op == Shl { "<<" } else { ">>" };
+                            (format!("{x} {symbol} {count}"), false)
+                        }
+                        _ => {
+                            let m = if op == Shl {
+                                "checked_shl"
+                            } else {
+                                "checked_shr"
+                            };
+                            (format!("{x}.{m}({count}).unwrap_or(0)"), true)
+                        }
+                    }
+                }
+                Slt | Sle => {
+                    let s = left.ty.signed();
+                    let cmp = if op == Slt { "<" } else { "<=" };
+                    (format!("({x} as {s}) {cmp} ({y} as {s})"), false)
+                }
+                And | Or | Xor | Eq | Ne | Ult | Ule => {
+                    let symbol = match op {
+                        And => "&",
+                        Or => "|",
+                        Xor => "^",
+                        Eq => "==",
+                        Ne => "!=",
+                        Ult => "<",
+                        Ule => "<=",
+                        _ => unreachable!(),
+                    };
+                    (format!("{x} {symbol} {y}"), false)
+                }
+            }
+        }
+    };
+    Expr { text, ty, atomic }
+}
+
+fn block(
+    body: &Block,
+    plan: &Plan,
+    outer: &[Option<Expr>],
+    fallible: bool,
+    indent: &str,
+    out: &mut String,
+) {
+    let mut scope = outer.to_vec();
+    let resolve = |v: Value, scope: &[Option<Expr>]| match v {
+        Value::Slot(i) => scope[i].as_ref().expect("live dependency").clone(),
+        Value::Literal(t, n) => literal(t, n),
+    };
+    for &op in &body.ops {
+        let i = scope.len();
+        let ty = plan.types[i];
+        let load = matches!(op, Op::Load { .. });
+        if !load && plan.uses[i] == 0 {
+            scope.push(None);
+            continue;
+        }
+        let mut expr = expression(op, ty, |v| resolve(v, &scope));
+        if load && plan.uses[i] == 0 {
+            writeln!(out, "{indent}let _ = {};", expr.text).unwrap();
+            scope.push(None);
+            continue;
+        }
+        let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) if j == i);
+        if load || plan.uses[i] > 1 || (!returned && expr.text.len() > 56) {
+            let prefix = match (load, ty) {
+                (true, Type::U8) => "byte",
+                (true, Type::U16) => "halfword",
+                (true, _) => "word",
+                (_, Type::Bool) => "condition",
+                _ => "value",
+            };
+            let mut name = prefix.to_owned();
+            let mut n = 2;
+            while scope.iter().flatten().any(|e| e.text == name) {
+                name = format!("{prefix}_{n}");
+                n += 1;
+            }
+            writeln!(out, "{indent}let {name} = {};", expr.text).unwrap();
+            expr = Expr {
+                text: name,
+                ty,
+                atomic: true,
+            };
+        }
+        scope.push(Some(expr));
+    }
+    match &body.exit {
+        Exit::Return(value) => {
+            let text = resolve(*value, &scope).text;
+            if fallible {
+                writeln!(out, "{indent}Ok({text})").unwrap();
+            } else {
+                writeln!(out, "{indent}{text}").unwrap();
+            }
+        }
+        Exit::Branch { condition, yes, no } => {
+            let [a, b] = plan.children.as_deref().unwrap();
+            let inner = format!("{indent}    ");
+            writeln!(out, "{indent}if {} {{", resolve(*condition, &scope).text).unwrap();
+            block(yes, a, &scope, fallible, &inner, out);
+            writeln!(out, "{indent}}} else {{").unwrap();
+            block(no, b, &scope, fallible, &inner, out);
+            writeln!(out, "{indent}}}").unwrap();
+        }
+    }
+}
+
+pub(super) fn render(f: &Function, plan: &Plan) -> RustFunction {
+    let mut used_inputs = Vec::new();
+    let mut args = Vec::new();
+    let mut scope = Vec::new();
+    for (i, (name, ty)) in f.inputs.iter().enumerate() {
+        if plan.uses[i] > 0 {
+            used_inputs.push(i);
+            args.push(format!("{name}: {}", ty.rust()));
+        }
+        scope.push(Some(Expr {
+            text: name.clone(),
+            ty: *ty,
+            atomic: true,
+        }));
+    }
+    let ret = plan.output.rust();
+    let mut source = if plan.reads {
+        args.push("mut read: impl FnMut(u32, u8) -> Result<u32, E>".into());
+        format!(
+            "pub fn candidate<E>(\n    {},\n) -> Result<{ret}, E> {{\n",
+            args.join(",\n    ")
+        )
+    } else {
+        format!("pub fn candidate({}) -> {ret} {{\n", args.join(", "))
+    };
+    block(&f.body, plan, &scope, plan.reads, "    ", &mut source);
+    source.push('}');
+    RustFunction {
+        source,
+        used_inputs,
+        output: plan.output,
+        reads_memory: plan.reads,
+    }
+}

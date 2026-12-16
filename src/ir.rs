@@ -1,0 +1,173 @@
+//! Portable input for adapters that can supply operations directly.
+//!
+//! Slots start with function parameters. Each operation appends one slot.
+//! Branches inherit the enclosing slots and have separate local scopes.
+//! Loads execute in order, even when their results are dead.
+mod emit;
+mod validate;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    Bool,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl Type {
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Bool => 1,
+            Self::U8 => 8,
+            Self::U16 => 16,
+            Self::U32 => 32,
+            Self::U64 => 64,
+        }
+    }
+    fn mask(self) -> u64 {
+        u64::MAX >> (64 - self.bits())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    Slot(usize),
+    Literal(Type, u64),
+}
+impl From<u32> for Value {
+    fn from(x: u32) -> Self {
+        Self::Literal(Type::U32, x.into())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unary {
+    Not,
+    Neg,
+    SwapBytes,
+    CountOnes,
+    TrailingZeros,
+    LeadingZeros,
+    EvenParity8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binary {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Sar,
+    RotateLeft,
+    RotateRight,
+    Eq,
+    Ne,
+    Ult,
+    Ule,
+    Slt,
+    Sle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cast {
+    Truncate,
+    ZeroExtend,
+    SignExtend,
+}
+
+/// Arithmetic wraps at the operand width. Logical overshifts yield zero,
+/// arithmetic overshifts replicate the sign and rotations reduce modulo width.
+/// A select chooses between already-computed values. Use a branch for lazy reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Unary(Unary, Value),
+    Binary(Binary, Value, Value),
+    Cast(Cast, Value, Type),
+    Select {
+        condition: Value,
+        yes: Value,
+        no: Value,
+    },
+    Load {
+        address: Value,
+        ty: Type,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum Exit {
+    Return(Value),
+    Branch {
+        condition: Value,
+        yes: Box<Block>,
+        no: Box<Block>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub ops: Vec<Op>,
+    pub exit: Exit,
+}
+
+impl Block {
+    pub fn returning(value: Value) -> Self {
+        Self {
+            ops: vec![],
+            exit: Exit::Return(value),
+        }
+    }
+}
+
+/// The adapter supplies the input names and the projection to return.
+/// Names are checked before emission and never treated as expressions.
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub inputs: Vec<(String, Type)>,
+    pub body: Block,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Error {
+    /// Path from the root, with true for the yes child and false for the no child.
+    pub path: Vec<bool>,
+    /// Operation within that block, or None for a signature or terminator.
+    pub operation: Option<usize>,
+    pub message: &'static str,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("entry")?;
+        for yes in &self.path {
+            f.write_str(if *yes { ".yes" } else { ".no" })?;
+        }
+        if let Some(i) = self.operation {
+            write!(f, " op {i}")?;
+        }
+        write!(f, ": {}", self.message)
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Debug)]
+pub struct RustFunction {
+    pub source: String,
+    /// Original parameter indices retained in the emitted signature.
+    pub used_inputs: Vec<usize>,
+    pub output: Type,
+    pub reads_memory: bool,
+}
+
+impl Function {
+    /// Validate every operation and both sides of each branch before emitting.
+    pub fn compile(&self) -> Result<RustFunction, Error> {
+        let plan = validate::analyse(self)?;
+        Ok(emit::render(self, &plan))
+    }
+}

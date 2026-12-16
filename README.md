@@ -1,12 +1,26 @@
 # Oxidise
 
-Oxidise generates small Rust expressions locally and checks candidate translations against a reference implementation. The crate has no external dependencies. It runs offline on the CPU. Unsolved cases return `unsupported`. There is no remote model or paid fallback.
+Oxidise generates Rust from typed operations or execution traces. It runs offline on the CPU with no external dependencies or remote model calls.
 
 ## From lifted IR to Rust
 
-An adapter executes lifted intermediate representation (IR) and records inputs, memory reads and outputs. The adapter owns instruction semantics, the calling convention, memory and any external API models. Oxidise accepts those observations and optional integer constants from the lift. The crate has no direct parser for a particular IR, executable format or C dialect.
+Map the lifter's operations to [`oxidise::ir::Function`](src/ir.rs) and call `compile()`. This path needs no samples or training. The adapter defines the calling convention, address calculations, memory semantics and which result to return. Oxidise has no built-in parser for a specific executable format or C dialect.
 
-The search builds small Rust programs and rejects disagreements with the observations. The optional neural network ranks arithmetic operations. Deterministic rules recover read order, conditional branches and word operations. Keep separate executions for validation and compile the generated source before trusting it.
+Run the [standalone example](examples/ir.rs) to emit a Rust function that reads and byte-swaps a 16-bit value only when enabled.
+
+```sh
+cargo run --offline --example ir
+```
+
+Inputs occupy the first slots. Each operation appends one result. A block ends in a return or a branch. Child blocks inherit the parent slots and have separate local slots. Use branches for conditional reads. A select chooses between values that have already been computed.
+
+The compiler checks types, literal widths, slot availability and return types on both paths. It supports booleans and 8-, 16-, 32- and 64-bit integers. Arithmetic wraps at the operand width. The generated function drops unused inputs and pure computations. Its `used_inputs` metadata lists the retained parameter indices in order. A fallible `read(address, width_in_bytes)` callback handles 1-, 2- and 4-byte reads at 32-bit addresses. Reads execute in order even if unused, and the first error propagates. Loops, stores and external calls are outside this IR.
+
+## From observations to Rust
+
+When only observations are available, record inputs, ordered reads and outputs. The trace engine searches for small programs that match the samples and can use integer constants from the lift. The separate arithmetic synthesizer has an optional neural ranker. Unsolved searches report `unsupported`.
+
+For either route, compile the emitted source and compare it with independent reference executions, including read failures. Type checking and finite replay cannot prove that the adapter or the generated program preserves every observable effect for all inputs.
 
 ## Two inputs and conditional reads
 
