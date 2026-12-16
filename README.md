@@ -37,22 +37,22 @@ No symbol map for this one. The addresses point at `unit-enter-vehicle` and `uni
 
 ## What if there's no string in the function?
 
-At `0x000dc450`, the code looks up a pointer, writes six words and returns the pointer. Elsewhere in the binary there's a table with a row for `biped`. One of its callbacks points back to our function.
-
-Here's the end of `biped::set_fields_to_max`.
+At `0x002da010` in Halo 2, the function clears eight fields. A table at `0x411f28` gives us names for all eight offsets.
 
 ```rust
-let biped_addr_view = BipedView(biped_addr);
-biped_addr_view.set_field_354(memory, u32::MAX)?;
-biped_addr_view.set_field_358(memory, u32::MAX)?;
-biped_addr_view.set_field_35c(memory, u32::MAX)?;
-biped_addr_view.set_field_360(memory, u32::MAX)?;
-biped_addr_view.set_field_364(memory, u32::MAX)?;
-biped_addr_view.set_field_350(memory, u32::MAX)?;
-Ok(biped_addr)
+let arg_1_view = View002da010Base8(arg_1);
+arg_1_view.set_name(memory, 0u32)?;
+arg_1_view.set_cinfo_functions(memory, 0u32)?;
+arg_1_view.set_parent(memory, 0u32)?;
+arg_1_view.set_size_cinfo(memory, 0u32)?;
+arg_1_view.set_declared_enums(memory, 0u32)?;
+arg_1_view.set_num_declared_enums(memory, 0u32)?;
+arg_1_view.set_declared_members(memory, 0u32)?;
+arg_1_view.set_num_declared_members(memory, 0u32)?;
+Ok(arg_1)
 ```
 
-`BipedView` is a guess. We know the offsets and the order of the writes. We don't know what those six fields mean. Where a table also gives us member names and matching offsets, we can use those too.
+The field names are inferred. We still don't have a good name for the type, hence `View002da010Base8`.
 
 ## How it works
 
@@ -79,12 +79,14 @@ flowchart TD
 | 4. [Recover fields](src/ir/views.rs) | Follow a pointer across calls. Reads and writes at the same offset share an accessor pair. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
-| 7. [Emit Rust](src/ir/emit.rs) | Turn back edges into `loop` and branches into early returns or `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
+| 7. [Emit Rust](src/ir/emit.rs) | Turn back edges into `while` or `loop` and branches into early returns or `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
+
+[Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.
 
 ## How much gets through?
 
-Same build, two Xbox executables. Both are shooters from the same series. That's one platform and a pretty narrow sample.
+Same build, two Xbox executables. Both are shooters from the same series. That's a pretty narrow sample.
 
 | Original XBE | Candidates | Rust emitted | Acyclic replay | Loop replay | Multiple iterations |
 |---|---:|---:|---:|---:|---:|
@@ -96,5 +98,7 @@ Replay compares the compiled Rust with a separate lift and interpreter. The acyc
 The [x86 contract](REFERENCE.md#from-a-binary) covers EAX, data accesses and injected faults. [x87](src/binary/lift/x87.rs) skips arithmetic that needs an extended-precision intermediate. A separate x87 check matched 26 of 29 selected functions, including six in the loop column.
 
 I also check handwritten rewrites separately. Four Halo 2 node mask routines agreed on EAX and the final eight words across 4,096 calls. Of the three Halo 1 physics routines I picked, two still need extended precision and one calls an unsupported function. None of this tells us whether the names are any good.
+
+I also built zlib's checksum routines as a 32-bit Linux ELF. 0xidise emitted 3 of 12 functions. `crc32` and `crc32_z` matched an independent CRC implementation across 2,048 calls. The other nine still hit unsupported multiplication or loops.
 
 [Binary and IR reference](REFERENCE.md) · [Synthetic binary tests](tests/binary.rs) · [Try it without a binary](examples/names.rs)

@@ -14,6 +14,29 @@ let translation = oxidise::binary::translate(&image)?;
 println!("{}", translation.source());
 ```
 
+### Target profiles
+
+```sh
+cargo run --release -- binary app.exe --profile examples/x86.toml --controls controls.tsv > app.rs
+```
+
+[The example](examples/x86.toml) lists the defaults. Omit any section or field to inherit it. Unknown keys fail. The [library](src/binary/profile.rs) accepts `Profile::from_toml(text)?` and `translate_with_profile(bytes, &profile)`.
+
+| Setting | Meaning |
+|---|---|
+| `target.architecture`, `bits` | Only `"x86"` and `32` are supported by this frontend. |
+| `abi` | `"auto"` follows the cleanup on each return. `"cdecl"` rejects callee cleanup. Neither infers a full source signature. |
+| `result` | `"eax"` or `"eax-edx"`. The latter also keeps EDX on standalone entries. Tuples follow register order, with EAX first. |
+| `direction` | `"forward"`, `"backward"` or `"unknown"` on entry. `cld` and `std` set it on each path. |
+| `target.x87.precision` | `"extended"`, `"double"`, `"single"` or `"unknown"`. |
+| `target.x87` and `target.sse` | `rounding` accepts `"nearest-even"`, `"up"`, `"down"`, `"toward-zero"` or `"unknown"`. `exceptions` accepts `"masked"`, `"unmasked"` or `"unknown"`. |
+| `target.sse` | `flush_to_zero` and `denormals_are_zero` are booleans. |
+| `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
+
+These are entry assumptions. Non-default floating-point modes skip arithmetic that would require emulation. Independent integer code and supported exact moves can still translate. The optional `--controls` report lists decoded mode writes by address, even past an earlier blocker. A control word read from memory can change at runtime. The lifter stops at `fldcw`, `ldmxcsr` and unsupported state changes instead of assuming the entry mode still holds.
+
+### Image and calling constraints
+
 [Discovery](src/binary/discover.rs) starts at the entry point, available function symbols and runs of code pointers. It follows branches and direct calls even through functions the lifter skips. Candidate boundaries are estimates. [Images](src/binary/image.rs) use file-backed bytes at link-time addresses. There's no loader or relocation pass.
 
 The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance before each `ret`. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
@@ -24,13 +47,13 @@ If a caller consumes a changed register, the callee returns a tuple with EAX fir
 
 [Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. The body needs a fixed stack pointer and no calls or XMM operations. Nested cycles and jumps back from outside the region can still block translation.
 
-Forward `movs` and `stos` work with or without `rep`. The direction flag must be clear on entry. `std` is unsupported. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order.
+`movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order.
 
 [Scalar SSE](src/binary/lift/scalar.rs) tracks defined low lanes, including single-precision loads, stores, arithmetic and square root. It uses the [scalar float contract](#operations). The return projection excludes XMM registers. An unknown lane read, a packed memory access or a loop requiring XMM state skips the candidate.
 
-[x87](src/binary/lift/x87.rs) assumes an empty stack on entry, masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Status flags, other precision modes and x87 return values are outside the projection.
+[x87](src/binary/lift/x87.rs) assumes an empty stack on entry. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Status flags, other precision modes and x87 return values are outside the projection.
 
-Missing, indirect and recursive calls skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can nest 24 levels per function. Direct chains are limited to 24 edges. The lifter allows 2,048 expanded instructions per function including duplicated tails. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
+Missing, indirect and recursive calls skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. By default, branches and call continuations can nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. The command doesn't execute the image or supply its external APIs.
 
@@ -92,7 +115,7 @@ one arm finishes            → early return
 direct self tail call       → loop, if the adapter opts in
 ```
 
-For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. Each loop needs a return path. The emitter follows dependencies across iterations to drop unused parameters and updates. Reads and writes stay in order even when their results go unused. [Example and validation tests](tests/flow.rs).
+For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. Each loop needs a return path. A pre-test with one repeating arm can become `while` when the condition preserves all header effects, including a single comparison read. Escaping temporaries and more complex effects keep the explicit `loop`. The emitter follows dependencies across iterations to drop unused parameters and updates. Reads and writes stay in order even when their results go unused. [Example and validation tests](tests/flow.rs).
 
 Use `Linker::default().with_tail_loops()` only when re-entry needs no host effects. It handles word inputs without a stack layout. Arguments update together. [Executable cases](tests/flow.rs).
 
@@ -124,7 +147,7 @@ let graph = Linker::default().with_symbols(symbols).link_named(roots, resolve)?;
 println!("{}", graph.source());
 ```
 
-[Module scores](src/ir/topics.rs) rank terms shared by distinct strings. Functions without strings get a second pass over callers, callees, two-hop links and optionally the four functions on either side. Each source votes once. Predictions never feed back into the graph. `supported` needs two independent anchors and a lead of 0.20.
+[Module scores](src/ir/topics.rs) rank terms shared by distinct strings. Split mixed-case words and acronyms before folding case, so `HTTPServer` gives `http_server`. A diagnostic shared by three or more independently named modules counts as shared noise. Functions with only those messages or no strings get a second pass over callers, callees, two-hop links and optionally the four functions on either side. Each source votes once. Predictions never feed back into the graph. `supported` needs two independent anchors and a lead of 0.20.
 
 `calibrate()` hides each function's strings in one of five folds, then groups the top predictions by score decile. `rate(&ranked)` gives the number of trials and exact token matches. `preferred` needs at least ten trials and a smoothed hit rate of 75%. That's an estimate of recovering a word in a hidden string. The original source name is still unknown.
 
