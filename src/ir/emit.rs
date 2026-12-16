@@ -242,7 +242,16 @@ fn block(
     access: &Access,
     indent: &str,
     out: &mut String,
+    explicit_return: bool,
 ) {
+    let finish = |out: &mut String, text: &str| {
+        if explicit_return {
+            writeln!(out, "{indent}return {text};").unwrap();
+        } else {
+            writeln!(out, "{indent}{text}").unwrap();
+        }
+    };
+    let cases = flow::cases(body, plan);
     let mut scope = outer.to_vec();
     let resolve = |v: Value, scope: &[Option<Expr>]| match v {
         Value::Slot(i) => scope[i].as_ref().expect("live dependency").clone(),
@@ -280,6 +289,12 @@ fn block(
             continue;
         }
         let i = scope.len();
+        if cases.is_some()
+            && matches!(body.exit, Exit::Branch { condition: Value::Slot(j), .. } if j == i)
+        {
+            scope.push(None);
+            continue;
+        }
         let ty = plan.types[i];
         let load = matches!(op, Op::Load { .. });
         if !load && plan.uses[i] == 0 {
@@ -302,7 +317,7 @@ fn block(
             } = op
         {
             let read = getter.unwrap_or_else(|| access.read(&resolve(address, &scope).text, 4));
-            writeln!(out, "{indent}{read}").unwrap();
+            finish(out, &read);
             return;
         }
         let mut expr = if let Some(getter) = getter {
@@ -356,6 +371,23 @@ fn block(
         | Exit::TailCall {
             target, arguments, ..
         } => {
+            if plan.restart {
+                if !arguments.is_empty() {
+                    let params = (0..arguments.len())
+                        .map(|i| resolve(Value::Slot(i), &scope).text)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let values = arguments
+                        .iter()
+                        .map(|&v| resolve(v, &scope).text)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let comma = if arguments.len() == 1 { "," } else { "" };
+                    writeln!(out, "{indent}({params}{comma}) = ({values}{comma});").unwrap();
+                }
+                writeln!(out, "{indent}continue;").unwrap();
+                return;
+            }
             let (call, fallible) = if let Some(link) = &plan.link {
                 let mut args = link
                     .parameters
@@ -441,11 +473,11 @@ fn block(
                 };
                 let propagate = if fallible { "?" } else { "" };
                 writeln!(out, "{indent}let {pattern} = {call}{propagate};").unwrap();
-                block(next, child, &scope, access, indent, out);
+                block(next, child, &scope, access, indent, out, explicit_return);
             } else if !fallible && !matches!(access, Access::Pure) {
-                writeln!(out, "{indent}Ok({call})").unwrap();
+                finish(out, &format!("Ok({call})"));
             } else {
-                writeln!(out, "{indent}{call}").unwrap();
+                finish(out, &call);
             }
         }
         Exit::Return(_) | Exit::ReturnWithStack { .. } | Exit::ReturnMany { .. } => {
@@ -464,9 +496,9 @@ fn block(
                 _ => unreachable!(),
             };
             if !matches!(access, Access::Pure) {
-                writeln!(out, "{indent}Ok({text})").unwrap();
+                finish(out, &format!("Ok({text})"));
             } else {
-                writeln!(out, "{indent}{text}").unwrap();
+                finish(out, &text);
             }
         }
         Exit::Branch { condition, yes, no } => {
@@ -474,23 +506,88 @@ fn block(
                 unreachable!()
             };
             let inner = format!("{indent}    ");
-            writeln!(out, "{indent}if {} {{", resolve(*condition, &scope).text).unwrap();
-            block(yes, a, &scope, access, &inner, out);
+            if let Some(cases) = cases {
+                writeln!(out, "{indent}match {} {{", resolve(cases.key, &scope).text).unwrap();
+                let arm_indent = format!("{inner}    ");
+                let fallthrough = flow::has_branch(cases.default.1)
+                    && cases
+                        .arms
+                        .iter()
+                        .all(|(_, _, _, p, _)| !flow::has_branch(p));
+                let mut arms = Vec::<(String, String)>::new();
+                for (ty, n, b, p, len) in cases.arms {
+                    // Skipped comparisons account for slots but have no
+                    // surviving uses. Preserve every arm's original indices.
+                    scope.resize(len, None);
+                    let mut code = String::new();
+                    block(
+                        b,
+                        p,
+                        &scope,
+                        access,
+                        &arm_indent,
+                        &mut code,
+                        explicit_return || fallthrough,
+                    );
+                    let label = literal(ty, n).text;
+                    if let Some((labels, _)) = arms.iter_mut().find(|(_, body)| *body == code) {
+                        write!(labels, " | {label}").unwrap();
+                    } else {
+                        arms.push((label, code));
+                    }
+                }
+                for (labels, code) in arms {
+                    if !explicit_return && !fallthrough && code.lines().count() == 1 {
+                        writeln!(out, "{inner}{labels} => {},", code.trim()).unwrap();
+                    } else {
+                        writeln!(out, "{inner}{labels} => {{\n{code}{inner}}}").unwrap();
+                    }
+                }
+                let (b, p, len) = cases.default;
+                scope.resize(len, None);
+                if fallthrough {
+                    writeln!(out, "{inner}_ => {{}}\n{indent}}}").unwrap();
+                    block(b, p, &scope, access, indent, out, explicit_return);
+                } else {
+                    writeln!(out, "{inner}_ => {{").unwrap();
+                    block(b, p, &scope, access, &arm_indent, out, explicit_return);
+                    writeln!(out, "{inner}}}\n{indent}}}").unwrap();
+                }
+                return;
+            }
+            let test = resolve(*condition, &scope);
+            let (left, right) = (flow::has_branch(a), flow::has_branch(b));
+            if left != right {
+                let (guard, g, rest, r, check) = if left {
+                    (no, b, yes, a, format!("!{}", test.atom()))
+                } else {
+                    (yes, a, no, b, test.text)
+                };
+                writeln!(out, "{indent}if {check} {{").unwrap();
+                block(guard, g, &scope, access, &inner, out, true);
+                writeln!(out, "{indent}}}").unwrap();
+                block(rest, r, &scope, access, indent, out, explicit_return);
+                return;
+            }
+            writeln!(out, "{indent}if {} {{", test.text).unwrap();
+            block(yes, a, &scope, access, &inner, out, explicit_return);
             writeln!(out, "{indent}}} else {{").unwrap();
-            block(no, b, &scope, access, &inner, out);
+            block(no, b, &scope, access, &inner, out, explicit_return);
             writeln!(out, "{indent}}}").unwrap();
         }
     }
 }
 
 pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
+    let looping = flow::loops(plan);
     let mut used_inputs = Vec::new();
     let mut args = Vec::new();
     let mut scope = Vec::new();
     for (i, (name, ty)) in f.inputs.iter().enumerate() {
         if plan.uses[i] > 0 {
             used_inputs.push(i);
-            args.push(format!("{name}: {}", ty.rust()));
+            let mutable = if looping { "mut " } else { "" };
+            args.push(format!("{mutable}{name}: {}", ty.rust()));
         }
         scope.push(Some(Expr {
             text: name.clone(),
@@ -535,7 +632,21 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     } else {
         format!("pub fn {symbol}({}) -> {ret} {{\n", args.join(", "))
     };
-    block(&f.body, plan, &scope, &access, "    ", &mut source);
+    if looping {
+        source.push_str("    loop {\n");
+        block(
+            &f.body,
+            plan,
+            &scope,
+            &access,
+            "        ",
+            &mut source,
+            true,
+        );
+        source.push_str("    }\n");
+    } else {
+        block(&f.body, plan, &scope, &access, "    ", &mut source, false);
+    }
     source.push('}');
     fn collect(plan: &Plan, targets: &mut Vec<u32>) {
         if let Some(link) = &plan.link {

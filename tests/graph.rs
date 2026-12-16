@@ -275,3 +275,95 @@ fn deep_guest_graph_uses_an_iterative_walk() {
     assert_eq!(graph.functions[&0].link_depth, 4096);
     assert!(graph.boundaries.is_empty());
 }
+
+#[test]
+fn islands_keep_shared_helpers_and_report_external_dependencies() {
+    let mut linker = Linker::default();
+    let leaf = node(vec![], Exit::Return(Slot(0)));
+    linker.define(90, &leaf, None).unwrap();
+    let graph = linker
+        .link_from([50, 40, 30, 20, 10], |id| {
+            let f = match id {
+                10 | 20 => edge(11),
+                11 | 30 => edge(90),
+                40 | 50 => edge(99),
+                99 => return Ok(None),
+                _ => panic!(),
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let groups = graph.islands();
+    let ids = |i: usize| groups[i].functions.keys().copied().collect::<Vec<_>>();
+    assert_eq!(groups.len(), 4);
+    assert_eq!(ids(0), [10, 11, 20]);
+    assert_eq!(ids(1), [30]);
+    for g in &groups[..2] {
+        assert_eq!(g.imports, [90].into());
+        assert!(g.boundaries.is_empty());
+    }
+    for (i, caller) in [(2, 40), (3, 50)] {
+        assert_eq!(ids(i), [caller]);
+        assert!(groups[i].imports.is_empty());
+        assert_eq!(
+            groups[i].boundaries,
+            [HostBoundary {
+                caller,
+                kind: Transfer::Tail,
+                target: HostTarget::Missing(99)
+            }]
+        );
+    }
+}
+
+#[test]
+fn each_closed_island_compiles_on_its_own_with_its_views() {
+    let graph = Linker::default()
+        .link_named([4, 1], |id| {
+            let f = match id {
+                1 => edge(2),
+                2 => node(
+                    vec![
+                        Op::Load {
+                            address: Slot(0),
+                            ty: U32,
+                        },
+                        Op::Binary(Add, Slot(0), 4u32.into()),
+                        Op::Load {
+                            address: Slot(2),
+                            ty: U32,
+                        },
+                    ],
+                    Exit::Return(Slot(3)),
+                ),
+                4 => node(vec![], Exit::Return(Slot(0))),
+                _ => panic!(),
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let groups = graph.islands();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].structs.len(), 1);
+    assert!(groups[1].structs.is_empty());
+    for group in groups {
+        assert!(group.imports.is_empty() && group.boundaries.is_empty());
+        let mut src = String::new();
+        for view in group.structs {
+            src.push_str(&view.source);
+        }
+        for f in group.functions.values() {
+            src.push_str(&f.source);
+        }
+        let (&id, f) = group.functions.first_key_value().unwrap();
+        let symbol = &f.symbol;
+        if id == 1 {
+            src.push_str(&format!(
+                "fn main() {{ assert_eq!({symbol}(4, |a,_| Ok::<_, ()>(a)), Ok(8)); }}"
+            ));
+        } else {
+            src.push_str(&format!("fn main() {{ assert_eq!({symbol}(4), 4); }}"));
+        }
+        common::compile_and_run(&format!("island-{id}"), &src);
+    }
+}

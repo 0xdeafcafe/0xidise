@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Place the definitions and callers in the same Rust module.
 #[derive(Clone, Default)]
 pub struct Linker {
+    tail_loops: bool,
     definitions: BTreeMap<u32, Signature>,
 }
 
@@ -82,6 +83,18 @@ enum Style {
 }
 
 impl Linker {
+    /// Treat a direct tail jump back to this function as a loop. Enable
+    /// only when re-entry needs no host effects. Limited to non-stack
+    /// definitions with word inputs. All other back edges retain dispatch.
+    pub fn with_tail_loops(mut self) -> Self {
+        self.tail_loops = true;
+        self
+    }
+
+    fn can_loop(&self, body: &Function, layout: Option<StackLayout>) -> bool {
+        self.tail_loops && layout.is_none() && body.inputs.iter().all(|(_, t)| *t == Type::U32)
+    }
+
     /// Resolve only the functions reachable from the supplied guest addresses.
     /// The resolver returns None for an unavailable target, or an error to
     /// abort the whole link. Each address is requested at most once.
@@ -208,6 +221,12 @@ impl Linker {
                             Value::Slot(_) => HostTarget::Indirect,
                             Value::Literal(_, n) => {
                                 let t = n as u32;
+                                if t == id
+                                    && kind == Transfer::Tail
+                                    && pending.can_loop(&body, layout)
+                                {
+                                    continue;
+                                }
                                 if pending.definitions.contains_key(&t) {
                                     continue;
                                 }
@@ -292,7 +311,10 @@ impl Linker {
         if self.definitions.contains_key(&target) {
             return Err(error("duplicate link target"));
         }
-        let plan = validate::analyse(body, layout, self, true)?;
+        let mut plan = validate::analyse(body, layout, self, true)?;
+        if self.can_loop(body, layout) {
+            flow::tail_loops(&body.body, &mut plan, target, body.inputs.len())?;
+        }
         if plan.outputs[0] != Type::U32
             || body
                 .inputs

@@ -1,0 +1,277 @@
+mod common;
+use oxidise::ir::{
+    Binary::*,
+    Block, Exit, Function, Linker, Op,
+    Type::U32,
+    Value::{self, Slot},
+};
+
+fn function(body: Block) -> Function {
+    Function {
+        inputs: vec![("key".into(), U32)],
+        body,
+    }
+}
+
+// Each arm loads from a distinct address unless two cases share the same
+// destination. Any intermediate read must still happen on exactly its path.
+fn ladder(i: usize, effect: bool) -> Block {
+    if i == 4 {
+        return Block::returning(77u32.into());
+    }
+    let mut ops = vec![];
+    if effect && i == 2 {
+        ops.push(Op::Load {
+            address: 88u32.into(),
+            ty: U32,
+        });
+    }
+    let test = 1 + i + usize::from(effect && i >= 2);
+    let literal = [1, 3, 7, u32::MAX][i];
+    let reversed = i % 2 == 1;
+    ops.push(if reversed {
+        Op::Binary(Ne, literal.into(), Slot(0))
+    } else {
+        Op::Binary(Eq, Slot(0), literal.into())
+    });
+    let hit = Box::new(Block {
+        ops: vec![Op::Load {
+            address: if i < 2 { 9u32.into() } else { literal.into() },
+            ty: U32,
+        }],
+        exit: Exit::Return(Slot(test + 1)),
+    });
+    let rest = Box::new(ladder(i + 1, effect));
+    let (yes, no) = if reversed { (rest, hit) } else { (hit, rest) };
+    Block {
+        ops,
+        exit: Exit::Branch {
+            condition: Slot(test),
+            yes,
+            no,
+        },
+    }
+}
+
+#[test]
+fn matches_share_equal_arms_and_preserve_lazy_reads() {
+    let f = function(ladder(0, false)).compile().unwrap();
+    assert!(
+        f.source.contains("match key") && f.source.contains("1u32 | 3u32"),
+        "{}",
+        f.source
+    );
+    assert!(!f.source.contains("if "));
+    let checks = r#"
+fn main(){
+    for (key,addr) in [(1,9),(3,9),(7,7),(u32::MAX,u32::MAX)] {
+        let mut events=vec![];
+        assert_eq!(candidate(key,|a,w|{events.push((a,w));Ok::<_,u8>(a)}),Ok(addr));
+        assert_eq!(events,[(addr,4)]);
+        assert_eq!(candidate(key,|_,_| Err(42)),Err(42));
+    }
+    assert_eq!(candidate(5,|_,_|->Result<u32,u8>{panic!()}),Ok(77));
+}"#;
+    common::compile_and_run("case-reads", &(f.source + checks));
+}
+
+#[test]
+fn guards_never_hoist_an_effect_between_tests() {
+    let f = function(ladder(0, true)).compile().unwrap();
+    assert!(
+        !f.source.contains("match key") && f.source.contains("return read("),
+        "{}",
+        f.source
+    );
+    common::compile_and_run(
+        "guard-read",
+        &(f.source
+            + r#"
+fn main(){
+    for (key,expected) in [(1,vec![9]),(3,vec![9]),(7,vec![88,7]),(5,vec![88])] {
+        let mut events=vec![];
+        let answer=candidate(key,|a,_|{events.push(a);Ok::<_,u8>(a)});
+        assert_eq!(events,expected);
+        assert_eq!(answer,Ok(if key==5{77}else{*expected.last().unwrap()}));
+    }
+    assert_eq!(candidate(7,|a,_|Err(a)),Err(88));
+}"#),
+    );
+}
+
+fn repeat() -> Function {
+    Function {
+        inputs: ["left", "right", "count"].map(|s| (s.into(), U32)).to_vec(),
+        body: Block {
+            ops: vec![Op::Binary(Eq, Slot(2), 0u32.into())],
+            exit: Exit::Branch {
+                condition: Slot(3),
+                yes: Box::new(Block::returning(Slot(0))),
+                no: Box::new(Block {
+                    ops: vec![
+                        Op::Load {
+                            address: Slot(1),
+                            ty: U32,
+                        },
+                        Op::Binary(Sub, Slot(2), 1u32.into()),
+                    ],
+                    exit: Exit::TailCall {
+                        target: 12u32.into(),
+                        arguments: vec![Slot(1), Slot(0), Slot(5)],
+                        pointer: None,
+                    },
+                }),
+            },
+        },
+    }
+}
+
+#[test]
+fn self_tail_loop_swaps_arguments_and_stops_on_faults() {
+    let resolve = |_| Ok(Some((repeat(), None)));
+    let raw = Linker::default().link_from([12], resolve).unwrap();
+    assert!(raw.functions[&12].calls_host);
+    assert_eq!(raw.boundaries.len(), 1);
+    let g = Linker::default()
+        .with_tail_loops()
+        .link_named([12], resolve)
+        .unwrap();
+    assert!(g.boundaries.is_empty());
+    let f = &g.functions[&12];
+    assert!(f.source.contains("loop {") && !f.calls_host && f.reads_memory);
+    assert_eq!(f.used_inputs, [0, 1, 2]);
+    common::compile_and_run(
+        "loop-read",
+        &(f.source.clone()
+            + r#"
+fn main(){
+    for n in [0,1,2,17,100_001] {
+        let mut i=0;
+        let result=sub_0000000c(11,22,n,|a,w|{
+            assert_eq!(w,4);assert_eq!(a,if i%2==0{22}else{11});
+            i+=1;Ok::<_,u32>(0)
+        });
+        assert_eq!(result,Ok(if n%2==0{11}else{22}));
+        assert_eq!(i,n);
+    }
+    let mut count=0;
+    assert_eq!(sub_0000000c(11,22,10,|_,_|{count+=1;if count==3{Err(7)}else{Ok(0)}}),Err(7));
+    assert_eq!(count,3);
+}"#),
+    );
+}
+
+#[test]
+fn malformed_reentry_rolls_back_and_indirect_tails_keep_the_host() {
+    let mut linker = Linker::default().with_tail_loops();
+    let tail = |target: Value| {
+        function(Block {
+            ops: vec![],
+            exit: Exit::TailCall {
+                target,
+                arguments: vec![],
+                pointer: None,
+            },
+        })
+    };
+    assert!(
+        linker
+            .link_from([1], |_| Ok(Some((tail(1u32.into()), None))))
+            .is_err()
+    );
+    let g = linker
+        .link_from([1], |_| Ok(Some((tail(Slot(0)), None))))
+        .unwrap();
+    assert!(g.functions[&1].calls_host);
+    assert!(!g.functions[&1].source.contains("loop {"));
+}
+
+#[test]
+fn repeated_guards_keep_intervening_reads_on_each_path() {
+    // Recomputing a pure comparison yields the same flag in either arm.
+    let arm = |address: u32| {
+        Box::new(Block {
+            ops: vec![
+                Op::Load {
+                    address: address.into(),
+                    ty: U32,
+                },
+                Op::Binary(Eq, Slot(0), 0u32.into()),
+            ],
+            exit: Exit::Branch {
+                condition: Slot(3),
+                yes: Box::new(Block::returning(Slot(2))),
+                no: Box::new(Block::returning(7u32.into())),
+            },
+        })
+    };
+    let f = function(Block {
+        ops: vec![Op::Binary(Eq, Slot(0), 0u32.into())],
+        exit: Exit::Branch {
+            condition: Slot(1),
+            yes: arm(16),
+            no: arm(32),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert_eq!(f.source.matches("if ").count(), 1, "{}", f.source);
+    common::compile_and_run(
+        "known-guard",
+        &(f.source
+            + r#"
+fn main() {
+    for (key, address, result) in [(0, 16, 16), (1, 32, 7)] {
+        let mut events = vec![];
+        assert_eq!(candidate(key, |a, w| { events.push((a,w)); Ok::<_, ()>(a) }), Ok(result));
+        assert_eq!(events, [(address, 4)]);
+        assert_eq!(candidate(key, |a, _| Err(a)), Err(address));
+    }
+}"#),
+    );
+}
+
+#[test]
+fn rereading_the_same_address_can_change_a_branch() {
+    let test = |slot| {
+        vec![
+            Op::Load {
+                address: Slot(0),
+                ty: U32,
+            },
+            Op::Binary(Eq, Slot(slot), 0u32.into()),
+        ]
+    };
+    let f = function(Block {
+        ops: test(1),
+        exit: Exit::Branch {
+            condition: Slot(2),
+            yes: Box::new(Block {
+                ops: test(3),
+                exit: Exit::Branch {
+                    condition: Slot(4),
+                    yes: Box::new(Block::returning(1u32.into())),
+                    no: Box::new(Block::returning(2u32.into())),
+                },
+            }),
+            no: Box::new(Block::returning(3u32.into())),
+        },
+    })
+    .compile()
+    .unwrap();
+    common::compile_and_run(
+        "fresh-guard",
+        &(f.source
+            + r#"
+fn main() {
+    for (reads, result) in [(vec![0, 0], 1), (vec![0, 1], 2), (vec![1], 3)] {
+        let mut values = reads.into_iter();
+        assert_eq!(candidate(16, |a, w| {
+            assert_eq!((a, w), (16, 4));
+            values.next().ok_or(())
+        }), Ok(result));
+        assert_eq!(values.next(), None);
+    }
+}"#),
+    );
+}

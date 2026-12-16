@@ -10,6 +10,7 @@ pub(super) fn run(input: &Function, plan: &Plan) -> Function {
         aliases: (0..count).map(Slot).collect(),
         definitions: vec![None; count],
         available: HashMap::new(),
+        guards: HashMap::new(),
     };
     let mut output = input.clone();
     scope.block(&mut output.body, plan);
@@ -22,6 +23,7 @@ struct Scope {
     aliases: Vec<Value>,
     definitions: Vec<Option<Op>>,
     available: HashMap<Op, Value>,
+    guards: HashMap<usize, bool>,
 }
 
 enum Fold {
@@ -147,15 +149,25 @@ impl Scope {
                 let [a, b] = plan.children.as_slice() else {
                     unreachable!()
                 };
-                if let Literal(Type::Bool, flag) = *condition {
+                let known = match *condition {
+                    Literal(Type::Bool, flag) => Some(flag != 0),
+                    Slot(i) => self.guards.get(&i).copied(),
+                    _ => unreachable!("validated branch condition"),
+                };
+                if let Some(flag) = known {
                     // A child starts at the same slot as the next parent op.
-                    let (child, path) = if flag != 0 { (yes, a) } else { (no, b) };
+                    let (child, path) = if flag { (yes, a) } else { (no, b) };
                     self.block(child, path);
                     block.ops.append(&mut child.ops);
                     block.exit = std::mem::replace(&mut child.exit, Exit::Return(*condition));
-                } else {
+                } else if let Slot(i) = *condition {
+                    // A slot is immutable on this path. A fresh read, even
+                    // from the same address, always gets a different slot.
+                    self.guards.insert(i, true);
                     self.block(yes, a);
+                    self.guards.insert(i, false);
                     self.block(no, b);
+                    self.guards.remove(&i);
                 }
             }
         }

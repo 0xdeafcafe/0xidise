@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 pub(super) struct Plan {
+    pub restart: bool,
     pub locals: std::collections::BTreeMap<usize, &'static str>,
     pub fields: std::collections::BTreeMap<usize, views::Site>,
     pub frame: Option<Frame>,
@@ -369,6 +370,7 @@ fn block(
         calls |= child.calls;
     }
     let mut plan = Plan {
+        restart: false,
         locals: Default::default(),
         fields: Default::default(),
         frame,
@@ -418,6 +420,14 @@ impl Plan {
         for child in &self.children {
             for (n, m) in uses.iter_mut().zip(&child.uses) {
                 *n += m;
+            }
+        }
+        // A loop reassigns every formal, including overwritten arguments.
+        if self.restart
+            && let Exit::TailCall { arguments, .. } = &body.exit
+        {
+            for n in &mut uses[..arguments.len()] {
+                *n += 1;
             }
         }
         // Both kinds of access remain live. A store has no result slot.

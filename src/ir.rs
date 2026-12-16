@@ -4,6 +4,8 @@
 //! Branches inherit the enclosing slots and have separate local scopes.
 //! Loads, stores and calls execute in order, even when their results are dead.
 mod emit;
+mod flow;
+mod islands;
 mod link;
 mod memory;
 mod naming;
@@ -11,6 +13,7 @@ mod simplify;
 mod stack;
 mod validate;
 mod views;
+pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::Memory;
 pub use stack::StackLayout;
