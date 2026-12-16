@@ -22,9 +22,13 @@ The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and
 
 If a caller consumes a changed register, the callee returns a tuple with EAX first. This propagates through nested calls. The report lists the maximum call depth, direct targets in source order and extra registers in tuple order. The library exposes the latter as `Translation::extra_registers`.
 
-[Loops](src/binary/lift/loops.rs) cover straight-line integer bodies ending in a conditional back edge or `loop`, plus forward `movs` and `stos` with or without `rep`. The direction flag must be clear on entry. `std` is unsupported. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order.
+[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. The body needs a fixed stack pointer and no calls or XMM operations. Nested cycles and jumps back from outside the region can still block translation.
 
-[Scalar SSE](src/binary/lift/scalar.rs) tracks defined low lanes, including single-precision loads, stores, arithmetic and square root. It uses the [scalar float contract](#operations). The return projection excludes XMM registers. An unknown lane read, a packed memory access or a loop requiring XMM state skips the candidate. x87 remains unsupported.
+Forward `movs` and `stos` work with or without `rep`. The direction flag must be clear on entry. `std` is unsupported. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order.
+
+[Scalar SSE](src/binary/lift/scalar.rs) tracks defined low lanes, including single-precision loads, stores, arithmetic and square root. It uses the [scalar float contract](#operations). The return projection excludes XMM registers. An unknown lane read, a packed memory access or a loop requiring XMM state skips the candidate.
+
+[x87](src/binary/lift/x87.rs) assumes an empty stack on entry, masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Arithmetic uses the same NaN contract as scalar SSE. Status flags, other precision modes and x87 return values are outside the projection.
 
 Missing, indirect and recursive calls skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can nest 24 levels per function. Direct chains are limited to 24 edges. The lifter allows 2,048 expanded instructions per function including duplicated tails. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
@@ -142,7 +146,7 @@ The [model](examples/train_layouts.rs) scores the table and access pattern. A sc
 
 `Function::suggest_concept()` ranks range checks, min/max, clamps and counters. The [interval pass](src/ir/interval.rs) checks integer results independently. [Counter updates](src/ir/counter.rs) require matching loads and stores in the right order.
 
-`Unary::F32Sqrt` and `Binary::F32Add`, `F32Sub`, `F32Mul`, `F32Div` use `u32` bits at the boundary. The adapter must allow Rust's scalar rounding and NaN behaviour. Floating-point status flags, extended precision and approximate reciprocal roots are outside that contract. [Tests](tests/math.rs).
+`Unary::I32ToF32` converts a signed 32-bit integer to binary32. `Unary::F32Sqrt` and `Binary::F32Add`, `F32Sub`, `F32Mul`, `F32Div` use `u32` bits at the boundary. The adapter must allow Rust's scalar rounding and NaN behaviour. Floating-point status flags, extended precision and approximate reciprocal roots are outside that contract. [Tests](tests/math.rs).
 
 ## Rebuilding the models
 

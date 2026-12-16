@@ -118,6 +118,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Unary::TrailingZeros => count("trailing_zeros"),
                 Unary::LeadingZeros => count("leading_zeros"),
                 Unary::EvenParity8 => (format!("({x} as u8).count_ones() & 1 == 0"), false),
+                Unary::I32ToF32 => return Expr::from_float(format!("({x} as i32 as f32)")),
                 Unary::F32Sqrt => return Expr::from_float(format!("{}.sqrt()", v.as_float())),
             }
         }
@@ -871,7 +872,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         && f.body.ops.iter().all(|op| {
             matches!(
                 op,
-                Op::Unary(Unary::F32Sqrt, _)
+                Op::Unary(Unary::F32Sqrt | Unary::I32ToF32, _)
                     | Op::Binary(
                         Binary::F32Add | Binary::F32Sub | Binary::F32Mul | Binary::F32Div,
                         ..

@@ -103,123 +103,131 @@ impl State {
             }),
         })
     }
+}
 
-    pub(super) fn natural(
-        mut self,
+// This is the innermost IR loop. Leaving its address range permanently
+// disarms its continue, so an out-of-line path cannot bypass the analysis.
+#[derive(Clone, Copy)]
+pub(super) struct Region {
+    pub start: u32,
+    pub end: u32,
+    carried: u8,
+}
+
+impl Region {
+    fn registers(self) -> Vec<usize> {
+        (0..8).filter(|r| self.carried & (1 << r) != 0).collect()
+    }
+
+    pub fn resume(self, state: State) -> Result<Exit> {
+        state.fp.balanced()?;
+        Ok(again(state, &self.registers()))
+    }
+
+    pub fn lower(
+        self,
+        mut state: State,
         code: &BTreeMap<u32, Instruction>,
-        start: u32,
-        back: &Instruction,
         mut path: BTreeSet<u32>,
         depth: usize,
         cx: &mut Context<'_>,
     ) -> Result<Exit> {
-        let mut info = InstructionInfoFactory::new();
-        let mut read = [false; 8];
-        let mut written = [false; 8];
-        let mut pc = start;
-        // Only values read before the first full write need a loop slot.
-        // Partial writes consume the rest of the original register.
-        loop {
-            let ins = &code[&pc];
-            let registers = info.info(ins).used_registers();
-            if registers.iter().any(|r| r.register().is_xmm()) {
-                return Err("loop needs XMM state");
-            }
-            for reg in registers.iter().filter(|r| r.register().is_gpr()) {
-                let r = index(reg.register())?;
-                if !written[r] && (reg.access() != OpAccess::Write || !reg.register().is_gpr32()) {
-                    read[r] = true;
-                }
-            }
-            for reg in registers.iter().filter(|r| r.register().is_gpr()) {
-                if !matches!(reg.access(), OpAccess::Read | OpAccess::CondRead) {
-                    let r = index(reg.register())?;
-                    if r == 4 {
-                        return Err("loop changes stack pointer");
-                    }
-                    written[r] = true;
-                }
-            }
-            if pc == back.ip32() {
-                break;
-            }
-            pc = ins.next_ip32();
-        }
-        let regs: Vec<_> = (0..8).filter(|&i| read[i] && written[i]).collect();
-        let initial = self.parameters(&regs);
-        self.flags = None;
-        let mut b = Builder {
-            state: self,
-            ops: vec![],
-        };
-        pc = start;
-        loop {
-            cx.pc = pc;
-            if pc != start {
-                if !path.insert(pc) {
-                    return Err("cycle");
-                }
-                cx.budget = cx
-                    .budget
-                    .checked_sub(1)
-                    .ok_or("expanded instruction limit")?;
-            }
-            if pc == back.ip32() {
-                break;
-            }
-            let i = &code[&pc];
-            b.instruction(i)?;
-            pc = i.next_ip32();
-        }
-        let condition = if back.code() == Code::Loop_rel8_32_ECX {
-            b.state.regs[1] = b.bin(B::Sub, b.state.regs[1], 1u32.into());
-            b.bin(B::Ne, b.state.regs[1], 0u32.into())
-        } else {
-            b.condition(back.condition_code())?
-        };
-        let yes = Block {
-            ops: vec![],
-            exit: again(b.state, &regs),
-        };
-        let no = b.state.block(code, back.next_ip32(), path, depth + 1, cx)?;
+        state.fp.balanced()?;
+        let initial = state.parameters(&self.registers());
+        state.region = Some(self);
+        state.flags = None;
+        path.remove(&self.start);
+        // The recursive block charges the header instruction.
+        cx.budget += 1;
+        let body = state.block(code, self.start, path, depth + 1, cx)?;
         Ok(Exit::Loop {
             initial,
-            body: Box::new(Block {
-                ops: b.ops,
-                exit: Exit::Branch {
-                    condition,
-                    yes: Box::new(yes),
-                    no: Box::new(no),
-                },
-            }),
+            body: Box::new(body),
         })
     }
 }
 
-// One straight-line body ending in a conditional edge back to its start.
-// Other shapes follow normal lifting and still reject revisited addresses.
-pub(super) fn backedge(
+/// Follow forward edges in address order. At a join, a register is defined
+/// only if every predecessor wrote it. Exits can still use the old value.
+pub(super) fn discover(
     code: &BTreeMap<u32, Instruction>,
     start: u32,
+    limit: u32,
     budget: usize,
-) -> Option<&Instruction> {
-    let mut pc = start;
-    for _ in 0..=budget {
+) -> Option<Region> {
+    let mut info = InstructionInfoFactory::new();
+    let mut pending = BTreeMap::from([(start, 0u8)]);
+    let mut written = 0u8;
+    let mut live = 0u8;
+    let mut end = None;
+    let mut remaining = budget + 1;
+    while let Some((pc, mut defined)) = pending.pop_first() {
+        remaining = remaining.checked_sub(1)?;
         let i = code.get(&pc)?;
-        if i.has_segment_prefix()
-            || i.has_lock_prefix()
-            || i.has_rep_prefix()
-            || i.has_repne_prefix()
-        {
+        if i.has_rep_prefix() || i.has_repne_prefix() {
             return None;
         }
-        if i.flow_control() != FlowControl::Next {
-            return ((i.is_jcc_short_or_near() || i.code() == Code::Loop_rel8_32_ECX)
-                && i.op0_kind() == OpKind::NearBranch32
-                && i.near_branch32() == start)
-                .then_some(i);
+        // RET consumes ESP after leaving the loop. Its implicit stack
+        // adjustment is not an update to the next iteration.
+        if i.flow_control() == FlowControl::Return {
+            live |= !defined;
+            continue;
         }
-        pc = i.next_ip32();
+        let regs = info.info(i).used_registers();
+        let mut writes = 0u8;
+        for reg in regs {
+            let r = reg.register();
+            if r.is_xmm() {
+                return None;
+            }
+            if !r.is_gpr() {
+                continue;
+            }
+            let bit = 1u8 << index(r).ok()?;
+            if !r.is_gpr32() || reg.access() != OpAccess::Write {
+                live |= bit & !defined;
+            }
+            if !matches!(
+                reg.access(),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
+            ) {
+                if r.full_register32() == Register::ESP {
+                    return None;
+                }
+                writes |= bit;
+            }
+        }
+        defined |= writes;
+        written |= writes;
+        let mut edge = |target: u32| -> Option<()> {
+            if target == start {
+                end = Some(pc);
+            } else if target < start || target > limit {
+                live |= !defined;
+            } else if target <= pc {
+                return None;
+            } else {
+                pending
+                    .entry(target)
+                    .and_modify(|mask| *mask &= defined)
+                    .or_insert(defined);
+            }
+            Some(())
+        };
+        if direct_branch(i) {
+            edge(i.near_branch32())?;
+            if !i.is_jmp_short_or_near() {
+                edge(i.next_ip32())?;
+            }
+        } else if i.flow_control() == FlowControl::Next {
+            edge(i.next_ip32())?;
+        } else {
+            return None;
+        }
     }
-    None
+    Some(Region {
+        start,
+        end: end?,
+        carried: written & live,
+    })
 }

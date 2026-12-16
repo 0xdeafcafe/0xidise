@@ -399,3 +399,167 @@ fn main(){assert_eq!(ROOT(1),0);assert_eq!(ROOT(0x80000000),u32::MAX);}"#,
 fn main(){assert_eq!(ROOT(1,3),5u32.rotate_right(1));assert_eq!(ROOT(u32::MAX,1),0);}"#,
     );
 }
+
+#[test]
+fn branchy_loop_carries_old_values_through_skipped_updates() {
+    // while ecx != 0 { if ecx & 1 != 0 { eax += ecx } ecx -= 1 }
+    compiled_leaf(
+        "odd-sum",
+        &[
+            0x85, 0xc9, 0x74, 10, 0xf6, 0xc1, 1, 0x74, 2, 0x01, 0xc8, 0x49, 0xeb, 0xf2, 0xc3,
+        ],
+        r#"
+fn main() {
+    for n in [0u32,1,2,17,1000] {
+        let start = u32::MAX - 2;
+        let expected = (1..=n).filter(|i| i & 1 == 1).fold(start, u32::wrapping_add);
+        assert_eq!(ROOT(start,n), expected);
+    }
+}"#,
+    );
+}
+
+#[test]
+fn return_in_the_middle_of_the_loop_is_an_exit() {
+    // test ecx,ecx; jnz more; ret; more: add eax,ecx; dec ecx; jmp header
+    compiled_leaf(
+        "mid-return",
+        &[0x85, 0xc9, 0x75, 1, 0xc3, 0x01, 0xc8, 0x49, 0xeb, 0xf6],
+        r#"fn main(){ assert_eq!(ROOT(7,0),7); assert_eq!(ROOT(7,5),22); }"#,
+    );
+}
+
+#[test]
+fn separate_latches_and_early_exit_keep_the_right_state() {
+    // dec ecx; jz exit; test cl,1; jz header; inc eax; jmp header
+    compiled_leaf(
+        "two-latches",
+        &[
+            0x49, 0x74, 8, 0xf6, 0xc1, 1, 0x74, 0xf8, 0x40, 0xeb, 0xf5, 0xc3,
+        ],
+        r#"fn main(){ for n in 1..100 { assert_eq!(ROOT(5,n),5+n/2); } }"#,
+    );
+}
+
+#[test]
+fn count_branches_preserve_the_condition_from_the_body() {
+    // jecxz exit; inc eax; cmp eax,edx; loopne back; ret
+    compiled_leaf(
+        "loopne",
+        &[0xe3, 5, 0x40, 0x39, 0xd0, 0xe0, 0xfb, 0xc3],
+        r#"fn main(){
+            assert_eq!(ROOT(1,0,9),1);
+            assert_eq!(ROOT(1,3,9),4);
+            assert_eq!(ROOT(1,100,9),9);
+        }"#,
+    );
+}
+
+fn float_leaf(name: &str, code: &[u8], checks: &str) {
+    let bus = r#"
+struct Bus {bits:u32, writes:Vec<u32>, fault:bool}
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()>{
+        assert_eq!((a,w),(4,4));
+        if self.fault {Err(())} else {Ok(self.bits)}
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),()>{
+        assert_eq!((a,w),(8,4));
+        self.writes.push(v);
+        Ok(())
+    }
+}
+fn run(bits:u32)->Vec<u32>{
+    let mut ram=Bus{bits,writes:vec![],fault:true};
+    assert_eq!(ROOT(4,8,&mut ram),Err(()));
+    assert!(ram.writes.is_empty());
+    ram.fault=false;
+    assert_eq!(ROOT(4,8,&mut ram),Ok(4));
+    ram.writes
+}
+"#;
+    compiled_leaf(name, code, &format!("{bus}\n{checks}"));
+}
+
+#[test]
+fn x87_load_duplicate_exchange_and_pop_keep_bits_and_order() {
+    // fld [eax]; fld st(0); fabs; fxch st(1); fchs; fstp [ecx]; fstp [ecx]
+    float_leaf(
+        "x87-move",
+        &[
+            0xd9, 0x00, 0xd9, 0xc0, 0xd9, 0xe1, 0xd9, 0xc9, 0xd9, 0xe0, 0xd9, 0x19, 0xd9, 0x19,
+            0xc3,
+        ],
+        r#"
+fn main(){
+    for bits in [0u32,0x80000000,1,0xff800000,0x7f800001,0xffc12345,0x3f800000] {
+        let quiet=if f32::from_bits(bits).is_nan(){bits|0x00400000}else{bits};
+        assert_eq!(run(bits),[quiet^0x80000000,quiet&0x7fffffff]);
+    }
+}"#,
+    );
+}
+
+#[test]
+fn x87_arithmetic_rounds_at_the_store() {
+    // fld1; fld [eax]; fsubp st(1),st(0); fstp [ecx]
+    float_leaf(
+        "x87-sub",
+        &[0xd9, 0xe8, 0xd9, 0, 0xde, 0xe9, 0xd9, 0x19, 0xc3],
+        r#"
+fn main(){
+    for x in [-3.5f32,1.0,12.25,f32::from_bits(1),f32::INFINITY] {
+        assert_eq!(run(x.to_bits()),[(1.0-x).to_bits()]);
+    }
+}"#,
+    );
+    // fild dword [eax]; fstp [ecx]
+    float_leaf(
+        "x87-int",
+        &[0xdb, 0, 0xd9, 0x19, 0xc3],
+        r#"
+fn main(){
+    for x in [i32::MIN,-16777219,0,16777217,i32::MAX] {
+        assert_eq!(run(x as u32),[(x as f32).to_bits()]);
+    }
+}"#,
+    );
+    float_leaf(
+        "x87-sqrt",
+        &[0xd9, 0, 0xd9, 0xfa, 0xd9, 0x19, 0xc3],
+        r#"
+fn main(){
+    for x in [-0.0f32,2.0,9.0,f32::from_bits(1)] {
+        assert_eq!(run(x.to_bits()),[x.sqrt().to_bits()]);
+    }
+}"#,
+    );
+}
+
+#[test]
+fn x87_rejects_lost_precision_and_unmodelled_stack_effects() {
+    for (code, reason) in [
+        // (2^24 + 1) - 2^24 would be zero with an intermediate f32 rounding.
+        (
+            &[
+                0xd9, 0, 0xd9, 0xe8, 0xde, 0xc1, 0xd8, 0x20, 0xd9, 0x19, 0xc3,
+            ][..],
+            "needs extended precision",
+        ),
+        (&[0xd9, 0x19, 0xc3], "unknown x87 input"),
+        (&[0xd9, 0, 0xc3], "live x87 stack at boundary"),
+        (
+            &[0xd9, 0xe8, 0x49, 0x75, 0xfb, 0xd9, 0x19, 0xc3],
+            "live x87 stack at boundary",
+        ),
+        (
+            &[0xd9, 0xe8, 0xe8, 25, 0, 0, 0, 0xd9, 0x19, 0xc3],
+            "live x87 stack at boundary",
+        ),
+        (&[0xd9, 0xe8].repeat(9), "x87 stack overflow"),
+    ] {
+        let t = translate(&caller(code, &[])).unwrap();
+        assert_eq!(t.skipped[&0x1000], reason, "{code:x?}");
+    }
+}

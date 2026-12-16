@@ -87,6 +87,8 @@ pub enum Unary {
     /// Rust f32 square root, with input and result passed as u32 bits.
     /// The adapter must not require FP status flags or a specific NaN payload.
     F32Sqrt,
+    /// Signed i32 to nearest-even binary32, with both passed as u32 bits.
+    I32ToF32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

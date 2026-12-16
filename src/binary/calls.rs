@@ -17,16 +17,13 @@ pub(super) struct Batch {
 }
 
 pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
-    let headers: BTreeSet<_> = d
-        .code
-        .values()
-        .filter(|i| {
-            (i.is_jcc_short_or_near() || i.mnemonic() == iced_x86::Mnemonic::Loop)
-                && i.op0_kind() == iced_x86::OpKind::NearBranch32
-                && i.near_branch32() <= i.ip32()
-        })
-        .map(|i| i.near_branch32())
-        .collect();
+    let mut headers = BTreeMap::new();
+    for i in d.code.values() {
+        if lift::direct_branch(i) && i.near_branch32() <= i.ip32() {
+            // Ordered by address, so the final insertion is the last possible latch.
+            headers.insert(i.near_branch32(), i.ip32());
+        }
+    }
     let mut batch = Batch::default();
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();

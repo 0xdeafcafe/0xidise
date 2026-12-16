@@ -3,6 +3,7 @@
 //! any shared suffix, so a join never silently picks one path's register state.
 mod loops;
 mod scalar;
+mod x87;
 use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
 use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,7 +30,7 @@ pub(super) struct Context<'a> {
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
     pub pc: u32,
-    pub headers: Option<&'a BTreeSet<u32>>,
+    pub headers: Option<&'a BTreeMap<u32, u32>>,
     pub abi: Abi,
     saw_return: bool,
     budget: usize,
@@ -89,6 +90,8 @@ pub(super) fn lift(
     let state = State {
         regs: std::array::from_fn(Value::Slot),
         xmm: [None; 8],
+        fp: x87::Stack::default(),
+        region: None,
         next: INPUTS.len(),
         flags: None,
     };
@@ -103,8 +106,23 @@ pub(super) fn lift(
 struct State {
     regs: [Value; 8],
     xmm: [Option<Value>; 8],
+    fp: x87::Stack,
+    region: Option<loops::Region>,
     next: usize,
     flags: Option<Flags>,
+}
+
+pub(super) fn direct_branch(i: &Instruction) -> bool {
+    (i.is_jmp_short_or_near()
+        || i.is_jcc_short_or_near()
+        || matches!(
+            i.code(),
+            Code::Loop_rel8_32_ECX
+                | Code::Loope_rel8_32_ECX
+                | Code::Loopne_rel8_32_ECX
+                | Code::Jecxz_rel8_32
+        ))
+        && i.op0_kind() == OpKind::NearBranch32
 }
 
 impl State {
@@ -125,6 +143,14 @@ impl State {
         };
         let exit = loop {
             cx.pc = pc;
+            if let Some(region) = b.state.region {
+                if pc == region.start && path.contains(&pc) {
+                    break region.resume(b.state)?;
+                }
+                if !(region.start..=region.end).contains(&pc) {
+                    b.state.region = None;
+                }
+            }
             if !path.insert(pc) {
                 return Err("cycle");
             }
@@ -139,6 +165,12 @@ impl State {
             if i.has_lock_prefix() || i.has_repne_prefix() || i.has_segment_prefix() {
                 return Err("unsupported prefix");
             }
+            if b.state.region.is_none()
+                && let Some(&limit) = cx.headers.and_then(|h| h.get(&pc))
+                && let Some(region) = loops::discover(code, pc, limit, cx.budget)
+            {
+                break region.lower(b.state, code, path, depth, cx)?;
+            }
             if let Some((copy, ty)) = loops::string_op(i) {
                 if i.has_rep_prefix() {
                     break b
@@ -152,11 +184,6 @@ impl State {
             if i.has_rep_prefix() {
                 return Err("unsupported prefix");
             }
-            if cx.headers.is_some_and(|headers| headers.contains(&pc))
-                && let Some(back) = loops::backedge(code, pc, cx.budget)
-            {
-                break b.state.natural(code, pc, back, path, depth, cx)?;
-            }
             // ReturnWithStack observes ESP immediately before the return.
             if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
                 let cleanup = if i.code() == Code::Retnd {
@@ -164,9 +191,11 @@ impl State {
                 } else {
                     i.immediate16()
                 };
+                b.state.fp.balanced()?;
                 break cx.finish(b.state, cleanup);
             }
             if i.mnemonic() == M::Call {
+                b.state.fp.balanced()?;
                 if i.code() != Code::Call_rel32_32 {
                     return Err("indirect or unsupported call");
                 }
@@ -225,15 +254,30 @@ impl State {
                     }
                 };
             }
-            if i.is_jmp_short_or_near() || i.is_jcc_short_or_near() {
-                if i.op0_kind() != OpKind::NearBranch32 {
-                    return Err("unsupported branch width");
-                }
+            if (i.is_jmp_short_or_near() || i.is_jcc_short_or_near())
+                && i.op0_kind() != OpKind::NearBranch32
+            {
+                return Err("unsupported branch width");
+            }
+            if direct_branch(i) {
                 pc = i.near_branch32();
                 if i.is_jmp_short_or_near() {
                     continue;
                 }
-                let condition = b.condition(i.condition_code())?;
+                let condition = match i.code() {
+                    Code::Jecxz_rel8_32 => b.bin(B::Eq, b.state.regs[1], 0u32.into()),
+                    Code::Loop_rel8_32_ECX | Code::Loope_rel8_32_ECX | Code::Loopne_rel8_32_ECX => {
+                        b.state.regs[1] = b.bin(B::Sub, b.state.regs[1], 1u32.into());
+                        let more = b.bin(B::Ne, b.state.regs[1], 0u32.into());
+                        if i.code() == Code::Loop_rel8_32_ECX {
+                            more
+                        } else {
+                            let test = b.condition(i.condition_code())?;
+                            b.bin(B::And, more, test)
+                        }
+                    }
+                    _ => b.condition(i.condition_code())?,
+                };
                 let yes = b.state.block(code, pc, path.clone(), depth + 1, cx)?;
                 let no = b.state.block(code, i.next_ip32(), path, depth + 1, cx)?;
                 break Exit::Branch {
@@ -717,7 +761,7 @@ impl Builder {
                     self.write(dst, result);
                 }
             }
-            _ => return Err("unsupported instruction"),
+            _ => self.x87(i)?,
         }
         Ok(())
     }
