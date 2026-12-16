@@ -45,7 +45,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise (trace | trace-guided) [--hint U32]... | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise (trace | trace-guided) [--hint U32]... [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -176,12 +176,27 @@ fn benchmark() {
 }
 
 fn trace(guided: bool) -> Result<(), String> {
-    use oxidise::trace::{Engine, Read, Trace};
+    use oxidise::trace::Engine;
     let mut args = std::env::args().skip(2);
     let mut hints = Vec::new();
+    let mut refine = None;
+    let mut limit = None;
     while let Some(flag) = args.next() {
+        if flag == "--refine" && refine.is_none() {
+            refine = Some(args.next().ok_or("missing challenge file")?);
+            continue;
+        }
+        if flag == "--limit" && limit.is_none() {
+            limit = Some(
+                args.next()
+                    .ok_or("missing retry limit")?
+                    .parse::<usize>()
+                    .map_err(|_| "invalid retry limit")?,
+            );
+            continue;
+        }
         if flag != "--hint" {
-            return Err(format!("unknown trace option {flag}"));
+            return Err(format!("unknown or repeated trace option {flag}"));
         }
         let word = args.next().ok_or("missing u32 after --hint")?;
         let literal = match word.strip_prefix("0x") {
@@ -190,8 +205,34 @@ fn trace(guided: bool) -> Result<(), String> {
         };
         hints.push(literal.map_err(|_| format!("invalid u32 hint {word}"))?);
     }
+    if limit.is_some() && refine.is_none() {
+        return Err("--limit requires --refine".into());
+    }
+    let traces = read_traces(io::stdin().lock())?;
+    let engine = Engine::default();
+    let candidate = if let Some(path) = refine {
+        let file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
+        let checks = read_traces(io::BufReader::new(file)).map_err(|e| format!("{path}: {e}"))?;
+        let result = engine.refine(&traces, &checks, guided, &hints, limit.unwrap_or(16));
+        eprintln!("{} counterexamples added", result.counterexamples.len());
+        if let Err(e) = &result.outcome {
+            eprintln!("refinement stopped: {e:?}");
+        }
+        result.outcome.ok()
+    } else {
+        engine.solve_with_hints(&traces, guided, &hints)
+    };
+    match candidate {
+        Some(p) => println!("{}", p.rust()),
+        None => println!("unsupported"),
+    }
+    Ok(())
+}
+
+fn read_traces(input: impl BufRead) -> Result<Vec<oxidise::trace::Trace>, String> {
+    use oxidise::trace::{Read, Trace};
     let mut traces = Vec::new();
-    for (n, line) in io::stdin().lock().lines().enumerate() {
+    for (n, line) in input.lines().enumerate() {
         let line = line.map_err(|e| e.to_string())?;
         let words = line
             .split_whitespace()
@@ -227,9 +268,5 @@ fn trace(guided: bool) -> Result<(), String> {
     if traces.is_empty() {
         return Err("empty trace set".into());
     }
-    match Engine::default().solve_with_hints(&traces, guided, &hints) {
-        Some(p) => println!("{}", p.rust()),
-        None => println!("unsupported"),
-    }
-    Ok(())
+    Ok(traces)
 }

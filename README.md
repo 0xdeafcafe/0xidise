@@ -19,13 +19,27 @@ cargo run --offline --release -- trace <<'DATA'
 DATA
 ```
 
-The emitted function takes two words and a fallible read callback. It propagates the first read error. A path may skip one or both reads. Addresses and results can use a base plus a scaled index and a wrapping offset. The index can be a full word or a sign-extended 16-bit value. When several strides fit equally well, the layout search prefers a smaller bit width. This is a heuristic. The grammar allows one conditional, signed and unsigned comparisons, sign extension, zero tests, arithmetic, shifts, bitwise operations, packed fields and low-byte or low-word replacement. Stores, loops, external calls and inferred type names remain outside this grammar.
+The emitted function takes two words and a fallible read callback. It propagates the first read error. A path may skip one or both reads. Addresses and results can use a base plus a scaled index and a wrapping offset. The index can be a full word or a sign-extended 16-bit value. When several strides fit equally well, the layout search prefers a smaller bit width. This is a heuristic. The grammar allows one conditional or a small constant dispatch, signed and unsigned comparisons, sign extension, zero tests, arithmetic, shifts, bitwise operations, packed fields and low-byte or low-word replacement. Stores, loops, external calls and inferred type names remain outside this grammar.
 
 `trace` tries a fixed order. `trace-guided` trains a second local network on synthetic pairs to rank eight binary operations for groups of at least ten examples. Both check every successful trace, including read address, width and order. The network cannot prune alternatives. Fixed order avoids the cost of inference when there are few candidates. In Rust, reuse `trace::Engine` across functions and call `solve(&traces, guided)`.
 
 Both modes accept optional numeric constants, for example `trace --hint 37 --hint 0x80`. In Rust use `solve_with_hints(&traces, guided, &[37, 0x80])`. The engine tries the ordinary search first. On a miss it can use these numbers in equality, signed or unsigned bounds and bit-mask tests. A lift or another tool can supply the constants. Every proposed program must still match all the observations.
 
 Examples can underdetermine branches and constants. Keep additional inputs for validation, cover both branch outcomes, and force a fault at each observed read. Never represent a failed or unavailable read as a successful zero.
+
+## Refine a failed candidate
+
+Keep three sets of traces for each function. Fit the initial program on examples, use challenges to correct mistakes and reserve fresh executions for validation. Both trace modes accept a challenge file in the same format as standard input.
+
+```sh
+cargo run --release --offline -- trace --refine challenges.txt --limit 16 < examples.txt
+```
+
+The [refinement loop](src/trace/refine.rs) adds the first failing challenge to the examples and retries. Every retry retains all counterexamples and checks the challenge set from the beginning. A mismatch can involve a return value, an extra or skipped read, its address, its width or the order of reads. The retry search also considers inclusive ranges, signed and unsigned boundaries, powers of two and small constant dispatch tables with up to four explicitly hinted keys and a majority default.
+
+The default limit is 16 retries. Zero checks the initial fit only. Missing candidates, contradictory evidence and exhausted retries produce `unsupported`. Invalid or empty input produces an error. Diagnostics go to stderr. In Rust, `engine.refine(&examples, &challenges, guided, &hints, limit)` returns an outcome and the zero-based challenge indices added during the search.
+
+Challenges influence synthesis. Evaluate the compiled result on separate fixtures and inject faults there. A successful fit says nothing about unobserved inputs or effects.
 
 ## Single-input synthesis
 

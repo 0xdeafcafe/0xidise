@@ -32,6 +32,7 @@ impl Field {
                 VAR[input],
                 if zero { "==" } else { "!=" }
             ),
+            Self::SetByte { upper, byte: 0 } => format!("{} & !0xff", VAR[upper]),
             Self::SetByte { upper, byte } => format!("({} & !0xff) | {byte}", VAR[upper]),
         }
     }

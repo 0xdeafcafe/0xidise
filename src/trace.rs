@@ -2,7 +2,9 @@
 //! observed values are unsigned words. A failing read propagates unchanged.
 mod field;
 mod layout;
+mod refine;
 use crate::synth::Network;
+pub use refine::{RefineError, Refinement};
 use std::cell::OnceCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +152,8 @@ impl Value {
 
 #[derive(Clone, Copy, Debug)]
 enum Test {
+    Range(usize, u32, u32),
+    PowerOfTwo(usize, bool),
     Masked(usize, u32),
     Bound(usize, u32, bool),
     Equal(usize, Value),
@@ -159,6 +163,8 @@ enum Test {
 impl Test {
     fn eval(self, v: Values) -> bool {
         match self {
+            Self::Range(i, lo, hi) => (lo..=hi).contains(&v[i]),
+            Self::PowerOfTwo(i, skip_one) => v[i].is_power_of_two() && (!skip_one || v[i] != 1),
             Self::Masked(i, k) => v[i] & k == 0,
             Self::Bound(i, k, false) => v[i] < k,
             Self::Bound(i, k, true) => (v[i] as i32) < (k as i32),
@@ -170,6 +176,9 @@ impl Test {
     }
     fn rust(self) -> String {
         match self {
+            Self::Range(i, lo, hi) => format!("({lo}..={hi}).contains(&{})", VAR[i]),
+            Self::PowerOfTwo(i, false) => format!("{}.is_power_of_two()", VAR[i]),
+            Self::PowerOfTwo(i, true) => format!("{0} > 1 && {0}.is_power_of_two()", VAR[i]),
             Self::Masked(i, k) => format!("{} & {k:#x} == 0", VAR[i]),
             Self::Bound(i, k, false) => format!("{} < {k}", VAR[i]),
             Self::Bound(i, k, true) => format!("({} as i32) < {}", VAR[i], k as i32),
@@ -184,6 +193,7 @@ impl Test {
 #[derive(Debug)]
 enum Node {
     Return(Value),
+    Lookup(usize, std::collections::BTreeMap<u32, u32>, u32),
     Read(Value, u8, Box<Node>),
     If(Test, Box<Node>, Box<Node>),
 }
@@ -205,6 +215,9 @@ impl Program {
         loop {
             match node {
                 Node::Return(out) => return Ok(out.eval(v)),
+                Node::Lookup(i, cases, default) => {
+                    return Ok(*cases.get(&v[*i]).unwrap_or(default));
+                }
                 Node::Read(addr, width, next) => {
                     v[at] = read(addr.eval(v), *width)?;
                     at += 1;
@@ -232,12 +245,34 @@ impl Program {
         fn emit(node: &Node, at: usize, indent: &str) -> String {
             match node {
                 Node::Return(v) => format!("{indent}Ok({})", v.rust()),
+                Node::Lookup(i, cases, default) => {
+                    use std::fmt::Write;
+                    let mut code = format!("{indent}Ok(match {} {{\n", VAR[*i]);
+                    for (key, value) in cases {
+                        writeln!(
+                            code,
+                            "{indent}    {key} => {},",
+                            Value::Constant(*value).rust()
+                        )
+                        .unwrap();
+                    }
+                    format!(
+                        "{code}{indent}    _ => {},\n{indent}}})",
+                        Value::Constant(*default).rust()
+                    )
+                }
                 Node::Read(addr, width, next) => format!(
                     "{indent}let {} = read({}, {width})?;\n{}",
                     VAR[at],
                     addr.rust(),
                     emit(next, at + 1, indent)
                 ),
+                Node::If(test, yes, no)
+                    if matches!(**yes, Node::Return(Value::Constant(1)))
+                        && matches!(**no, Node::Return(Value::Constant(0))) =>
+                {
+                    format!("{indent}Ok(u32::from({}))", test.rust())
+                }
                 Node::If(test, yes, no) => {
                     let inner = format!("{indent}    ");
                     format!(
@@ -315,8 +350,11 @@ impl Engine {
         if traces.is_empty() || !traces.iter().all(Trace::valid) {
             return None;
         }
-        let rows: Vec<_> = traces.iter().collect();
-        let try_fit = |extra| self.fit(&rows, 0, true, guided, extra);
+        self.solve_rows(&traces.iter().collect::<Vec<_>>(), guided, literals)
+    }
+
+    fn solve_rows(&self, rows: &Rows<'_>, guided: bool, literals: &[u32]) -> Option<Program> {
+        let try_fit = |extra| self.fit(rows, 0, true, guided, extra, false);
         let node = try_fit(None).or_else(|| try_fit(Some(&[]))).or_else(|| {
             if literals.is_empty() {
                 None
@@ -325,7 +363,7 @@ impl Engine {
             }
         })?;
         let p = Program(node);
-        traces.iter().all(|t| p.matches(t)).then_some(p)
+        rows.iter().all(|t| p.matches(t)).then_some(p)
     }
 
     fn fit(
@@ -335,6 +373,7 @@ impl Engine {
         branch: bool,
         guided: bool,
         extra: Option<&[u32]>,
+        retry: bool,
     ) -> Option<Node> {
         let count = 2 + at;
         if rows.iter().all(|t| t.reads.len() == at) {
@@ -347,6 +386,12 @@ impl Engine {
             if let Some(v) = result {
                 return Some(Node::Return(v));
             }
+            if retry
+                && branch
+                && let Some(table) = refine::lookup(rows, count, extra?)
+            {
+                return Some(table);
+            }
         } else if let Some(&read) = rows[0].reads.get(at)
             && rows
                 .iter()
@@ -356,7 +401,7 @@ impl Engine {
             if let Some(addr) = offset(rows, count, address).or_else(|| {
                 extra?;
                 layout::infer(rows, count, address).map(Value::Indexed)
-            }) && let Some(next) = self.fit(rows, at + 1, branch, guided, extra)
+            }) && let Some(next) = self.fit(rows, at + 1, branch, guided, extra, retry)
             {
                 return Some(Node::Read(addr, read.width, Box::new(next)));
             }
@@ -370,10 +415,13 @@ impl Engine {
             if yes.is_empty() || no.is_empty() {
                 return None;
             }
-            let a = self.fit(&yes, at, false, guided, extra)?;
-            let b = self.fit(&no, at, false, guided, extra)?;
+            let a = self.fit(&yes, at, false, guided, extra, retry)?;
+            let b = self.fit(&no, at, false, guided, extra, retry)?;
             Some(Node::If(test, Box::new(a), Box::new(b)))
         };
+        if retry && let Some(node) = refine::guards(rows, count, split) {
+            return Some(node);
+        }
         for i in 0..count {
             let unary = [
                 Test::Equal(i, Value::Constant(0)),
