@@ -86,12 +86,14 @@ flowchart TD
 
 Same build, two Xbox executables. Both are shooters from the same series. That's one platform and a pretty narrow sample.
 
-| Original XBE | Candidates | Rust emitted | Replayed | Inputs matched |
+| Original XBE | Candidates | Rust emitted | Acyclic replay | Inputs matched |
 |---|---:|---:|---:|---:|
 | Halo 1 | 7,920 | 846 | 617 | 39,488 |
 | Halo 2 | 15,354 | 2,693 | 1,823 | 116,672 |
 
 Replay compares the compiled Rust with a separate lift and interpreter where we have fixtures. It checks EAX, memory accesses and injected faults. The [x86 contract](REFERENCE.md#from-a-binary) matters here. An emitted function can still have outputs outside that contract.
+
+Loops get a separate, bounded replay. In Halo 1, 93 of 113 functions with loops matched on at least one input. We saw multiple iterations in 57. In Halo 2, 189 of 266 matched and 100 ran multiple iterations. The 97 functions without a usable reference run are still unverified.
 
 I also compare against native rewrites separately. Four Halo 2 node mask routines agreed on EAX and the final eight words across 4,096 calls. The three Halo 1 physics routines I picked still need x87 or an unsupported callee. Neither check tells us whether the names are any good.
 
