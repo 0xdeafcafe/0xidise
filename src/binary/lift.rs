@@ -19,6 +19,7 @@ pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, 
 
 #[derive(Default)]
 pub(super) struct Abi {
+    volatile: u8,
     pub outputs: [bool; 7],
     changed: [bool; 7],
     cleanup: Option<u16>,
@@ -27,6 +28,7 @@ pub(super) struct Abi {
 }
 
 pub(super) struct Context<'a> {
+    pub slots: Option<&'a super::externals::Slots>,
     profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
@@ -40,6 +42,7 @@ pub(super) struct Context<'a> {
 impl<'a> Context<'a> {
     pub fn new(callees: &'a BTreeMap<u32, Abi>, outputs: [bool; 7], profile: &'a Profile) -> Self {
         Self {
+            slots: None,
             profile,
             callees,
             missing: None,
@@ -55,6 +58,7 @@ impl<'a> Context<'a> {
     }
 
     fn finish(&mut self, state: State, cleanup: u16) -> Exit {
+        self.abi.volatile |= state.volatile;
         self.abi.cleanup = if self.saw_return {
             self.abi.cleanup.filter(|&n| n == cleanup)
         } else {
@@ -95,6 +99,7 @@ pub(super) fn lift(
     cx: &mut Context<'_>,
 ) -> Result<Function> {
     let state = State {
+        volatile: 0,
         regs: std::array::from_fn(Value::Slot),
         direction: cx.profile.target.direction,
         xmm: [None; 8],
@@ -112,6 +117,8 @@ pub(super) fn lift(
 
 #[derive(Clone, Copy)]
 struct State {
+    // ECX and EDX have no defined value after an imported x86 call.
+    volatile: u8,
     regs: [Value; 8],
     direction: Direction,
     xmm: [Option<Value>; 8],
@@ -135,6 +142,31 @@ pub(super) fn direct_branch(i: &Instruction) -> bool {
 }
 
 impl State {
+    fn check_volatile(&mut self, i: &Instruction) -> Result<()> {
+        if self.volatile == 0 {
+            return Ok(());
+        }
+        let mut defined = 0;
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        for used in info.info(i).used_registers() {
+            let bit = match used.register().full_register32() {
+                Register::ECX => 2,
+                Register::EDX => 4,
+                _ => continue,
+            };
+            if self.volatile & bit == 0 {
+                continue;
+            }
+            if used.register().is_gpr32() && used.access() == iced_x86::OpAccess::Write {
+                defined |= bit;
+            } else {
+                return Err("unavailable volatile register after external call");
+            }
+        }
+        self.volatile &= !defined;
+        Ok(())
+    }
+
     fn block(
         self,
         code: &BTreeMap<u32, Instruction>,
@@ -174,6 +206,7 @@ impl State {
             if i.has_lock_prefix() || i.has_repne_prefix() || i.has_segment_prefix() {
                 return Err("unsupported prefix");
             }
+            b.state.check_volatile(i)?;
             if b.state.region.is_none()
                 && let Some(&limit) = cx.headers.and_then(|h| h.get(&pc))
                 && let Some(region) = loops::discover(code, pc, limit, cx.budget)
@@ -212,12 +245,50 @@ impl State {
                     return Err("callee cleanup conflicts with cdecl");
                 }
                 b.state.fp.balanced()?;
+                if b.state.volatile & 4 != 0
+                    && cx.profile.target.result == profile::ResultRegisters::EaxEdx
+                {
+                    return Err("unavailable EDX result after external call");
+                }
                 break cx.finish(b.state, cleanup);
             }
             if i.mnemonic() == M::Call {
                 b.state.fp.balanced()?;
+                if let Some(slot) = import_slot(i, code)
+                    && let Some(sig) = cx.slots.and_then(|slots| slots.get(&slot))
+                {
+                    if b.state.direction != Direction::Forward {
+                        return Err("external call requires forward direction");
+                    }
+                    let (sp, _) = b.push_continuation(i);
+                    let mut arguments = Vec::new();
+                    for n in 0..sig.argc() {
+                        let address = b.bin(B::Add, sp, (4 * n as u32).into());
+                        arguments.push(b.emit(Op::Load {
+                            address,
+                            ty: Type::U32,
+                        }));
+                    }
+                    if sig.cleanup() != 0 {
+                        b.state.regs[4] = b.bin(B::Add, sp, sig.cleanup().into());
+                    }
+                    b.state.flags = None;
+                    b.state.xmm = [None; 8];
+                    b.state.volatile = 6;
+                    b.state.regs[0] = Value::Slot(b.state.next);
+                    b.state.next += 1;
+                    let next = b.state.block(code, i.next_ip32(), path, depth + 1, cx)?;
+                    break Exit::Call {
+                        target: slot.into(),
+                        arguments,
+                        next: Box::new(next),
+                    };
+                }
                 if i.code() != Code::Call_rel32_32 {
                     return Err("indirect or unsupported call");
+                }
+                if b.state.volatile != 0 {
+                    return Err("unavailable register input after external call");
                 }
                 let target = i.near_branch32();
                 let Some(callee) = cx.callees.get(&target) else {
@@ -230,6 +301,7 @@ impl State {
                     return Err("callee direction assumption differs");
                 }
                 b.state.direction = callee.direction;
+                b.state.volatile = callee.volatile;
                 let cleanup = callee.cleanup.ok_or("inconsistent callee cleanup")?;
                 cx.abi.depth = cx.abi.depth.max(callee.depth + 1);
                 if cx.abi.depth > cx.profile.analysis.max_call_depth {
@@ -238,12 +310,7 @@ impl State {
 
                 // CALL pushes the continuation even when the callee never
                 // reads it. Failure must stop before any callee effects.
-                let sp = b.state.regs[4];
-                let address = b.bin(B::Sub, sp, 4u32.into());
-                b.ops.push(Op::Store {
-                    address,
-                    value: i.next_ip32().into(),
-                });
+                let (sp, address) = b.push_continuation(i);
                 let mut arguments = b.state.regs.to_vec();
                 arguments[4] = address;
                 // The callee balances its own frame. RET consumes the saved
@@ -319,6 +386,31 @@ impl State {
     }
 }
 
+// A direct call can also target a single absolute import jump thunk.
+fn import_slot(i: &Instruction, code: &BTreeMap<u32, Instruction>) -> Option<u32> {
+    let op = match i.code() {
+        Code::Call_rm32 => i,
+        Code::Call_rel32_32 => {
+            let j = code.get(&i.near_branch32())?;
+            if j.code() != Code::Jmp_rm32
+                || j.has_segment_prefix()
+                || j.has_lock_prefix()
+                || j.has_rep_prefix()
+                || j.has_repne_prefix()
+            {
+                return None;
+            }
+            j
+        }
+        _ => return None,
+    };
+    (op.op0_kind() == OpKind::Memory
+        && op.memory_base() == Register::None
+        && op.memory_index() == Register::None
+        && op.memory_displ_size() == 4)
+        .then(|| op.memory_displacement32())
+}
+
 #[derive(Clone, Copy)]
 enum Place {
     Reg { index: usize, ty: Type, shift: u32 },
@@ -374,6 +466,16 @@ struct Builder {
 }
 
 impl Builder {
+    fn push_continuation(&mut self, i: &Instruction) -> (Value, Value) {
+        let sp = self.state.regs[4];
+        let address = self.bin(B::Sub, sp, 4u32.into());
+        self.ops.push(Op::Store {
+            address,
+            value: i.next_ip32().into(),
+        });
+        (sp, address)
+    }
+
     fn emit(&mut self, op: Op) -> Value {
         debug_assert!(op.produces_value());
         let v = Value::Slot(self.state.next);

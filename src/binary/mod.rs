@@ -2,6 +2,8 @@
 //! Functions project EAX and ordered data memory accesses. See [Translation].
 mod calls;
 mod discover;
+mod externals;
+pub use externals::Externals;
 mod image;
 mod lift;
 pub mod profile;
@@ -20,6 +22,7 @@ const STACK: StackLayout = StackLayout {
 };
 
 pub struct Translation {
+    slots: externals::Slots,
     pub profile: Profile,
     /// Address, instruction and effect of decoded execution-mode writes.
     pub controls: BTreeMap<u32, (String, ControlChange)>,
@@ -38,14 +41,30 @@ pub struct Translation {
 
 impl Translation {
     pub fn source(&self) -> String {
+        self.render(false)
+    }
+
+    /// Include replaceable typed handlers alongside the Host interface.
+    pub fn source_with_hooks(&self) -> String {
+        self.render(true)
+    }
+
+    fn render(&self, hooks: bool) -> String {
         let mut out =
             String::from("// 32-bit x86. Results project EAX and ordered data memory effects.\n");
         if self.profile.target != profile::Target::default() {
             writeln!(out, "// Entry assumptions: {:?}", self.profile.target).unwrap();
         }
-        if self.graph.functions.values().any(|f| f.writes_memory) {
+        let host = self.graph.functions.values().any(|f| f.calls_host);
+        if host || self.graph.functions.values().any(|f| f.writes_memory) {
             out.push_str(MEMORY_SOURCE);
             out.push('\n');
+        }
+        if host {
+            out.push_str(crate::ir::HOST_SOURCE);
+            if hooks {
+                out.push_str(&externals::runtime(&self.slots));
+            }
         }
         out.push_str(&self.graph.source());
         out
@@ -144,15 +163,25 @@ pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
 
 /// Translate using explicit target assumptions. The image must still be x86.
 pub fn translate_with_profile(bytes: &[u8], profile: &Profile) -> Result<Translation, String> {
+    translate_with_externals(bytes, profile, &Externals::default())
+}
+
+/// Only declared, statically addressed external calls can cross this boundary.
+pub fn translate_with_externals(
+    bytes: &[u8],
+    profile: &Profile,
+    external: &Externals,
+) -> Result<Translation, String> {
     profile.validate()?;
     let image = Image::parse(bytes)?;
+    let slots = external.resolve(&image, profile)?;
     let discovery = image.discover()?;
     let calls::Batch {
         mut functions,
         blocked_at,
         skipped,
         extra_registers,
-    } = calls::lower(&discovery, profile)?;
+    } = calls::lower(&discovery, profile, &slots)?;
     let controls = discovery
         .code
         .iter()
@@ -187,6 +216,7 @@ pub fn translate_with_profile(bytes: &[u8], profile: &Profile) -> Result<Transla
         })
         .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
     Ok(Translation {
+        slots,
         profile: *profile,
         controls,
         format: image.format,

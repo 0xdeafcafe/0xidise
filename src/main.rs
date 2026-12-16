@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--profile FILE] [--report FILE] [--controls FILE] > output.rs\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--profile FILE] [--externals FILE [--hooks]] [--report FILE] [--controls FILE] > output.rs\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -56,11 +56,17 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--profile FILE] [--report FILE] [--controls FILE] > output.rs";
+    let usage = "Usage: oxidise binary IMAGE [--profile FILE] [--externals FILE [--hooks]] [--report FILE] [--controls FILE] > output.rs";
     let path = args.next().ok_or(usage)?;
     let (mut config, mut report, mut controls) = (None, None, None);
+    let (mut external, mut hooks) = (None, false);
     while let Some(flag) = args.next() {
-        let slot = if flag == "--profile" {
+        let slot = if flag == "--hooks" && !hooks {
+            hooks = true;
+            continue;
+        } else if flag == "--externals" {
+            &mut external
+        } else if flag == "--profile" {
             &mut config
         } else if flag == "--report" {
             &mut report
@@ -82,7 +88,17 @@ fn binary() -> Result<(), String> {
         oxidise::binary::Profile::default()
     };
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let result = oxidise::binary::translate_with_profile(&bytes, &profile)?;
+    let external = if let Some(file) = external {
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        oxidise::binary::Externals::from_toml(&text)
+            .map_err(|e| format!("{}: {e}", file.display()))?
+    } else if hooks {
+        return Err("--hooks requires --externals FILE".into());
+    } else {
+        oxidise::binary::Externals::default()
+    };
+    let result = oxidise::binary::translate_with_externals(&bytes, &profile, &external)?;
     let count = result.graph.functions.len();
     eprintln!(
         "{} entry {:#x}, {} instructions, {count}/{} candidates emitted, {} views, {} skipped",
@@ -116,9 +132,14 @@ fn binary() -> Result<(), String> {
         return Err("no supported functions".into());
     }
     use std::io::Write;
+    let source = if hooks {
+        result.source_with_hooks()
+    } else {
+        result.source()
+    };
     io::stdout()
         .lock()
-        .write_all(result.source().as_bytes())
+        .write_all(source.as_bytes())
         .map_err(|e| e.to_string())
 }
 

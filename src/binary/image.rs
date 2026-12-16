@@ -4,13 +4,20 @@
 //! https://learn.microsoft.com/en-us/windows/win32/debug/pe-format
 //! https://man7.org/linux/man-pages/man5/elf.5.html
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+struct ImportDirectory {
+    base: u32,
+    rva: u32,
+    size: u32,
+}
 
 pub(super) struct Image<'a> {
     pub format: &'static str,
     pub entry: u32,
     pub sections: Vec<Section<'a>>,
     pub seeds: BTreeSet<u32>,
+    import_directory: Option<ImportDirectory>,
 }
 
 pub(super) struct Section<'a> {
@@ -80,6 +87,7 @@ impl<'a> Image<'a> {
             entry: 0,
             sections,
             seeds: BTreeSet::new(),
+            import_directory: None,
         })
     }
 
@@ -205,6 +213,13 @@ impl<'a> Image<'a> {
         if !dirs.is_empty() {
             image.exports(base, dword(dirs, 0)?, dword(dirs, 4)?)?;
         }
+        if dirs.len() >= 16 {
+            image.import_directory = Some(ImportDirectory {
+                base,
+                rva: dword(dirs, 8)?,
+                size: dword(dirs, 12)?,
+            });
+        }
         let count = dword(coff, 16)?;
         if count != 0 {
             let mut symbols = table(bytes, dword(coff, 12)?, count, 18)?;
@@ -225,8 +240,89 @@ impl<'a> Image<'a> {
     }
 
     fn mapped(&self, addr: u32, size: u32) -> Parse<&'a [u8]> {
-        let s = self.section(addr).ok_or("unmapped PE export table")?;
+        let s = self.section(addr).ok_or("unmapped PE table")?;
         span(s.bytes, addr - s.base, size)
+    }
+
+    fn import_name(&self, addr: u32, skip: usize, budget: &mut usize) -> Parse<&'a str> {
+        let s = self.section(addr).ok_or("unmapped PE import name")?;
+        let bytes = s.bytes[(addr - s.base) as usize..]
+            .get(skip..)
+            .ok_or("truncated PE import hint")?;
+        let name = std::ffi::CStr::from_bytes_until_nul(&bytes[..bytes.len().min(*budget)])
+            .map_err(|_| "unterminated or oversized PE import name")?;
+        *budget -= name.to_bytes_with_nul().len();
+        if name.to_bytes().is_empty() || !name.to_bytes().is_ascii() {
+            return Err("invalid PE import name".into());
+        }
+        name.to_str().map_err(|_| "invalid PE import name".into())
+    }
+
+    /// Absolute IAT slot to original library and symbol spelling. An ordinal
+    /// uses decimal #N. Only callers resolving externals need these tables.
+    pub fn imports(&self) -> Parse<BTreeMap<u32, (String, String)>> {
+        let mut imports = BTreeMap::new();
+        let Some(&ImportDirectory { base, rva, size }) = self.import_directory.as_ref() else {
+            return Ok(imports);
+        };
+        if rva == 0 && size == 0 {
+            return Ok(imports);
+        }
+        if rva == 0 || size < 20 {
+            return Err("invalid PE import directory".into());
+        }
+        let descriptors = self.mapped(add(base, rva)?, size)?;
+        // A single repeated name or thunk table can amplify a small input.
+        // Charge both name scans and the per-slot copies of the DLL name.
+        let mut budget = 16 * 1024 * 1024;
+        for row in descriptors.as_chunks::<20>().0 {
+            if row == &[0; 20] {
+                return Ok(imports);
+            }
+            let original = dword(row, 0)?;
+            let name = dword(row, 12)?;
+            let first = dword(row, 16)?;
+            if first == 0 || name == 0 {
+                return Err("missing PE import address table or library name".into());
+            }
+            let library = self.import_name(add(base, name)?, 0, &mut budget)?;
+            let mut slot = add(base, first)?;
+            // Without OriginalFirstThunk the unbound IAT is the lookup table.
+            let mut lookup = if original == 0 {
+                slot
+            } else {
+                add(base, original)?
+            };
+            loop {
+                let thunk = dword(self.mapped(lookup, 4)?, 0)?;
+                self.mapped(slot, 4)?;
+                if thunk == 0 {
+                    break;
+                }
+                if imports.len() >= 200_000 {
+                    return Err("PE import count limit exceeded".into());
+                }
+                budget = budget
+                    .checked_sub(library.len())
+                    .ok_or("PE import name budget exceeded")?;
+                let symbol = if thunk & 0x8000_0000 != 0 {
+                    if thunk & 0x7fff_0000 != 0 {
+                        return Err("invalid PE import ordinal".into());
+                    }
+                    format!("#{}", thunk & 0xffff)
+                } else {
+                    // IMAGE_IMPORT_BY_NAME begins with a two-byte hint.
+                    self.import_name(add(base, thunk)?, 2, &mut budget)?
+                        .to_owned()
+                };
+                if imports.insert(slot, (library.to_owned(), symbol)).is_some() {
+                    return Err(format!("duplicate PE import slot {slot:#x}"));
+                }
+                lookup = add(lookup, 4)?;
+                slot = add(slot, 4)?;
+            }
+        }
+        Err("unterminated PE import directory".into())
     }
 
     fn exports(&mut self, base: u32, rva: u32, size: u32) -> Parse<()> {
@@ -374,6 +470,7 @@ mod tests {
             put(&mut f, 0x128, 0x11001 ^ key);
             let image = Image::parse(&f).unwrap();
             assert_eq!(image.entry, 0x11001);
+            assert!(image.imports().unwrap().is_empty());
             assert!(!image.sections[1].code);
             put(&mut f, 0x128, 0x11004 ^ key);
             assert!(Image::parse(&f).is_err());
@@ -420,6 +517,7 @@ mod tests {
         put(&mut f, 0x23c, 0x1040);
         let image = Image::parse(&f).unwrap();
         assert_eq!(image.seeds, BTreeSet::from([0x401000, 0x401004]));
+        assert!(image.imports().unwrap().is_empty());
         assert_eq!(image.sections[0].bytes.len(), 0x60);
         for n in 0..f.len() {
             assert!(Image::parse(&f[..n]).is_err());
@@ -431,6 +529,82 @@ mod tests {
         assert!(Image::parse(&f).unwrap().seeds.contains(&0x401008));
         put(&mut f, 0x224, u32::MAX);
         assert!(Image::parse(&f).is_err());
+    }
+
+    #[test]
+    fn pe_imports_preserve_case_and_use_absolute_iat_slots() {
+        let mut f = pe_with_imports();
+        let imports = Image::parse(&f).unwrap().imports().unwrap();
+        assert_eq!(
+            imports,
+            BTreeMap::from([
+                (0x401050, ("Test.DLL".into(), "RunIt".into())),
+                (0x401054, ("Test.DLL".into(), "#42".into())),
+            ])
+        );
+        put(&mut f, 0x100, 0);
+        put(&mut f, 0x104, 0);
+        assert!(Image::parse(&f).unwrap().imports().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pe_imports_use_first_thunk_when_original_is_absent() {
+        let mut f = pe_with_imports();
+        let expected = Image::parse(&f).unwrap().imports().unwrap();
+        put(&mut f, 0x210, 0);
+        f.copy_within(0x240..0x24c, 0x250);
+        assert_eq!(Image::parse(&f).unwrap().imports().unwrap(), expected);
+    }
+
+    #[test]
+    fn malformed_imports_fail_only_when_requested() {
+        for (offset, value) in [
+            (0x100, u32::MAX),    // overflowing directory RVA
+            (0x104, 20),          // no null descriptor
+            (0x210, 0x107c),      // no terminating lookup entry
+            (0x21c, 0x107c),      // no terminating library byte
+            (0x220, 0x107c),      // second IAT slot outside section
+            (0x240, 0x107f),      // truncated hint
+            (0x244, 0x8001_002a), // reserved ordinal bits
+        ] {
+            let mut f = pe_with_imports();
+            put(&mut f, offset, value);
+            assert!(
+                Image::parse(&f).unwrap().imports().is_err(),
+                "offset {offset:#x}"
+            );
+        }
+    }
+
+    fn pe_with_imports() -> [u8; 0x280] {
+        let mut f = [0; 0x280];
+        f[..2].copy_from_slice(b"MZ");
+        put(&mut f, 0x3c, 0x80);
+        put(&mut f, 0x80, 0x4550);
+        put(&mut f, 0x84, 0x0001_014c);
+        put(&mut f, 0x94, 112);
+        put(&mut f, 0x98, 0x10b);
+        put(&mut f, 0xa8, 0x1000);
+        put(&mut f, 0xb4, 0x400000);
+        put(&mut f, 0xf4, 2);
+        put(&mut f, 0x100, 0x1010);
+        put(&mut f, 0x104, 40);
+        put(&mut f, 0x110, 0x80);
+        put(&mut f, 0x114, 0x1000);
+        put(&mut f, 0x118, 0x80);
+        put(&mut f, 0x11c, 0x200);
+        put(&mut f, 0x12c, 0x2000_0000);
+        put(&mut f, 0x210, 0x1040);
+        put(&mut f, 0x21c, 0x1060);
+        put(&mut f, 0x220, 0x1050);
+        put(&mut f, 0x240, 0x1070);
+        put(&mut f, 0x244, 0x8000_002a);
+        put(&mut f, 0x250, 0x7777_1000);
+        put(&mut f, 0x254, 0x7777_2000);
+        f[0x260..0x268].copy_from_slice(b"Test.DLL");
+        f[0x270..0x277].copy_from_slice(b"\x05\x00RunIt");
+        f[0x27c..].fill(0xff);
+        f
     }
 
     #[test]
@@ -451,6 +625,7 @@ mod tests {
         put(&mut f, 76, 5);
         let image = Image::parse(&f).unwrap();
         assert_eq!(image.sections[0].bytes.len(), 4);
+        assert!(image.imports().unwrap().is_empty());
         put(&mut f, 24, 0x1004);
         assert!(Image::parse(&f).is_err());
     }

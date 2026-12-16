@@ -1,0 +1,75 @@
+// Runtime support included in generated code only with --hooks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestPtr(pub u32);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HookError<E> {
+    Host(E),
+    Missing(&'static str),
+    InvalidCall(u32),
+}
+
+type Handler<M, A, R> = dyn FnMut(&mut M, A) -> Result<R, <M as Memory>::Error>;
+
+/// Each binding belongs to this host, never to a global dispatch table.
+pub struct Hook<M: Memory, A, R> {
+    handler: Option<Box<Handler<M, A, R>>>,
+    /// Only consulted for an unbound call. A handler's error always propagates.
+    pub fallback: Option<R>,
+}
+
+impl<M: Memory, A, R: Copy> Hook<M, A, R> {
+    fn new() -> Self {
+        Self {
+            handler: None,
+            fallback: None,
+        }
+    }
+
+    pub fn bind(&mut self, handler: impl FnMut(&mut M, A) -> Result<R, M::Error> + 'static) {
+        self.handler = Some(Box::new(handler));
+    }
+
+    pub fn unbind(&mut self) {
+        self.handler = None;
+    }
+
+    fn call(
+        &mut self,
+        memory: &mut M,
+        args: A,
+        name: &'static str,
+        words: &[u32],
+        log: &mut impl std::io::Write,
+    ) -> Result<R, HookError<M::Error>> {
+        if let Some(handler) = &mut self.handler {
+            return handler(memory, args).map_err(HookError::Host);
+        }
+        let Some(value) = self.fallback else {
+            return Err(HookError::Missing(name));
+        };
+        // Diagnostic output is best effort. A closed pipe must not panic.
+        let _ = writeln!(log, "missing {name} args={words:08x?}");
+        Ok(value)
+    }
+}
+
+impl<M: Memory, L: std::io::Write> Memory for Hooks<M, L> {
+    type Error = HookError<M::Error>;
+
+    fn read(&mut self, address: u32, width: u8) -> Result<u32, Self::Error> {
+        self.memory.read(address, width).map_err(HookError::Host)
+    }
+
+    fn write(&mut self, address: u32, width: u8, value: u32) -> Result<(), Self::Error> {
+        self.memory
+            .write(address, width, value)
+            .map_err(HookError::Host)
+    }
+}
+
+impl<M: Memory> Hooks<M, std::io::Stderr> {
+    pub fn new(memory: M) -> Self {
+        Self::with_log(memory, std::io::stderr())
+    }
+}

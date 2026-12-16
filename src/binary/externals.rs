@@ -1,0 +1,197 @@
+//! A signature is supplied by the caller. An import name alone says nothing
+//! about the callee's stack cleanup, parameter types or return value.
+use super::{Image, Profile, profile};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Externals {
+    external: Vec<Signature>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Signature {
+    name: String,
+    library: Option<String>,
+    symbol: Option<String>,
+    slot: Option<u32>,
+    abi: Convention,
+    args: Vec<Word>,
+    result: Word,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Convention {
+    Cdecl,
+    Stdcall,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Word {
+    U32,
+    I32,
+    Ptr,
+}
+
+impl Word {
+    fn ty(self) -> &'static str {
+        match self {
+            Self::U32 => "u32",
+            Self::I32 => "i32",
+            Self::Ptr => "GuestPtr",
+        }
+    }
+    fn decode(self, arg: usize) -> String {
+        match self {
+            Self::U32 => format!("*a{arg}"),
+            Self::I32 => format!("*a{arg} as i32"),
+            Self::Ptr => format!("GuestPtr(*a{arg})"),
+        }
+    }
+}
+
+impl Signature {
+    pub(super) fn argc(&self) -> usize {
+        self.args.len()
+    }
+    pub(super) fn cleanup(&self) -> u32 {
+        match self.abi {
+            Convention::Cdecl => 0,
+            Convention::Stdcall => 4 * self.argc() as u32,
+        }
+    }
+    fn label(&self) -> String {
+        match (&self.library, &self.symbol) {
+            (Some(lib), Some(symbol)) => format!("{lib}!{symbol}"),
+            _ => format!("{}@{:#010x}", self.name, self.slot.unwrap()),
+        }
+    }
+}
+
+pub(super) type Slots = BTreeMap<u32, Signature>;
+
+impl Externals {
+    pub fn from_toml(input: &str) -> Result<Self, String> {
+        let config: Self = toml::from_str(input).map_err(|e| e.to_string())?;
+        let mut names = BTreeSet::new();
+        for sig in &config.external {
+            if sig.name.is_empty()
+                || sig.name.len() > 80
+                || !sig
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                || !names.insert(&sig.name)
+            {
+                return Err(format!("invalid or duplicate hook name {:?}", sig.name));
+            }
+            if sig.argc() > 32 {
+                return Err(format!("too many arguments for {}", sig.name));
+            }
+            match (&sig.library, &sig.symbol, sig.slot) {
+                (Some(l), Some(s), None)
+                    if [l, s].iter().all(|t| {
+                        !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic() && b != b'!')
+                    }) => {}
+                (None, None, Some(1..=0xffff_fffc)) => (),
+                _ => {
+                    return Err(format!(
+                        "{} needs library and symbol, or an absolute slot",
+                        sig.name
+                    ));
+                }
+            }
+        }
+        Ok(config)
+    }
+
+    pub(super) fn resolve(&self, image: &Image<'_>, profile: &Profile) -> Result<Slots, String> {
+        let imports = if self.external.iter().any(|s| s.library.is_some()) {
+            image.imports()?
+        } else {
+            BTreeMap::new()
+        };
+        let mut slots = Slots::new();
+        for sig in &self.external {
+            if sig.cleanup() != 0 && profile.target.abi == profile::Abi::Cdecl {
+                return Err(format!("{} conflicts with cdecl profile", sig.name));
+            }
+            let slot = if let Some(slot) = sig.slot {
+                slot
+            } else {
+                let mut matching = imports.iter().filter(|(_, (library, symbol))| {
+                    library.eq_ignore_ascii_case(sig.library.as_ref().unwrap())
+                        && Some(symbol) == sig.symbol.as_ref()
+                });
+                let (&slot, _) = matching
+                    .next()
+                    .ok_or_else(|| format!("unresolved import {}", sig.label()))?;
+                if matching.next().is_some() {
+                    return Err(format!("ambiguous import {}", sig.label()));
+                }
+                slot
+            };
+            if image.sections.iter().any(|s| {
+                s.code
+                    && slot <= s.base.saturating_add(s.bytes.len() as u32 - 1)
+                    && slot + 3 >= s.base
+            }) {
+                return Err(format!("hook slot {slot:#x} overlaps code"));
+            }
+            if slots.insert(slot, sig.clone()).is_some() {
+                return Err(format!("duplicate hook slot {slot:#x}"));
+            }
+        }
+        Ok(slots)
+    }
+}
+
+pub(super) fn runtime(slots: &Slots) -> String {
+    let mut out = String::from(include_str!("hooks.rs"));
+    out.push_str("\npub struct Hooks<M: Memory, L: std::io::Write = std::io::Stderr> {\n    pub memory: M,\n    pub log: L,\n");
+    for sig in slots.values() {
+        let types = sig
+            .args
+            .iter()
+            .map(|w| format!("{}, ", w.ty()))
+            .collect::<String>();
+        writeln!(
+            out,
+            "    pub on_{}: Hook<M, ({}), {}>,",
+            sig.name,
+            types.trim_end(),
+            sig.result.ty()
+        )
+        .unwrap();
+    }
+    out.push_str("}\nimpl<M: Memory, L: std::io::Write> Hooks<M, L> {\n    pub fn with_log(memory: M, log: L) -> Self {\n        Self {\n            memory, log,\n");
+    for sig in slots.values() {
+        writeln!(out, "            on_{}: Hook::new(),", sig.name).unwrap();
+    }
+    out.push_str("        }\n    }\n}\nimpl<M: Memory, L: std::io::Write> Host for Hooks<M, L> {\n    fn dispatch(&mut self, kind: Transfer, target: u32, args: &[u32]) -> Result<u32, Self::Error> {\n        match (kind, target, args) {\n");
+    for (slot, sig) in slots {
+        let pattern = (0..sig.argc())
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let values = sig
+            .args
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{}, ", w.decode(i)))
+            .collect::<String>();
+        let convert = match sig.result {
+            Word::U32 => "",
+            Word::I32 => ".map(|v| v as u32)",
+            Word::Ptr => ".map(|v| v.0)",
+        };
+        writeln!(out,"            (Transfer::Call, {slot:#010x}, [{pattern}]) => self.on_{}.call(&mut self.memory, ({}), {:?}, args, &mut self.log){convert},",sig.name,values.trim_end(),sig.label()).unwrap();
+    }
+    out.push_str("            _ => Err(HookError::InvalidCall(target)),\n        }\n    }\n}\n");
+    out
+}

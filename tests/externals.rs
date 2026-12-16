@@ -1,0 +1,209 @@
+mod common;
+use oxidise::binary::{Externals, Profile, Translation, translate, translate_with_externals};
+
+// A PE with one imported function and separate executable and data sections.
+fn pe(code: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; 0x400];
+    bytes[..2].copy_from_slice(b"MZ");
+    for (offset, value) in [
+        (0x3c, 0x80u32),
+        (0x80, 0x4550),
+        (0x84, 0x0002_014c),
+        (0x94, 112),
+        (0x98, 0x10b),
+        (0xa8, 0x1000),
+        (0xb4, 0x400000),
+        (0xf4, 2),
+        (0x100, 0x2000),
+        (0x104, 40),
+        (0x110, 0x100),
+        (0x114, 0x1000),
+        (0x118, 0x100),
+        (0x11c, 0x200),
+        (0x12c, 0x2000_0000),
+        (0x138, 0x100),
+        (0x13c, 0x2000),
+        (0x140, 0x100),
+        (0x144, 0x300),
+        (0x300, 0x2040),
+        (0x30c, 0x2060),
+        (0x310, 0x2050),
+        (0x340, 0x2070),
+        (0x350, 0x2070),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[0x360..0x368].copy_from_slice(b"Test.DLL");
+    bytes[0x372..0x377].copy_from_slice(b"Query");
+    bytes[0x200..0x200 + code.len()].copy_from_slice(code);
+    bytes
+}
+
+const CONFIG: &str = r#"
+[[external]]
+name = "query"
+library = "test.dll"
+symbol = "Query"
+args = ["ptr", "i32"]
+result = "i32"
+abi = "stdcall"
+"#;
+const CALL: &[u8] = &[0x6a, 0xff, 0x6a, 0x20, 0xff, 0x15, 0x50, 0x20, 0x40, 0]; // push -1, push 32, call [iat]
+
+fn compile(code: &[u8], config: &str) -> Result<Translation, String> {
+    translate_with_externals(
+        &pe(code),
+        &Profile::default(),
+        &Externals::from_toml(config)?,
+    )
+}
+
+#[test]
+fn missing_calls_are_explicit_and_fallbacks_are_per_hook() {
+    let code = [CALL, &[0x40, 0xc3]].concat();
+    let default = translate(&pe(&code)).unwrap();
+    assert!(default.graph.functions.is_empty());
+    let t = compile(&code, CONFIG).unwrap();
+    assert!(t.source().contains("trait Host"));
+    assert!(!t.source().contains("struct Hooks"));
+    let symbol = &t.graph.functions[&0x401000].symbol;
+    let check = r#"
+#[derive(Default)]
+struct Ram {
+    words: std::collections::BTreeMap<u32,u32>,
+    fail: Option<u32>,
+    events: Vec<(char,u32)>,
+}
+impl Memory for Ram {
+    type Error = u32;
+    fn read(&mut self, a:u32, width:u8) -> Result<u32,u32> {
+        assert_eq!(width,4);
+        self.events.push(('r',a));
+        if self.fail == Some(a) { return Err(a); }
+        Ok(self.words[&a])
+    }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),u32>{
+        assert_eq!(w,4);
+        self.events.push(('w',a));
+        if self.fail == Some(a) { return Err(a); }
+        self.words.insert(a,x);
+        Ok(())
+    }
+}
+fn main(){
+    let mut h = Hooks::with_log(Ram::default(),Vec::new());
+    assert_eq!(GUEST(100,&mut h),Err(HookError::Missing("test.dll!Query")));
+    assert_eq!(h.memory.events,[('w',96),('w',92),('w',88),('r',92),('r',96)]);
+    assert_eq!(h.memory.words[&88],0x40100a);
+    assert!(h.log.is_empty());
+    h.on_query.fallback=Some(-1);
+    assert_eq!(GUEST(100,&mut h),Ok(0));
+    assert_eq!(h.log,b"missing test.dll!Query args=[00000020, ffffffff]\n");
+    h.on_query.bind(|mem,(GuestPtr(ptr), delta)|{
+        assert_eq!((ptr,delta),(32,-1));
+        mem.write(ptr,4,42)?;
+        Ok(11)
+    });
+    assert_eq!(GUEST(100,&mut h),Ok(12));
+    assert_eq!(h.memory.words[&32],42);
+    h.on_query.bind(|_,_|Ok(29));
+    assert_eq!(GUEST(100,&mut h),Ok(30));
+    h.on_query.bind(|_,_|Err(77));
+    assert_eq!(GUEST(100,&mut h),Err(HookError::Host(77)));
+    h.on_query.unbind();
+    assert_eq!(h.dispatch(Transfer::Call,0x402050,&[]), Err(HookError::InvalidCall(0x402050)));
+    assert_eq!(h.dispatch(Transfer::Tail,0x402050,&[0,0]), Err(HookError::InvalidCall(0x402050)));
+    assert_eq!(h.dispatch(Transfer::Call,42,&[0,0]), Err(HookError::InvalidCall(42)));
+    for addr in [88,92] {
+        h.memory.fail=Some(addr);
+        h.memory.events.clear();
+        // 92 is also the first argument write.
+        assert_eq!(GUEST(100,&mut h),Err(HookError::Host(addr)));
+        assert_eq!(h.memory.events.last(),Some(&('w',addr)));
+    }
+    assert_eq!(h.log.iter().filter(|&&b|b==10).count(),1);
+    h.memory.fail=None;
+    h.on_query.fallback=None;
+    assert_eq!(GUEST(100,&mut h),Err(HookError::Missing("test.dll!Query")));
+}
+"#
+    .replace("GUEST", symbol);
+    common::compile_and_run("external-hooks", &(t.source_with_hooks() + &check));
+}
+
+#[test]
+fn signatures_require_exact_slots_abi_and_defined_registers() {
+    let code = [CALL, &[0xc3]].concat();
+    for config in [
+        CONFIG.replace("Query", "query"),
+        CONFIG.replace("stdcall", "cdecl").replace("ptr", "f32"),
+        CONFIG.replace("query", "q()"),
+        CONFIG.repeat(2),
+    ] {
+        assert!(compile(&code, &config).is_err());
+    }
+    let slot = CONFIG.replace(
+        "library = \"test.dll\"\nsymbol = \"Query\"",
+        "slot = 0x402050",
+    );
+    assert!(
+        compile(&code, &slot)
+            .unwrap()
+            .graph
+            .functions
+            .contains_key(&0x401000)
+    );
+    assert!(compile(&code, &slot.replace("402050", "401000")).is_err());
+    let cdecl = CONFIG.replace("stdcall", "cdecl");
+    assert!(
+        !compile(&code, &cdecl)
+            .unwrap()
+            .graph
+            .functions
+            .contains_key(&0x401000)
+    );
+    let caller_pop = [CALL, &[0x83, 0xc4, 8, 0xc3]].concat();
+    assert!(
+        compile(&caller_pop, &cdecl)
+            .unwrap()
+            .graph
+            .functions
+            .contains_key(&0x401000)
+    );
+    for op in [0xc1, 0xc2] {
+        let stale = [CALL, &[0x03, op, 0xc3]].concat();
+        assert_eq!(
+            compile(&stale, CONFIG).unwrap().skipped[&0x401000],
+            "unavailable volatile register after external call"
+        );
+    }
+    let reset = [CALL, &[0xb9, 1, 0, 0, 0, 0x03, 0xc1, 0xc3]].concat();
+    assert!(
+        compile(&reset, CONFIG)
+            .unwrap()
+            .graph
+            .functions
+            .contains_key(&0x401000)
+    );
+}
+
+#[test]
+fn import_thunks_work_and_unknown_targets_stay_blocked() {
+    let code = [
+        &CALL[..4],
+        &[0xe8, 1, 0, 0, 0, 0xc3, 0xff, 0x25, 0x50, 0x20, 0x40, 0],
+    ]
+    .concat();
+    let t = compile(&code, CONFIG).unwrap();
+    assert!(t.graph.functions[&0x401000].calls_host);
+    assert_eq!(t.graph.boundaries.len(), 1);
+    let mut other = code.clone();
+    other[12] += 4;
+    assert!(
+        !compile(&other, CONFIG)
+            .unwrap()
+            .graph
+            .functions
+            .contains_key(&0x401000)
+    );
+}

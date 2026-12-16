@@ -17,7 +17,11 @@ pub(super) struct Batch {
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
 }
 
-pub(super) fn lower(d: &Discovery, profile: &Profile) -> Result<Batch, String> {
+pub(super) fn lower(
+    d: &Discovery,
+    profile: &Profile,
+    slots: &super::externals::Slots,
+) -> Result<Batch, String> {
     let mut headers = BTreeMap::new();
     for i in d.code.values() {
         if lift::direct_branch(i) && i.near_branch32() <= i.ip32() {
@@ -42,6 +46,7 @@ pub(super) fn lower(d: &Discovery, profile: &Profile) -> Result<Batch, String> {
             }
             active.insert(id);
             let mut cx = Context::new(&abis, [true; 7], profile);
+            cx.slots = Some(slots);
             cx.headers = Some(&headers);
             let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
                 ir::check_stack(&f, STACK).map_err(|e| e.message)?;
@@ -126,6 +131,7 @@ pub(super) fn lower(d: &Discovery, profile: &Profile) -> Result<Batch, String> {
     }
     for (id, f) in &mut batch.functions {
         let mut cx = Context::new(&abis, needed[id], profile);
+        cx.slots = Some(slots);
         cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;

@@ -1,0 +1,7 @@
+[[external]]
+name = "query"
+library = "example.dll"
+symbol = "_Query@8"
+abi = "stdcall"
+args = ["u32", "i32"]
+result = "i32"
