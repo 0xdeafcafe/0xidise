@@ -1,7 +1,6 @@
 //! Small CPU-only classifier shared by the independent rankers.
 use std::array;
-const HIDDEN: usize = 16;
-pub(crate) struct Mlp<const INPUT: usize, const OUTPUT: usize> {
+pub(crate) struct Mlp<const INPUT: usize, const OUTPUT: usize, const HIDDEN: usize = 16> {
     first: [[f32; INPUT]; HIDDEN],
     bias: [f32; HIDDEN],
     last: [[f32; HIDDEN]; OUTPUT],
@@ -12,16 +11,36 @@ fn dot<const N: usize>(weights: &[f32; N], x: &[f32; N]) -> f32 {
     weights.iter().zip(x).map(|(a, b)| a * b).sum()
 }
 
-impl<const INPUT: usize, const OUTPUT: usize> Mlp<INPUT, OUTPUT> {
+impl<const I: usize, const O: usize, const H: usize> Default for Mlp<I, O, H> {
+    fn default() -> Self {
+        Self {
+            first: [[0.; I]; H],
+            bias: [0.; H],
+            last: [[0.; H]; O],
+            offset: [0.; O],
+        }
+    }
+}
+
+impl<const INPUT: usize, const OUTPUT: usize, const HIDDEN: usize> Mlp<INPUT, OUTPUT, HIDDEN> {
     pub fn new(random: &mut impl FnMut() -> u32) -> Self {
         let mut weight = || (random() as f32 / u32::MAX as f32 - 0.5) * 0.4;
         Self {
             first: array::from_fn(|_| array::from_fn(|_| weight())),
             last: array::from_fn(|_| array::from_fn(|_| weight())),
-            bias: [0.; HIDDEN],
-            offset: [0.; OUTPUT],
+            ..Self::default()
         }
     }
+    /// Stable row-major parameter order for the bundled classifier.
+    pub fn parameters(&mut self) -> impl Iterator<Item = &mut f32> {
+        self.first
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.bias)
+            .chain(self.last.iter_mut().flatten())
+            .chain(&mut self.offset)
+    }
+
     pub fn forward(&self, x: &[f32; INPUT]) -> ([f32; HIDDEN], [f32; OUTPUT]) {
         let h = array::from_fn(|i| (dot(&self.first[i], x) + self.bias[i]).max(0.));
         let logits = array::from_fn(|i| dot(&self.last[i], &h) + self.offset[i]);

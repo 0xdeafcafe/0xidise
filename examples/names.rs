@@ -65,25 +65,25 @@ fn main() {
     }
     let entry = &graph.functions[&0x10].symbol;
     println!(
-        "{CHECKS}\nfn main() {{\n    let mut bus = Bus(u32::MAX);\n    assert_eq!({entry}(100, &mut bus), Ok(42));\n    assert_eq!(bus.0, 0);\n}}"
+        "{CHECKS}\nfn main() {{\n    let mut bus = Bus {{ count: u32::MAX, fail_last: false }};\n    assert_eq!({entry}(100, &mut bus), Ok(42));\n    assert_eq!(bus.count, 0);\n    bus.fail_last = true;\n    assert_eq!({entry}(100, &mut bus), Err(()));\n    assert_eq!(bus.count, 1);\n}}"
     );
 }
 
 const CHECKS: &str = r#"
-struct Bus(u32);
+struct Bus { count: u32, fail_last: bool }
 impl Memory for Bus {
     type Error = ();
     fn read(&mut self, a: u32, w: u8) -> Result<u32, ()> {
         match (a, w) {
             (100, 4) => Ok(200),
-            (112, 4) => Ok(self.0),
-            (200, 4) => Ok(42),
+            (112, 4) => Ok(self.count),
+            (200, 4) if !self.fail_last => Ok(42),
             _ => Err(()),
         }
     }
     fn write(&mut self, a: u32, w: u8, value: u32) -> Result<(), ()> {
         if (a, w) != (112, 4) { return Err(()); }
-        self.0 = value;
+        self.count = value;
         Ok(())
     }
 }"#;

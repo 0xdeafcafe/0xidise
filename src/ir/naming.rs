@@ -6,42 +6,28 @@ use super::{
     views::{self, Base, Site},
     *,
 };
-use crate::mlp::{Mlp, generator};
+mod features;
+use features::{
+    Feature::{self, *},
+    INPUTS, LABELS, Model,
+};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 type Key = (Base, u32);
 type Roles = BTreeMap<Key, &'static str>;
+type Summaries = BTreeMap<u32, Vec<Uses>>;
 
-// Binary observations about uses of a loaded value. The same observations
-// can be pooled across all loads from a shared field.
-#[derive(Clone, Copy)]
-enum Feature {
-    Deref,
-    Displaced,
-    Scaled,
-    Indexed,
-    BitTest,
-    BitChange,
-    Compared,
-    Alternatives,
-    Increment,
-    Decrement,
-    StoredBack,
-    ShiftAmount,
-    UpperBound,
-    IndirectCall,
-    ZeroTest,
-    Narrow,
-    Passed,
-    Stored,
+fn bundled() -> Model {
+    let bytes = include_bytes!("../../models/roles-v2.bin");
+    let mut model = Model::default();
+    let (weights, tail) = bytes.as_chunks::<4>();
+    assert!(tail.is_empty() && weights.len() == model.parameters().count());
+    for (parameter, &bits) in model.parameters().zip(weights) {
+        *parameter = f32::from_le_bytes(bits);
+    }
+    model
 }
-use Feature::*;
-const INPUTS: usize = Stored as usize + 1;
-const LABELS: [&str; 9] = [
-    "", "pointer", "index", "flags", "tag", "counter", "shift", "limit", "callback",
-];
-type Model = Mlp<INPUTS, { LABELS.len() }>;
 
 #[derive(Default, Clone, Copy)]
 struct Uses {
@@ -76,77 +62,12 @@ impl Uses {
 
     fn predict(&self) -> Option<&'static str> {
         static MODEL: OnceLock<Model> = OnceLock::new();
-        let (_, logits) = MODEL.get_or_init(train).forward(&self.bits);
+        let (_, logits) = MODEL.get_or_init(bundled).forward(&self.bits);
         let best = (0..LABELS.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]))?;
         let score = 1. / logits.iter().map(|x| (x - logits[best]).exp()).sum::<f32>();
         // A softmax score is a selection threshold, not calibrated accuracy.
         (best != 0 && score >= 0.85).then_some(LABELS[best])
     }
-}
-
-// Hand-labelled use patterns with random incidental uses. Negative rows
-// cover common near misses, e.g. x + 1 passed elsewhere is not a counter.
-fn train() -> Model {
-    let families: &[&[&[Feature]]] = &[
-        &[
-            &[],
-            &[Compared],
-            &[Increment],
-            &[Decrement],
-            &[StoredBack],
-            &[Scaled],
-            &[Indexed],
-            &[Compared, ZeroTest],
-        ],
-        &[&[Deref], &[Displaced], &[Deref, Displaced]],
-        &[&[Scaled, Indexed]],
-        &[
-            &[BitTest],
-            &[BitChange],
-            &[BitTest, BitChange],
-            &[BitChange, StoredBack],
-        ],
-        &[&[Compared, Alternatives]],
-        &[
-            &[Increment, StoredBack],
-            &[Decrement, StoredBack],
-            &[Increment, Decrement, StoredBack],
-        ],
-        &[&[ShiftAmount]],
-        &[&[UpperBound]],
-        &[&[IndirectCall]],
-    ];
-    let mut random = generator(0x75b1_0da3);
-    let mut net = Model::new(&mut random);
-    for step in 0..32_000 {
-        let label = if step % 4 == 0 {
-            0
-        } else {
-            random() as usize % families.len()
-        };
-        let rows = families[label];
-        let mut sample = Uses::default();
-        for &feature in rows[random() as usize % rows.len()] {
-            sample.mark(feature);
-        }
-        // Train the unknown class on conflicting evidence from two roles.
-        if label == 0 && random().is_multiple_of(2) {
-            let a = 1 + random() as usize % (LABELS.len() - 1);
-            let b = 1 + (a + random() as usize % (LABELS.len() - 2)) % (LABELS.len() - 1);
-            for family in [families[a], families[b]] {
-                for &feature in family[random() as usize % family.len()] {
-                    sample.mark(feature);
-                }
-            }
-        }
-        for feature in [ZeroTest, Narrow, Passed, Stored, Compared] {
-            if random().is_multiple_of(3) {
-                sample.mark(feature);
-            }
-        }
-        net.update(&sample.bits, label);
-    }
-    net
 }
 
 #[derive(Default, Clone, Copy)]
@@ -159,17 +80,18 @@ enum Origin {
     Element(usize, Option<usize>),
     Step(usize),
     Bits(usize),
+    Masked(usize),
 }
 
 struct LoadUse {
-    address: Value,
+    address: Option<Value>,
     field: Option<Site>,
     uses: Uses,
 }
 
 impl LoadUse {
     fn same_address(&self, address: Value, field: Option<Site>) -> bool {
-        self.address == address
+        self.address == Some(address)
             || matches!((self.field,field), (Some(a),Some(b))
             if a.slot == b.slot && a.offset == b.offset && a.base == b.base)
     }
@@ -178,6 +100,7 @@ impl LoadUse {
 fn address_use(loads: &mut [LoadUse], origin: Origin) {
     match origin {
         Origin::Load(i) => loads[i].uses.mark(Deref),
+        Origin::Masked(i) => loads[i].uses.mark(MaskAddress),
         Origin::Offset(i) | Origin::Step(i) => loads[i].uses.mark(Displaced),
         Origin::Element(i, base) => {
             loads[i].uses.mark(Indexed);
@@ -228,13 +151,28 @@ fn binary(loads: &mut [LoadUse], op: Binary, a: Value, b: Value, x: Origin, y: O
             _ => {}
         }
     }
+    if let Masked(i) = origin {
+        match op {
+            Eq | Ne if n == 0 => loads[i].uses.mark(MaskTest),
+            Add | Sub => return origin,
+            _ => {}
+        }
+    }
     let Load(i) = origin else { return Unknown };
     let features = &mut loads[i].uses;
     match op {
         Eq | Ne => features.compare(n),
         And if n.is_power_of_two() => features.mark(BitTest),
         Or | Xor if n.is_power_of_two() => return Bits(i),
-        And if (ty.mask() ^ n).is_power_of_two() => return Bits(i),
+        And if (ty.mask() ^ n).is_power_of_two() && n & 1 != 0 => return Bits(i),
+        And if n != 0 && (ty.mask() ^ n).wrapping_add(1).is_power_of_two() => {
+            features.mark(Aligned);
+            return Masked(i);
+        }
+        And if !n.wrapping_add(1).is_power_of_two() => {
+            features.mark(SparseMask);
+            return Masked(i);
+        }
         Add | Sub if n == 1 || n == ty.mask() => {
             features.mark(if (op == Add) == (n == 1) {
                 Increment
@@ -257,7 +195,13 @@ fn binary(loads: &mut [LoadUse], op: Binary, a: Value, b: Value, x: Origin, y: O
     Unknown
 }
 
-fn collect(body: &Block, plan: &mut Plan, outer: &[Origin], loads: &mut Vec<LoadUse>) {
+fn collect(
+    body: &Block,
+    plan: &mut Plan,
+    outer: &[Origin],
+    loads: &mut Vec<LoadUse>,
+    summaries: &Summaries,
+) {
     use Origin::*;
     let mut scope = outer.to_vec();
     let get = |v, scope: &[Origin]| match v {
@@ -291,7 +235,7 @@ fn collect(body: &Block, plan: &mut Plan, outer: &[Origin], loads: &mut Vec<Load
                     uses.mark(Narrow);
                 }
                 loads.push(LoadUse {
-                    address,
+                    address: Some(address),
                     field,
                     uses,
                 });
@@ -330,14 +274,27 @@ fn collect(body: &Block, plan: &mut Plan, outer: &[Origin], loads: &mut Vec<Load
         if let Load(i) = get(*target, &scope) {
             loads[i].uses.mark(IndirectCall);
         }
-        for &arg in arguments {
-            if let Load(i) = get(arg, &scope) {
+        let callee = plan.link.as_ref().and_then(|s| summaries.get(&s.target));
+        for (index, &arg) in arguments.iter().enumerate() {
+            let origin = get(arg, &scope);
+            if let Load(i) = origin {
                 loads[i].uses.mark(Passed);
+                if let Some(params) = callee {
+                    loads[i].uses.merge(params[index]);
+                    loads[i].uses.mark(Forwarded);
+                }
+            } else if matches!(origin, Offset(_) | Step(_) | Element(..) | Masked(_))
+                && callee.is_some_and(|params| params[index].predict() == Some("pointer"))
+            {
+                // Passing base + index * stride to a reader is evidence for
+                // both operands. Don't copy the pointer role onto the index
+                // or propagate a guess when the callee's uses conflict.
+                address_use(loads, origin);
             }
         }
     }
     scope.extend(body.exit.call_results().iter().map(|_| Unknown));
-    views::children(body, plan, |b, p| collect(b, p, &scope, loads));
+    views::children(body, plan, |b, p| collect(b, p, &scope, loads, summaries));
 }
 
 fn key(site: Site) -> Key {
@@ -347,13 +304,37 @@ fn key(site: Site) -> Key {
 pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
     let mut loads = Vec::new();
     let mut shared = BTreeMap::<Key, Uses>::new();
-    for (_, f, p) in bodies.iter_mut() {
-        collect(
-            &f.body,
-            p,
-            &vec![Origin::Unknown; f.inputs.len()],
-            &mut loads,
-        );
+    // The linker supplies callee-first order. Track each formal through the
+    // body like a load, then forward its uses to matching argument slots.
+    let mut summaries = Summaries::new();
+    for (id, f, p) in bodies.iter_mut() {
+        let mut local = Vec::new();
+        let inputs = f
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ty))| {
+                local.push(LoadUse {
+                    address: None,
+                    field: None,
+                    uses: Uses::default(),
+                });
+                if *ty == Type::U32
+                    && p.uses[i] != 0
+                    && !p
+                        .frame
+                        .as_ref()
+                        .is_some_and(|fr| fr.offset(Value::Slot(i)).is_some())
+                {
+                    Origin::Load(i)
+                } else {
+                    Origin::Unknown
+                }
+            })
+            .collect::<Vec<_>>();
+        collect(&f.body, p, &inputs, &mut local, &summaries);
+        summaries.insert(*id, local.drain(..inputs.len()).map(|x| x.uses).collect());
+        loads.append(&mut local);
     }
     for load in &loads {
         if let Some(site) = load.field {
