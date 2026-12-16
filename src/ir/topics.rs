@@ -114,18 +114,31 @@ impl StringIndex {
             .map(|(&id, h)| (id, (h.module.as_str(), h.score)))
             .collect();
         let mut model = features::ContextModel::default();
+        let mut direction = features::DirectionModel::default();
         let bytes = include_bytes!("../../models/topics.bin");
         let bytes = &bytes[Model::default().parameters().count() * 4..];
-        assert_eq!(model.parameters().count() * 4, bytes.len());
-        for (weight, bits) in model.parameters().zip(bytes.as_chunks::<4>().0) {
+        assert_eq!(
+            (model.parameters().count() + direction.parameters().count()) * 4,
+            bytes.len()
+        );
+        let weights = model.parameters().chain(direction.parameters());
+        for (weight, bits) in weights.zip(bytes.as_chunks::<4>().0) {
             *weight = f32::from_le_bytes(*bits);
         }
         let mut out = BTreeMap::<_, Vec<_>>::new();
         for c in self.context(&seeds) {
             let (_, [no, yes]) = model.forward(&c.input);
+            let mut score = 1. / (1. + (no - yes).exp());
+            if let Some(input) = c.direction {
+                let (_, [no, yes]) = direction.forward(&input);
+                let directional = 1. / (1. + (no - yes).exp());
+                // A failed directional hypothesis must not make an
+                // unrelated, purely two-hop candidate win by default.
+                score = (score + directional.max(score)) * 0.5;
+            }
             out.entry(c.id).or_default().push(ModuleScore {
                 module: c.token.into(),
-                score: 1. / (1. + (no - yes).exp()),
+                score,
                 anchors: c.anchors,
                 direct: c.direct,
                 two_hop: c.indirect,

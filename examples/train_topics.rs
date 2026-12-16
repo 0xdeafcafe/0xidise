@@ -92,9 +92,55 @@ fn main() -> io::Result<()> {
             context.update(&c.input, usize::from(correct));
         }
     }
+    let mut direction = train_direction(&mut random, &topics);
     let mut out = io::BufWriter::new(io::stdout().lock());
-    for w in model.parameters().chain(context.parameters()) {
+    for w in model
+        .parameters()
+        .chain(context.parameters())
+        .chain(direction.parameters())
+    {
         out.write_all(&w.to_le_bytes())?;
     }
     out.flush()
+}
+
+// Give the same undirected star several meanings. A function inside a
+// subsystem can be called from it and delegate work back into it. External
+// clients, imported helpers and shared dispatchers supply counterexamples.
+fn train_direction(random: &mut impl FnMut() -> u32, topics: &[&str]) -> features::DirectionModel {
+    let mut model = features::DirectionModel::new(random);
+    for _ in 0..6000 {
+        let mut graph = StringIndex::default();
+        let mut seeds = std::collections::BTreeMap::new();
+        let groups = 2 + random() % 3;
+        // A quarter have no owner. Randomise the owner independently of
+        // topic order, number of functions and helper/client orientation.
+        let owner = (!random().is_multiple_of(4)).then(|| random() % groups);
+        let width = 2 + random() % 4;
+        let balanced = random().is_multiple_of(2);
+        let mut id = 0;
+        for g in 0..groups {
+            let size = if balanced { width } else { 2 + random() % 4 };
+            let client = random().is_multiple_of(2);
+            for n in 0..size {
+                id += 1;
+                seeds.insert(id, (topics[g as usize], 1.));
+                let incoming = match (owner == Some(g), n) {
+                    (false, _) | (true, 0) => client,
+                    (true, 1) => !client,
+                    _ => random().is_multiple_of(2),
+                };
+                if incoming {
+                    graph.call(id, 0);
+                } else {
+                    graph.call(0, id);
+                }
+            }
+        }
+        for c in graph.context(&seeds) {
+            let correct = owner.is_some_and(|g| c.token == topics[g as usize]);
+            model.update(&c.direction.unwrap(), usize::from(correct));
+        }
+    }
+    model
 }

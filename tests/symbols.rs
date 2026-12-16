@@ -412,3 +412,78 @@ fn mixed_case_label_retains_acronym_boundaries_and_address_semantics() {
         .unwrap();
     assert_eq!(graph.functions[&1].symbol, "http::server_state_label_addr");
 }
+
+// Two equally represented subsystems around an unlabelled function.
+// The topic strings and the undirected graph stay fixed. Only edge
+// direction changes, so the original context features cannot separate them.
+fn conflicting_calls(
+    group: u32,
+    width: u32,
+    incoming: bool,
+    mixed: [bool; 2],
+) -> Vec<oxidise::ir::ModuleScore> {
+    let mut index = identifier_graph(false);
+    for (side, change) in mixed.into_iter().enumerate() {
+        let base = ((group + side as u32) % DOMAINS.len() as u32) * 7;
+        for i in 0..width {
+            if incoming ^ (change && i == 0) {
+                index.call(base + i, 100);
+            } else {
+                index.call(100, base + i);
+            }
+        }
+    }
+    index.neighbour_scores().remove(&100).unwrap()
+}
+
+#[test]
+fn direction_recovers_a_local_chain_among_external_helpers_or_clients() {
+    use oxidise::ir::ModuleScore;
+    for (group, domain) in DOMAINS.iter().enumerate() {
+        for width in [2, 3] {
+            for incoming in [true, false] {
+                let ranked = conflicting_calls(group as u32, width, incoming, [true, false]);
+                assert_eq!(ranked.len(), 2);
+                assert_eq!(ranked[0].direct, ranked[1].direct);
+                assert_eq!(ranked[0].two_hop, ranked[1].two_hop);
+                let winner =
+                    ModuleScore::supported(&ranked).unwrap_or_else(|| panic!("{ranked:?}"));
+                assert_eq!(winner.module, domain.to_ascii_lowercase());
+                // Small or uncalibrated corpora still don't auto-apply a name.
+                assert!(
+                    oxidise::ir::Calibration::default()
+                        .preferred(&ranked)
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn direction_abstains_on_shared_sinks_sources_and_conflicting_chains() {
+    use oxidise::ir::ModuleScore;
+    for group in 0..DOMAINS.len() as u32 {
+        for incoming in [true, false] {
+            for mixed in [[false, false], [true, true]] {
+                let ranked = conflicting_calls(group, 2, incoming, mixed);
+                assert_eq!(ranked.len(), 2);
+                assert!(ModuleScore::supported(&ranked).is_none(), "{ranked:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reciprocal_calls_to_a_single_anchor_cannot_break_a_tie() {
+    let mut index = identifier_graph(false);
+    for _ in 0..5 {
+        index.call(100, 0);
+        index.call(0, 100);
+        index.call(100, 7);
+    }
+    let scores = index.neighbour_scores();
+    assert_eq!(scores[&100].len(), 2);
+    assert!(scores[&100].iter().all(|s| s.direct == 1));
+    assert!(oxidise::ir::ModuleScore::supported(&scores[&100]).is_none());
+}

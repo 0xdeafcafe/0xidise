@@ -29,6 +29,7 @@ pub struct StringIndex {
     order: Vec<u32>,
     pub(super) strings: BTreeMap<u32, BTreeSet<String>>,
     neighbours: BTreeMap<u32, BTreeSet<u32>>,
+    calls: BTreeSet<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -61,6 +62,7 @@ impl StringIndex {
 
     pub fn call(&mut self, caller: u32, callee: u32) {
         if caller != callee {
+            self.calls.insert((caller, callee));
             self.neighbours.entry(caller).or_default().insert(callee);
             self.neighbours.entry(callee).or_default().insert(caller);
         }
@@ -132,6 +134,7 @@ impl StringIndex {
 }
 
 pub type ContextModel = crate::mlp::Mlp<9, 2, 12>;
+pub type DirectionModel = crate::mlp::Mlp<6, 2, 8>;
 
 pub struct Neighbour<'a> {
     pub id: u32,
@@ -141,6 +144,7 @@ pub struct Neighbour<'a> {
     pub indirect: usize,
     pub bracketed: bool,
     pub input: [f32; 9],
+    pub direction: Option<[f32; 6]>,
 }
 
 impl StringIndex {
@@ -216,12 +220,43 @@ impl StringIndex {
         let mut out = Vec::new();
         for (id, near) in votes {
             let mut topics = BTreeMap::<_, Vec<_>>::new();
+            let mut callers = 0;
+            let mut callees = 0;
+            let mut direct_count = 0usize;
+            let mut direct_topics = BTreeSet::new();
             for &seed in near.keys() {
                 topics.entry(seeds[&seed].0).or_default().push(seed);
+                if near[&seed] == 0 {
+                    direct_count += 1;
+                    direct_topics.insert(seeds[&seed].0);
+                    callers += usize::from(self.calls.contains(&(seed, id)));
+                    callees += usize::from(self.calls.contains(&(id, seed)));
+                }
             }
+            // Only compare directions where direct anchors disagree. A
+            // reciprocal edge still contributes just one independent anchor.
+            let competing = direct_topics.len() > 1;
             for (token, anchors) in topics {
                 let direct = anchors.iter().filter(|s| near[s] == 0).count();
                 let indirect = anchors.iter().filter(|s| near[s] == 1).count();
+                let direction = (competing && direct >= 2).then(|| {
+                    let mut incoming = 0usize;
+                    let mut outgoing = 0usize;
+                    for &seed in &anchors {
+                        if near[&seed] == 0 {
+                            incoming += usize::from(self.calls.contains(&(seed, id)));
+                            outgoing += usize::from(self.calls.contains(&(id, seed)));
+                        }
+                    }
+                    [
+                        incoming.min(3) as f32 / 3.,
+                        outgoing.min(3) as f32 / 3.,
+                        incoming as f32 / callers.max(1) as f32,
+                        outgoing as f32 / callees.max(1) as f32,
+                        direct.min(4) as f32 / 4.,
+                        direct as f32 / direct_count as f32,
+                    ]
+                });
                 let mut left = false;
                 let mut right = false;
                 let mut adjacent = 0;
@@ -258,6 +293,7 @@ impl StringIndex {
                     indirect,
                     bracketed,
                     input,
+                    direction,
                 });
             }
         }
