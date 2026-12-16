@@ -9,9 +9,11 @@ mod memory;
 mod simplify;
 mod stack;
 mod validate;
+mod views;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::Memory;
 pub use stack::StackLayout;
+pub use views::{RecoveredField, RecoveredStruct};
 include!("ir/host.rs");
 
 /// Append once after [MEMORY_SOURCE] for standalone functions with calls.

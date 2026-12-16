@@ -1,0 +1,314 @@
+//! Infer field offsets from address provenance. A view holds only a guest
+//! address. Every getter and setter performs exactly one adapter operation.
+use super::{validate::Plan, *};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+/// A proposed grouping of accesses, without assumptions about alignment,
+/// ownership, padding, disjointness or the original source language.
+#[derive(Debug)]
+pub struct RecoveredStruct {
+    pub name: String,
+    /// Functions that actually access fields, in guest address order.
+    pub functions: Vec<u32>,
+    pub fields: Vec<RecoveredField>,
+    pub source: String,
+}
+
+#[derive(Debug)]
+pub struct RecoveredField {
+    pub offset: u32,
+    pub ty: Type,
+    /// Static access sites in the simplified IR.
+    pub reads: usize,
+    pub writes: usize,
+}
+
+// An input or a particular load, identified independently of branch-local
+// slot numbering. A new load always starts a new base, even at the same address.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Base(u32, usize);
+
+impl Base {
+    fn name(self) -> String {
+        format!("View{:08x}Base{}", self.0, self.1)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Site {
+    base: Base,
+    pub slot: usize,
+    pub offset: u32,
+}
+
+impl Site {
+    pub fn name(self) -> String {
+        self.base.name()
+    }
+    fn shift(mut self, bytes: u32) -> Self {
+        self.offset = self.offset.wrapping_add(bytes);
+        self
+    }
+}
+
+#[derive(Default)]
+struct Evidence {
+    // Only bases used for memory, directly or through linked arguments,
+    // enter this forest. A common scalar argument is not layout evidence.
+    parents: BTreeMap<Base, Base>,
+    accesses: Vec<(Site, Type, bool, bool)>,
+}
+
+impl Evidence {
+    fn root(&mut self, mut id: Base) -> Base {
+        while let Some(&parent) = self.parents.get(&id) {
+            if parent == id {
+                break;
+            }
+            self.parents.insert(id, self.parents[&parent]);
+            id = parent;
+        }
+        id
+    }
+
+    fn forward(&mut self, caller: Base, callee: Base) {
+        if self.parents.contains_key(&callee) {
+            let a = self.root(caller);
+            let b = self.root(callee);
+            self.parents.insert(a.min(b), a.min(b));
+            self.parents.insert(a.max(b), a.min(b));
+        }
+    }
+
+    fn scan(
+        &mut self,
+        body: &Block,
+        plan: &mut Plan,
+        outer: &[Option<Site>],
+        next: &mut Base,
+        reader: bool,
+    ) {
+        let mut scope = outer.to_vec();
+        for (index, &op) in body.ops.iter().enumerate() {
+            let get = |v| match v {
+                Value::Slot(i) => scope[i],
+                _ => None,
+            };
+            let site = match op {
+                Op::Load { address, .. } | Op::Store { address, .. } => get(address),
+                _ => None,
+            };
+            if let Some(s) = site {
+                let (ty, store) = match op {
+                    Op::Load { ty, .. } => (ty, false),
+                    Op::Store {
+                        value: Value::Slot(i),
+                        ..
+                    } => (plan.types[i], true),
+                    Op::Store {
+                        value: Value::Literal(t, _),
+                        ..
+                    } => (t, true),
+                    _ => unreachable!(),
+                };
+                self.parents.entry(s.base).or_insert(s.base);
+                self.accesses.push((s, ty, store, reader));
+                plan.fields.insert(index, s);
+            }
+            let value = match op {
+                Op::Store { .. } => continue,
+                Op::Load { ty: Type::U32, .. } => {
+                    let s = Site {
+                        base: *next,
+                        slot: scope.len(),
+                        offset: 0,
+                    };
+                    next.1 += 1;
+                    Some(s)
+                }
+                Op::Binary(Binary::Add, v, Value::Literal(Type::U32, n))
+                | Op::Binary(Binary::Add, Value::Literal(Type::U32, n), v) => {
+                    get(v).map(|s| s.shift(n as u32))
+                }
+                Op::Binary(Binary::Sub, v, Value::Literal(Type::U32, n)) => {
+                    get(v).map(|s| s.shift((n as u32).wrapping_neg()))
+                }
+                _ => None,
+            };
+            scope.push(value);
+        }
+        if let Some(link) = &plan.link {
+            let args = match &body.exit {
+                Exit::Call { arguments, .. }
+                | Exit::CallMany { arguments, .. }
+                | Exit::TailCall { arguments, .. } => arguments,
+                _ => unreachable!(),
+            };
+            for &(i, ty) in &link.parameters {
+                if ty == Type::U32
+                    && let Value::Slot(slot) = args[i]
+                    && let Some(Site {
+                        base, offset: 0, ..
+                    }) = scope[slot]
+                {
+                    self.forward(base, Base(link.target, i));
+                }
+            }
+        }
+        scope.extend(body.exit.call_results().iter().map(|_| None));
+        children(body, plan, |child, p| {
+            self.scan(child, p, &scope, next, reader)
+        });
+    }
+}
+
+fn children(body: &Block, plan: &mut Plan, mut visit: impl FnMut(&Block, &mut Plan)) {
+    match &body.exit {
+        Exit::Branch { yes, no, .. } => {
+            visit(yes, &mut plan.children[0]);
+            visit(no, &mut plan.children[1]);
+        }
+        Exit::Call { next, .. } | Exit::CallMany { next, .. } => visit(next, &mut plan.children[0]),
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct Layout {
+    functions: BTreeSet<u32>,
+    fields: BTreeMap<u32, RecoveredField>,
+    readers: BTreeSet<u32>,
+    memory: BTreeSet<u32>,
+    conflict: bool,
+}
+
+impl Layout {
+    fn add(&mut self, site: Site, ty: Type, store: bool, reader: bool) {
+        let offset = site.offset;
+        self.functions.insert(site.base.0);
+        let f = self.fields.entry(offset).or_insert(RecoveredField {
+            offset,
+            ty,
+            reads: 0,
+            writes: 0,
+        });
+        self.conflict |= f.ty != ty;
+        if store {
+            f.writes += 1;
+        } else {
+            f.reads += 1;
+            if reader {
+                self.readers.insert(offset);
+            } else {
+                self.memory.insert(offset);
+            }
+        }
+    }
+
+    fn compatible(&self) -> bool {
+        let mut end = 0;
+        !self.conflict
+            && self.fields.len() >= 2
+            && self.fields.values().all(|f| {
+                if f.offset < end || f.offset > i32::MAX as u32 {
+                    return false;
+                }
+                end = f.offset + f.ty.bits() / 8;
+                true
+            })
+    }
+
+    fn render(self, name: String) -> RecoveredStruct {
+        let mut source = format!("#[derive(Clone, Copy)]\nstruct {name}(u32);\n\nimpl {name} {{\n");
+        for (&offset, f) in &self.fields {
+            let ty = f.ty.rust();
+            let width = f.ty.bits() / 8;
+            let address = if offset == 0 {
+                "self.0".into()
+            } else {
+                format!("self.0.wrapping_add({offset:#x})")
+            };
+            let cast = if f.ty == Type::U32 {
+                String::new()
+            } else {
+                format!(".map(|v| v as {ty})")
+            };
+            if self.readers.contains(&offset) {
+                writeln!(source, "    fn read_field_{offset:02x}<E>(self, read: impl FnOnce(u32, u8) -> Result<u32, E>) -> Result<{ty}, E> {{\n        read({address}, {width}){cast}\n    }}").unwrap();
+            }
+            if self.memory.contains(&offset) {
+                writeln!(source, "    fn field_{offset:02x}<E>(self, memory: &mut impl Memory<Error = E>) -> Result<{ty}, E> {{\n        memory.read({address}, {width}){cast}\n    }}").unwrap();
+            }
+            if f.writes != 0 {
+                let word = if f.ty == Type::U32 {
+                    "value"
+                } else {
+                    "u32::from(value)"
+                };
+                writeln!(source, "    fn set_field_{offset:02x}<E>(self, memory: &mut impl Memory<Error = E>, value: {ty}) -> Result<(), E> {{\n        memory.write({address}, {width}, {word})\n    }}").unwrap();
+            }
+        }
+        source.push('}');
+        RecoveredStruct {
+            name,
+            functions: self.functions.into_iter().collect(),
+            fields: self.fields.into_values().collect(),
+            source,
+        }
+    }
+}
+
+pub(super) fn recover(bodies: &mut [(u32, Function, Plan)]) -> Vec<RecoveredStruct> {
+    let mut evidence = Evidence::default();
+    // Discovery supplies callee-first order, so forwarding can follow any
+    // number of direct links without traversing the guest graph recursively.
+    for (id, f, plan) in bodies.iter_mut() {
+        let inputs: Vec<_> = f
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(slot, (_, ty))| {
+                let stack = plan
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.offset(Value::Slot(slot)).is_some());
+                (*ty == Type::U32 && !stack).then_some(Site {
+                    base: Base(*id, slot),
+                    slot,
+                    offset: 0,
+                })
+            })
+            .collect();
+        let reader = !plan.writes && !plan.calls;
+        evidence.scan(&f.body, plan, &inputs, &mut Base(*id, inputs.len()), reader);
+    }
+    let mut layouts = BTreeMap::<Base, Layout>::new();
+    for (s, ty, store, reader) in std::mem::take(&mut evidence.accesses) {
+        layouts
+            .entry(evidence.root(s.base))
+            .or_default()
+            .add(s, ty, store, reader);
+    }
+    layouts.retain(|_, layout| layout.compatible());
+    fn apply(
+        body: &Block,
+        plan: &mut Plan,
+        evidence: &mut Evidence,
+        layouts: &BTreeMap<Base, Layout>,
+    ) {
+        plan.fields.retain(|_, s| {
+            s.base = evidence.root(s.base);
+            layouts.contains_key(&s.base)
+        });
+        children(body, plan, |child, p| apply(child, p, evidence, layouts));
+        plan.count_uses(body);
+    }
+    for (_, f, plan) in bodies {
+        apply(&f.body, plan, &mut evidence, &layouts);
+    }
+    layouts
+        .into_iter()
+        .map(|(base, layout)| layout.render(base.name()))
+        .collect()
+}

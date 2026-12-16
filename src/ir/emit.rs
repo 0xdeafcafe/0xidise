@@ -2,7 +2,7 @@ use super::{validate::Plan, *};
 use std::fmt::Write;
 
 impl Type {
-    fn rust(self) -> &'static str {
+    pub(super) fn rust(self) -> &'static str {
         match self {
             Self::Bool => "bool",
             Self::U8 => "u8",
@@ -249,13 +249,32 @@ fn block(
         Value::Literal(t, n) => literal(t, n),
     };
     let last_access = body.ops.iter().rposition(|op| op.touches_memory());
+    let mut views = std::collections::BTreeMap::new();
     for (index, &op) in body.ops.iter().enumerate() {
+        let field = plan.fields.get(&index).map(|site| {
+            let name = views.entry(site.slot).or_insert_with(|| {
+                let base = resolve(Value::Slot(site.slot), &scope).text;
+                let name = fresh_name(&format!("{base}_view"), &scope);
+                writeln!(out, "{indent}let {name} = {}({base});", site.name()).unwrap();
+                name
+            });
+            (name.as_str(), site.offset)
+        });
         if let Op::Store { address, value } = op {
             let Access::Memory(name) = access else {
                 unreachable!()
             };
-            let address = resolve(address, &scope).text;
             let value = resolve(value, &scope);
+            if let Some((view, offset)) = field {
+                writeln!(
+                    out,
+                    "{indent}{view}.set_field_{offset:02x}({name}, {})?;",
+                    value.text
+                )
+                .unwrap();
+                continue;
+            }
+            let address = resolve(address, &scope).text;
             let width = value.ty.bits() / 8;
             let word = if value.ty == Type::U32 {
                 value.text
@@ -273,6 +292,11 @@ fn block(
             continue;
         }
         let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) | Exit::ReturnWithStack{value:Value::Slot(j),..} if j == i);
+        let getter = field.map(|(view, offset)| match access {
+            Access::Reader => format!("{view}.read_field_{offset:02x}(&mut read)"),
+            Access::Memory(name) => format!("{view}.field_{offset:02x}({name})"),
+            Access::Pure => unreachable!(),
+        });
         // All remaining operations are pure and unused if this load is
         // returned directly. Earlier reads must still run in order.
         if returned
@@ -282,11 +306,19 @@ fn block(
                 ty: Type::U32,
             } = op
         {
-            let address = resolve(address, &scope).text;
-            writeln!(out, "{indent}{}", access.read(&address, 4)).unwrap();
+            let read = getter.unwrap_or_else(|| access.read(&resolve(address, &scope).text, 4));
+            writeln!(out, "{indent}{read}").unwrap();
             return;
         }
-        let mut expr = expression(op, ty, access, |v| resolve(v, &scope));
+        let mut expr = if let Some(getter) = getter {
+            Expr {
+                text: format!("{getter}?"),
+                ty,
+                atomic: true,
+            }
+        } else {
+            expression(op, ty, access, |v| resolve(v, &scope))
+        };
         if load && plan.uses[i] == 0 {
             writeln!(out, "{indent}let _ = {};", expr.text).unwrap();
             scope.push(None);

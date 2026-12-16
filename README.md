@@ -92,6 +92,26 @@ Return `Some((function, layout))` for a known address, `None` for an unavailable
 
 `graph.functions` contains the new definitions. Emit them alongside any earlier definitions. Each function's `link_depth` counts the longest static chain of direct Rust calls and tail calls below it. A leaf has depth zero. `graph.boundaries` identifies each remaining host transfer in the new bodies by caller, transfer kind and reason (`Missing`, `Indirect` or `Recursive`). Check the root's `calls_host` to include host requirements inherited from earlier definitions. The host can only return a single word.
 
+### Recovering struct fields
+
+Use [`Linker::link_with_views`](src/ir/link.rs) with the same roots and resolver as `link_from` to infer layouts across newly linked functions. The [views example](examples/views.rs) increments a 16-bit field and then calls a function that reads a 32-bit field from the same base. Each function alone supplies only one offset.
+
+```sh
+cargo run --offline --example views
+```
+
+```rust
+let record_view = View00000010Base0(record);
+let halfword = record_view.field_04(memory)?;
+record_view.set_field_04(memory, halfword.wrapping_add(1u16))?;
+```
+
+Emit each `graph.structs` entry's `source` once alongside the functions. The existing memory and host interfaces still apply. Each view holds a guest address. A getter or setter performs one access with the original width, wrapping address arithmetic and error propagation. Different views can alias. Reads on untaken branches stay unevaluated.
+
+The [analysis](src/ir/views.rs) follows constant additions and subtractions from a non-stack `u32` input or a particular loaded word. It combines evidence when a direct call passes the same base unchanged, including through forwarding functions. At least two distinct nonnegative offsets must agree on widths and have disjoint byte ranges. Overlaps, conflicting widths or negative offsets disqualify that group. Dynamic indexing, stack slots and absolute addresses keep their original memory operations.
+
+Names use hexadecimal offsets. `functions` lists the definitions accessing a layout. Each field records its offset, type and static read and write counts. These groups describe observed uses of an address. They cannot establish original type names, object boundaries, alignment, ownership or whether adjacent fields were array elements. Regular `link_from` keeps raw accesses and returns an empty `structs` list.
+
 ### Returning registers and flags
 
 The [multiple results example](examples/results.rs) emits an addition helper returning `(u32, bool)`. Its caller uses the carry flag to saturate the sum. The standalone program checks both functions against Rust's integer operations.

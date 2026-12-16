@@ -37,6 +37,8 @@ impl Signature {
 pub struct LinkedGraph {
     pub functions: BTreeMap<u32, RustFunction>,
     pub boundaries: Vec<HostBoundary>,
+    /// Emit these address views once in the same module as the functions.
+    pub structs: Vec<RecoveredStruct>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +84,19 @@ impl Linker {
         roots: impl IntoIterator<Item = u32>,
         mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
-        self.discover(roots, |id| {
+        self.discover(roots, false, |id| {
+            Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
+        })
+    }
+
+    /// Like [Self::link_from], with typed accessors for compatible fields
+    /// discovered across the new definitions. See [LinkedGraph::structs].
+    pub fn link_with_views(
+        &mut self,
+        roots: impl IntoIterator<Item = u32>,
+        mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
+    ) -> Result<LinkedGraph, (u32, Error)> {
+        self.discover(roots, true, |id| {
             Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
         })
     }
@@ -94,7 +108,7 @@ impl Linker {
         &mut self,
         batch: &BTreeMap<u32, (Function, Option<StackLayout>)>,
     ) -> Result<BTreeMap<u32, RustFunction>, (u32, Error)> {
-        self.discover(batch.keys().copied(), |id| {
+        self.discover(batch.keys().copied(), false, |id| {
             Ok(batch
                 .get(&id)
                 .map(|(f, layout)| (Cow::Borrowed(f), *layout)))
@@ -105,6 +119,7 @@ impl Linker {
     fn discover<'a>(
         &mut self,
         roots: impl IntoIterator<Item = u32>,
+        recover: bool,
         mut resolve: impl FnMut(u32) -> Result<Option<Definition<'a>>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
         enum Work {
@@ -124,6 +139,7 @@ impl Linker {
         };
         let mut pending = self.clone();
         let mut graph = LinkedGraph::default();
+        let mut bodies = Vec::new();
         let mut seen = BTreeSet::new();
         let mut missing = BTreeSet::new();
         // Keep the guest call chain off the compiler's own call stack.
@@ -189,9 +205,25 @@ impl Linker {
                     }
                     // Recompute liveness with the resolved signatures, using
                     // the very same simplified body that supplied the edges.
-                    let generated = pending.register(id, &body, layout).map_err(|e| (id, e))?;
-                    graph.functions.insert(id, generated);
+                    let plan = pending.register(id, &body, layout).map_err(|e| (id, e))?;
+                    if recover {
+                        bodies.push((id, body, plan));
+                    } else {
+                        graph.functions.insert(
+                            id,
+                            emit::render(&body, &plan, &pending.definitions[&id].name()),
+                        );
+                    }
                 }
+            }
+        }
+        if recover {
+            graph.structs = views::recover(&mut bodies);
+            for (id, body, plan) in bodies {
+                graph.functions.insert(
+                    id,
+                    emit::render(&body, &plan, &pending.definitions[&id].name()),
+                );
             }
         }
         *self = pending;
@@ -209,7 +241,12 @@ impl Linker {
     ) -> Result<RustFunction, Error> {
         let plan = validate::analyse(function, layout, self, false)?;
         let body = simplify::run(function, &plan);
-        self.register(target, &body, layout)
+        let plan = self.register(target, &body, layout)?;
+        Ok(emit::render(
+            &body,
+            &plan,
+            &self.definitions[&target].name(),
+        ))
     }
 
     fn register(
@@ -217,7 +254,7 @@ impl Linker {
         target: u32,
         body: &Function,
         layout: Option<StackLayout>,
-    ) -> Result<RustFunction, Error> {
+    ) -> Result<validate::Plan, Error> {
         let error = |message| Error {
             path: vec![],
             operation: None,
@@ -253,9 +290,8 @@ impl Linker {
             calls: plan.calls,
             arity: body.inputs.len(),
         };
-        let code = emit::render(body, &plan, &signature.name());
         self.definitions.insert(target, signature);
-        Ok(code)
+        Ok(plan)
     }
 
     /// Compile a root against the definitions in this linker without exporting it.

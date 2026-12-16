@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 pub(super) struct Plan {
+    pub fields: std::collections::BTreeMap<usize, views::Site>,
     pub frame: Option<Frame>,
     pub types: Vec<Type>,
     pub uses: Vec<usize>,
@@ -244,7 +245,6 @@ fn block(
             }
         }
     }
-    let mut uses = vec![0; types.len()];
     let mut reads = false;
     let mut writes = false;
     let mut calls = false;
@@ -281,18 +281,12 @@ fn block(
             }
         }
         if let Some(signature) = signature {
-            for &(i, _) in &signature.parameters {
-                used(&mut uses, arguments[i]);
-            }
             reads = signature.reads;
             writes = signature.writes;
             calls = signature.calls;
             link = Some(signature.clone());
         } else {
             calls = true;
-            for &v in std::iter::once(target).chain(arguments) {
-                used(&mut uses, v);
-            }
         }
     }
     let (outputs, children) = match &body.exit {
@@ -334,11 +328,7 @@ fn block(
                 }
                 _ => {}
             }
-            let mut field = |&value: &Value| {
-                let t = ty(value, &types).map_err(|why| error(None, why))?;
-                used(&mut uses, value);
-                Ok::<_, Error>(t)
-            };
+            let field = |&value: &Value| ty(value, &types).map_err(|why| error(None, why));
             let outputs = match &body.exit {
                 Exit::Return(value) | Exit::ReturnWithStack { value, .. } => vec![field(value)?],
                 Exit::ReturnMany { values, .. } => {
@@ -355,7 +345,6 @@ fn block(
             if ty(*condition, &types).map_err(|why| error(None, why))? != Type::Bool {
                 return Err(error(None, "branch needs a boolean"));
             }
-            used(&mut uses, *condition);
             let mut visit = |side, child: &Block| {
                 path.push(side);
                 let result = block(child, &types, path, frame.clone(), depth + 1, links);
@@ -377,51 +366,94 @@ fn block(
         reads |= child.reads;
         writes |= child.writes;
         calls |= child.calls;
-        for (n, m) in uses.iter_mut().zip(&child.uses) {
-            *n += m;
-        }
     }
-    // Both kinds of access remain live. A store has no result slot.
-    let mut slot = types.len();
-    for &op in body.ops.iter().rev() {
-        if op.produces_value() {
-            slot -= 1;
-        }
-        if !op.touches_memory() && uses[slot] == 0 {
-            continue;
-        }
-        let mut mark = |v| used(&mut uses, v);
-        match op {
-            Op::Store { address, value } => {
-                writes = true;
-                mark(address);
-                mark(value);
-            }
-            Op::Load { address, .. } => {
-                reads = true;
-                mark(address);
-            }
-            Op::Unary(_, a) | Op::Cast(_, a, _) => mark(a),
-            Op::Binary(_, a, b) => {
-                mark(a);
-                mark(b);
-            }
-            Op::Select { condition, yes, no } => {
-                mark(condition);
-                mark(yes);
-                mark(no);
-            }
-        }
-    }
-    Ok(Plan {
+    let mut plan = Plan {
+        fields: Default::default(),
         frame,
+        uses: vec![0; types.len()],
         types,
-        uses,
         outputs,
         reads,
         writes,
         calls,
         link,
         children,
-    })
+    };
+    plan.count_uses(body);
+    Ok(plan)
+}
+
+impl Plan {
+    // Field accessors use the original base instead of an address temporary.
+    // Recount from the leaves up after choosing views, keeping all effects.
+    pub fn count_uses(&mut self, body: &Block) {
+        let uses = &mut self.uses;
+        uses.fill(0);
+        let mut mark = |v| used(uses, v);
+        match &body.exit {
+            Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => mark(*v),
+            Exit::ReturnMany { values, .. } => values.iter().copied().for_each(mark),
+            Exit::Branch { condition, .. } => mark(*condition),
+            Exit::Call {
+                target, arguments, ..
+            }
+            | Exit::CallMany {
+                target, arguments, ..
+            }
+            | Exit::TailCall {
+                target, arguments, ..
+            } => {
+                if let Some(sig) = &self.link {
+                    for &(i, _) in &sig.parameters {
+                        mark(arguments[i]);
+                    }
+                } else {
+                    mark(*target);
+                    arguments.iter().copied().for_each(mark);
+                }
+            }
+        }
+        for child in &self.children {
+            for (n, m) in uses.iter_mut().zip(&child.uses) {
+                *n += m;
+            }
+        }
+        // Both kinds of access remain live. A store has no result slot.
+        let mut slot = self.types.len();
+        for (index, &op) in body.ops.iter().enumerate().rev() {
+            if op.produces_value() {
+                slot -= 1;
+            }
+            if !op.touches_memory() && uses[slot] == 0 {
+                continue;
+            }
+            let mut mark = |v| used(uses, v);
+            let base = |address| {
+                self.fields
+                    .get(&index)
+                    .map_or(address, |s| Value::Slot(s.slot))
+            };
+            match op {
+                Op::Store { address, value } => {
+                    self.writes = true;
+                    mark(base(address));
+                    mark(value);
+                }
+                Op::Load { address, .. } => {
+                    self.reads = true;
+                    mark(base(address));
+                }
+                Op::Unary(_, a) | Op::Cast(_, a, _) => mark(a),
+                Op::Binary(_, a, b) => {
+                    mark(a);
+                    mark(b);
+                }
+                Op::Select { condition, yes, no } => {
+                    mark(condition);
+                    mark(yes);
+                    mark(no);
+                }
+            }
+        }
+    }
 }
