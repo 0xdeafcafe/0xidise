@@ -163,8 +163,21 @@ fn expression(op: Op, ty: Type, get: impl Fn(Value) -> Expr) -> Expr {
                 }
                 Slt | Sle => {
                     let s = left.ty.signed();
-                    let cmp = if op == Slt { "<" } else { "<=" };
-                    (format!("({x} as {s}) {cmp} ({y} as {s})"), false)
+                    // Put a constant on the right, with its signed value.
+                    let (lhs, rhs, cmp) = match (a, b, op) {
+                        (Value::Literal(..), Value::Slot(_), Slt) => (y, a, ">"),
+                        (Value::Literal(..), Value::Slot(_), Sle) => (y, a, ">="),
+                        (_, _, Slt) => (x, b, "<"),
+                        _ => (x, b, "<="),
+                    };
+                    let rhs = match rhs {
+                        Value::Literal(_, n) => {
+                            let shift = 64 - left.ty.bits();
+                            (((n << shift) as i64) >> shift).to_string()
+                        }
+                        _ => format!("({} as {s})", right.atom()),
+                    };
+                    (format!("({lhs} as {s}) {cmp} {rhs}"), false)
                 }
                 And | Or | Xor | Eq | Ne | Ult | Ule => {
                     let symbol = match op {
@@ -198,7 +211,11 @@ fn block(
         Value::Slot(i) => scope[i].as_ref().expect("live dependency").clone(),
         Value::Literal(t, n) => literal(t, n),
     };
-    for &op in &body.ops {
+    let last_load = body
+        .ops
+        .iter()
+        .rposition(|op| matches!(op, Op::Load { .. }));
+    for (index, &op) in body.ops.iter().enumerate() {
         let i = scope.len();
         let ty = plan.types[i];
         let load = matches!(op, Op::Load { .. });
@@ -206,13 +223,26 @@ fn block(
             scope.push(None);
             continue;
         }
+        let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) if j == i);
+        // All remaining operations are pure and unused if this load is
+        // returned directly. Earlier reads must still run in order.
+        if returned
+            && last_load == Some(index)
+            && let Op::Load {
+                address,
+                ty: Type::U32,
+            } = op
+        {
+            let address = resolve(address, &scope).text;
+            writeln!(out, "{indent}read({address}, 4)").unwrap();
+            return;
+        }
         let mut expr = expression(op, ty, |v| resolve(v, &scope));
         if load && plan.uses[i] == 0 {
             writeln!(out, "{indent}let _ = {};", expr.text).unwrap();
             scope.push(None);
             continue;
         }
-        let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) if j == i);
         if load || plan.uses[i] > 1 || (!returned && expr.text.len() > 56) {
             let prefix = match (load, ty) {
                 (true, Type::U8) => "byte",

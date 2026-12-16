@@ -16,6 +16,12 @@ Inputs occupy the first slots. Each operation appends one result. A block ends i
 
 The compiler checks types, literal widths, slot availability and return types on both paths. It supports booleans and 8-, 16-, 32- and 64-bit integers. Arithmetic wraps at the operand width. The generated function drops unused inputs and pure computations. Its `used_inputs` metadata lists the retained parameter indices in order. A fallible `read(address, width_in_bytes)` callback handles 1-, 2- and 4-byte reads at 32-bit addresses. Reads execute in order even if unused, and the first error propagates. Loops, stores and external calls are outside this IR.
 
+### Simplifying lifted operations
+
+After validation the [simplifier](src/ir/simplify.rs) reuses pure expressions within their scope, removes redundant casts and masks, and recovers comparisons from arithmetic. For example, a zero test on `x.wrapping_sub(y)` becomes `x == y`. For signed less-than, the subtraction's sign bit alone is insufficient when the subtraction overflows. Oxidise checks for the corresponding overflow calculation on those same operands before emitting a signed comparison.
+
+The compiler checks the simplified IR again and derives the signature from the remaining operations. Use `used_inputs` from the current compilation when wiring up the caller. A provably unreachable arm can disappear. Two reads from the same address still run separately on any path that reaches both, even if the return value no longer depends on them.
+
 ## From observations to Rust
 
 When only observations are available, record inputs, ordered reads and outputs. The trace engine searches for small programs that match the samples and can use integer constants from the lift. The separate arithmetic synthesizer has an optional neural ranker. Unsolved searches report `unsupported`.

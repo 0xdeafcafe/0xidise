@@ -4,9 +4,10 @@
 //! Branches inherit the enclosing slots and have separate local scopes.
 //! Loads execute in order, even when their results are dead.
 mod emit;
+mod simplify;
 mod validate;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
     Bool,
     U8,
@@ -30,7 +31,7 @@ impl Type {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
     Slot(usize),
     Literal(Type, u64),
@@ -41,7 +42,7 @@ impl From<u32> for Value {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unary {
     Not,
     Neg,
@@ -52,7 +53,7 @@ pub enum Unary {
     EvenParity8,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binary {
     Add,
     Sub,
@@ -73,7 +74,7 @@ pub enum Binary {
     Sle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cast {
     Truncate,
     ZeroExtend,
@@ -83,7 +84,7 @@ pub enum Cast {
 /// Arithmetic wraps at the operand width. Logical overshifts yield zero,
 /// arithmetic overshifts replicate the sign and rotations reduce modulo width.
 /// A select chooses between already-computed values. Use a branch for lazy reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     Unary(Unary, Value),
     Binary(Binary, Value, Value),
@@ -168,6 +169,8 @@ impl Function {
     /// Validate every operation and both sides of each branch before emitting.
     pub fn compile(&self) -> Result<RustFunction, Error> {
         let plan = validate::analyse(self)?;
-        Ok(emit::render(self, &plan))
+        let function = simplify::run(self, &plan);
+        let plan = validate::analyse(&function)?;
+        Ok(emit::render(&function, &plan))
     }
 }
