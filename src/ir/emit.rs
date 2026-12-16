@@ -28,6 +28,7 @@ struct Expr {
     ty: Type,
     atomic: bool,
     float: Option<String>,
+    view: Option<String>,
 }
 impl Expr {
     fn from_float(value: String) -> Self {
@@ -36,6 +37,7 @@ impl Expr {
             ty: Type::U32,
             atomic: true,
             float: Some(value),
+            view: None,
         }
     }
 
@@ -65,6 +67,7 @@ fn literal(t: Type, n: u64) -> Expr {
         ty: t,
         atomic: true,
         float: None,
+        view: None,
     }
 }
 
@@ -257,13 +260,18 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
         ty,
         atomic,
         float: None,
+        view: None,
     }
 }
 
 fn fresh_name(prefix: &str, scope: &[Option<Expr>]) -> String {
     let mut name = prefix.to_owned();
     let mut n = 2;
-    while scope.iter().flatten().any(|e| e.text == name) {
+    while scope
+        .iter()
+        .flatten()
+        .any(|e| e.text == name || e.view.as_ref() == Some(&name))
+    {
         name = format!("{prefix}_{n}");
         n += 1;
     }
@@ -379,10 +387,6 @@ fn block(
     let mut scope = outer.to_vec();
     let last_access = body.ops.iter().rposition(|op| op.touches_memory());
     let mut views = std::collections::BTreeMap::new();
-    let mut field_uses = std::collections::BTreeMap::<usize, usize>::new();
-    for site in plan.fields.values() {
-        *field_uses.entry(site.slot).or_default() += 1;
-    }
     let addresses: std::collections::BTreeMap<_, _> = plan
         .labels
         .iter()
@@ -398,7 +402,11 @@ fn block(
         let label = plan.labels.get(&index);
         let field = plan.fields.get(&index).map(|site| {
             let name = views.entry(site.slot).or_insert_with(|| {
-                let base = resolve(Value::Slot(site.slot), &scope).text;
+                let base = resolve(Value::Slot(site.slot), &scope);
+                if let Some(name) = base.view {
+                    return name;
+                }
+                let base = base.text;
                 let name = fresh_name(&format!("{base}_view"), &scope);
                 let ty = label
                     .and_then(|l| l.owner.clone())
@@ -472,6 +480,7 @@ fn block(
                     ty,
                     atomic: true,
                     float: None,
+                    view: None,
                 }));
             }
             continue;
@@ -488,11 +497,9 @@ fn block(
             continue;
         }
         let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) | Exit::ReturnWithStack{value:Value::Slot(j),..} if j == i);
-        // Keep a typed child directly when every use is a field access
-        // in this block. Arithmetic, calls and escaping values need the word.
-        let nested = load
-            && plan.fields.get(&index).is_some_and(|s| s.typed_pointer)
-            && field_uses.get(&i) == Some(&plan.uses[i]);
+        // Keep the child view across branches. Operations that need the raw
+        // guest address (including null checks and calls) use its word.
+        let nested = load && plan.fields.get(&index).is_some_and(|s| s.typed_pointer);
         let suffix = if nested { "_view" } else { "" };
         let getter = field.as_ref().map(|(view, field)| match access {
             Access::Reader => format!("{view}.read_{field}{suffix}(&mut read)"),
@@ -502,12 +509,12 @@ fn block(
         if nested {
             let name = fresh_name(&format!("{}_record", field.as_ref().unwrap().1), &scope);
             writeln!(out, "{indent}let {name} = {}?;", getter.unwrap()).unwrap();
-            views.insert(i, name.clone());
             scope.push(Some(Expr {
-                text: name,
+                text: format!("{name}.0"),
                 ty,
                 atomic: true,
                 float: None,
+                view: Some(name),
             }));
             continue;
         }
@@ -530,6 +537,7 @@ fn block(
                 ty,
                 atomic: true,
                 float: None,
+                view: None,
             }
         } else {
             expression(op, ty, access, |v| resolve(v, &scope))
@@ -565,6 +573,7 @@ fn block(
                 ty,
                 atomic: true,
                 float: None,
+                view: None,
             };
         }
         scope.push(Some(expr));
@@ -626,6 +635,7 @@ fn block(
                     ty: expr.ty,
                     atomic: true,
                     float: None,
+                    view: None,
                 }));
             }
             let header = &plan.children[0];
@@ -790,6 +800,7 @@ fn block(
                         ty,
                         atomic: true,
                         float: None,
+                        view: None,
                     }));
                     names.push(name);
                 }
@@ -978,6 +989,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             ty: *ty,
             atomic: true,
             float: None,
+            view: None,
         }));
     }
     let ret = match plan.outputs.as_slice() {

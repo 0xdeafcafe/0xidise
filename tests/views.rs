@@ -475,6 +475,8 @@ fn nested_guest_views_keep_each_pointer_read_and_fault() {
     assert_eq!(parent.fields[0].ty, U32);
     assert_eq!(parent.fields[0].reads, 2);
     assert_eq!(parent.fields[1].pointee, None);
+    assert!(graph.functions[&1].source.contains(".child_view("));
+    assert!(graph.functions[&2].source.contains(".read_child_view("));
     assert_eq!(graph.islands().len(), 1);
     let mut source = format!(
         "{MEMORY_SOURCE}\n{}\nuse self::{} as entry;\n",
@@ -597,4 +599,60 @@ fn nested_views_require_compatible_children_and_consistent_parent_words() {
         assert_eq!(parent.source.contains("fn field_00_view<"), typed);
         assert_eq!(g.functions[&1].source.contains(".field_00_view("), typed);
     }
+}
+
+#[test]
+fn child_view_survives_a_null_check_without_reloading_or_rewrapping() {
+    let f = node(
+        vec![
+            Op::Binary(Add, Slot(0), 4u32.into()),
+            load(1, U32),
+            load(0, U32),
+            Op::Binary(oxidise::ir::Binary::Eq, Slot(3), 0u32.into()),
+        ],
+        Exit::Branch {
+            condition: Slot(4),
+            yes: Box::new(Block {
+                ops: vec![],
+                exit: Exit::Return(Slot(2)),
+            }),
+            no: Box::new(Block {
+                ops: vec![
+                    load(3, U32),
+                    Op::Binary(Add, Slot(3), 8u32.into()),
+                    load(6, U32),
+                ],
+                exit: Exit::Return(Slot(7)),
+            }),
+        },
+    );
+    let g = Linker::default()
+        .link_with_views([1], |_| Ok(Some((f.clone(), None))))
+        .unwrap();
+    let entry = &g.functions[&1];
+    assert_eq!(entry.source.matches(".read_field_00_view(").count(), 1);
+    assert!(!entry.source.contains(&g.structs[1].name));
+    let mut source = format!("{}\nuse self::{} as entry;\n", g.source(), entry.symbol);
+    source.push_str(
+        r#"
+fn main() {
+    for ptr in [0u32, 200, u32::MAX] {
+        let mut reads = Vec::new();
+        let result=entry(100, |a,w| {
+            assert_eq!(w,4);
+            reads.push(a);
+            Ok::<_,()>(if a==100 {ptr} else {a})
+        });
+        if ptr == 0 {
+            assert_eq!(result, Ok(104));
+            assert_eq!(reads,[104,100]);
+        } else {
+            assert_eq!(result,Ok(ptr.wrapping_add(8)));
+            assert_eq!(reads,[104,100,ptr,ptr.wrapping_add(8)]);
+        }
+    }
+}
+"#,
+    );
+    common::compile_and_run("nested-view-branch", &source);
 }

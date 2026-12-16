@@ -63,7 +63,17 @@ fn missing_calls_are_explicit_and_fallbacks_are_per_hook() {
     let code = [CALL, &[0x40, 0xc3]].concat();
     let default = translate(&pe(&code)).unwrap();
     assert!(default.graph.functions.is_empty());
-    let t = compile(&code, CONFIG).unwrap();
+    let config = format!(
+        r#"{CONFIG}
+[[external]]
+name = "next"
+slot = 0x402080
+abi = "cdecl"
+args = []
+result = "ptr"
+"#
+    );
+    let t = compile(&code, &config).unwrap();
     assert!(t.source().contains("trait Host"));
     assert!(!t.source().contains("struct Hooks"));
     let symbol = &t.graph.functions[&0x401000].symbol;
@@ -71,7 +81,7 @@ fn missing_calls_are_explicit_and_fallbacks_are_per_hook() {
 #[derive(Default)]
 struct Ram {
     words: std::collections::BTreeMap<u32,u32>,
-    fail: Option<u32>,
+    fail: Option<(char,u32)>,
     events: Vec<(char,u32)>,
 }
 impl Memory for Ram {
@@ -79,13 +89,13 @@ impl Memory for Ram {
     fn read(&mut self, a:u32, width:u8) -> Result<u32,u32> {
         assert_eq!(width,4);
         self.events.push(('r',a));
-        if self.fail == Some(a) { return Err(a); }
+        if self.fail == Some(('r',a)) { return Err(a); }
         Ok(self.words[&a])
     }
     fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),u32>{
         assert_eq!(w,4);
         self.events.push(('w',a));
-        if self.fail == Some(a) { return Err(a); }
+        if self.fail == Some(('w',a)) { return Err(a); }
         self.words.insert(a,x);
         Ok(())
     }
@@ -97,6 +107,9 @@ fn main(){
     assert_eq!(h.memory.words[&88],0x40100a);
     assert!(h.log.is_empty());
     h.on_query.fallback=Some(-1);
+    assert_eq!(h.dispatch(Transfer::Call,0x402080,&[]),Err(HookError::Missing("next@0x00402080")));
+    h.on_next.bind(|_,()| Ok(GuestPtr(0xf0000000)));
+    assert_eq!(h.dispatch(Transfer::Call,0x402080,&[]),Ok(0xf0000000));
     assert_eq!(GUEST(100,&mut h),Ok(0));
     assert_eq!(h.log,b"missing test.dll!Query args=[00000020, ffffffff]\n");
     h.on_query.bind(|mem,(GuestPtr(ptr), delta)|{
@@ -114,12 +127,12 @@ fn main(){
     assert_eq!(h.dispatch(Transfer::Call,0x402050,&[]), Err(HookError::InvalidCall(0x402050)));
     assert_eq!(h.dispatch(Transfer::Tail,0x402050,&[0,0]), Err(HookError::InvalidCall(0x402050)));
     assert_eq!(h.dispatch(Transfer::Call,42,&[0,0]), Err(HookError::InvalidCall(42)));
-    for addr in [88,92] {
-        h.memory.fail=Some(addr);
+    let trace = [('w',96),('w',92),('w',88),('r',92),('r',96)];
+    for (i,&event) in trace.iter().enumerate() {
+        h.memory.fail=Some(event);
         h.memory.events.clear();
-        // 92 is also the first argument write.
-        assert_eq!(GUEST(100,&mut h),Err(HookError::Host(addr)));
-        assert_eq!(h.memory.events.last(),Some(&('w',addr)));
+        assert_eq!(GUEST(100,&mut h),Err(HookError::Host(event.1)));
+        assert_eq!(h.memory.events,trace[..=i]);
     }
     assert_eq!(h.log.iter().filter(|&&b|b==10).count(),1);
     h.memory.fail=None;
@@ -205,5 +218,24 @@ fn import_thunks_work_and_unknown_targets_stay_blocked() {
             .graph
             .functions
             .contains_key(&0x401000)
+    );
+}
+
+#[test]
+fn nested_imports_do_not_leak_a_volatile_result_to_the_caller() {
+    // The local callee calls Query and returns. Its caller reads EDX.
+    let code = [&[0xe8, 3, 0, 0, 0, 0x03, 0xc2, 0xc3][..], CALL, &[0xc3]].concat();
+    let t = compile(&code, CONFIG).unwrap();
+    assert!(t.graph.functions[&0x401008].calls_host);
+    assert_eq!(
+        t.skipped[&0x401000],
+        "unavailable volatile register after external call"
+    );
+    let profile = Profile::from_toml("[target]\nresult = 'eax-edx'").unwrap();
+    let t = translate_with_externals(&pe(&code), &profile, &Externals::from_toml(CONFIG).unwrap())
+        .unwrap();
+    assert_eq!(
+        t.skipped[&0x401008],
+        "unavailable EDX result after external call"
     );
 }
