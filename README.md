@@ -22,7 +22,7 @@ cargo run --release -- binary app.exe --report entries.tsv > app.rs
 | Linux, x86 (ELF32) | Reads executables and shared objects |
 | Original Xbox (XBE) | Reads the extracted executable |
 
-A call through the Windows import table still stops translation of that function.
+If the binary calls something you don't have, [declare the signature](REFERENCE.md#external-calls). You can supply the implementation later.
 
 ## From this
 
@@ -73,6 +73,7 @@ The field names are inferred. We still don't have a good name for the type, henc
 ```mermaid
 flowchart TD
     A[Binary] --> B[Discover and lift x86]
+    H[Optional external signatures] --> B
     B --> C[Typed IR]
     L[Your lifter] --> C
     C --> D[Validate, simplify and link]
@@ -82,6 +83,7 @@ flowchart TD
     F --> N[Bundled neural nets]
     E --> N
     E --> R[Rust modules]
+    R -. external calls .-> T[Your host or generated hooks]
     N -. suggest names .-> R
 ```
 
@@ -90,13 +92,30 @@ flowchart TD
 | 1. [Validate](src/ir/validate.rs) | Check operand widths and which values each branch can see. |
 | 2. [Simplify](src/ir/simplify.rs) | Turn flag calculations back into comparisons and [stack offsets](src/ir/stack.rs) into locals. |
 | 3. [Link](src/ir/link.rs) | Turn [direct calls](src/binary/calls.rs) into Rust calls. Drop unused arguments and return extra registers only when a caller uses them. |
-| 4. [Recover fields](src/ir/views.rs) | Follow a pointer across calls. Reads and writes at the same offset share an accessor pair. |
+| 4. [Recover fields](src/ir/views.rs) | Follow pointers across calls. If a field consistently points at another record, give it a typed accessor. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
-| 7. [Emit Rust](src/ir/emit.rs) | Turn back edges into `while` or `loop` and branches into early returns or `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
+| 7. [Emit Rust](src/ir/emit.rs) | Recover loops, early returns, short-circuit conditions and `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
 [Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.
+
+## What if I don't have the DLL?
+
+Give 0xidise [the signature](examples/hooks/externals.toml) with `--externals api.toml`. Add `--hooks` if you want to swap handlers while the program's running.
+
+```rust
+// Missing calls return an error by default.
+let mut hooks = Hooks::new(memory);
+
+// Log the arguments and return -1 until we have an implementation.
+hooks.on_query.fallback = Some(-1);
+
+// Later, in the same process
+hooks.on_query.bind(|_, (token, delta)| Ok((token as i32).wrapping_add(delta)));
+```
+
+The [demo](examples/hooks/run.sh) lets you try both without a rebuild. A fallback only supplies a return value. If the caller expects a buffer to be filled in, you need a handler.
 
 ## How much gets through?
 
@@ -115,6 +134,7 @@ Replay checks the generated Rust against a separate lift and interpreter. We com
 | Handwritten Halo 2 code | Four node mask routines matched on EAX and the final eight words across 4,096 calls |
 | Handwritten Halo 1 code | Still blocked on extended precision and an unsupported callee |
 | zlib, Linux ELF32 | 3 of 12 functions emitted. Both CRC routines matched across 2,048 calls |
+| zlib, Win32 DLL | 25 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
 A function can match every input we try and still have a terrible name.

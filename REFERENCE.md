@@ -53,9 +53,50 @@ If a caller consumes a changed register, the callee returns a tuple with EAX fir
 
 [x87](src/binary/lift/x87.rs) assumes an empty stack on entry. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Status flags, other precision modes and x87 return values are outside the projection.
 
-Missing, indirect and recursive calls skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. By default, branches and call continuations can nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
+Undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. By default, branches and call continuations can nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. The command doesn't execute the image or supply its external APIs.
+
+### External calls
+
+Declare only signatures you know. For a PE32 import, match the DLL name ignoring case and the symbol exactly, including decoration. An ordinal uses `"#42"`. For any supported image you can replace both keys with `slot = 0x402050`, the absolute address of the function pointer.
+
+```toml
+[[external]]
+name = "query"
+library = "example.dll"
+symbol = "_Query@8"
+abi = "stdcall"
+args = ["u32", "i32"]
+result = "i32"
+```
+
+| Option | What gets emitted |
+|---|---|
+| Neither | An unresolved call blocks its caller. |
+| `--externals api.toml` | `Host::dispatch` with the slot address and argument words. Supply your own implementation. |
+| Add `--hooks` | A typed `Hooks` host with one replaceable handler per declaration when the graph uses external calls. |
+
+Use `Externals::from_toml` and `translate_with_externals(bytes, &profile, &externals)` from Rust. Pick `source()` or `source_with_hooks()`.
+
+The [lifter](src/binary/lift.rs) recognises `call [slot]` and direct calls to `jmp [slot]` thunks. It assumes fixed bindings and forward string direction. It writes the return address, reads up to 32 stack words in argument order, then dispatches. The host preserves callee-saved registers and returns one word in EAX. ECX, EDX, flags and XMM values become unavailable. `stdcall` pops the declared arguments. With `cdecl` the caller cleans up. `u32`, `i32` and `ptr` occupy one word each. `GuestPtr(u32)` is a guest address. Register-based and variadic signatures need a different boundary.
+
+Run the [Win32 example](examples/hooks/host.rs) with Rust, clang and lld-link.
+
+```sh
+sh examples/hooks/run.sh
+```
+
+Each command calls the same generated function, which returns `Query(32, -1) + 1`.
+
+| Input | Result |
+|---|---|
+| `strict` | `Err(Missing("example.dll!_Query@8"))` |
+| `fallback -1` | Logs `missing example.dll!_Query@8 args=[00000020, ffffffff]` and returns `Ok(0)` |
+| `bind` | Installs a handler and returns `Ok(32)` |
+| `quit` | Exits the demo |
+
+Use `hooks.on_query.unbind()` to remove a handler and `hooks.on_query.fallback = None` to remove the fallback. The host writes missing-call arguments to stderr only when using a fallback. Pass a different writer to `Hooks::with_log(memory, writer)` to redirect or discard them. Logging is best effort. A fallback cannot initialise output buffers, produce resources or guarantee the caller can continue. [Faults and handler errors](tests/externals.rs) always propagate.
 
 ## From a lift
 
@@ -149,11 +190,15 @@ println!("{}", graph.source());
 
 [Module scores](src/ir/topics.rs) rank terms shared by distinct strings. Split mixed-case words and acronyms before folding case, so `HTTPServer` gives `http_server`. A diagnostic shared by three or more independently named modules counts as shared noise. Functions with only those messages or no strings get a second pass over callers, callees, two-hop links and optionally the four functions on either side. Each source votes once. Predictions never feed back into the graph. `supported` needs two independent anchors and a lead of 0.20.
 
+When directly connected functions suggest competing modules, a [second classifier](examples/train_topics.rs) looks at who calls whom. A candidate needs at least two direct anchors for this boost. A reciprocal pair counts as one anchor.
+
 `calibrate()` hides each function's strings in one of five folds, then groups the top predictions by score decile. `rate(&ranked)` gives the number of trials and exact token matches. `preferred` needs at least ten trials and a smoothed hit rate of 75%. That's an estimate of recovering a word in a hidden string. The original source name is still unknown.
 
 [Known names](src/ir/symbols.rs) take priority. Supply `symbols.functions` by address, `globals` by address and width, or a `Record` at a function and input index. A layout must agree with the accessed offsets and widths. [Executable examples](tests/symbols.rs).
 
 ## Layout evidence
+
+When every observed load of a word leads to one compatible layout, `RecoveredField::pointee` names it. A conflicting target or unexplained nonzero write cancels the hint. The [typed getter](tests/views.rs) wraps one guest read. The same view survives branches. Null checks, arithmetic and calls use its raw guest address.
 
 The [scanner](src/ir/layouts.rs) looks for rows of string pointers with callback columns, or member names and consecutive offsets followed by callbacks. With your own lift, run this per data section before linking. `words` are aligned guest words and `entries` contains discovered function addresses.
 
