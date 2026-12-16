@@ -17,6 +17,7 @@ pub struct Linker {
 #[derive(Clone)]
 pub(super) struct Signature {
     pub target: u32,
+    pub prefix: &'static str,
     pub parameters: Vec<(usize, Type)>,
     pub outputs: Vec<Type>,
     pub depth: usize,
@@ -28,7 +29,7 @@ pub(super) struct Signature {
 
 impl Signature {
     pub fn name(&self) -> String {
-        format!("sub_{:08x}", self.target)
+        format!("{}_{:08x}", self.prefix, self.target)
     }
 }
 
@@ -73,6 +74,13 @@ fn transfers(block: &Block, out: &mut Vec<(Transfer, Value)>) {
 
 type Definition<'a> = (Cow<'a, Function>, Option<StackLayout>);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    Raw,
+    Views,
+    Named,
+}
+
 impl Linker {
     /// Resolve only the functions reachable from the supplied guest addresses.
     /// The resolver returns None for an unavailable target, or an error to
@@ -84,7 +92,7 @@ impl Linker {
         roots: impl IntoIterator<Item = u32>,
         mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
-        self.discover(roots, false, |id| {
+        self.discover(roots, Style::Raw, |id| {
             Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
         })
     }
@@ -96,7 +104,20 @@ impl Linker {
         roots: impl IntoIterator<Item = u32>,
         mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
-        self.discover(roots, true, |id| {
+        self.discover(roots, Style::Views, |id| {
+            Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
+        })
+    }
+
+    /// Infer role names for loads, shared fields and functions. Uses the same
+    /// validation and address views as [Self::link_with_views]. Use
+    /// [RustFunction::symbol] to reference a generated entry point.
+    pub fn link_named(
+        &mut self,
+        roots: impl IntoIterator<Item = u32>,
+        mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
+    ) -> Result<LinkedGraph, (u32, Error)> {
+        self.discover(roots, Style::Named, |id| {
             Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
         })
     }
@@ -108,7 +129,7 @@ impl Linker {
         &mut self,
         batch: &BTreeMap<u32, (Function, Option<StackLayout>)>,
     ) -> Result<BTreeMap<u32, RustFunction>, (u32, Error)> {
-        self.discover(batch.keys().copied(), false, |id| {
+        self.discover(batch.keys().copied(), Style::Raw, |id| {
             Ok(batch
                 .get(&id)
                 .map(|(f, layout)| (Cow::Borrowed(f), *layout)))
@@ -119,7 +140,7 @@ impl Linker {
     fn discover<'a>(
         &mut self,
         roots: impl IntoIterator<Item = u32>,
-        recover: bool,
+        style: Style,
         mut resolve: impl FnMut(u32) -> Result<Option<Definition<'a>>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
         enum Work {
@@ -206,7 +227,7 @@ impl Linker {
                     // Recompute liveness with the resolved signatures, using
                     // the very same simplified body that supplied the edges.
                     let plan = pending.register(id, &body, layout).map_err(|e| (id, e))?;
-                    if recover {
+                    if style != Style::Raw {
                         bodies.push((id, body, plan));
                     } else {
                         graph.functions.insert(
@@ -217,8 +238,16 @@ impl Linker {
                 }
             }
         }
-        if recover {
-            graph.structs = views::recover(&mut bodies);
+        if style != Style::Raw {
+            graph.structs = views::recover(&mut bodies, style == Style::Named);
+            if style == Style::Named {
+                for (id, body, plan) in &mut bodies {
+                    // Signatures are copied into plans in callee-first order.
+                    // Keep the registered names in sync for later compilations.
+                    let prefix = naming::function(&body.body, plan, &pending.definitions);
+                    pending.definitions.get_mut(id).unwrap().prefix = prefix;
+                }
+            }
             for (id, body, plan) in bodies {
                 graph.functions.insert(
                     id,
@@ -276,6 +305,7 @@ impl Linker {
         }
         let signature = Signature {
             target,
+            prefix: "sub",
             outputs: plan.outputs.clone(),
             depth: plan.link_depth(),
             parameters: body

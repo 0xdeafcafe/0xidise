@@ -112,6 +112,28 @@ The [analysis](src/ir/views.rs) follows constant additions and subtractions from
 
 Names use hexadecimal offsets. `functions` lists the definitions accessing a layout. Each field records its offset, type and static read and write counts. These groups describe observed uses of an address. They cannot establish original type names, object boundaries, alignment, ownership or whether adjacent fields were array elements. Regular `link_from` keeps raw accesses and returns an empty `structs` list.
 
+### Suggesting names locally
+
+Use [`Linker::link_named`](src/ir/link.rs) with the same roots and resolver as `link_with_views`. The [example](examples/names.rs) prints a standalone program. Run it with `-- --plain` to see the same translation with neutral names.
+
+```sh
+cargo run --offline --release --example names
+```
+
+```rust
+let record_view = View00000010Base0(record);
+let counter = record_view.counter_0c(memory)?;
+record_view.set_counter_0c(memory, counter.wrapping_add(1u32))?;
+```
+
+The [naming pass](src/ir/naming.rs) collects 18 observations about uses of loaded values after simplification and field recovery. It combines evidence across loads from a shared field. For example, a value that gets incremented and written to the same location suggests a counter. A scaled value used to address memory suggests an index. A number added to an unrelated destination provides much weaker evidence.
+
+A separate CPU model uses the [same training code](src/mlp.rs) as the arithmetic ranker. It trains once on first use in a process with a fixed seed and 32,000 synthetic examples drawn from hand-labelled feature patterns. The model has 16 ReLU units and nine outputs. It can suggest `pointer`, `index`, `flags`, `tag`, `counter`, `shift`, `limit`, `callback` or no role. An unknown prediction or a softmax score below 0.85 keeps the neutral name. This threshold is heuristic. The scores are uncalibrated.
+
+The emitter uses fixed templates for function names based on direct field effects and suggested roles. Function symbols retain guest addresses and field stems retain hexadecimal offsets. Read `RustFunction::symbol` for the emitted entry name and `RecoveredField::name` for the accessor stem. Existing input names and stack labels take precedence. Calls linked later through the same linker use the registered symbols.
+
+These are suggestions about use. A counter could represent a length, an index or a reference count. No original source labels are available to distinguish them. Training needs no external data, model service or downloads. Naming cannot change the IR, calling convention or memory operations. Use `link_with_views` for the same layouts without naming, or `link_from` for raw memory operations.
+
 ### Returning registers and flags
 
 The [multiple results example](examples/results.rs) emits an addition helper returning `(u32, bool)`. Its caller uses the carry flag to saturate the sum. The standalone program checks both functions against Rust's integer operations.

@@ -141,54 +141,12 @@ impl Signature {
 }
 
 const INPUT: usize = PROBES.len() * 8;
-const HIDDEN: usize = 16;
 const OUTPUT: usize = OPS.len();
 
 /// One ReLU layer, eight logits. Train once per batch, reuse across functions.
-pub struct Network {
-    first: [[f32; INPUT]; HIDDEN],
-    bias: [f32; HIDDEN],
-    last: [[f32; HIDDEN]; OUTPUT],
-    offset: [f32; OUTPUT],
-}
-
-fn dot<const N: usize>(weights: &[f32; N], x: &[f32; N]) -> f32 {
-    weights.iter().zip(x).map(|(a, b)| a * b).sum()
-}
+pub struct Network(crate::mlp::Mlp<INPUT, OUTPUT>);
 
 impl Network {
-    fn forward(&self, x: &[f32; INPUT]) -> ([f32; HIDDEN], [f32; OUTPUT]) {
-        let h = array::from_fn(|i| (dot(&self.first[i], x) + self.bias[i]).max(0.));
-        let logits = array::from_fn(|i| dot(&self.last[i], &h) + self.offset[i]);
-        (h, logits)
-    }
-
-    fn update(&mut self, input: &[f32; INPUT], label: usize) {
-        const RATE: f32 = 0.015;
-        let (h, logits) = self.forward(input);
-        // Stable softmax cross-entropy, stochastic gradient descent.
-        let peak = logits.into_iter().fold(f32::NEG_INFINITY, f32::max);
-        let exp = logits.map(|v| (v - peak).exp());
-        let sum: f32 = exp.iter().sum();
-        let mut dh = [0.; HIDDEN];
-        for (i, p) in exp.into_iter().enumerate() {
-            let grad = p / sum - f32::from(i == label);
-            for (j, w) in self.last[i].iter_mut().enumerate() {
-                dh[j] += *w * grad;
-                *w -= RATE * h[j] * grad;
-            }
-            self.offset[i] -= RATE * grad;
-        }
-        for (i, delta) in dh.into_iter().enumerate() {
-            if h[i] > 0. {
-                for (w, x) in self.first[i].iter_mut().zip(input) {
-                    *w -= RATE * delta * x;
-                }
-                self.bias[i] -= RATE * delta;
-            }
-        }
-    }
-
     /// Only odd literals are seen in training. No compiler, corpus, model
     /// download or project data is needed to generate the training pairs.
     pub fn train() -> Self {
@@ -207,20 +165,8 @@ impl Network {
     pub(crate) fn train_features(
         example: impl Fn(usize, u32, &mut dyn FnMut() -> u32) -> [f32; INPUT],
     ) -> Self {
-        let mut seed = 0x915c_b77du32;
-        let mut random = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed
-        };
-        let mut weight = || (random() as f32 / u32::MAX as f32 - 0.5) * 0.4;
-        let mut net = Self {
-            first: array::from_fn(|_| array::from_fn(|_| weight())),
-            last: array::from_fn(|_| array::from_fn(|_| weight())),
-            bias: [0.; HIDDEN],
-            offset: [0.; OUTPUT],
-        };
+        let mut random = crate::mlp::generator(0x915c_b77d);
+        let mut net = Self(crate::mlp::Mlp::new(&mut random));
         for step in 0..24_000 {
             let label = random() as usize % OUTPUT;
             let k = if step % 2 == 0 {
@@ -229,7 +175,7 @@ impl Network {
                 random() | 1
             };
             let features = example(label, k, &mut random);
-            net.update(&features, label);
+            net.0.update(&features, label);
         }
         net
     }
@@ -239,7 +185,7 @@ impl Network {
     }
 
     pub(crate) fn rank_features(&self, features: &[f32; INPUT]) -> [usize; OUTPUT] {
-        let (_, logits) = self.forward(features);
+        let (_, logits) = self.0.forward(features);
         let mut order = array::from_fn(|i| i);
         order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
         order
@@ -247,7 +193,7 @@ impl Network {
 
     /// Exactly one neural guess. No automatic fallback to enumeration.
     pub fn propose(&self, sig: &Signature) -> Option<Expr> {
-        let (_, logits) = self.forward(&sig.features());
+        let (_, logits) = self.0.forward(&sig.features());
         let index = (0..OUTPUT).max_by(|&a, &b| logits[a].total_cmp(&logits[b]))?;
         sig.fit(OPS[index])
     }

@@ -6,6 +6,7 @@
 mod emit;
 mod link;
 mod memory;
+mod naming;
 mod simplify;
 mod stack;
 mod validate;
@@ -234,6 +235,8 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct RustFunction {
+    /// Identifier used by the definition and its linked callers.
+    pub symbol: String,
     pub source: String,
     /// Original parameter indices retained in the emitted signature.
     pub used_inputs: Vec<usize>,

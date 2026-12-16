@@ -17,6 +17,8 @@ pub struct RecoveredStruct {
 
 #[derive(Debug)]
 pub struct RecoveredField {
+    /// Accessor stem including the original hexadecimal offset.
+    pub name: String,
     pub offset: u32,
     pub ty: Type,
     /// Static access sites in the simplified IR.
@@ -27,7 +29,7 @@ pub struct RecoveredField {
 // An input or a particular load, identified independently of branch-local
 // slot numbering. A new load always starts a new base, even at the same address.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Base(u32, usize);
+pub(super) struct Base(u32, usize);
 
 impl Base {
     fn name(self) -> String {
@@ -37,12 +39,16 @@ impl Base {
 
 #[derive(Clone, Copy)]
 pub(super) struct Site {
-    base: Base,
+    pub base: Base,
+    pub role: Option<&'static str>,
     pub slot: usize,
     pub offset: u32,
 }
 
 impl Site {
+    pub fn field_name(self) -> String {
+        field_name(self.role, self.offset)
+    }
     pub fn name(self) -> String {
         self.base.name()
     }
@@ -50,6 +56,10 @@ impl Site {
         self.offset = self.offset.wrapping_add(bytes);
         self
     }
+}
+
+fn field_name(role: Option<&str>, offset: u32) -> String {
+    format!("{}_{offset:02x}", role.unwrap_or("field"))
 }
 
 #[derive(Default)]
@@ -120,6 +130,7 @@ impl Evidence {
                 Op::Store { .. } => continue,
                 Op::Load { ty: Type::U32, .. } => {
                     let s = Site {
+                        role: None,
                         base: *next,
                         slot: scope.len(),
                         offset: 0,
@@ -163,7 +174,7 @@ impl Evidence {
     }
 }
 
-fn children(body: &Block, plan: &mut Plan, mut visit: impl FnMut(&Block, &mut Plan)) {
+pub(super) fn children(body: &Block, plan: &mut Plan, mut visit: impl FnMut(&Block, &mut Plan)) {
     match &body.exit {
         Exit::Branch { yes, no, .. } => {
             visit(yes, &mut plan.children[0]);
@@ -188,6 +199,7 @@ impl Layout {
         let offset = site.offset;
         self.functions.insert(site.base.0);
         let f = self.fields.entry(offset).or_insert(RecoveredField {
+            name: field_name(None, offset),
             offset,
             ty,
             reads: 0,
@@ -222,6 +234,7 @@ impl Layout {
     fn render(self, name: String) -> RecoveredStruct {
         let mut source = format!("#[derive(Clone, Copy)]\nstruct {name}(u32);\n\nimpl {name} {{\n");
         for (&offset, f) in &self.fields {
+            let field = &f.name;
             let ty = f.ty.rust();
             let width = f.ty.bits() / 8;
             let address = if offset == 0 {
@@ -235,10 +248,10 @@ impl Layout {
                 format!(".map(|v| v as {ty})")
             };
             if self.readers.contains(&offset) {
-                writeln!(source, "    fn read_field_{offset:02x}<E>(self, read: impl FnOnce(u32, u8) -> Result<u32, E>) -> Result<{ty}, E> {{\n        read({address}, {width}){cast}\n    }}").unwrap();
+                writeln!(source, "    fn read_{field}<E>(self, read: impl FnOnce(u32, u8) -> Result<u32, E>) -> Result<{ty}, E> {{\n        read({address}, {width}){cast}\n    }}").unwrap();
             }
             if self.memory.contains(&offset) {
-                writeln!(source, "    fn field_{offset:02x}<E>(self, memory: &mut impl Memory<Error = E>) -> Result<{ty}, E> {{\n        memory.read({address}, {width}){cast}\n    }}").unwrap();
+                writeln!(source, "    fn {field}<E>(self, memory: &mut impl Memory<Error = E>) -> Result<{ty}, E> {{\n        memory.read({address}, {width}){cast}\n    }}").unwrap();
             }
             if f.writes != 0 {
                 let word = if f.ty == Type::U32 {
@@ -246,7 +259,7 @@ impl Layout {
                 } else {
                     "u32::from(value)"
                 };
-                writeln!(source, "    fn set_field_{offset:02x}<E>(self, memory: &mut impl Memory<Error = E>, value: {ty}) -> Result<(), E> {{\n        memory.write({address}, {width}, {word})\n    }}").unwrap();
+                writeln!(source, "    fn set_{field}<E>(self, memory: &mut impl Memory<Error = E>, value: {ty}) -> Result<(), E> {{\n        memory.write({address}, {width}, {word})\n    }}").unwrap();
             }
         }
         source.push('}');
@@ -259,7 +272,7 @@ impl Layout {
     }
 }
 
-pub(super) fn recover(bodies: &mut [(u32, Function, Plan)]) -> Vec<RecoveredStruct> {
+pub(super) fn recover(bodies: &mut [(u32, Function, Plan)], named: bool) -> Vec<RecoveredStruct> {
     let mut evidence = Evidence::default();
     // Discovery supplies callee-first order, so forwarding can follow any
     // number of direct links without traversing the guest graph recursively.
@@ -274,6 +287,7 @@ pub(super) fn recover(bodies: &mut [(u32, Function, Plan)]) -> Vec<RecoveredStru
                     .as_ref()
                     .is_some_and(|frame| frame.offset(Value::Slot(slot)).is_some());
                 (*ty == Type::U32 && !stack).then_some(Site {
+                    role: None,
                     base: Base(*id, slot),
                     slot,
                     offset: 0,
@@ -304,8 +318,19 @@ pub(super) fn recover(bodies: &mut [(u32, Function, Plan)]) -> Vec<RecoveredStru
         children(body, plan, |child, p| apply(child, p, evidence, layouts));
         plan.count_uses(body);
     }
-    for (_, f, plan) in bodies {
+    for (_, f, plan) in bodies.iter_mut() {
         apply(&f.body, plan, &mut evidence, &layouts);
+    }
+    if named {
+        for ((base, offset), role) in naming::annotate(bodies) {
+            let field = layouts
+                .get_mut(&base)
+                .unwrap()
+                .fields
+                .get_mut(&offset)
+                .unwrap();
+            field.name = field_name(Some(role), offset);
+        }
     }
     layouts
         .into_iter()

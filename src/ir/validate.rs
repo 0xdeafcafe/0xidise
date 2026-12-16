@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 pub(super) struct Plan {
+    pub locals: std::collections::BTreeMap<usize, &'static str>,
     pub fields: std::collections::BTreeMap<usize, views::Site>,
     pub frame: Option<Frame>,
     pub types: Vec<Type>,
@@ -368,6 +369,7 @@ fn block(
         calls |= child.calls;
     }
     let mut plan = Plan {
+        locals: Default::default(),
         fields: Default::default(),
         frame,
         uses: vec![0; types.len()],

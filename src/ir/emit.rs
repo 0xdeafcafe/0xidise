@@ -258,20 +258,15 @@ fn block(
                 writeln!(out, "{indent}let {name} = {}({base});", site.name()).unwrap();
                 name
             });
-            (name.as_str(), site.offset)
+            (name.as_str(), site.field_name())
         });
         if let Op::Store { address, value } = op {
             let Access::Memory(name) = access else {
                 unreachable!()
             };
             let value = resolve(value, &scope);
-            if let Some((view, offset)) = field {
-                writeln!(
-                    out,
-                    "{indent}{view}.set_field_{offset:02x}({name}, {})?;",
-                    value.text
-                )
-                .unwrap();
+            if let Some((view, field)) = field {
+                writeln!(out, "{indent}{view}.set_{field}({name}, {})?;", value.text).unwrap();
                 continue;
             }
             let address = resolve(address, &scope).text;
@@ -292,9 +287,9 @@ fn block(
             continue;
         }
         let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) | Exit::ReturnWithStack{value:Value::Slot(j),..} if j == i);
-        let getter = field.map(|(view, offset)| match access {
-            Access::Reader => format!("{view}.read_field_{offset:02x}(&mut read)"),
-            Access::Memory(name) => format!("{view}.field_{offset:02x}({name})"),
+        let getter = field.map(|(view, field)| match access {
+            Access::Reader => format!("{view}.read_{field}(&mut read)"),
+            Access::Memory(name) => format!("{view}.{field}({name})"),
             Access::Pure => unreachable!(),
         });
         // All remaining operations are pure and unused if this load is
@@ -331,13 +326,16 @@ fn block(
                 .map(|name| format!("{name}_addr")),
         });
         if load || plan.uses[i] > 1 || (!returned && (location.is_some() || expr.text.len() > 56)) {
-            let prefix = location.as_deref().unwrap_or(match (load, ty) {
-                (true, Type::U8) => "byte",
-                (true, Type::U16) => "halfword",
-                (true, _) => "word",
-                (_, Type::Bool) => "condition",
-                _ => "value",
-            });
+            let prefix = location
+                .as_deref()
+                .or_else(|| plan.locals.get(&index).copied())
+                .unwrap_or(match (load, ty) {
+                    (true, Type::U8) => "byte",
+                    (true, Type::U16) => "halfword",
+                    (true, _) => "word",
+                    (_, Type::Bool) => "condition",
+                    _ => "value",
+                });
             let name = fresh_name(prefix, &scope);
             writeln!(out, "{indent}let {name} = {};", expr.text).unwrap();
             expr = Expr {
@@ -550,6 +548,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     let mut linked_targets = Vec::new();
     collect(plan, &mut linked_targets);
     RustFunction {
+        symbol: symbol.to_owned(),
         source,
         used_inputs,
         output: plan.outputs[0],
