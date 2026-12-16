@@ -247,3 +247,155 @@ fn unproven_transfers_cannot_leave_a_dangling_rust_call() {
         assert!(!t.graph.functions.contains_key(&0x1000));
     }
 }
+
+fn compiled_leaf(name: &str, code: &[u8], test: &str) {
+    let t = translate(&caller(code, &[])).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let entry = &t.graph.functions[&0x1000];
+    common::compile_and_run(name, &(t.source() + &test.replace("ROOT", &entry.symbol)));
+}
+
+#[test]
+fn forward_rep_copies_observe_overlap_zero_and_each_fault() {
+    // rep movsd; mov eax,edi; ret
+    compiled_leaf(
+        "rep-copy",
+        &[0xf3, 0xa5, 0x89, 0xf8, 0xc3],
+        r#"
+struct Bus { data:[u32;4], used:usize, stop:usize }
+impl Bus {
+    fn event(&mut self,addr:u32,w:u8,write:bool)->Result<(),usize>{
+        let index=self.used;
+        self.used+=1;
+        assert_eq!((addr,w,write),((index as u32/2+u32::from(write))*4,4,index%2!=0));
+        if index==self.stop{Err(index)}else{Ok(())}
+    }
+}
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,usize>{
+        self.event(a,w,false)?;
+        Ok(self.data[a as usize/4])
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),usize>{
+        self.event(a,w,true)?;
+        self.data[a as usize/4]=v;
+        Ok(())
+    }
+}
+fn main(){
+    for stop in 0..=6 {
+        let mut b=Bus{data:[7,8,9,10],used:0,stop};
+        assert_eq!(ROOT(0,0,4,&mut b),Ok(4));
+        assert_eq!(b.used,0);
+        let got=ROOT(3,0,4,&mut b);
+        assert_eq!(got,if stop<6{Err(stop)}else{Ok(16)});
+        assert_eq!(b.used,(stop+1).min(6));
+        let mut expected=[7,8,9,10];
+        expected[..=stop/2].fill(7);
+        assert_eq!(b.data,expected);
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn repeated_fill_preserves_the_low_byte_and_wrapping_addresses() {
+    compiled_leaf(
+        "rep-fill",
+        &[0xf3, 0xaa, 0xc3],
+        r#"
+struct Bus(Vec<(u32,u8,u32)>);
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,_:u32,_:u8)->Result<u32,()>{unreachable!()}
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),()>{self.0.push((a,w,v));Ok(())}
+}
+fn main(){
+    let mut ram=Bus(vec![]);
+    assert_eq!(ROOT(0x1234,2,u32::MAX,&mut ram),Ok(0x1234));
+    assert_eq!(ram.0,[(u32::MAX,1,0x34),(0,1,0x34)]);
+}
+"#,
+    );
+}
+
+#[test]
+fn conditional_backedge_and_loop_instruction_run_the_preheader_once() {
+    // xor eax,eax; add eax,ecx; dec ecx; jnz back; ret
+    // xor eax,eax; add eax,ecx; loop back; ret
+    for code in [
+        &[0x31, 0xc0, 0x01, 0xc8, 0x49, 0x75, 0xfb, 0xc3][..],
+        &[0x31, 0xc0, 0x01, 0xc8, 0xe2, 0xfc, 0xc3],
+    ] {
+        compiled_leaf(
+            "backedge",
+            code,
+            r#"
+fn main(){ for n in [1u32,2,100,100000]{
+    assert_eq!(ROOT(n),(1..=n).fold(0u32,u32::wrapping_add));
+} }"#,
+        );
+    }
+}
+
+#[test]
+fn scalar_math_needs_defined_lanes_and_keeps_word_widths() {
+    // movss xmm0,[eax]; mulss xmm0,xmm0; sqrtss xmm1,xmm0; movss [ecx],xmm1
+    let body = [
+        0xf3, 0x0f, 0x10, 0x00, 0xf3, 0x0f, 0x59, 0xc0, 0xf3, 0x0f, 0x51, 0xc8, 0xf3, 0x0f, 0x11,
+        0x09, 0xc3,
+    ];
+    compiled_leaf(
+        "scalar",
+        &body,
+        r#"
+struct Bus(u32);
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()>{assert_eq!((a,w),(8,4));Ok((-3.25f32).to_bits())}
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),()>{assert_eq!((a,w),(12,4));self.0=v;Ok(())}
+}
+fn main(){
+    let mut ram=Bus(0);
+    assert_eq!(ROOT(8,12,&mut ram),Ok(8));
+    assert_eq!(ram.0,3.25f32.to_bits());
+}"#,
+    );
+    for code in [
+        &body[4..],
+        &[0x0f, 0x28, 0x00, 0xc3],
+        &[0xfd, 0xf3, 0xa5, 0xc3],
+        &[0x67, 0xf3, 0xa5, 0xc3],
+    ] {
+        let t = translate(&caller(code, &[])).unwrap();
+        assert!(t.skipped.contains_key(&0x1000));
+        assert!(t.blocked_at.contains_key(&0x1000));
+    }
+}
+
+#[test]
+fn carry_sign_and_rotation_use_the_original_operand_width() {
+    // cmp eax,ecx; sbb eax,eax; ret
+    compiled_leaf(
+        "sbb",
+        &[0x39, 0xc8, 0x19, 0xc0, 0xc3],
+        r#"
+fn main(){assert_eq!(ROOT(3,4),u32::MAX);assert_eq!(ROOT(4,4),0);assert_eq!(ROOT(u32::MAX,1),0);}"#,
+    );
+    // cdq; xchg eax,edx; rol al,1; ret
+    compiled_leaf(
+        "cdq",
+        &[0x99, 0x92, 0xd0, 0xc0, 0xc3],
+        r#"
+fn main(){assert_eq!(ROOT(1),0);assert_eq!(ROOT(0x80000000),u32::MAX);}"#,
+    );
+    // cmp eax,ecx; adc eax,ecx; ror eax,1; ret
+    compiled_leaf(
+        "adc",
+        &[0x39, 0xc8, 0x11, 0xc8, 0xd1, 0xc8, 0xc3],
+        r#"
+fn main(){assert_eq!(ROOT(1,3),5u32.rotate_right(1));assert_eq!(ROOT(u32::MAX,1),0);}"#,
+    );
+}

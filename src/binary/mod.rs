@@ -21,6 +21,8 @@ pub struct Translation {
     pub entry: u32,
     pub instructions: usize,
     pub graph: LinkedGraph,
+    /// Address and decoded instruction where lifting stopped.
+    pub blocked_at: BTreeMap<u32, (u32, String)>,
     /// When a caller consumes a changed register, its callee returns a
     /// tuple. The first field is EAX, followed by these registers in order.
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
@@ -43,7 +45,7 @@ impl Translation {
     /// Keep diagnostic detail separate from the Rust.
     pub fn report(&self) -> String {
         let mut out = String::from(
-            "entry\tstatus\tname_or_reason\tviews\tevidence\tdepth\tcallees\textra_registers\n",
+            "entry\tstatus\tname_or_reason\tviews\tevidence\tdepth\tcallees\textra_registers\taddress\tinstruction\n",
         );
         let mut views = BTreeMap::<u32, Vec<_>>::new();
         for v in &self.graph.structs {
@@ -91,12 +93,22 @@ impl Translation {
                     .unwrap_or_default();
                 writeln!(
                     out,
-                    "{id:08x}\temitted\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}",
+                    "{id:08x}\temitted\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t",
                     f.symbol, f.link_depth
                 )
                 .unwrap();
             } else {
-                writeln!(out, "{id:08x}\tskipped\t{}\t\t\t\t\t", self.skipped[id]).unwrap();
+                let (address, instruction) = self
+                    .blocked_at
+                    .get(id)
+                    .map(|(pc, i)| (format!("{pc:08x}"), i.as_str()))
+                    .unwrap_or_default();
+                writeln!(
+                    out,
+                    "{id:08x}\tskipped\t{}\t\t\t\t\t\t{address}\t{instruction}",
+                    self.skipped[id]
+                )
+                .unwrap();
             }
         }
         out
@@ -110,6 +122,7 @@ pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
     let discovery = image.discover()?;
     let calls::Batch {
         mut functions,
+        blocked_at,
         skipped,
         extra_registers,
     } = calls::lower(&discovery)?;
@@ -143,6 +156,7 @@ pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
         entry: image.entry,
         instructions: discovery.code.len(),
         graph,
+        blocked_at,
         extra_registers,
         skipped,
     })

@@ -22,7 +22,11 @@ The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and
 
 If a caller consumes a changed register, the callee returns a tuple with EAX first. This propagates through nested calls. The report lists the maximum call depth, direct targets in source order and extra registers in tuple order. The library exposes the latter as `Translation::extra_registers`.
 
-Missing, indirect and recursive calls skip the caller. So do cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can nest 24 levels per function. Direct chains are limited to 24 edges. The lifter allows 2,048 expanded instructions per function including duplicated tails. See [executable examples](tests/binary.rs).
+[Loops](src/binary/lift/loops.rs) cover straight-line integer bodies ending in a conditional back edge or `loop`, plus forward `movs` and `stos` with or without `rep`. The direction flag must be clear on entry. `std` is unsupported. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order.
+
+[Scalar SSE](src/binary/lift/scalar.rs) tracks defined low lanes, including single-precision loads, stores, arithmetic and square root. It uses the [scalar float contract](#operations). The return projection excludes XMM registers. An unknown lane read, a packed memory access or a loop requiring XMM state skips the candidate. x87 remains unsupported.
+
+Missing, indirect and recursive calls skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can nest 24 levels per function. Direct chains are limited to 24 edges. The lifter allows 2,048 expanded instructions per function including duplicated tails. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. The command doesn't execute the image or supply its external APIs.
 
@@ -83,6 +87,8 @@ one arm finishes            → early return
 3+ tests on the same slot   → match, if nothing observable intervenes
 direct self tail call       → loop, if the adapter opts in
 ```
+
+For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. Each loop needs a return path. [Example and validation tests](tests/flow.rs).
 
 Use `Linker::default().with_tail_loops()` only when re-entry needs no host effects. It handles word inputs without a stack layout. Arguments update together. [Executable cases](tests/flow.rs).
 

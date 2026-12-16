@@ -277,6 +277,26 @@ fn forwards_result(next: &Block, result: usize) -> bool {
     value == Value::Slot(result) && !next.ops.iter().any(|op| op.touches_memory())
 }
 
+fn loop_role(body: &Block, slot: Value) -> &'static str {
+    let children = match &body.exit {
+        Exit::Branch { yes, no, .. } => Some([yes, no]),
+        _ => None,
+    };
+    for op in body
+        .ops
+        .iter()
+        .chain(children.into_iter().flatten().flat_map(|b| &b.ops))
+    {
+        match *op {
+            Op::Load { address, .. } if address == slot => return "source",
+            Op::Store { address, .. } if address == slot => return "destination",
+            Op::Binary(Binary::Sub, v, Value::Literal(_, 1)) if v == slot => return "remaining",
+            _ => {}
+        }
+    }
+    "state"
+}
+
 fn block(
     body: &Block,
     plan: &Plan,
@@ -508,6 +528,65 @@ fn block(
         return;
     }
     match &body.exit {
+        Exit::Loop {
+            initial,
+            body: inner,
+        } => {
+            let start = scope.len();
+            for (i, &value) in initial.iter().enumerate() {
+                let expr = resolve(value, &scope);
+                let role = if plan.children[0].uses[start + i] == 0 {
+                    "_state"
+                } else {
+                    loop_role(inner, Value::Slot(start + i))
+                };
+                let name = fresh_name(role, &scope);
+                writeln!(out, "{indent}let mut {name} = {};", expr.text).unwrap();
+                scope.push(Some(Expr {
+                    text: name,
+                    ty: expr.ty,
+                    atomic: true,
+                    float: None,
+                }));
+            }
+            writeln!(out, "{indent}loop {{").unwrap();
+            block(
+                inner,
+                &plan.children[0],
+                &scope,
+                access,
+                &format!("{indent}    "),
+                out,
+                true,
+            );
+            writeln!(out, "{indent}}}").unwrap();
+        }
+        Exit::Continue(values) => {
+            let (start, _) = plan.loop_slots.unwrap();
+            let updates: Vec<_> = values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| {
+                    let param = Value::Slot(start + i);
+                    (param != v).then(|| (resolve(param, &scope).text, resolve(v, &scope).text))
+                })
+                .collect();
+            match updates.as_slice() {
+                [] => {}
+                [(name, value)] => writeln!(out, "{indent}{name} = {value};").unwrap(),
+                _ => {
+                    let (names, values): (Vec<_>, Vec<_>) = updates.into_iter().unzip();
+                    writeln!(
+                        out,
+                        "{indent}({}) = ({});",
+                        names.join(", "),
+                        values.join(", ")
+                    )
+                    .unwrap();
+                }
+            }
+            writeln!(out, "{indent}continue;").unwrap();
+        }
         Exit::Call {
             target, arguments, ..
         }
@@ -531,7 +610,7 @@ fn block(
                     let comma = if arguments.len() == 1 { "," } else { "" };
                     writeln!(out, "{indent}({params}{comma}) = ({values}{comma});").unwrap();
                 }
-                writeln!(out, "{indent}continue;").unwrap();
+                writeln!(out, "{indent}continue 'restart;").unwrap();
                 return;
             }
             let (call, fallible) = if let Some(link) = &plan.link {
@@ -709,7 +788,7 @@ fn block(
             }
             let test = resolve(*condition, &scope);
             let (left, right) = (flow::has_branch(a), flow::has_branch(b));
-            if left != right {
+            if left != right || matches!(yes.exit, Exit::Continue(_)) {
                 let (guard, g, rest, r, check) = if left {
                     (no, b, yes, a, format!("!{}", test.atom()))
                 } else {
@@ -808,7 +887,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         }
     }
     if looping {
-        source.push_str("    loop {\n");
+        source.push_str("    'restart: loop {\n");
         block(
             &f.body,
             plan,

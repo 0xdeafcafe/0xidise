@@ -204,7 +204,7 @@ impl Evidence {
                 }
             }
         }
-        scope.extend(body.exit.call_results().iter().map(|_| None));
+        scope.extend(std::iter::repeat_n(None, body.exit.child_slots()));
         children(body, plan, |child, p| {
             self.scan(child, p, &scope, next, reader)
         });
@@ -217,7 +217,9 @@ pub(super) fn children(body: &Block, plan: &mut Plan, mut visit: impl FnMut(&Blo
             visit(yes, &mut plan.children[0]);
             visit(no, &mut plan.children[1]);
         }
-        Exit::Call { next, .. } | Exit::CallMany { next, .. } => visit(next, &mut plan.children[0]),
+        Exit::Loop { body: next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
+            visit(next, &mut plan.children[0])
+        }
         _ => {}
     }
 }

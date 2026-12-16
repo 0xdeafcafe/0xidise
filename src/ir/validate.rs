@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Plan {
     pub restart: bool,
+    pub loop_slots: Option<(usize, usize)>,
     pub steps: Vec<counter::Step>,
     pub locals: std::collections::BTreeMap<usize, &'static str>,
     pub fields: std::collections::BTreeMap<usize, views::Site>,
@@ -95,6 +96,7 @@ pub(super) fn valid_name(s: &str) -> bool {
 struct Links<'a> {
     linker: &'a Linker,
     require_tuple_target: bool,
+    loop_slots: Option<(usize, usize)>,
 }
 
 pub(super) fn analyse(
@@ -133,6 +135,7 @@ pub(super) fn analyse(
         Links {
             linker,
             require_tuple_target,
+            loop_slots: None,
         },
     )
 }
@@ -300,6 +303,52 @@ fn block(
         }
     }
     let (outputs, children) = match &body.exit {
+        Exit::Loop {
+            initial,
+            body: inner,
+        } => {
+            let mut scope = types.clone();
+            let mut after = frame.clone();
+            for &v in initial {
+                scope.push(ty(v, &types).map_err(|why| error(None, why))?);
+                if let Some(frame) = &mut after {
+                    frame.push_unknown();
+                }
+            }
+            let child = block(
+                inner,
+                &scope,
+                path,
+                after,
+                depth + 1,
+                Links {
+                    loop_slots: Some((types.len(), initial.len())),
+                    ..links
+                },
+            )?;
+            if child.outputs.is_empty() {
+                return Err(Error {
+                    path: path.clone(),
+                    operation: None,
+                    message: "loop has no return path",
+                });
+            }
+            (child.outputs.clone(), vec![child])
+        }
+        Exit::Continue(values) => {
+            let (start, count) = links
+                .loop_slots
+                .ok_or_else(|| error(None, "continue outside loop"))?;
+            if values.len() != count {
+                return Err(error(None, "loop argument count differs"));
+            }
+            for (i, &v) in values.iter().enumerate() {
+                if ty(v, &types).map_err(|why| error(None, why))? != types[start + i] {
+                    return Err(error(None, "loop argument types differ"));
+                }
+            }
+            (vec![], vec![])
+        }
         Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
             let mut scope = types.clone();
             let results = body.exit.call_results();
@@ -307,7 +356,7 @@ fn block(
             let mut after = frame.clone();
             if let Some(frame) = &mut after {
                 for _ in results {
-                    frame.push_call_result();
+                    frame.push_unknown();
                 }
             }
             let child = block(next, &scope, path, after, depth + 1, links)?;
@@ -362,14 +411,22 @@ fn block(
                 result
             };
             let children = vec![visit(true, yes)?, visit(false, no)?];
-            if children[0].outputs != children[1].outputs {
+            if !children[0].outputs.is_empty()
+                && !children[1].outputs.is_empty()
+                && children[0].outputs != children[1].outputs
+            {
                 return Err(Error {
                     path: path.clone(),
                     operation: None,
                     message: "branch return types differ",
                 });
             }
-            (children[0].outputs.clone(), children)
+            let outputs = if children[0].outputs.is_empty() {
+                &children[1].outputs
+            } else {
+                &children[0].outputs
+            };
+            (outputs.clone(), children)
         }
     };
     for child in &children {
@@ -379,6 +436,7 @@ fn block(
     }
     let mut plan = Plan {
         restart: false,
+        loop_slots: links.loop_slots,
         steps: Vec::new(),
         locals: Default::default(),
         fields: Default::default(),
@@ -409,6 +467,9 @@ impl Plan {
         uses.fill(0);
         let mut mark = |v| used(uses, v);
         match &body.exit {
+            Exit::Loop { initial, .. } | Exit::Continue(initial) => {
+                initial.iter().copied().for_each(mark)
+            }
             Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => mark(*v),
             Exit::ReturnMany { values, .. } => {
                 for (i, &v) in values.iter().enumerate() {

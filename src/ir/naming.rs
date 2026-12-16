@@ -293,7 +293,7 @@ fn collect(
             }
         }
     }
-    scope.extend(body.exit.call_results().iter().map(|_| Unknown));
+    scope.extend(std::iter::repeat_n(Unknown, body.exit.child_slots()));
     views::children(body, plan, |b, p| collect(b, p, &scope, loads, summaries));
 }
 

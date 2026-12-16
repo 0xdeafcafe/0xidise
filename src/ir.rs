@@ -159,6 +159,14 @@ impl Op {
 
 #[derive(Clone, Debug)]
 pub enum Exit {
+    /// Enter a loop. The body inherits the outer slots followed by one
+    /// mutable slot per initial value. Returns leave the function.
+    Loop {
+        initial: Vec<Value>,
+        body: Box<Block>,
+    },
+    /// Simultaneously replace the innermost loop parameters and repeat.
+    Continue(Vec<Value>),
     Return(Value),
     /// Return a Rust tuple of at least two values. All paths must agree on
     /// field order and types. Supply the pre-return pointer in stack mode.
@@ -202,6 +210,13 @@ pub enum Exit {
 }
 
 impl Exit {
+    fn child_slots(&self) -> usize {
+        match self {
+            Self::Loop { initial, .. } => initial.len(),
+            _ => self.call_results().len(),
+        }
+    }
+
     /// Slots appended on entry to a call continuation.
     fn call_results(&self) -> &[Type] {
         match self {

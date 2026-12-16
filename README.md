@@ -79,20 +79,20 @@ flowchart TD
 | 4. [Recover fields](src/ir/views.rs) | Follow a pointer across calls. Reads and writes at the same offset share an accessor pair. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
-| 7. [Emit Rust](src/ir/emit.rs) | Flatten branches into early returns or `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
+| 7. [Emit Rust](src/ir/emit.rs) | Turn back edges into `loop` and branches into early returns or `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
-## How much of Halo 2?
+## How much gets through?
 
-I ran `binary` on the whole XBE. It found 15,354 candidates and emitted **1,935**. Of those, 1,727 are leaves and 208 call other generated functions, up to three levels deep.
+Same build, two Xbox executables. Both are shooters from the same series. That's one platform and a pretty narrow sample.
 
-| | Emitted | Replayed |
-|---|---:|---:|
-| Leaves | 1,727 | 1,611 |
-| Callers | 208 | 164 |
+| Original XBE | Candidates | Rust emitted | Replayed | Inputs matched |
+|---|---:|---:|---:|---:|
+| Halo 1 | 7,920 | 846 | 617 | 39,488 |
+| Halo 2 | 15,354 | 2,693 | 1,823 | 116,672 |
 
-The compiled Rust and a separate interpreter agreed on 113,600 inputs and 723,141 injected memory faults. Inputs reached a direct call in 150 of the 164 callers. All 10,792 calls matched the expected target and position in the memory trace. Replay can't check the names.
+Replay compares the compiled Rust with a separate lift and interpreter where we have fixtures. It checks EAX, memory accesses and injected faults. The [x86 contract](REFERENCE.md#from-a-binary) matters here. An emitted function can still have outputs outside that contract.
 
-The biggest gap is still dependencies. 5,850 candidates call something the [x86 lifter](REFERENCE.md#from-a-binary) can't translate yet.
+I also compare against native rewrites separately. Four Halo 2 node mask routines agreed on EAX and the final eight words across 4,096 calls. The three Halo 1 physics routines I picked still need x87 or an unsupported callee. Neither check tells us whether the names are any good.
 
 [Binary and IR reference](REFERENCE.md) · [Synthetic binary tests](tests/binary.rs) · [Try it without a binary](examples/names.rs)

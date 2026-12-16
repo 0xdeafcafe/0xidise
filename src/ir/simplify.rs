@@ -97,6 +97,19 @@ impl Scope {
         }
         let result_count = block.exit.call_results().len();
         match &mut block.exit {
+            Exit::Loop { initial, body } => {
+                for v in initial {
+                    *v = self.resolve(*v);
+                    self.aliases.push(Slot(self.aliases.len()));
+                    self.definitions.push(None);
+                }
+                self.block(body, &plan.children[0]);
+            }
+            Exit::Continue(values) => {
+                for v in values {
+                    *v = self.resolve(*v);
+                }
+            }
             Exit::Call {
                 target,
                 arguments,
@@ -154,7 +167,9 @@ impl Scope {
                     Slot(i) => self.guards.get(&i).copied(),
                     _ => unreachable!("validated branch condition"),
                 };
-                if let Some(flag) = known {
+                if let Some(flag) = known
+                    && plan.loop_slots.is_none()
+                {
                     // A child starts at the same slot as the next parent op.
                     let (child, path) = if flag { (yes, a) } else { (no, b) };
                     self.block(child, path);

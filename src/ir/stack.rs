@@ -40,7 +40,7 @@ impl Frame {
         }
     }
 
-    pub fn push_call_result(&mut self) {
+    pub fn push_unknown(&mut self) {
         self.offsets.push(None);
     }
 

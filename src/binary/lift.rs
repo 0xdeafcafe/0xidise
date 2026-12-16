@@ -1,6 +1,8 @@
-//! Lower bounded, acyclic, flat-address x86 functions to the portable IR.
+//! Lower flat-address x86 functions to the portable IR.
 //! A branch inherits SSA bindings. Its two arms lower independently, including
 //! any shared suffix, so a join never silently picks one path's register state.
+mod loops;
+mod scalar;
 use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
 use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +28,8 @@ pub(super) struct Abi {
 pub(super) struct Context<'a> {
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
+    pub pc: u32,
+    pub headers: Option<&'a BTreeSet<u32>>,
     pub abi: Abi,
     saw_return: bool,
     budget: usize,
@@ -36,6 +40,8 @@ impl<'a> Context<'a> {
         Self {
             callees,
             missing: None,
+            pc: 0,
+            headers: None,
             abi: Abi {
                 outputs,
                 ..Abi::default()
@@ -82,6 +88,7 @@ pub(super) fn lift(
 ) -> Result<Function> {
     let state = State {
         regs: std::array::from_fn(Value::Slot),
+        xmm: [None; 8],
         next: INPUTS.len(),
         flags: None,
     };
@@ -95,6 +102,7 @@ pub(super) fn lift(
 #[derive(Clone, Copy)]
 struct State {
     regs: [Value; 8],
+    xmm: [Option<Value>; 8],
     next: usize,
     flags: Option<Flags>,
 }
@@ -116,6 +124,7 @@ impl State {
             ops: vec![],
         };
         let exit = loop {
+            cx.pc = pc;
             if !path.insert(pc) {
                 return Err("cycle");
             }
@@ -127,12 +136,26 @@ impl State {
             if i.ip32() != pc || i.code_size() != CodeSize::Code32 || i.is_invalid() {
                 return Err("invalid 32-bit instruction");
             }
-            if i.has_lock_prefix()
-                || i.has_rep_prefix()
-                || i.has_repne_prefix()
-                || i.has_segment_prefix()
-            {
+            if i.has_lock_prefix() || i.has_repne_prefix() || i.has_segment_prefix() {
                 return Err("unsupported prefix");
+            }
+            if let Some((copy, ty)) = loops::string_op(i) {
+                if i.has_rep_prefix() {
+                    break b
+                        .state
+                        .repeat((copy, ty), code, i.next_ip32(), path, depth, cx)?;
+                }
+                b.transfer(copy, ty);
+                pc = i.next_ip32();
+                continue;
+            }
+            if i.has_rep_prefix() {
+                return Err("unsupported prefix");
+            }
+            if cx.headers.is_some_and(|headers| headers.contains(&pc))
+                && let Some(back) = loops::backedge(code, pc, cx.budget)
+            {
+                break b.state.natural(code, pc, back, path, depth, cx)?;
             }
             // ReturnWithStack observes ESP immediately before the return.
             if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
@@ -174,6 +197,7 @@ impl State {
                     b.state.regs[4] = b.bin(B::Add, sp, u32::from(cleanup).into());
                 }
                 b.state.flags = None;
+                b.state.xmm = [None; 8];
                 let mut results = Vec::new();
                 for (n, reg) in RESULTS.into_iter().enumerate() {
                     if callee.outputs[n] {
@@ -488,7 +512,16 @@ impl Builder {
     fn instruction(&mut self, i: &Instruction) -> Result<()> {
         let m = i.mnemonic();
         match m {
-            M::Nop => {}
+            M::Nop | M::Cld => {}
+            M::Movss
+            | M::Movaps
+            | M::Movups
+            | M::Xorps
+            | M::Addss
+            | M::Subss
+            | M::Mulss
+            | M::Divss
+            | M::Sqrtss => self.scalar(i)?,
             M::Push
                 if matches!(
                     i.code(),
@@ -585,6 +618,39 @@ impl Builder {
                 let result = self.emit(Op::Unary(op, src));
                 self.write(dst, result);
             }
+            M::Cdq => {
+                self.state.regs[2] = self.bin(B::Sar, self.state.regs[0], 31u32.into());
+            }
+            M::Cwde => {
+                let ax = self.read(Place::Reg {
+                    index: 0,
+                    ty: Type::U16,
+                    shift: 0,
+                });
+                self.state.regs[0] = self.emit(Op::Cast(Cast::SignExtend, ax, Type::U32));
+            }
+            M::Xchg if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register => {
+                let left = self.place(i, 0)?;
+                let right = self.place(i, 1)?;
+                let a = self.read(left);
+                let b = self.read(right);
+                self.write(left, b);
+                self.write(right, a);
+            }
+            M::Adc | M::Sbb => {
+                let dst = self.place(i, 0)?;
+                let a = self.read(dst);
+                let b = self.operand(i, 1)?;
+                let cf = self.condition(C::b)?;
+                let carry = self.emit(Op::Cast(Cast::ZeroExtend, cf, dst.ty()));
+                let op = if m == M::Adc { B::Add } else { B::Sub };
+                let pair = self.bin(op, a, b);
+                let value = self.bin(op, pair, carry);
+                self.write(dst, value);
+                // The two binary operations don't model the flags of the
+                // combined three-input operation.
+                self.state.flags = None;
+            }
             M::Imul if matches!(i.op_count(), 2 | 3) => {
                 let dst = self.place(i, 0)?;
                 let left = self.operand(i, i.op_count() - 2)?;
@@ -593,7 +659,7 @@ impl Builder {
                 self.write(dst, result);
                 self.state.flags = None;
             }
-            M::Shl | M::Sal | M::Shr | M::Sar => {
+            M::Shl | M::Sal | M::Shr | M::Sar | M::Rol | M::Ror => {
                 let dst = self.place(i, 0)?;
                 // A zero-count shift on memory may still check write access.
                 if matches!(dst, Place::Mem { .. }) {
@@ -603,6 +669,8 @@ impl Builder {
                 let count = self.operand(i, 1)?;
                 let count = self.bin(B::And, count, Value::Literal(Type::U8, 31));
                 let op = match m {
+                    M::Rol => B::RotateLeft,
+                    M::Ror => B::RotateRight,
                     M::Shr => B::Shr,
                     M::Sar => B::Sar,
                     _ => B::Shl,

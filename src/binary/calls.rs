@@ -12,10 +12,21 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Batch {
     pub functions: BTreeMap<u32, Function>,
     pub skipped: BTreeMap<u32, &'static str>,
+    pub blocked_at: BTreeMap<u32, (u32, String)>,
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
 }
 
 pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
+    let headers: BTreeSet<_> = d
+        .code
+        .values()
+        .filter(|i| {
+            (i.is_jcc_short_or_near() || i.mnemonic() == iced_x86::Mnemonic::Loop)
+                && i.op0_kind() == iced_x86::OpKind::NearBranch32
+                && i.near_branch32() <= i.ip32()
+        })
+        .map(|i| i.near_branch32())
+        .collect();
     let mut batch = Batch::default();
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();
@@ -33,10 +44,18 @@ pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
             }
             active.insert(id);
             let mut cx = Context::new(&abis, [true; 7]);
+            cx.headers = Some(&headers);
             let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
                 ir::check_stack(&f, STACK).map_err(|e| e.message)?;
                 Ok(f)
             });
+            if result.is_err()
+                && let Some(i) = d.code.get(&cx.pc)
+            {
+                batch
+                    .blocked_at
+                    .insert(id, (cx.pc, format!("{:?}", i.code())));
+            }
             if let Some(target) = cx.missing {
                 if active.contains(&target) {
                     batch.skipped.insert(id, "recursive call");
@@ -51,6 +70,7 @@ pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
             }
             match result {
                 Ok(f) => {
+                    batch.blocked_at.remove(&id);
                     batch.functions.insert(id, f);
                     order.push(id);
                     abis.insert(id, cx.abi);
@@ -106,6 +126,7 @@ pub(super) fn lower(d: &Discovery) -> Result<Batch, String> {
     }
     for (id, f) in &mut batch.functions {
         let mut cx = Context::new(&abis, needed[id]);
+        cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
     }

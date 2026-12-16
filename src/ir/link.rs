@@ -62,6 +62,7 @@ pub enum HostTarget {
 // The block tree has already passed the control-flow nesting limit.
 fn transfers(block: &Block, out: &mut Vec<(Transfer, Value)>) {
     match &block.exit {
+        Exit::Loop { body, .. } => transfers(body, out),
         Exit::Branch { yes, no, .. } => {
             transfers(yes, out);
             transfers(no, out);

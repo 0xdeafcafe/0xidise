@@ -356,3 +356,54 @@ fn main(){
 }"#),
     );
 }
+
+#[test]
+fn portable_loop_updates_are_parallel_and_keep_the_outer_scope() {
+    let make = |values| {
+        function(Block {
+            ops: vec![],
+            exit: Exit::Loop {
+                initial: vec![Slot(0), 11u32.into(), 29u32.into()],
+                body: Box::new(Block {
+                    ops: vec![Op::Binary(Ne, Slot(1), 0u32.into())],
+                    exit: Exit::Branch {
+                        condition: Slot(4),
+                        yes: Box::new(Block {
+                            ops: vec![Op::Binary(Sub, Slot(1), 1u32.into())],
+                            exit: Exit::Continue(values),
+                        }),
+                        no: Box::new(Block {
+                            ops: vec![Op::Binary(Add, Slot(2), Slot(0))],
+                            exit: Exit::Return(Slot(5)),
+                        }),
+                    },
+                }),
+            },
+        })
+    };
+    let compiled = make(vec![Slot(5), Slot(3), Slot(2)]).compile().unwrap();
+    assert!(compiled.source.contains("loop {"));
+    common::compile_and_run(
+        "portable-loop",
+        &format!(
+            r#"{}
+fn main() {{
+    assert_eq!(candidate(0),11);
+    assert_eq!(candidate(1),30);
+    assert_eq!(candidate(2),13);
+    assert_eq!(candidate(101),130);
+}}"#,
+            compiled.source
+        ),
+    );
+    assert!(make(vec![Slot(5)]).compile().is_err());
+    assert!(make(vec![Slot(4), Slot(3), Slot(2)]).compile().is_err());
+    assert!(
+        function(Block {
+            ops: vec![],
+            exit: Exit::Continue(vec![])
+        })
+        .compile()
+        .is_err()
+    );
+}
