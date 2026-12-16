@@ -535,12 +535,12 @@ fn block(
         } => {
             let start = scope.len();
             for (i, &value) in initial.iter().enumerate() {
+                if plan.children[0].uses[start + i] == 0 {
+                    scope.push(None);
+                    continue;
+                }
                 let expr = resolve(value, &scope);
-                let role = if plan.children[0].uses[start + i] == 0 {
-                    "_state"
-                } else {
-                    loop_role(inner, Value::Slot(start + i))
-                };
+                let role = loop_role(inner, Value::Slot(start + i));
                 let name = fresh_name(role, &scope);
                 writeln!(out, "{indent}let mut {name} = {};", expr.text).unwrap();
                 scope.push(Some(Expr {
@@ -568,8 +568,9 @@ fn block(
                 .iter()
                 .enumerate()
                 .filter_map(|(i, &v)| {
-                    let param = Value::Slot(start + i);
-                    (param != v).then(|| (resolve(param, &scope).text, resolve(v, &scope).text))
+                    let param = scope[start + i].as_ref()?;
+                    (Value::Slot(start + i) != v)
+                        .then(|| (param.text.clone(), resolve(v, &scope).text))
                 })
                 .collect();
             match updates.as_slice() {

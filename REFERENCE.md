@@ -92,7 +92,7 @@ one arm finishes            → early return
 direct self tail call       → loop, if the adapter opts in
 ```
 
-For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. Each loop needs a return path. [Example and validation tests](tests/flow.rs).
+For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. Each loop needs a return path. The emitter follows dependencies across iterations to drop unused parameters and updates. Reads and writes stay in order even when their results go unused. [Example and validation tests](tests/flow.rs).
 
 Use `Linker::default().with_tail_loops()` only when re-entry needs no host effects. It handles word inputs without a stack layout. Arguments update together. [Executable cases](tests/flow.rs).
 

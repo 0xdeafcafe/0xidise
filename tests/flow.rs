@@ -407,3 +407,54 @@ fn main() {{
         .is_err()
     );
 }
+
+#[test]
+fn dead_loop_updates_drop_their_inputs_but_keep_faulting_loads() {
+    // The accumulator and its seed are unobservable. The load feeding its
+    // update must still execute once for every successful iteration.
+    let f = Function {
+        inputs: vec![("count".into(), U32), ("seed".into(), U32)],
+        body: Block {
+            ops: vec![],
+            exit: Exit::Loop {
+                initial: vec![Slot(0), Slot(1)],
+                body: Box::new(Block {
+                    ops: vec![Op::Binary(Ne, Slot(2), 0u32.into())],
+                    exit: Exit::Branch {
+                        condition: Slot(4),
+                        yes: Box::new(Block {
+                            ops: vec![
+                                Op::Load {
+                                    address: Slot(2),
+                                    ty: U32,
+                                },
+                                Op::Binary(Add, Slot(3), Slot(5)),
+                                Op::Binary(Sub, Slot(2), 1u32.into()),
+                            ],
+                            exit: Exit::Continue(vec![Slot(7), Slot(6)]),
+                        }),
+                        no: Box::new(Block {
+                            ops: vec![],
+                            exit: Exit::Return(Slot(0)),
+                        }),
+                    },
+                }),
+            },
+        },
+    };
+    let compiled = f.compile().unwrap();
+    assert!(!compiled.source.contains("seed"));
+    assert!(!compiled.source.contains("wrapping_add"));
+    common::compile_and_run(
+        "dead-loop",
+        &format!(
+            r#"{}
+fn main() {{
+    let mut trace=vec![];
+    assert_eq!(candidate(3,|a,w|{{trace.push((a,w)); if a==2 {{Err(())}} else {{Ok(99)}}}}),Err(()));
+    assert_eq!(trace,[(3,4),(2,4)]);
+}}"#,
+            compiled.source
+        ),
+    );
+}

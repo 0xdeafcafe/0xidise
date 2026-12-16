@@ -466,12 +466,62 @@ impl Plan {
     }
 
     pub(super) fn count_live(&mut self, body: &Block, outputs: &[bool]) {
+        if let Exit::Loop {
+            initial,
+            body: inner,
+        } = &body.exit
+        {
+            // Start with just the observable effects and exits. A value used
+            // this iteration makes its incoming updates live, which can in
+            // turn make another parameter live on the preceding iteration.
+            let start = self.types.len();
+            let child = &mut self.children[0];
+            let mut live = vec![false; initial.len()];
+            loop {
+                child.count_iteration(inner, outputs, &live);
+                let mut changed = false;
+                for (n, used) in live.iter_mut().enumerate() {
+                    if !*used && child.uses[start + n] != 0 {
+                        *used = true;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        self.count_block(body, outputs, &[]);
+    }
+
+    fn count_iteration(&mut self, body: &Block, outputs: &[bool], live: &[bool]) {
+        // The inner loop's continues refer to its own parameters. Its plan
+        // has already been counted by the bottom-up traversal.
+        if matches!(body.exit, Exit::Loop { .. }) {
+            return;
+        }
+        views::children(body, self, |b, p| p.count_iteration(b, outputs, live));
+        self.count_block(body, outputs, live);
+    }
+
+    fn count_block(&mut self, body: &Block, outputs: &[bool], live: &[bool]) {
         let uses = &mut self.uses;
         uses.fill(0);
         let mut mark = |v| used(uses, v);
         match &body.exit {
-            Exit::Loop { initial, .. } | Exit::Continue(initial) => {
-                initial.iter().copied().for_each(mark)
+            Exit::Loop { initial, .. } => {
+                for (i, &v) in initial.iter().enumerate() {
+                    if self.children[0].uses[self.types.len() + i] != 0 {
+                        mark(v);
+                    }
+                }
+            }
+            Exit::Continue(values) => {
+                for (i, &v) in values.iter().enumerate() {
+                    if live.get(i).copied().unwrap_or(true) {
+                        mark(v);
+                    }
+                }
             }
             Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => mark(*v),
             Exit::ReturnMany { values, .. } => {
