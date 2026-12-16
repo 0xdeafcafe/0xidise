@@ -1,0 +1,6 @@
+[package]
+name = "oxidise"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Local Rust candidate synthesis and differential checking for lifted functions"
