@@ -156,3 +156,87 @@ fn short_circuit_reads_are_observable_even_when_results_match() {
         Err(135)
     );
 }
+
+#[test]
+fn learns_array_address_and_packed_field_with_wrapping() {
+    fn sample(x: u32, y: u32, bits: u32) -> Trace {
+        let address = x.wrapping_add(y.wrapping_mul(148)).wrapping_add(66);
+        Trace {
+            inputs: [x, y],
+            output: (bits >> 11) & 31,
+            reads: vec![Read {
+                address,
+                width: 4,
+                value: bits,
+            }],
+        }
+    }
+    let rows: Vec<_> = (0..128u32)
+        .map(|i| {
+            sample(
+                i.wrapping_mul(0x91f615b1),
+                i * i,
+                i.wrapping_mul(0x3394ee83),
+            )
+        })
+        .collect();
+    let engine = Engine::default();
+    let p = engine.solve(&rows, false).unwrap();
+    assert!(p.matches(&sample(u32::MAX, 0x80000007, 0xffff_ffff)));
+    assert!(p.matches(&sample(17, 0xfffffffe, 0)));
+    assert_eq!(p.run(0xffff_fffe, 3, |a, w| Err((a, w))), Err((508, 4)));
+}
+
+#[test]
+fn signed_short_index_handles_negative_values() {
+    let sample = |x: u32, y: u32| Trace {
+        inputs: [x, y],
+        reads: vec![],
+        output: (x as i16 as i32 as u32).wrapping_mul(12).wrapping_add(32),
+    };
+    let rows: Vec<_> = (0..64u32)
+        .map(|i| sample(i.wrapping_mul(0x845f_ffff), i * i))
+        .collect();
+    let p = Engine::default().solve(&rows, false).unwrap();
+    for x in [0x8000, 0x7fff, 0x10000, u32::MAX] {
+        assert!(p.matches(&sample(x, 42)))
+    }
+}
+
+#[test]
+fn external_literal_only_proposes_a_guard() {
+    let sample = |x: u32| {
+        let mut reads = vec![];
+        let output = if x == 37 {
+            0
+        } else {
+            reads.push(Read {
+                address: x.wrapping_add(20),
+                width: 1,
+                value: x % 251,
+            });
+            x % 251
+        };
+        Trace {
+            inputs: [x, x.wrapping_mul(3)],
+            output,
+            reads,
+        }
+    };
+    let mut rows: Vec<_> = (0..256).map(sample).collect();
+    let e = Engine::default();
+    assert!(e.solve(&rows, false).is_none());
+    assert!(e.solve_with_hints(&rows, false, &[36, 38]).is_none());
+    let p = e.solve_with_hints(&rows, false, &[36, 37, 38]).unwrap();
+    assert!(p.matches(&sample(0x7fff_ffff)));
+    assert_eq!(p.run(37, 111, |_, _| Err(())), Ok(0));
+    // An identical input cannot both issue and skip the first read.
+    let mut bad = sample(37);
+    bad.reads.push(Read {
+        address: 57,
+        width: 1,
+        value: 0,
+    });
+    rows.push(bad);
+    assert!(e.solve_with_hints(&rows, false, &[37]).is_none());
+}

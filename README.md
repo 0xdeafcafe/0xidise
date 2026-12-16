@@ -19,9 +19,11 @@ cargo run --offline --release -- trace <<'DATA'
 DATA
 ```
 
-The emitted function takes two words and a fallible read callback. It propagates the first read error. A path may skip one or both reads. Addresses can be absolute or an input or prior read plus a wrapping offset. The grammar allows one conditional, signed and unsigned comparisons, sign extension, zero tests, arithmetic, shifts, bitwise operations and low-byte or low-word replacement. Stores, loops, external calls and inferred type names remain outside this grammar.
+The emitted function takes two words and a fallible read callback. It propagates the first read error. A path may skip one or both reads. Addresses and results can use a base plus a scaled index and a wrapping offset. The index can be a full word or a sign-extended 16-bit value. When several strides fit equally well, the layout search prefers a smaller bit width. This is a heuristic. The grammar allows one conditional, signed and unsigned comparisons, sign extension, zero tests, arithmetic, shifts, bitwise operations, packed fields and low-byte or low-word replacement. Stores, loops, external calls and inferred type names remain outside this grammar.
 
 `trace` tries a fixed order. `trace-guided` trains a second local network on synthetic pairs to rank eight binary operations for groups of at least ten examples. Both check every successful trace, including read address, width and order. The network cannot prune alternatives. Fixed order avoids the cost of inference when there are few candidates. In Rust, reuse `trace::Engine` across functions and call `solve(&traces, guided)`.
+
+Both modes accept optional numeric constants, for example `trace --hint 37 --hint 0x80`. In Rust use `solve_with_hints(&traces, guided, &[37, 0x80])`. The engine tries the ordinary search first. On a miss it can use these numbers in equality, signed or unsigned bounds and bit-mask tests. A lift or another tool can supply the constants. Every proposed program must still match all the observations.
 
 Examples can underdetermine branches and constants. Keep additional inputs for validation, cover both branch outcomes, and force a fault at each observed read. Never represent a failed or unavailable read as a successful zero.
 

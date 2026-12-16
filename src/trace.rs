@@ -1,5 +1,7 @@
 //! Learn small read-only programs from successful traces. Inputs and
 //! observed values are unsigned words. A failing read propagates unchanged.
+mod field;
+mod layout;
 use crate::synth::Network;
 use std::cell::OnceCell;
 
@@ -105,6 +107,8 @@ impl Binary {
 
 #[derive(Clone, Copy, Debug)]
 enum Value {
+    Indexed(layout::Indexed),
+    Field(field::Field),
     Constant(u32),
     Offset(usize, u32),
     Signed(usize, u8),
@@ -115,6 +119,8 @@ enum Value {
 impl Value {
     fn eval(self, v: Values) -> u32 {
         match self {
+            Self::Indexed(e) => e.eval(v),
+            Self::Field(e) => e.eval(v),
             Self::Constant(k) => k,
             Self::Offset(i, k) => v[i].wrapping_add(k),
             Self::Zero(i, when_zero) => u32::from((v[i] == 0) == when_zero),
@@ -125,6 +131,8 @@ impl Value {
     }
     fn rust(self) -> String {
         match self {
+            Self::Indexed(e) => e.rust(),
+            Self::Field(e) => e.rust(),
             Self::Constant(u32::MAX) => "u32::MAX".to_owned(),
             Self::Constant(k) => format!("{k}"),
             Self::Offset(i, 0) => VAR[i].to_owned(),
@@ -142,6 +150,8 @@ impl Value {
 
 #[derive(Clone, Copy, Debug)]
 enum Test {
+    Masked(usize, u32),
+    Bound(usize, u32, bool),
     Equal(usize, Value),
     Less(usize, usize, bool),
     Negative(usize),
@@ -149,6 +159,9 @@ enum Test {
 impl Test {
     fn eval(self, v: Values) -> bool {
         match self {
+            Self::Masked(i, k) => v[i] & k == 0,
+            Self::Bound(i, k, false) => v[i] < k,
+            Self::Bound(i, k, true) => (v[i] as i32) < (k as i32),
             Self::Equal(i, rhs) => v[i] == rhs.eval(v),
             Self::Less(i, j, false) => v[i] < v[j],
             Self::Less(i, j, true) => (v[i] as i32) < (v[j] as i32),
@@ -157,6 +170,9 @@ impl Test {
     }
     fn rust(self) -> String {
         match self {
+            Self::Masked(i, k) => format!("{} & {k:#x} == 0", VAR[i]),
+            Self::Bound(i, k, false) => format!("{} < {k}", VAR[i]),
+            Self::Bound(i, k, true) => format!("({} as i32) < {}", VAR[i], k as i32),
             Self::Equal(i, rhs) => format!("{} == {}", VAR[i], rhs.rust()),
             Self::Less(i, j, false) => format!("{} < {}", VAR[i], VAR[j]),
             Self::Less(i, j, true) => format!("({} as i32) < ({} as i32)", VAR[i], VAR[j]),
@@ -281,35 +297,83 @@ impl Engine {
         }))
     }
 
-    /// Fit successful examples. The network only reorders binary candidates.
-    /// The caller should reserve independent examples and forced faults.
+    /// Search first with the original grammar, then with inferred layouts
+    /// and fields. Unsupported traces are left unresolved.
     pub fn solve(&self, traces: &[Trace], guided: bool) -> Option<Program> {
+        self.solve_with_hints(traces, guided, &[])
+    }
+
+    /// Literal suggestions can come from lifted instructions, metadata, or
+    /// another tool. Only numbers enter the grammar. They cannot introduce
+    /// source text, suppress a read, or override an observation.
+    pub fn solve_with_hints(
+        &self,
+        traces: &[Trace],
+        guided: bool,
+        literals: &[u32],
+    ) -> Option<Program> {
         if traces.is_empty() || !traces.iter().all(Trace::valid) {
             return None;
         }
         let rows: Vec<_> = traces.iter().collect();
-        let p = Program(self.fit(&rows, 0, true, guided)?);
+        let try_fit = |extra| self.fit(&rows, 0, true, guided, extra);
+        let node = try_fit(None).or_else(|| try_fit(Some(&[]))).or_else(|| {
+            if literals.is_empty() {
+                None
+            } else {
+                try_fit(Some(literals))
+            }
+        })?;
+        let p = Program(node);
         traces.iter().all(|t| p.matches(t)).then_some(p)
     }
 
-    fn fit(&self, rows: &Rows<'_>, at: usize, branch: bool, guided: bool) -> Option<Node> {
+    fn fit(
+        &self,
+        rows: &Rows<'_>,
+        at: usize,
+        branch: bool,
+        guided: bool,
+        extra: Option<&[u32]>,
+    ) -> Option<Node> {
         let count = 2 + at;
         if rows.iter().all(|t| t.reads.len() == at) {
-            if let Some(v) = self.result(rows, count, guided) {
+            let result = self.result(rows, count, guided).or_else(|| {
+                let hints = extra?;
+                field::infer(rows, count, hints)
+                    .map(Value::Field)
+                    .or_else(|| layout::infer(rows, count, |t| t.output).map(Value::Indexed))
+            });
+            if let Some(v) = result {
                 return Some(Node::Return(v));
             }
         } else if let Some(&read) = rows[0].reads.get(at)
             && rows
                 .iter()
                 .all(|t| t.reads.get(at).is_some_and(|r| r.width == read.width))
-            && let Some(addr) = offset(rows, count, |t| t.reads[at].address)
-            && let Some(next) = self.fit(rows, at + 1, branch, guided)
         {
-            return Some(Node::Read(addr, read.width, Box::new(next)));
+            let address = |t: &Trace| t.reads[at].address;
+            if let Some(addr) = offset(rows, count, address).or_else(|| {
+                extra?;
+                layout::infer(rows, count, address).map(Value::Indexed)
+            }) && let Some(next) = self.fit(rows, at + 1, branch, guided, extra)
+            {
+                return Some(Node::Read(addr, read.width, Box::new(next)));
+            }
         }
         if !branch {
             return None;
         }
+        let split = |test: Test| {
+            let (yes, no): (Vec<_>, Vec<_>) =
+                rows.iter().copied().partition(|t| test.eval(t.values()));
+            if yes.is_empty() || no.is_empty() {
+                return None;
+            }
+            let a = self.fit(&yes, at, false, guided, extra)?;
+            let b = self.fit(&no, at, false, guided, extra)?;
+            Some(Node::If(test, Box::new(a), Box::new(b)))
+        };
         for i in 0..count {
             let unary = [
                 Test::Equal(i, Value::Constant(0)),
@@ -323,16 +387,32 @@ impl Engine {
                     Test::Less(i, j, true),
                 ]
             });
-            for test in unary.into_iter().chain(pairs) {
-                let (yes, no): (Vec<_>, Vec<_>) =
-                    rows.iter().copied().partition(|t| test.eval(t.values()));
-                if yes.is_empty() || no.is_empty() {
-                    continue;
-                }
-                if let Some(a) = self.fit(&yes, at, false, guided)
-                    && let Some(b) = self.fit(&no, at, false, guided)
+            if let Some(node) = unary.into_iter().chain(pairs).find_map(split) {
+                return Some(node);
+            }
+        }
+        let hints = extra?;
+        // A varying read count requires a split. For a transfer without
+        // reads, a single observed flag can still select two results.
+        for i in 0..count {
+            for &k in hints {
+                if let Some(node) = [
+                    Test::Equal(i, Value::Constant(k)),
+                    Test::Bound(i, k, false),
+                    Test::Bound(i, k, true),
+                    Test::Masked(i, k),
+                ]
+                .into_iter()
+                .find_map(split)
                 {
-                    return Some(Node::If(test, Box::new(a), Box::new(b)));
+                    return Some(node);
+                }
+            }
+        }
+        for i in 0..count {
+            for bit in 0..32 {
+                if let Some(node) = split(Test::Masked(i, 1 << bit)) {
+                    return Some(node);
                 }
             }
         }

@@ -45,7 +45,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise trace | trace-guided | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise (trace | trace-guided) [--hint U32]... | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -177,6 +177,19 @@ fn benchmark() {
 
 fn trace(guided: bool) -> Result<(), String> {
     use oxidise::trace::{Engine, Read, Trace};
+    let mut args = std::env::args().skip(2);
+    let mut hints = Vec::new();
+    while let Some(flag) = args.next() {
+        if flag != "--hint" {
+            return Err(format!("unknown trace option {flag}"));
+        }
+        let word = args.next().ok_or("missing u32 after --hint")?;
+        let literal = match word.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => word.parse::<u32>(),
+        };
+        hints.push(literal.map_err(|_| format!("invalid u32 hint {word}"))?);
+    }
     let mut traces = Vec::new();
     for (n, line) in io::stdin().lock().lines().enumerate() {
         let line = line.map_err(|e| e.to_string())?;
@@ -214,7 +227,7 @@ fn trace(guided: bool) -> Result<(), String> {
     if traces.is_empty() {
         return Err("empty trace set".into());
     }
-    match Engine::default().solve(&traces, guided) {
+    match Engine::default().solve_with_hints(&traces, guided, &hints) {
         Some(p) => println!("{}", p.rust()),
         None => println!("unsupported"),
     }
