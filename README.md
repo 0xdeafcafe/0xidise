@@ -1,29 +1,51 @@
 # Oxidise
 
-Oxidise proposes small Rust functions from observed behavior and checks translations against a reference implementation. The Rust crate has no external dependencies. It runs offline on the CPU.
+Oxidise generates small Rust expressions locally and checks candidate translations against a reference implementation. The crate has no external dependencies. It runs offline on the CPU. Unsolved cases return `unsupported`. There is no remote model or paid fallback.
 
-## Generate a candidate
+## Local synthesis
 
-An adapter runs a deterministic function on ten inputs and supplies the outputs in the same order. Use an interpreter for lifted code, or a reference implementation for a standalone experiment. The current generator accepts one unsigned 32-bit argument and one unsigned 32-bit result. It consumes observations, so it needs no C parser. It cannot infer an ABI or translate arbitrary lifted C.
+The generator consumes observations of one deterministic `u32 -> u32` function. An adapter supplies the calling convention and runs a lifted-code interpreter or another reference implementation. Oxidise does not parse arbitrary C, recover types or infer a whole function's effects.
 
-Print the probe inputs, then try a batch of two functions.
+```rust
+use oxidise::hybrid::{Engine, Observations};
 
-```sh
-cargo run --release --offline -- probes
+let engine = Engine::default();
+let observations = Observations::observe(|x| (x >> 8) & 255);
+let result = engine.solve(&observations, true, |p| p.eval(0x1234) == 0x12);
+println!("{}", result.program.unwrap().rust());
 ```
 
-```sh
-printf '%s\n' '0 1 11 2 11 11 11 11 11 11' '0 1 31 2 15 31 31 31 31 31' | cargo run --release --offline -- neural
-```
+Reuse one engine per batch. The last argument can reject a candidate and resume search. The callback should check cases beyond the observations used to synthesize it.
 
-Each line contains ten decimal output words. The result is one independent Rust function per line, or `unsupported`. Replace `neural` with `search` for direct enumeration. Do not silently substitute a returned zero for an unknown call, fault or unavailable observation. Skip that function until the adapter can model it.
+1. Try a single operation directly. A successful match skips both model training and table construction.
+2. On a miss, the local network ranks eight possible first operations using ten probe outputs. It trains once per engine on 24,000 synthetic compositions. No project data enters training.
+3. Search those families in ranked order, solving the second literal algebraically. A wrong ranking changes when a family is tried. Every family remains available. Different orders can choose different expressions that agree on sampled inputs.
+4. Require the candidate to satisfy all 281 observations and the caller's acceptance check. If search runs out of candidates, report the function as unresolved.
 
-| Method | How it proposes Rust |
+| Position | Operators and literals |
 | --- | --- |
-| `search` | Try each of eight operators and stop at the first probe match. |
-| `neural` | Train a tiny 80 → 16 → 8 classifier once per batch. Predict one operator from relationships among inputs and outputs. Reject a failed guess. |
+| First, optional | Left shift, logical right shift or rotate right by 1–31. Wrapping addition, wrapping multiplication, AND, OR or XOR with 1–255. |
+| Last | Min, max, wrapping addition, wrapping multiplication, AND, OR, XOR or wrapping subtraction from a constant. Infer one representative `u32` literal per operator from the observations. |
 
-Both methods solve for a single literal using the outputs at 0, 1 or u32::MAX. They check all ten probes and print Rust from the resulting expression. The operators are min, max, wrapping addition, wrapping multiplication, AND, OR, XOR and wrapping subtraction from a constant. Training uses 24,000 synthetic examples with odd constants. No LLM or game data is used for training or inference.
+The network has 80 inputs, 16 ReLU units and eight outputs. Search tries up to 1,368 prefixes. The extra observations cover small values, word boundaries and every carry position near unsigned wraparound for an 8-bit addend. Some constants are indistinguishable on these inputs. The solver does not enumerate every possible constant.
+
+## CLI
+
+Build and exercise the two-operation search on a byte extractor.
+
+```sh
+cargo build --release --offline
+target/release/oxidise inputs | awk '{for(i=1;i<=NF;i++) $i=int($i/256)%256; print}' | target/release/oxidise hybrid
+```
+
+Provide one line of decimal output words per function, in input order. Each output line is an independent Rust candidate or `unsupported`. An unknown API, fault or unavailable observation needs an explicit model or an unresolved case. Substituting zero can hide a real difference.
+
+| Inputs | Mode | Search |
+| --- | --- | --- |
+| `inputs` (281) | `hybrid` | Direct first, then neural ordering |
+| `inputs` (281) | `enumerate` | Same grammar and checks in fixed order |
+| `probes` (10) | `search` | Single operation only |
+| `probes` (10) | `neural` | Separate single-operation network, one guess |
 
 ## Measure
 
@@ -31,12 +53,12 @@ Both methods solve for a single literal using the outputs at 0, 1 or u32::MAX. T
 cargo run --release --offline -- bench
 ```
 
-The benchmark uses 2,048 synthetic functions with held-out even constants across the same eight operators. An exact match recovers both the operator and literal. Timing includes prediction or search, probe checks and formatting successful candidates. It reports the median of seven batches, excluding training, collecting probes, I/O, compiling output and independent verification. This measures generalization to new constants within a fixed grammar. It cannot predict coverage of a new codebase.
+The single-operation benchmark scores exact operator and literal recovery. The composition benchmark uses 2,048 synthetic functions, 32 per operator pair, with even literals held out of training. Some simplify to one operation. It validates behavior on small values and a separate spread of 32-bit inputs, excluding synthesis inputs. It reports incorrect matches and declined cases separately.
 
-## Verify
+Timings are medians of seven warmed batches and include candidate selection, observation checks and formatting successful output. They exclude training, reference execution, I/O, compiling output and independent validation. The synthetic benchmark measures this grammar only. Compare both search orders on each target corpus before assuming a speedup.
 
-Matching ten examples can miss a branch. The unit test `finite_probes_are_not_a_proof` shows an incorrect candidate that passes every probe. Validate generated Rust separately before using it.
+## Check observable behavior
 
-Implement [Machine](src/verify.rs) to define visible state, ordered events and fault injection for an adapter. Pass the initial fixture and two closures to `verify::check`. The checker runs the reference and candidate on independent clones, repeats with a forced fault at every observed event and stops at the first difference. Record the input seed alongside any failure. Traces can include calls to external APIs when an adapter supplies deterministic replies and effects. If an API cannot be modeled, leave the case unresolved.
+Matching examples can miss a branch. Validate generated Rust separately before using it. Implement [Machine](src/verify.rs) to define visible state, ordered events and fault injection for an adapter. Pass the initial fixture and two closures to `verify::check`. The checker runs reference and candidate on independent clones, repeats with a forced fault at every observed event and stops at the first difference. Record the input seed alongside any failure.
 
-The checker covers only the supplied fixtures and chosen observables. Keep project-specific adapters, inputs and outputs under the Git-ignored `.local/` directory.
+Traces can include calls to external APIs when an adapter supplies deterministic replies and effects. The checker covers only the supplied fixtures and chosen observables. Keep project-specific adapters, inputs and outputs under the Git-ignored `.local/` directory.

@@ -60,18 +60,30 @@ impl Expr {
     }
 
     pub fn rust(self) -> String {
-        let k = self.k;
-        let body = match self.op {
-            Op::Min => format!("x.min({k})"),
-            Op::Max => format!("x.max({k})"),
-            Op::Add => format!("x.wrapping_add({k})"),
-            Op::Mul => format!("x.wrapping_mul({k})"),
-            Op::And => format!("x & {k:#x}"),
-            Op::Or => format!("x | {k:#x}"),
-            Op::Xor => format!("x ^ {k:#x}"),
-            Op::ReverseSub => format!("{k}u32.wrapping_sub(x)"),
-        };
+        let body = self.apply("x");
         format!("pub fn candidate(x: u32) -> u32 {{ {body} }}")
+    }
+
+    pub(crate) fn apply(self, x: &str) -> String {
+        if self
+            == (Expr {
+                op: Op::Min,
+                k: u32::MAX,
+            })
+        {
+            return x.to_owned();
+        }
+        let k = self.k;
+        match self.op {
+            Op::Min => format!("{x}.min({k})"),
+            Op::Max => format!("{x}.max({k})"),
+            Op::Add => format!("{x}.wrapping_add({k})"),
+            Op::Mul => format!("{x}.wrapping_mul({k})"),
+            Op::And => format!("{x} & {k:#x}"),
+            Op::Or => format!("{x} | {k:#x}"),
+            Op::Xor => format!("{x} ^ {k:#x}"),
+            Op::ReverseSub => format!("{k}u32.wrapping_sub({x})"),
+        }
     }
 }
 
@@ -84,7 +96,7 @@ impl Signature {
         Self(PROBES.map(f))
     }
 
-    fn fit(&self, op: Op) -> Option<Expr> {
+    pub(crate) fn fit(&self, op: Op) -> Option<Expr> {
         // PROBES starts with 0, 1, MAX, the three identities needed here.
         let k = match op {
             Op::Min | Op::And => self.0[2],
@@ -104,7 +116,7 @@ impl Signature {
         OPS.into_iter().find_map(|op| self.fit(op))
     }
 
-    fn features(&self) -> [f32; INPUT] {
+    pub(crate) fn features(&self) -> [f32; INPUT] {
         let mut input = [0.; INPUT];
         for ((vals, x), y) in input
             .as_chunks_mut::<8>()
@@ -180,6 +192,15 @@ impl Network {
     /// Only odd literals are seen in training. No compiler, corpus, model
     /// download or project data is needed to generate the training pairs.
     pub fn train() -> Self {
+        Self::train_with(|label, k, _| {
+            let expr = Expr { op: OPS[label], k };
+            Signature::observe(|x| expr.eval(x))
+        })
+    }
+
+    pub(crate) fn train_with(
+        example: impl Fn(usize, u32, &mut dyn FnMut() -> u32) -> Signature,
+    ) -> Self {
         let mut seed = 0x915c_b77du32;
         let mut random = || {
             seed ^= seed << 13;
@@ -201,11 +222,17 @@ impl Network {
             } else {
                 random() | 1
             };
-            let expr = Expr { op: OPS[label], k };
-            let sig = Signature::observe(|x| expr.eval(x));
+            let sig = example(label, k, &mut random);
             net.update(&sig.features(), label);
         }
         net
+    }
+
+    pub(crate) fn ranking(&self, sig: &Signature) -> [usize; OUTPUT] {
+        let (_, logits) = self.forward(&sig.features());
+        let mut order = array::from_fn(|i| i);
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        order
     }
 
     /// Exactly one neural guess. No automatic fallback to enumeration.

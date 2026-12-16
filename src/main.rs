@@ -1,24 +1,63 @@
+use oxidise::hybrid::{CHECKS, Engine, Observations, benchmark_cases};
 use oxidise::synth::{Expr, Network, OPS, PROBES, Signature};
 use std::hint::black_box;
 use std::io::{self, BufRead};
 use std::time::Instant;
 
 fn main() -> Result<(), String> {
-    match std::env::args().nth(1).as_deref() {
-        Some("probes") => println!("{}", PROBES.map(|x| x.to_string()).join(" ")),
-        Some("neural") => {
-            let net = Network::train();
-            batch(|s| net.propose(s))?;
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    match mode.as_str() {
+        "probes" | "inputs" => {
+            let mut xs = PROBES.to_vec();
+            if mode == "inputs" {
+                xs.extend(CHECKS);
+            }
+            println!(
+                "{}",
+                xs.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
+            );
         }
-        Some("search") => batch(Signature::search)?,
-        Some("bench") => benchmark(),
-        _ => return Err("Usage: oxidise probes | neural | search | bench".into()),
+        "neural" => {
+            let net = Network::train();
+            batch(false, |sig, _| net.propose(sig).map(Expr::rust))?;
+        }
+        "search" => batch(false, |sig, _| sig.search().map(Expr::rust))?,
+        "hybrid" | "enumerate" => {
+            let engine = Engine::default();
+            batch(true, |sig, checks| {
+                engine
+                    .solve(
+                        &Observations {
+                            signature: *sig,
+                            checks: checks.try_into().unwrap(),
+                        },
+                        mode == "hybrid",
+                        |_| true,
+                    )
+                    .program
+                    .map(|p| p.rust())
+            })?;
+        }
+        "bench" => {
+            benchmark();
+            compare();
+        }
+        _ => {
+            return Err(
+                "Usage: oxidise inputs | hybrid | enumerate | probes | neural | search | bench"
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
 
-fn batch(propose: impl Fn(&Signature) -> Option<Expr>) -> Result<(), String> {
+fn batch(
+    extended: bool,
+    propose: impl Fn(&Signature, &[u32]) -> Option<String>,
+) -> Result<(), String> {
     let mut count = 0;
+    let width = PROBES.len() + if extended { CHECKS.len() } else { 0 };
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| e.to_string())?;
         count += 1;
@@ -27,14 +66,15 @@ fn batch(propose: impl Fn(&Signature) -> Option<Expr>) -> Result<(), String> {
             .map(str::parse::<u32>)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("line {count}: {e}"))?;
-        let sig =
-            Signature(words.try_into().map_err(|_| {
-                format!("line {count}: expected {} decimal u32 values", PROBES.len())
-            })?);
-        match propose(&sig) {
-            Some(expr) => println!("{}", expr.rust()),
-            None => println!("unsupported"),
+        if words.len() != width {
+            return Err(format!("line {count}: expected {width} decimal u32 values"));
         }
+        let (samples, checks) = words.split_at(PROBES.len());
+        let sig = Signature(samples.try_into().unwrap());
+        println!(
+            "{}",
+            propose(&sig, checks).as_deref().unwrap_or("unsupported")
+        );
     }
     if count == 0 {
         return Err("empty batch".into());
@@ -42,6 +82,52 @@ fn batch(propose: impl Fn(&Signature) -> Option<Expr>) -> Result<(), String> {
     Ok(())
 }
 
+fn compare() {
+    let cases: Vec<_> = benchmark_cases()
+        .map(|p| (Observations::observe(|x| p.eval(x)), p))
+        .collect();
+    let validation: Vec<_> = (0..4096u32)
+        .chain((1..=4096u32).map(|i| i.wrapping_mul(0x7925_394d)))
+        .filter(|x| !PROBES.contains(x) && !CHECKS.contains(x))
+        .collect();
+    for guided in [false, true] {
+        let engine = Engine::default();
+        let solve = |obs: &Observations| engine.solve(obs, guided, |_| true);
+        let mut prefixes = 0;
+        let mut fast = 0;
+        let mut wrong = 0;
+        let mut declined = 0;
+        let mut rejected = 0;
+        for (obs, target) in &cases {
+            let r = solve(obs);
+            prefixes += r.prefixes_tried;
+            rejected += r.rejected;
+            if let Some(p) = r.program {
+                fast += usize::from(p.first.is_none());
+                // Never use these results for candidate selection.
+                wrong += usize::from(validation.iter().any(|&x| p.eval(x) != target.eval(x)));
+            } else {
+                declined += 1;
+            }
+        }
+        let mut times = [0.; 7];
+        for ns in &mut times {
+            let start = Instant::now();
+            for (obs, _) in &cases {
+                black_box(solve(black_box(obs)).program.map(|p| p.rust()));
+            }
+            *ns = start.elapsed().as_nanos() as f64 / cases.len() as f64;
+        }
+        times.sort_by(f64::total_cmp);
+        let mode = if guided { "hybrid" } else { "enumerate" };
+        println!(
+            "{mode}: {}/{} matched validation, {wrong} failed validation, {declined} unsupported, {fast} single, {rejected} proposals rejected, {prefixes} prefixes, median {:.1} ns/input",
+            cases.len() - wrong - declined,
+            cases.len(),
+            times[3]
+        );
+    }
+}
 fn benchmark() {
     let start = Instant::now();
     let net = Network::train();
