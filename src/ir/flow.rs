@@ -65,6 +65,95 @@ pub(super) fn cases<'a>(mut block: &'a Block, mut plan: &'a Plan) -> Option<Case
     })
 }
 
+/// Only continues bound to this loop matter. Inner loops have their own
+/// parameters and their continues stay inside them.
+fn repeats(block: &Block) -> bool {
+    match &block.exit {
+        Exit::Continue(_) => true,
+        Exit::Branch { yes, no, .. } => repeats(yes) || repeats(no),
+        Exit::Call { next, .. } | Exit::CallMany { next, .. } => repeats(next),
+        _ => false,
+    }
+}
+
+pub(super) struct While<'a> {
+    pub condition: Value,
+    pub inverted: bool,
+    pub body: (&'a Block, &'a Plan),
+    pub after: (&'a Block, &'a Plan),
+}
+
+/// Hoist a header into a Rust while condition only if the expression can
+/// absorb every effect exactly once. No header temporary may escape to
+/// either arm, including the final test on the zero-trip path.
+pub(super) fn while_loop<'a>(header: &'a Block, plan: &'a Plan) -> Option<While<'a>> {
+    let Exit::Branch { condition, yes, no } = &header.exit else {
+        return None;
+    };
+    let inverted = match (repeats(yes), repeats(no)) {
+        (true, false) => false,
+        (false, true) => true,
+        _ => return None,
+    };
+    if !plan.fields.is_empty() || !plan.steps.is_empty() {
+        return None;
+    }
+    let end = plan.types.len();
+    let start = end - header.ops.iter().filter(|op| op.produces_value()).count();
+    if plan
+        .children
+        .iter()
+        .any(|child| child.uses[start..end].iter().any(|&n| n != 0))
+    {
+        return None;
+    }
+    let test = match *condition {
+        Value::Slot(i) if i >= start => header
+            .ops
+            .iter()
+            .filter(|op| op.produces_value())
+            .nth(i - start),
+        _ => None,
+    };
+    let mut read = false;
+    for (&op, i) in header.ops.iter().zip(start..) {
+        match op {
+            Op::Store { .. } => return None,
+            Op::Load { .. } if read || plan.uses[i] != 1 => return None,
+            Op::Load { .. } => {
+                // Inlining is safe for a direct operand of a comparison.
+                // Other operations can discard operands (e.g. overshifts).
+                let Some(&Op::Binary(
+                    Binary::Eq | Binary::Ne | Binary::Ult | Binary::Ule | Binary::Slt | Binary::Sle,
+                    x,
+                    y,
+                )) = test
+                else {
+                    return None;
+                };
+                if x != Value::Slot(i) && y != Value::Slot(i) {
+                    return None;
+                }
+                read = true;
+            }
+            // A select could turn an unconditional load into a lazy read.
+            Op::Select { .. } if plan.uses[i] != 0 => return None,
+            _ if plan.uses[i] > 1 => return None,
+            _ => {}
+        }
+    }
+    let arms = [
+        (yes.as_ref(), &plan.children[0]),
+        (no.as_ref(), &plan.children[1]),
+    ];
+    Some(While {
+        condition: *condition,
+        inverted,
+        body: arms[usize::from(inverted)],
+        after: arms[usize::from(!inverted)],
+    })
+}
+
 pub(super) fn has_branch(plan: &Plan) -> bool {
     plan.children.len() == 2 || plan.children.iter().any(has_branch)
 }

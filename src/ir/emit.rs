@@ -298,6 +298,66 @@ fn loop_role(body: &Block, slot: Value) -> &'static str {
     "state"
 }
 
+// A guard must leave the current path explicitly. At the end of a loop
+// body a back edge can instead fall through, after its parallel updates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Value,
+    Guard,
+    Iteration,
+}
+
+fn resolve(v: Value, scope: &[Option<Expr>]) -> Expr {
+    match v {
+        Value::Slot(i) => scope[i].as_ref().expect("live dependency").clone(),
+        Value::Literal(t, n) => literal(t, n),
+    }
+}
+
+// The recogniser guarantees that all live header expressions are single
+// use and none escape to the arms. Preserve slot numbering for both arms.
+fn while_condition(
+    header: &Block,
+    plan: &Plan,
+    shape: &flow::While<'_>,
+    scope: &mut Vec<Option<Expr>>,
+    access: &Access,
+) -> String {
+    use Binary::*;
+    let mut negate = shape.inverted;
+    for &op in &header.ops {
+        let i = scope.len();
+        if plan.uses[i] == 0 {
+            scope.push(None);
+            continue;
+        }
+        let mut op = op;
+        if negate
+            && shape.condition == Value::Slot(i)
+            && let Op::Binary(cmp @ (Eq | Ne | Slt | Sle | Ult | Ule), a, b) = op
+        {
+            op = match cmp {
+                Eq => Op::Binary(Ne, a, b),
+                Ne => Op::Binary(Eq, a, b),
+                Slt => Op::Binary(Sle, b, a),
+                Sle => Op::Binary(Slt, b, a),
+                Ult => Op::Binary(Ule, b, a),
+                Ule => Op::Binary(Ult, b, a),
+                _ => unreachable!(),
+            };
+            negate = false;
+        }
+        let expr = expression(op, plan.types[i], access, |v| resolve(v, scope));
+        scope.push(Some(expr));
+    }
+    let test = resolve(shape.condition, scope);
+    if negate {
+        format!("!{}", test.atom())
+    } else {
+        test.text
+    }
+}
+
 fn block(
     body: &Block,
     plan: &Plan,
@@ -305,10 +365,10 @@ fn block(
     access: &Access,
     indent: &str,
     out: &mut String,
-    explicit_return: bool,
+    end: End,
 ) {
     let finish = |out: &mut String, text: &str| {
-        if explicit_return {
+        if end != End::Value {
             writeln!(out, "{indent}return {text};").unwrap();
         } else {
             writeln!(out, "{indent}{text}").unwrap();
@@ -317,10 +377,6 @@ fn block(
     let cases = flow::cases(body, plan);
     let summary = interval::recognise(body, plan);
     let mut scope = outer.to_vec();
-    let resolve = |v: Value, scope: &[Option<Expr>]| match v {
-        Value::Slot(i) => scope[i].as_ref().expect("live dependency").clone(),
-        Value::Literal(t, n) => literal(t, n),
-    };
     let last_access = body.ops.iter().rposition(|op| op.touches_memory());
     let mut views = std::collections::BTreeMap::new();
     let addresses: std::collections::BTreeMap<_, _> = plan
@@ -550,17 +606,24 @@ fn block(
                     float: None,
                 }));
             }
-            writeln!(out, "{indent}loop {{").unwrap();
-            block(
-                inner,
-                &plan.children[0],
-                &scope,
-                access,
-                &format!("{indent}    "),
-                out,
-                true,
-            );
-            writeln!(out, "{indent}}}").unwrap();
+            let header = &plan.children[0];
+            let nested = format!("{indent}    ");
+            if let Some(shape) = flow::while_loop(inner, header) {
+                let test = while_condition(inner, header, &shape, &mut scope, access);
+                writeln!(out, "{indent}while {test} {{").unwrap();
+                // Header expressions belong to the condition and are out
+                // of scope after the test. The IR indices still include them.
+                scope[start + initial.len()..].fill(None);
+                let (body, p) = shape.body;
+                block(body, p, &scope, access, &nested, out, End::Iteration);
+                writeln!(out, "{indent}}}").unwrap();
+                let (after, p) = shape.after;
+                block(after, p, &scope, access, indent, out, end);
+            } else {
+                writeln!(out, "{indent}loop {{").unwrap();
+                block(inner, header, &scope, access, &nested, out, End::Iteration);
+                writeln!(out, "{indent}}}").unwrap();
+            }
         }
         Exit::Continue(values) => {
             let (start, _) = plan.loop_slots.unwrap();
@@ -587,7 +650,9 @@ fn block(
                     .unwrap();
                 }
             }
-            writeln!(out, "{indent}continue;").unwrap();
+            if end != End::Iteration {
+                writeln!(out, "{indent}continue;").unwrap();
+            }
         }
         Exit::Call {
             target, arguments, ..
@@ -706,7 +771,7 @@ fn block(
                 };
                 let propagate = if fallible { "?" } else { "" };
                 writeln!(out, "{indent}let {pattern} = {call}{propagate};").unwrap();
-                block(next, child, &scope, access, indent, out, explicit_return);
+                block(next, child, &scope, access, indent, out, end);
             } else if !fallible && !matches!(access, Access::Pure) {
                 finish(out, &format!("Ok({call})"));
             } else {
@@ -760,7 +825,7 @@ fn block(
                         access,
                         &arm_indent,
                         &mut code,
-                        explicit_return || fallthrough,
+                        if fallthrough { End::Guard } else { end },
                     );
                     let label = literal(ty, n).text;
                     if let Some((labels, _)) = arms.iter_mut().find(|(_, body)| *body == code) {
@@ -770,7 +835,7 @@ fn block(
                     }
                 }
                 for (labels, code) in arms {
-                    if !explicit_return && !fallthrough && code.lines().count() == 1 {
+                    if end == End::Value && !fallthrough && code.lines().count() == 1 {
                         writeln!(out, "{inner}{labels} => {},", code.trim()).unwrap();
                     } else {
                         writeln!(out, "{inner}{labels} => {{\n{code}{inner}}}").unwrap();
@@ -780,10 +845,10 @@ fn block(
                 scope.resize(len, None);
                 if fallthrough {
                     writeln!(out, "{inner}_ => {{}}\n{indent}}}").unwrap();
-                    block(b, p, &scope, access, indent, out, explicit_return);
+                    block(b, p, &scope, access, indent, out, end);
                 } else {
                     writeln!(out, "{inner}_ => {{").unwrap();
-                    block(b, p, &scope, access, &arm_indent, out, explicit_return);
+                    block(b, p, &scope, access, &arm_indent, out, end);
                     writeln!(out, "{inner}}}\n{indent}}}").unwrap();
                 }
                 return;
@@ -797,15 +862,15 @@ fn block(
                     (yes, a, no, b, test.text)
                 };
                 writeln!(out, "{indent}if {check} {{").unwrap();
-                block(guard, g, &scope, access, &inner, out, true);
+                block(guard, g, &scope, access, &inner, out, End::Guard);
                 writeln!(out, "{indent}}}").unwrap();
-                block(rest, r, &scope, access, indent, out, explicit_return);
+                block(rest, r, &scope, access, indent, out, end);
                 return;
             }
             writeln!(out, "{indent}if {} {{", test.text).unwrap();
-            block(yes, a, &scope, access, &inner, out, explicit_return);
+            block(yes, a, &scope, access, &inner, out, end);
             writeln!(out, "{indent}}} else {{").unwrap();
-            block(no, b, &scope, access, &inner, out, explicit_return);
+            block(no, b, &scope, access, &inner, out, end);
             writeln!(out, "{indent}}}").unwrap();
         }
     }
@@ -897,11 +962,19 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             &access,
             "        ",
             &mut source,
-            true,
+            End::Guard,
         );
         source.push_str("    }\n");
     } else {
-        block(&f.body, plan, &scope, &access, "    ", &mut source, false);
+        block(
+            &f.body,
+            plan,
+            &scope,
+            &access,
+            "    ",
+            &mut source,
+            End::Value,
+        );
     }
     source.push('}');
     fn collect(plan: &Plan, targets: &mut Vec<u32>) {

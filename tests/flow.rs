@@ -382,7 +382,12 @@ fn portable_loop_updates_are_parallel_and_keep_the_outer_scope() {
         })
     };
     let compiled = make(vec![Slot(5), Slot(3), Slot(2)]).compile().unwrap();
-    assert!(compiled.source.contains("loop {"));
+    assert!(
+        compiled.source.contains("while remaining != 0u32 {"),
+        "{}",
+        compiled.source
+    );
+    assert!(!compiled.source.contains("continue;"));
     common::compile_and_run(
         "portable-loop",
         &format!(
@@ -456,5 +461,159 @@ fn main() {{
 }}"#,
             compiled.source
         ),
+    );
+}
+
+#[test]
+fn inverted_scan_checks_each_word_once_and_preserves_early_return() {
+    // Exit at a zero sentinel. The body also exits before wrapping at MAX.
+    let f = function(Block {
+        ops: vec![],
+        exit: Exit::Loop {
+            initial: vec![Slot(0)],
+            body: Box::new(Block {
+                ops: vec![
+                    Op::Load {
+                        address: Slot(1),
+                        ty: U32,
+                    },
+                    Op::Binary(Eq, Slot(2), 0u32.into()),
+                ],
+                exit: Exit::Branch {
+                    condition: Slot(3),
+                    yes: Box::new(Block::returning(Slot(1))),
+                    no: Box::new(Block {
+                        ops: vec![Op::Binary(Eq, Slot(1), u32::MAX.into())],
+                        exit: Exit::Branch {
+                            condition: Slot(4),
+                            yes: Box::new(Block::returning(99u32.into())),
+                            no: Box::new(Block {
+                                ops: vec![Op::Binary(Add, Slot(1), 4u32.into())],
+                                exit: Exit::Continue(vec![Slot(5)]),
+                            }),
+                        },
+                    }),
+                },
+            }),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert!(
+        f.source.contains("while read(source, 4)? != 0u32 {"),
+        "{}",
+        f.source
+    );
+    common::compile_and_run(
+        "while-scan",
+        &(f.source
+            + r#"
+fn main() {
+    for start in [0,8] {
+        let mut reads = Vec::new();
+        let result = candidate(start,|a,w| {
+            assert_eq!(w,4);
+            reads.push(a);
+            Ok::<_,()>(u32::from(a != 8))
+        });
+        assert_eq!(result,Ok(8));
+        assert_eq!(reads,(start..=8).step_by(4).collect::<Vec<_>>());
+    }
+    for fault in [0,4,8] {
+        let mut trace=vec![];
+        assert_eq!(candidate(0,|a,_|{trace.push(a); if a==fault {Err(a)} else {Ok(1)}}),Err(fault));
+        assert_eq!(trace,(0..=fault).step_by(4).collect::<Vec<_>>());
+    }
+    assert_eq!(candidate(u32::MAX,|a,_| {assert_eq!(a,u32::MAX); Ok::<_,()>(1)}),Ok(99));
+}"#),
+    );
+}
+
+#[test]
+fn a_header_value_used_after_exit_stays_in_scope() {
+    let f = function(Block {
+        ops: vec![],
+        exit: Exit::Loop {
+            initial: vec![Slot(0)],
+            body: Box::new(Block {
+                ops: vec![
+                    Op::Load {
+                        address: Slot(1),
+                        ty: U32,
+                    },
+                    Op::Binary(Ult, Slot(2), 9u32.into()),
+                ],
+                exit: Exit::Branch {
+                    condition: Slot(3),
+                    yes: Box::new(Block {
+                        ops: vec![Op::Binary(Add, Slot(1), 4u32.into())],
+                        exit: Exit::Continue(vec![Slot(4)]),
+                    }),
+                    no: Box::new(Block::returning(Slot(2))),
+                },
+            }),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert!(f.source.contains("loop {"), "{}", f.source);
+    common::compile_and_run(
+        "loop-last-read",
+        &(f.source
+            + r#"
+fn main(){
+    let mut trace=vec![];
+    let result=candidate(0,|a,_|{trace.push(a);Ok::<_,()>(a)});
+    assert_eq!(result,Ok(12));
+    assert_eq!(trace,[0,4,8,12]);
+}"#),
+    );
+}
+
+#[test]
+fn pretest_keeps_the_continue_that_skips_a_second_update() {
+    let f = function(Block {
+        ops: vec![],
+        exit: Exit::Loop {
+            initial: vec![Slot(0), 0u32.into()],
+            body: Box::new(Block {
+                ops: vec![Op::Binary(Ne, Slot(1), 0u32.into())],
+                exit: Exit::Branch {
+                    condition: Slot(3),
+                    yes: Box::new(Block {
+                        ops: vec![
+                            Op::Binary(Sub, Slot(1), 1u32.into()),
+                            Op::Binary(Eq, Slot(1), 2u32.into()),
+                        ],
+                        exit: Exit::Branch {
+                            condition: Slot(5),
+                            yes: Box::new(Block {
+                                ops: vec![],
+                                exit: Exit::Continue(vec![Slot(4), Slot(2)]),
+                            }),
+                            no: Box::new(Block {
+                                ops: vec![Op::Binary(Add, Slot(2), Slot(1))],
+                                exit: Exit::Continue(vec![Slot(4), Slot(6)]),
+                            }),
+                        },
+                    }),
+                    no: Box::new(Block::returning(Slot(2))),
+                },
+            }),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert!(f.source.contains("while "), "{}", f.source);
+    assert_eq!(f.source.matches("continue;").count(), 1, "{}", f.source);
+    common::compile_and_run(
+        "while-skip",
+        &(f.source
+            + r#"
+fn main(){
+    for n in 0..100 {
+        assert_eq!(candidate(n),(1..=n).filter(|&v|v!=2).sum::<u32>());
+    }
+}"#),
     );
 }
