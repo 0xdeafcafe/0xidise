@@ -1,8 +1,11 @@
 //! Learn small read-only programs from successful traces. Inputs and
 //! observed values are unsigned words. A failing read propagates unchanged.
+mod emit;
+pub use emit::RustFunction;
 mod field;
 mod layout;
 mod refine;
+mod structure;
 use crate::synth::Network;
 pub use refine::{RefineError, Refinement};
 use std::cell::OnceCell;
@@ -23,7 +26,7 @@ pub struct Trace {
 }
 
 type Values = [u32; 4];
-const VAR: [&str; 4] = ["x", "y", "a", "b"];
+use emit::Names;
 type Rows<'a> = [&'a Trace];
 
 impl Trace {
@@ -109,6 +112,7 @@ impl Binary {
 
 #[derive(Clone, Copy, Debug)]
 enum Value {
+    Word(structure::Word),
     Indexed(layout::Indexed),
     Field(field::Field),
     Constant(u32),
@@ -121,6 +125,7 @@ enum Value {
 impl Value {
     fn eval(self, v: Values) -> u32 {
         match self {
+            Self::Word(w) => w.eval(v),
             Self::Indexed(e) => e.eval(v),
             Self::Field(e) => e.eval(v),
             Self::Constant(k) => k,
@@ -131,28 +136,36 @@ impl Value {
             Self::Pair(op, i, j) => op.eval(v[i], v[j]),
         }
     }
-    fn rust(self) -> String {
+    fn rust(self, vars: &Names) -> String {
         match self {
-            Self::Indexed(e) => e.rust(),
-            Self::Field(e) => e.rust(),
+            Self::Word(w) => w.rust(vars),
+            Self::Indexed(e) => e.rust(vars),
+            Self::Field(e) => e.rust(vars),
             Self::Constant(u32::MAX) => "u32::MAX".to_owned(),
+            Self::Constant(k) if k > 65535 => format!("{k:#x}"),
             Self::Constant(k) => format!("{k}"),
-            Self::Offset(i, 0) => VAR[i].to_owned(),
-            Self::Offset(i, k) => format!("{}.wrapping_add({k:#x})", VAR[i]),
+            Self::Offset(i, 0) => vars[i].to_owned(),
+            Self::Offset(i, k) if k > u32::MAX - 256 => {
+                format!("{}.wrapping_sub({})", vars[i], k.wrapping_neg())
+            }
+            Self::Offset(i, k) if k < 10 => format!("{}.wrapping_add({k})", vars[i]),
+            Self::Offset(i, k) => format!("{}.wrapping_add({k:#x})", vars[i]),
             Self::Zero(i, when_zero) => format!(
                 "u32::from({} {} 0)",
-                VAR[i],
+                vars[i],
                 if when_zero { "==" } else { "!=" }
             ),
-            Self::Signed(i, bits) => format!("{} as i{bits} as i32 as u32", VAR[i]),
-            Self::Pair(op, i, j) => op.rust(VAR[i], VAR[j]),
+            Self::Signed(i, bits) => format!("{} as i{bits} as i32 as u32", vars[i]),
+            Self::Pair(op, i, j) => op.rust(vars[i], vars[j]),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Test {
-    Range(usize, u32, u32),
+    Narrow(usize, u32, u32, u32),
+    AllBits(usize, u32),
+    NextBefore(usize, usize),
     PowerOfTwo(usize, bool),
     Masked(usize, u32),
     Bound(usize, u32, bool),
@@ -163,7 +176,9 @@ enum Test {
 impl Test {
     fn eval(self, v: Values) -> bool {
         match self {
-            Self::Range(i, lo, hi) => (lo..=hi).contains(&v[i]),
+            Self::Narrow(i, mask, lo, hi) => (lo..=hi).contains(&(v[i] & mask)),
+            Self::AllBits(i, k) => v[i] & k == k,
+            Self::NextBefore(i, j) => (v[i].wrapping_add(1) as i32) < v[j] as i32,
             Self::PowerOfTwo(i, skip_one) => v[i].is_power_of_two() && (!skip_one || v[i] != 1),
             Self::Masked(i, k) => v[i] & k == 0,
             Self::Bound(i, k, false) => v[i] < k,
@@ -174,18 +189,41 @@ impl Test {
             Self::Negative(i) => (v[i] as i32) < 0,
         }
     }
-    fn rust(self) -> String {
+    fn rust(self, vars: &Names) -> String {
         match self {
-            Self::Range(i, lo, hi) => format!("({lo}..={hi}).contains(&{})", VAR[i]),
-            Self::PowerOfTwo(i, false) => format!("{}.is_power_of_two()", VAR[i]),
-            Self::PowerOfTwo(i, true) => format!("{0} > 1 && {0}.is_power_of_two()", VAR[i]),
-            Self::Masked(i, k) => format!("{} & {k:#x} == 0", VAR[i]),
-            Self::Bound(i, k, false) => format!("{} < {k}", VAR[i]),
-            Self::Bound(i, k, true) => format!("({} as i32) < {}", VAR[i], k as i32),
-            Self::Equal(i, rhs) => format!("{} == {}", VAR[i], rhs.rust()),
-            Self::Less(i, j, false) => format!("{} < {}", VAR[i], VAR[j]),
-            Self::Less(i, j, true) => format!("({} as i32) < ({} as i32)", VAR[i], VAR[j]),
-            Self::Negative(i) => format!("({} as i32) < 0", VAR[i]),
+            Self::Narrow(i, mask, lo, hi) => {
+                let x = if mask == u32::MAX {
+                    vars[i].to_owned()
+                } else {
+                    format!("({} & {mask:#x})", vars[i])
+                };
+                if lo == hi {
+                    format!("{x} == {lo}")
+                } else if lo == 0 {
+                    format!("{x} <= {hi}")
+                } else if hi == mask {
+                    format!("{x} >= {lo}")
+                } else {
+                    format!("({lo}..={hi}).contains(&{x})")
+                }
+            }
+            Self::AllBits(i, k) => format!("{} & {k:#x} == {k:#x}", vars[i]),
+            Self::NextBefore(i, j) => {
+                format!(
+                    "({}.wrapping_add(1) as i32) < ({} as i32)",
+                    vars[i], vars[j]
+                )
+            }
+            Self::PowerOfTwo(i, false) => format!("{}.is_power_of_two()", vars[i]),
+            Self::PowerOfTwo(i, true) => format!("{0} > 1 && {0}.is_power_of_two()", vars[i]),
+            Self::Masked(i, k) => format!("{} & {k:#x} == 0", vars[i]),
+            Self::Bound(i, u32::MAX, false) => format!("{} != u32::MAX", vars[i]),
+            Self::Bound(i, k, false) => format!("{} < {k}", vars[i]),
+            Self::Bound(i, k, true) => format!("({} as i32) < {}", vars[i], k as i32),
+            Self::Equal(i, rhs) => format!("{} == {}", vars[i], rhs.rust(vars)),
+            Self::Less(i, j, false) => format!("{} < {}", vars[i], vars[j]),
+            Self::Less(i, j, true) => format!("({} as i32) < ({} as i32)", vars[i], vars[j]),
+            Self::Negative(i) => format!("({} as i32) < 0", vars[i]),
         }
     }
 }
@@ -198,7 +236,7 @@ enum Node {
     If(Test, Box<Node>, Box<Node>),
 }
 
-/// A program may read twice in order, and branch once on an available value.
+/// A program may read twice in order, with guards based on values available so far.
 #[derive(Debug)]
 pub struct Program(Node);
 
@@ -239,55 +277,6 @@ impl Program {
             Ok(r.value)
         });
         t.valid() && out == Ok(t.output) && it.next().is_none()
-    }
-
-    pub fn rust(&self) -> String {
-        fn emit(node: &Node, at: usize, indent: &str) -> String {
-            match node {
-                Node::Return(v) => format!("{indent}Ok({})", v.rust()),
-                Node::Lookup(i, cases, default) => {
-                    use std::fmt::Write;
-                    let mut code = format!("{indent}Ok(match {} {{\n", VAR[*i]);
-                    for (key, value) in cases {
-                        writeln!(
-                            code,
-                            "{indent}    {key} => {},",
-                            Value::Constant(*value).rust()
-                        )
-                        .unwrap();
-                    }
-                    format!(
-                        "{code}{indent}    _ => {},\n{indent}}})",
-                        Value::Constant(*default).rust()
-                    )
-                }
-                Node::Read(addr, width, next) => format!(
-                    "{indent}let {} = read({}, {width})?;\n{}",
-                    VAR[at],
-                    addr.rust(),
-                    emit(next, at + 1, indent)
-                ),
-                Node::If(test, yes, no)
-                    if matches!(**yes, Node::Return(Value::Constant(1)))
-                        && matches!(**no, Node::Return(Value::Constant(0))) =>
-                {
-                    format!("{indent}Ok(u32::from({}))", test.rust())
-                }
-                Node::If(test, yes, no) => {
-                    let inner = format!("{indent}    ");
-                    format!(
-                        "{indent}if {} {{\n{}\n{indent}}} else {{\n{}\n{indent}}}",
-                        test.rust(),
-                        emit(yes, at, &inner),
-                        emit(no, at, &inner)
-                    )
-                }
-            }
-        }
-        format!(
-            "pub fn candidate<E>(x: u32, y: u32, mut read: impl FnMut(u32, u8) -> Result<u32, E>) -> Result<u32, E> {{\n{}\n}}",
-            emit(&self.0, 2, "    ")
-        )
     }
 }
 
@@ -382,6 +371,13 @@ impl Engine {
                 field::infer(rows, count, hints)
                     .map(Value::Field)
                     .or_else(|| layout::infer(rows, count, |t| t.output).map(Value::Indexed))
+                    .or_else(|| {
+                        if retry {
+                            structure::word(rows, count, hints).map(Value::Word)
+                        } else {
+                            None
+                        }
+                    })
             });
             if let Some(v) = result {
                 return Some(Node::Return(v));

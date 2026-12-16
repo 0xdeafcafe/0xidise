@@ -45,7 +45,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise (trace | trace-guided) [--hint U32]... [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -180,8 +180,13 @@ fn trace(guided: bool) -> Result<(), String> {
     let mut args = std::env::args().skip(2);
     let mut hints = Vec::new();
     let mut refine = None;
+    let mut compact = false;
     let mut limit = None;
     while let Some(flag) = args.next() {
+        if flag == "--compact" && !compact {
+            compact = true;
+            continue;
+        }
         if flag == "--refine" && refine.is_none() {
             refine = Some(args.next().ok_or("missing challenge file")?);
             continue;
@@ -223,6 +228,7 @@ fn trace(guided: bool) -> Result<(), String> {
         engine.solve_with_hints(&traces, guided, &hints)
     };
     match candidate {
+        Some(p) if compact => println!("{}", p.compact_rust().source),
         Some(p) => println!("{}", p.rust()),
         None => println!("unsupported"),
     }

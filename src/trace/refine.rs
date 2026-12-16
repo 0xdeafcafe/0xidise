@@ -17,8 +17,8 @@ pub struct Refinement {
 }
 
 impl Engine {
-    /// Start with the normal candidate. After each failure, retain one
-    /// counterexample and refit. Scan *all* challenges after each change.
+    /// Start with the normal search, then try separating paths by their next read.
+    /// Retain one counterexample and refit after each disagreement. Scan *all* challenges after each change.
     /// Keep a separate holdout for validation. A zero limit only checks.
     pub fn refine(
         &self,
@@ -37,8 +37,19 @@ impl Engine {
                 return Err(RefineError::InvalidExamples);
             }
             let mut rows: Vec<_> = examples.iter().collect();
-            let mut candidate = self
-                .solve_rows(&rows, guided, literals)
+            let initial = self.solve_rows(&rows, guided, literals);
+            let needs_structure = initial.is_none();
+            let rebuild = |rows: &Rows<'_>| {
+                if needs_structure {
+                    self.structured(rows, 0, guided, literals)
+                } else {
+                    self.fit(rows, 0, true, guided, Some(literals), true)
+                }
+                .map(Program)
+                .filter(|p| rows.iter().all(|t| p.matches(t)))
+            };
+            let mut candidate = initial
+                .or_else(|| rebuild(&rows))
                 .ok_or(RefineError::Unsupported)?;
             loop {
                 let Some(i) = challenges.iter().position(|t| !candidate.matches(t)) else {
@@ -49,11 +60,7 @@ impl Engine {
                 }
                 counterexamples.push(i);
                 rows.push(&challenges[i]);
-                candidate = self
-                    .fit(&rows, 0, true, guided, Some(literals), true)
-                    .map(Program)
-                    .filter(|p| rows.iter().all(|t| p.matches(t)))
-                    .ok_or(RefineError::Unsupported)?;
+                candidate = rebuild(&rows).ok_or(RefineError::Unsupported)?;
             }
         };
         Refinement {
@@ -115,7 +122,7 @@ pub(super) fn guards(
                 } else if signed[g].1 < signed[1 - g].0 {
                     Test::Bound(i, (signed[g].1 + 1) as u32, true)
                 } else if bounds[1 - g].0 < lo && bounds[1 - g].1 > hi {
-                    Test::Range(i, lo, hi)
+                    Test::Narrow(i, u32::MAX, lo, hi)
                 } else {
                     continue;
                 };

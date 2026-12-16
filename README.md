@@ -2,6 +2,12 @@
 
 Oxidise generates small Rust expressions locally and checks candidate translations against a reference implementation. The crate has no external dependencies. It runs offline on the CPU. Unsolved cases return `unsupported`. There is no remote model or paid fallback.
 
+## From lifted IR to Rust
+
+An adapter executes lifted intermediate representation (IR) and records inputs, memory reads and outputs. The adapter owns instruction semantics, the calling convention, memory and any external API models. Oxidise accepts those observations and optional integer constants from the lift. The crate has no direct parser for a particular IR, executable format or C dialect.
+
+The search builds small Rust programs and rejects disagreements with the observations. The optional neural network ranks arithmetic operations. Deterministic rules recover read order, conditional branches and word operations. Keep separate executions for validation and compile the generated source before trusting it.
+
 ## Two inputs and conditional reads
 
 The [trace engine](src/trace.rs) takes successful examples of a single function. Each line contains two unsigned inputs, the return value, and up to two read triples in execution order. Each triple contains a byte address, width in bytes (1, 2 or 4) and the zero-extended word returned by the read. All numbers are decimal u32 values. Supply a separate input stream for each function.
@@ -19,13 +25,19 @@ cargo run --offline --release -- trace <<'DATA'
 DATA
 ```
 
-The emitted function takes two words and a fallible read callback. It propagates the first read error. A path may skip one or both reads. Addresses and results can use a base plus a scaled index and a wrapping offset. The index can be a full word or a sign-extended 16-bit value. When several strides fit equally well, the layout search prefers a smaller bit width. This is a heuristic. The grammar allows one conditional or a small constant dispatch, signed and unsigned comparisons, sign extension, zero tests, arithmetic, shifts, bitwise operations, packed fields and low-byte or low-word replacement. Stores, loops, external calls and inferred type names remain outside this grammar.
+By default the emitted function takes two words and a fallible read callback. It propagates the first read error. A path may skip one or both reads. Addresses and results can use a base plus a scaled index and a wrapping offset. The index can be a full word or a sign-extended 16-bit value. When several strides fit equally well, the layout search prefers a smaller bit width. This is a heuristic. The basic search allows one conditional or a small constant dispatch, signed and unsigned comparisons, sign extension, zero tests, arithmetic, shifts, bitwise operations, packed fields and low-byte or low-word replacement. Stores, loops, external calls and inferred type names remain outside this grammar.
 
 `trace` tries a fixed order. `trace-guided` trains a second local network on synthetic pairs to rank eight binary operations for groups of at least ten examples. Both check every successful trace, including read address, width and order. The network cannot prune alternatives. Fixed order avoids the cost of inference when there are few candidates. In Rust, reuse `trace::Engine` across functions and call `solve(&traces, guided)`.
 
 Both modes accept optional numeric constants, for example `trace --hint 37 --hint 0x80`. In Rust use `solve_with_hints(&traces, guided, &[37, 0x80])`. The engine tries the ordinary search first. On a miss it can use these numbers in equality, signed or unsigned bounds and bit-mask tests. A lift or another tool can supply the constants. Every proposed program must still match all the observations.
 
 Examples can underdetermine branches and constants. Keep additional inputs for validation, cover both branch outcomes, and force a fault at each observed read. Never represent a failed or unavailable read as a successful zero.
+
+### Compact Rust
+
+Use `trace --compact` or `trace-guided --compact` to omit unused arguments. A pure function returns `u32`. A function that reads memory keeps its fallible callback even when the value read is discarded. The emitter names operands by their observed role, such as `base`, `index`, or `pointer`. These names do not establish original types, ownership or application meaning.
+
+`Program::rust()` keeps the uniform replay signature. `Program::compact_rust()` returns the source, two booleans identifying which input slots the caller must supply in order and a flag indicating whether to append a read callback. Neither form changes the evaluation order of memory accesses.
 
 ## Refine a failed candidate
 
@@ -36,6 +48,10 @@ cargo run --release --offline -- trace --refine challenges.txt --limit 16 < exam
 ```
 
 The [refinement loop](src/trace/refine.rs) adds the first failing challenge to the examples and retries. Every retry retains all counterexamples and checks the challenge set from the beginning. A mismatch can involve a return value, an extra or skipped read, its address, its width or the order of reads. The retry search also considers inclusive ranges, signed and unsigned boundaries, powers of two and small constant dispatch tables with up to four explicitly hinted keys and a majority default.
+
+When the basic search has no initial candidate, refinement tries [structured reads](src/trace/structure.rs). It separates executions that end here from those that perform another read. A guard may depend only on available inputs and completed reads. Each additional read has its own guard and address, so two reads of one address can return different values. The maximum is two reads per path. Each group that ends together can have a final conditional on the result.
+
+The expanded search recognizes bit counts, byte swaps, masked and aligned values, and scaled differences. It considers at most 32 supplied constants when pairing interval endpoints. Unsupported cases include a read with inconsistent widths at one stage, an unexplained address or a guard outside the search grammar. The search is heuristic and can miss a valid expression.
 
 The default limit is 16 retries. Zero checks the initial fit only. Missing candidates, contradictory evidence and exhausted retries produce `unsupported`. Invalid or empty input produces an error. Diagnostics go to stderr. In Rust, `engine.refine(&examples, &challenges, guided, &hints, limit)` returns an outcome and the zero-based challenge indices added during the search.
 

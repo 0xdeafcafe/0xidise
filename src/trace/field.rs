@@ -1,5 +1,5 @@
 //! Bit fields, flag tests and partial-register results.
-use super::{Rows, VAR, Values};
+use super::{Names, Rows, Values};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Field {
@@ -15,10 +15,10 @@ impl Field {
             Self::SetByte { upper, byte } => (v[upper] & !255) | u32::from(byte),
         }
     }
-    pub(super) fn rust(self) -> String {
+    pub(super) fn rust(self, vars: &Names) -> String {
         match self {
             Self::Extract { input, shift, mask } => {
-                let x = VAR[input];
+                let x = vars[input];
                 if shift == 0 {
                     format!("{x} & {mask:#x}")
                 } else if mask == u32::MAX >> shift {
@@ -29,11 +29,11 @@ impl Field {
             }
             Self::Flag { input, mask, zero } => format!(
                 "u32::from({} & {mask:#x} {} 0)",
-                VAR[input],
+                vars[input],
                 if zero { "==" } else { "!=" }
             ),
-            Self::SetByte { upper, byte: 0 } => format!("{} & !0xff", VAR[upper]),
-            Self::SetByte { upper, byte } => format!("({} & !0xff) | {byte}", VAR[upper]),
+            Self::SetByte { upper, byte: 0 } => format!("{} & !0xff", vars[upper]),
+            Self::SetByte { upper, byte } => format!("({} & !0xff) | {byte}", vars[upper]),
         }
     }
 }

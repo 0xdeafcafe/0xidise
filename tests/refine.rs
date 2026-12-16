@@ -110,7 +110,7 @@ fn sparse_dispatch_keeps_a_default_and_needs_evidence_for_keys() {
     let fit = e.refine(&seed, &extra, false, &[0, 1, 7], 8);
     assert!(!fit.counterexamples.is_empty());
     let p = fit.outcome.unwrap();
-    assert!(p.rust().contains("match x"));
+    assert!(p.rust().contains("match key"));
     for x in [0, 1, 2, u32::MAX] {
         assert!(p.matches(&row(x, 0)));
     }

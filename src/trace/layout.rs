@@ -1,11 +1,11 @@
 //! Infer a wrapping base + index * stride + displacement from observations.
 //! Arithmetic is modulo 2^32, including addresses near the end of memory.
-use super::{Rows, Trace, VAR, Values};
+use super::{Names, Rows, Trace, Values};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Indexed {
-    base: Option<usize>,
-    index: usize,
+    pub(super) base: Option<usize>,
+    pub(super) index: usize,
     signed_word: bool,
     stride: u32,
     displacement: u32,
@@ -27,8 +27,8 @@ impl Indexed {
             .wrapping_add(self.displacement)
     }
 
-    pub(super) fn rust(self) -> String {
-        let mut s = VAR[self.index].to_owned();
+    pub(super) fn rust(self, vars: &Names) -> String {
+        let mut s = vars[self.index].to_owned();
         if self.signed_word {
             s = format!("({s} as i16 as i32 as u32)");
         }
@@ -36,7 +36,7 @@ impl Indexed {
             s = format!("{s}.wrapping_mul({})", self.stride);
         }
         if let Some(i) = self.base {
-            s = format!("{}.wrapping_add({s})", VAR[i]);
+            s = format!("{}.wrapping_add({s})", vars[i]);
         }
         if self.displacement != 0 {
             s = format!("{s}.wrapping_add({:#x})", self.displacement);
@@ -47,7 +47,7 @@ impl Indexed {
 
 // Solve dx * stride == dy. Divide both sides by the greatest common
 // power of two, then invert the odd factor. Choose the smallest solution.
-fn slope(dx: u32, dy: u32) -> Option<u32> {
+pub(super) fn slope(dx: u32, dy: u32) -> Option<u32> {
     let n = dx.trailing_zeros();
     if n == 32 || dy.trailing_zeros() < n {
         return None;
