@@ -302,18 +302,35 @@ fn block(
     };
     let last_access = body.ops.iter().rposition(|op| op.touches_memory());
     let mut views = std::collections::BTreeMap::new();
+    let addresses: std::collections::BTreeMap<_, _> = plan
+        .labels
+        .iter()
+        .filter_map(|(index, label)| {
+            let stem = label.stem.as_ref()?;
+            Some((plan.fields[index].slot, format!("{stem}_addr")))
+        })
+        .collect();
     for (index, &op) in body.ops.iter().enumerate() {
         if summary.as_ref().is_some_and(|s| index >= s.start) {
             break;
         }
+        let label = plan.labels.get(&index);
         let field = plan.fields.get(&index).map(|site| {
             let name = views.entry(site.slot).or_insert_with(|| {
                 let base = resolve(Value::Slot(site.slot), &scope).text;
                 let name = fresh_name(&format!("{base}_view"), &scope);
-                writeln!(out, "{indent}let {name} = {}({base});", site.name()).unwrap();
+                let ty = label
+                    .and_then(|l| l.owner.clone())
+                    .unwrap_or_else(|| site.name());
+                writeln!(out, "{indent}let {name} = {ty}({base});").unwrap();
                 name
             });
-            (name.as_str(), site.field_name())
+            (
+                name.as_str(),
+                label
+                    .and_then(|l| l.field.clone())
+                    .unwrap_or_else(|| site.field_name()),
+            )
         });
         if let Op::Store { address, value } = op {
             if plan
@@ -432,6 +449,8 @@ fn block(
         if load || plan.uses[i] > 1 || (!returned && (location.is_some() || expr.text.len() > 56)) {
             let prefix = location
                 .as_deref()
+                .or_else(|| addresses.get(&i).map(String::as_str))
+                .or_else(|| label.and_then(|l| l.field.as_deref()))
                 .or_else(|| plan.locals.get(&index).copied())
                 .unwrap_or(match (load, ty) {
                     (true, Type::U8) => "byte",

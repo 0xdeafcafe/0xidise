@@ -1,0 +1,760 @@
+//! Lower a bounded, acyclic, flat-address x86 leaf to the portable IR.
+//! A branch inherits SSA bindings. Its two arms lower independently, including
+//! any shared suffix, so a join never silently picks one path's register state.
+use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
+use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, OpKind, Register};
+use std::collections::{BTreeMap, BTreeSet};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const INPUTS: [&str; 8] = ["eax", "ecx", "edx", "ebx", "stack", "ebp", "esi", "edi"];
+const MAX_DEPTH: usize = 24;
+const MAX_EXPANDED: usize = 2048;
+
+pub(super) fn lift(entry: u32, code: &BTreeMap<u32, Instruction>) -> Result<Function> {
+    let state = State {
+        regs: std::array::from_fn(Value::Slot),
+        next: INPUTS.len(),
+        flags: None,
+    };
+    let mut budget = MAX_EXPANDED;
+    let body = state.block(code, entry, BTreeSet::new(), 0, &mut budget)?;
+    Ok(Function {
+        inputs: INPUTS.map(|name| (name.into(), Type::U32)).into(),
+        body,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    regs: [Value; 8],
+    next: usize,
+    flags: Option<Flags>,
+}
+
+impl State {
+    fn block(
+        self,
+        code: &BTreeMap<u32, Instruction>,
+        mut pc: u32,
+        mut path: BTreeSet<u32>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Block> {
+        if depth > MAX_DEPTH {
+            return Err("branch nesting limit");
+        }
+        let mut b = Builder {
+            state: self,
+            ops: vec![],
+        };
+        let exit = loop {
+            if !path.insert(pc) {
+                return Err("cycle");
+            }
+            *budget = budget.checked_sub(1).ok_or("expanded instruction limit")?;
+            let i = code.get(&pc).ok_or("missing instruction")?;
+            if i.ip32() != pc || i.code_size() != CodeSize::Code32 || i.is_invalid() {
+                return Err("invalid 32-bit instruction");
+            }
+            if i.has_lock_prefix()
+                || i.has_rep_prefix()
+                || i.has_repne_prefix()
+                || i.has_segment_prefix()
+            {
+                return Err("unsupported prefix");
+            }
+            // ReturnWithStack observes ESP immediately before the return.
+            if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
+                break Exit::ReturnWithStack {
+                    value: b.state.regs[0],
+                    pointer: b.state.regs[4],
+                };
+            }
+            if i.is_jmp_short_or_near() || i.is_jcc_short_or_near() {
+                if i.op0_kind() != OpKind::NearBranch32 {
+                    return Err("unsupported branch width");
+                }
+                pc = i.near_branch32();
+                if i.is_jmp_short_or_near() {
+                    continue;
+                }
+                let condition = b.condition(i.condition_code())?;
+                let yes = b.state.block(code, pc, path.clone(), depth + 1, budget)?;
+                let no = b
+                    .state
+                    .block(code, i.next_ip32(), path, depth + 1, budget)?;
+                break Exit::Branch {
+                    condition,
+                    yes: Box::new(yes),
+                    no: Box::new(no),
+                };
+            }
+            b.instruction(i)?;
+            pc = i.next_ip32();
+        };
+        Ok(Block { ops: b.ops, exit })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Reg { index: usize, ty: Type, shift: u32 },
+    Mem { address: Value, ty: Type },
+}
+
+impl Place {
+    fn ty(self) -> Type {
+        match self {
+            Self::Reg { ty, .. } | Self::Mem { ty, .. } => ty,
+        }
+    }
+}
+
+fn width(bytes: usize) -> Result<Type> {
+    match bytes {
+        1 => Ok(Type::U8),
+        2 => Ok(Type::U16),
+        4 => Ok(Type::U32),
+        _ => Err("unsupported operand width"),
+    }
+}
+
+fn index(r: Register) -> Result<usize> {
+    match r.full_register32() {
+        Register::EAX => Ok(0),
+        Register::ECX => Ok(1),
+        Register::EDX => Ok(2),
+        Register::EBX => Ok(3),
+        Register::ESP => Ok(4),
+        Register::EBP => Ok(5),
+        Register::ESI => Ok(6),
+        Register::EDI => Ok(7),
+        _ => Err("unsupported register"),
+    }
+}
+
+// Save the operands, not the register names. A later MOV or SETcc can
+// overwrite a source without invalidating the comparison.
+#[derive(Clone, Copy)]
+struct Flags {
+    op: B,
+    left: Value,
+    right: Value,
+    result: Value,
+    ty: Type,
+    preserves_carry: bool,
+}
+
+struct Builder {
+    state: State,
+    ops: Vec<Op>,
+}
+
+impl Builder {
+    fn emit(&mut self, op: Op) -> Value {
+        debug_assert!(op.produces_value());
+        let v = Value::Slot(self.state.next);
+        self.state.next += 1;
+        self.ops.push(op);
+        v
+    }
+
+    fn bin(&mut self, op: B, a: Value, b: Value) -> Value {
+        self.emit(Op::Binary(op, a, b))
+    }
+
+    fn address(&mut self, i: &Instruction) -> Result<Value> {
+        let base = i.memory_base();
+        let idx = i.memory_index();
+        if i.memory_displ_size() == 2
+            || (base != Register::None && !base.is_gpr32())
+            || (idx != Register::None && !idx.is_gpr32())
+        {
+            return Err("unsupported address size");
+        }
+        let mut address = if base == Register::None {
+            None
+        } else {
+            Some(self.state.regs[index(base)?])
+        };
+        if idx != Register::None {
+            let mut term = self.state.regs[index(idx)?];
+            let scale = i.memory_index_scale();
+            if scale != 1 {
+                term = self.bin(B::Mul, term, scale.into());
+            }
+            address = Some(match address {
+                Some(base) => self.bin(B::Add, base, term),
+                None => term,
+            });
+        }
+        let disp = i.memory_displacement32();
+        Ok(match address {
+            None => disp.into(),
+            Some(a) if disp == 0 => a,
+            Some(a) => self.bin(B::Add, a, disp.into()),
+        })
+    }
+
+    fn place(&mut self, i: &Instruction, n: u32) -> Result<Place> {
+        match i.op_kind(n) {
+            OpKind::Register => {
+                let r = i.op_register(n);
+                let high = matches!(r, Register::AH | Register::BH | Register::CH | Register::DH);
+                Ok(Place::Reg {
+                    index: index(r)?,
+                    ty: width(r.size())?,
+                    shift: if high { 8 } else { 0 },
+                })
+            }
+            OpKind::Memory => Ok(Place::Mem {
+                address: self.address(i)?,
+                ty: width(i.memory_size().size())?,
+            }),
+            _ => Err("expected register or memory"),
+        }
+    }
+
+    fn read(&mut self, src: Place) -> Value {
+        match src {
+            Place::Mem { address, ty } => self.emit(Op::Load { address, ty }),
+            Place::Reg { index, ty, shift } => {
+                let mut value = self.state.regs[index];
+                if shift != 0 {
+                    value = self.bin(B::Shr, value, shift.into());
+                }
+                if ty == Type::U32 {
+                    value
+                } else {
+                    self.emit(Op::Cast(Cast::Truncate, value, ty))
+                }
+            }
+        }
+    }
+
+    fn operand(&mut self, i: &Instruction, n: u32) -> Result<Value> {
+        use OpKind::*;
+        Ok(match i.op_kind(n) {
+            Immediate8 => Value::Literal(Type::U8, i.immediate8().into()),
+            Immediate16 => Value::Literal(Type::U16, i.immediate16().into()),
+            Immediate32 => i.immediate32().into(),
+            Immediate8to16 => Value::Literal(Type::U16, i.immediate8to16() as u16 as u64),
+            Immediate8to32 => (i.immediate8to32() as u32).into(),
+            _ => {
+                let src = self.place(i, n)?;
+                self.read(src)
+            }
+        })
+    }
+
+    fn write(&mut self, dst: Place, value: Value) {
+        match dst {
+            Place::Mem { address, .. } => self.ops.push(Op::Store { address, value }),
+            Place::Reg {
+                index,
+                ty: Type::U32,
+                ..
+            } => self.state.regs[index] = value,
+            Place::Reg { index, ty, shift } => {
+                let mask = ((1u32 << ty.bits()) - 1) << shift;
+                let old = self.bin(B::And, self.state.regs[index], (!mask).into());
+                let mut part = self.emit(Op::Cast(Cast::ZeroExtend, value, Type::U32));
+                if shift != 0 {
+                    part = self.bin(B::Shl, part, shift.into());
+                }
+                self.state.regs[index] = self.bin(B::Or, old, part);
+            }
+        }
+    }
+
+    fn overflow(&mut self, f: Flags) -> Value {
+        // Overflow flips the sign of the left operand, with equal operand
+        // signs for ADD or different operand signs for SUB.
+        if !matches!(f.op, B::Add | B::Sub) {
+            return Value::Literal(Type::Bool, 0);
+        }
+        let changed = self.bin(B::Xor, f.left, f.result);
+        let other = if f.op == B::Add { f.result } else { f.left };
+        let signs = self.bin(B::Xor, f.right, other);
+        let bits = self.bin(B::And, changed, signs);
+        self.bin(B::Slt, bits, Value::Literal(f.ty, 0))
+    }
+
+    fn condition(&mut self, cc: C) -> Result<Value> {
+        let f = self.state.flags.ok_or("unknown condition flags")?;
+        let (a, b, result) = (f.left, f.right, f.result);
+        let zero = Value::Literal(f.ty, 0);
+        // SUB/CMP compare the original operands. Logical ops clear CF and OF
+        // and therefore compare their result with zero.
+        let (x, y) = if f.op == B::Sub {
+            (a, b)
+        } else {
+            (result, zero)
+        };
+        let value = match cc {
+            C::e => self.bin(B::Eq, x, y),
+            C::ne => self.bin(B::Ne, x, y),
+            C::s => self.bin(B::Slt, result, zero),
+            C::ns => self.bin(B::Sle, zero, result),
+            C::o => self.overflow(f),
+            C::no => {
+                let of = self.overflow(f);
+                self.emit(Op::Unary(Unary::Not, of))
+            }
+            C::p | C::np => {
+                let parity = self.emit(Op::Unary(Unary::EvenParity8, result));
+                if cc == C::p {
+                    parity
+                } else {
+                    self.emit(Op::Unary(Unary::Not, parity))
+                }
+            }
+            C::b | C::ae | C::be | C::a if f.preserves_carry => {
+                return Err("carry inherited from earlier instruction");
+            }
+            C::b | C::ae | C::be | C::a if f.op == B::Add => {
+                // Addition wraps below its first operand iff CF is set.
+                let carry = self.bin(B::Ult, result, a);
+                let test = if matches!(cc, C::be | C::a) {
+                    let z = self.bin(B::Eq, result, zero);
+                    self.bin(B::Or, carry, z)
+                } else {
+                    carry
+                };
+                if matches!(cc, C::ae | C::a) {
+                    self.emit(Op::Unary(Unary::Not, test))
+                } else {
+                    test
+                }
+            }
+            C::b => self.bin(B::Ult, x, y),
+            C::ae => self.bin(B::Ule, y, x),
+            C::be => self.bin(B::Ule, x, y),
+            C::a => self.bin(B::Ult, y, x),
+            C::l | C::ge | C::le | C::g if f.op == B::Add => {
+                let sign = self.bin(B::Slt, result, zero);
+                let of = self.overflow(f);
+                let less = self.bin(B::Xor, sign, of);
+                let test = if matches!(cc, C::le | C::g) {
+                    let z = self.bin(B::Eq, result, zero);
+                    self.bin(B::Or, less, z)
+                } else {
+                    less
+                };
+                if matches!(cc, C::ge | C::g) {
+                    self.emit(Op::Unary(Unary::Not, test))
+                } else {
+                    test
+                }
+            }
+            C::l => self.bin(B::Slt, x, y),
+            C::ge => self.bin(B::Sle, y, x),
+            C::le => self.bin(B::Sle, x, y),
+            C::g => self.bin(B::Slt, y, x),
+            _ => return Err("unsupported condition"),
+        };
+        Ok(value)
+    }
+
+    fn instruction(&mut self, i: &Instruction) -> Result<()> {
+        let m = i.mnemonic();
+        match m {
+            M::Nop => {}
+            M::Push
+                if matches!(
+                    i.code(),
+                    Code::Push_r32 | Code::Push_rm32 | Code::Pushd_imm32 | Code::Pushd_imm8
+                ) =>
+            {
+                let value = self.operand(i, 0)?;
+                let address = self.bin(B::Sub, self.state.regs[4], 4u32.into());
+                self.ops.push(Op::Store { address, value });
+                self.state.regs[4] = address;
+            }
+            M::Pop if i.code() == Code::Pop_r32 => {
+                let dst = self.place(i, 0)?;
+                let value = self.pop(self.state.regs[4]);
+                self.write(dst, value);
+            }
+            M::Leave if i.code() == Code::Leaved => {
+                self.state.regs[5] = self.pop(self.state.regs[5]);
+            }
+            M::Mov | M::Movsx | M::Movzx | M::Lea => {
+                let dst = self.place(i, 0)?;
+                let value = match m {
+                    M::Lea if dst.ty() == Type::U32 => self.address(i)?,
+                    M::Lea => return Err("unsupported LEA width"),
+                    M::Mov => self.operand(i, 1)?,
+                    _ => {
+                        let src = self.operand(i, 1)?;
+                        let cast = if m == M::Movsx {
+                            Cast::SignExtend
+                        } else {
+                            Cast::ZeroExtend
+                        };
+                        self.emit(Op::Cast(cast, src, dst.ty()))
+                    }
+                };
+                self.write(dst, value);
+            }
+            M::Seta
+            | M::Setae
+            | M::Setb
+            | M::Setbe
+            | M::Sete
+            | M::Setg
+            | M::Setge
+            | M::Setl
+            | M::Setle
+            | M::Setne
+            | M::Setnp
+            | M::Setns
+            | M::Setp
+            | M::Sets
+            | M::Seto
+            | M::Setno => {
+                let dst = self.place(i, 0)?;
+                let cond = self.condition(i.condition_code())?;
+                let value = self.emit(Op::Cast(Cast::ZeroExtend, cond, Type::U8));
+                self.write(dst, value);
+            }
+            M::Cmova
+            | M::Cmovae
+            | M::Cmovb
+            | M::Cmovbe
+            | M::Cmove
+            | M::Cmovg
+            | M::Cmovge
+            | M::Cmovl
+            | M::Cmovle
+            | M::Cmovne
+            | M::Cmovno
+            | M::Cmovnp
+            | M::Cmovns
+            | M::Cmovo
+            | M::Cmovp
+            | M::Cmovs => {
+                // CMOV fetches a memory source even when the condition is false.
+                let dst = self.place(i, 0)?;
+                let condition = self.condition(i.condition_code())?;
+                let yes = self.operand(i, 1)?;
+                let no = self.read(dst);
+                let value = self.emit(Op::Select { condition, yes, no });
+                self.write(dst, value);
+            }
+            M::Not | M::Bswap => {
+                let dst = self.place(i, 0)?;
+                if m == M::Bswap && dst.ty() != Type::U32 {
+                    return Err("unsupported byte swap");
+                }
+                let src = self.read(dst);
+                let op = if m == M::Not {
+                    Unary::Not
+                } else {
+                    Unary::SwapBytes
+                };
+                let result = self.emit(Op::Unary(op, src));
+                self.write(dst, result);
+            }
+            M::Imul if matches!(i.op_count(), 2 | 3) => {
+                let dst = self.place(i, 0)?;
+                let left = self.operand(i, i.op_count() - 2)?;
+                let right = self.operand(i, i.op_count() - 1)?;
+                let result = self.bin(B::Mul, left, right);
+                self.write(dst, result);
+                self.state.flags = None;
+            }
+            M::Shl | M::Sal | M::Shr | M::Sar => {
+                let dst = self.place(i, 0)?;
+                // A zero-count shift on memory may still check write access.
+                if matches!(dst, Place::Mem { .. }) {
+                    return Err("memory shift");
+                }
+                let left = self.read(dst);
+                let count = self.operand(i, 1)?;
+                let count = self.bin(B::And, count, Value::Literal(Type::U8, 31));
+                let op = match m {
+                    M::Shr => B::Shr,
+                    M::Sar => B::Sar,
+                    _ => B::Shl,
+                };
+                let result = self.bin(op, left, count);
+                self.write(dst, result);
+                self.state.flags = None;
+            }
+            M::Add
+            | M::Sub
+            | M::And
+            | M::Or
+            | M::Xor
+            | M::Cmp
+            | M::Test
+            | M::Inc
+            | M::Dec
+            | M::Neg => {
+                let dst = self.place(i, 0)?;
+                let ty = dst.ty();
+                let src = self.read(dst);
+                let (left, right) = match m {
+                    M::Inc | M::Dec => (src, Value::Literal(ty, 1)),
+                    M::Neg => (Value::Literal(ty, 0), src),
+                    _ => (src, self.operand(i, 1)?),
+                };
+                let op = match m {
+                    M::Add | M::Inc => B::Add,
+                    M::And | M::Test => B::And,
+                    M::Xor => B::Xor,
+                    M::Or => B::Or,
+                    _ => B::Sub,
+                };
+                let result = self.bin(op, left, right);
+                self.state.flags = Some(Flags {
+                    op,
+                    left,
+                    right,
+                    result,
+                    ty,
+                    preserves_carry: matches!(m, M::Inc | M::Dec),
+                });
+                if !matches!(m, M::Cmp | M::Test) {
+                    self.write(dst, result);
+                }
+            }
+            M::Call => return Err("call"),
+            _ => return Err("unsupported instruction"),
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self, address: Value) -> Value {
+        let value = self.emit(Op::Load {
+            address,
+            ty: Type::U32,
+        });
+        self.state.regs[4] = self.bin(B::Add, address, 4u32.into());
+        value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::StackLayout;
+    use Value::{Literal, Slot};
+    use iced_x86::{Decoder, DecoderOptions};
+
+    const LAYOUT: StackLayout = StackLayout {
+        pointer: 4,
+        first_argument: 4,
+        argument_stride: 4,
+    };
+
+    fn lower(bytes: &[u8]) -> Result<Function> {
+        let mut decoder = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE);
+        let mut code = BTreeMap::new();
+        while decoder.can_decode() {
+            let ins = decoder.decode();
+            code.insert(ins.ip32(), ins);
+        }
+        lift(0x1000, &code)
+    }
+
+    #[test]
+    fn indexed_lookup_and_store() {
+        let f = lower(&[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x0d, 0x78, 0x56, 0x34, 0x12, // mov ecx,[12345678h]
+            0x8b, 0x51, 0x44, // mov edx,[ecx+44h]
+            0x25, 0xff, 0xff, 0, 0, // and eax,0ffffh
+            0x8d, 0x04, 0x40, // lea eax,[eax+eax*2]
+            0x8b, 0x44, 0x82, 8, // mov eax,[edx+eax*4+8]
+            0xc7, 0x40, 0x20, 0xff, 0xff, 0xff, 0xff, // mov dword [eax+20h],-1
+            0xc3,
+        ])
+        .unwrap();
+        let rust = f.compile_with_stack(LAYOUT).unwrap();
+        assert_eq!(rust.used_inputs, [4]);
+        assert!(rust.reads_memory && rust.writes_memory);
+        let ops = &f.body.ops;
+        assert_eq!(ops[0], Op::Binary(B::Add, Slot(4), 4u32.into()));
+        assert_eq!(
+            ops[2],
+            Op::Load {
+                address: 0x12345678u32.into(),
+                ty: Type::U32
+            }
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, Op::Load { .. }))
+                .count(),
+            4
+        );
+        assert!(ops.contains(&Op::Binary(B::Mul, Slot(13), 2u32.into())));
+        assert!(ops.contains(&Op::Binary(B::Mul, Slot(15), 4u32.into())));
+        assert_eq!(
+            ops.last(),
+            Some(&Op::Store {
+                address: Slot(20),
+                value: u32::MAX.into()
+            })
+        );
+        assert!(matches!(
+            f.body.exit,
+            Exit::ReturnWithStack {
+                value: Slot(19),
+                pointer: Slot(4)
+            }
+        ));
+    }
+
+    #[test]
+    fn branches_compare_the_original_inputs_and_keep_loads_lazy() {
+        for (opcode, op) in [(0x7c, B::Slt), (0x72, B::Ult)] {
+            let f = lower(&[
+                0x39, 0xc8, // cmp eax,ecx
+                0x89, 0xd0, // mov eax,edx
+                opcode, 3, // jl / jb to last ret
+                0x8b, 0x00, 0xc3, 0xc3,
+            ])
+            .unwrap();
+            f.compile_with_stack(LAYOUT).unwrap();
+            let Exit::Branch { yes, no, condition } = f.body.exit else {
+                panic!()
+            };
+            assert_eq!(condition, Slot(9));
+            assert_eq!(f.body.ops[1], Op::Binary(op, Slot(0), Slot(1)));
+            assert!(yes.ops.is_empty());
+            assert_eq!(
+                no.ops,
+                [Op::Load {
+                    address: Slot(2),
+                    ty: Type::U32
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn setcc_updates_only_the_selected_byte() {
+        let f = lower(&[
+            0x66, 0x83, 0x38, 0xff, // cmp word [eax],-1
+            0x0f, 0x94, 0xc4, // sete ah
+            0xc3,
+        ])
+        .unwrap();
+        f.compile_with_stack(LAYOUT).unwrap();
+        let ops = &f.body.ops;
+        assert!(ops.contains(&Op::Binary(B::Eq, Slot(8), Literal(Type::U16, 0xffff))));
+        assert!(ops.contains(&Op::Binary(B::And, Slot(0), 0xffff00ffu32.into())));
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, Op::Binary(B::Shl, _, Literal(Type::U32, 8))))
+        );
+    }
+
+    #[test]
+    fn stores_do_not_allocate_slots_and_stack_must_balance() {
+        let f = lower(&[0x55, 0x89, 0xe5, 0x8b, 0x45, 8, 0xc9, 0xc3]).unwrap();
+        f.compile_with_stack(LAYOUT).unwrap();
+        assert_eq!(
+            f.body.ops[3],
+            Op::Load {
+                address: Slot(9),
+                ty: Type::U32
+            }
+        );
+        let unbalanced = lower(&[0x55, 0xc3]).unwrap();
+        assert!(unbalanced.compile_with_stack(LAYOUT).is_err());
+        let cleanup = lower(&[0xc2, 0x10, 0x00]).unwrap();
+        cleanup.compile_with_stack(LAYOUT).unwrap();
+        assert!(matches!(
+            cleanup.body.exit,
+            Exit::ReturnWithStack {
+                pointer: Slot(4),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn signed_and_unsigned_comparisons_cover_both_directions() {
+        for (opcode, op, left, right) in [
+            (0x72, B::Ult, 0, 1),
+            (0x73, B::Ule, 1, 0),
+            (0x76, B::Ule, 0, 1),
+            (0x77, B::Ult, 1, 0),
+            (0x7c, B::Slt, 0, 1),
+            (0x7d, B::Sle, 1, 0),
+            (0x7e, B::Sle, 0, 1),
+            (0x7f, B::Slt, 1, 0),
+        ] {
+            let f = lower(&[0x39, 0xc8, opcode, 1, 0xc3, 0xc3]).unwrap();
+            assert_eq!(f.body.ops[1], Op::Binary(op, Slot(left), Slot(right)));
+        }
+        // INC updates ZF but inherits CF, which is not an input.
+        assert!(lower(&[0x40, 0x72, 0, 0xc3]).is_err());
+        assert!(lower(&[0x40, 0x74, 0, 0xc3]).is_ok());
+    }
+
+    #[test]
+    fn conditional_move_reads_its_source_unconditionally() {
+        let f = lower(&[0x85, 0xc0, 0x0f, 0x45, 0x01, 0xc3]).unwrap();
+        f.compile_with_stack(LAYOUT).unwrap();
+        assert_eq!(
+            f.body.ops[2],
+            Op::Load {
+                address: Slot(1),
+                ty: Type::U32
+            }
+        );
+        assert_eq!(
+            f.body.ops[3],
+            Op::Select {
+                condition: Slot(9),
+                yes: Slot(10),
+                no: Slot(0)
+            }
+        );
+    }
+
+    #[test]
+    fn test_and_jumps_share_a_return_without_forming_a_cycle() {
+        let f = lower(&[
+            0x85, 0xc0, // test eax,eax
+            0x74, 4, // jz ret
+            0x31, 0xc0, // xor eax,eax
+            0xeb, 0, // jmp ret
+            0xc3,
+        ])
+        .unwrap();
+        f.compile_with_stack(LAYOUT).unwrap();
+        assert_eq!(f.body.ops[1], Op::Binary(B::Eq, Slot(8), 0u32.into()));
+    }
+
+    #[test]
+    fn rejects_incomplete_paths_unknown_effects_and_excess_expansion() {
+        for bytes in [
+            &[0xeb, 0xfe][..],                  // loop
+            &[0xe8, 0, 0, 0, 0, 0xc3],          // direct call
+            &[0xff, 0xd0, 0xc3],                // indirect call
+            &[0xff, 0xe0],                      // indirect jump
+            &[0x74, 0, 0xc3],                   // unknown entry flags
+            &[0x85, 0xc0, 0x74, 1, 0xc3],       // missing taken path
+            &[0x85, 0xc0, 0x74, 1, 0xcc, 0xc3], // unsupported fallthrough
+            &[0x64, 0x8b, 0x00, 0xc3],          // FS override
+            &[0x67, 0x8b, 0x00, 0xc3],          // 16-bit addressing
+            &[0xf0, 0xff, 0x00, 0xc3],          // locked increment
+            &[0x66, 0xc3],                      // 16-bit return
+        ] {
+            assert!(lower(bytes).is_err(), "{bytes:x?}");
+        }
+        let mut long = vec![0x90; MAX_EXPANDED];
+        long.push(0xc3);
+        assert_eq!(lower(&long).unwrap_err(), "expanded instruction limit");
+        let mut nested = vec![0x85, 0xc0];
+        nested.extend([0x74, 0].repeat(MAX_DEPTH + 1));
+        nested.push(0xc3);
+        assert_eq!(lower(&nested).unwrap_err(), "branch nesting limit");
+    }
+}

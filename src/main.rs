@@ -7,6 +7,7 @@ use std::time::Instant;
 fn main() -> Result<(), String> {
     let mode = std::env::args().nth(1).unwrap_or_default();
     match mode.as_str() {
+        "binary" => binary()?,
         "trace" | "trace-guided" => trace(mode == "trace-guided")?,
         "probes" | "inputs" => {
             let mut xs = PROBES.to_vec();
@@ -45,12 +46,53 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--report FILE] > output.rs\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
     }
     Ok(())
+}
+
+fn binary() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(2);
+    let usage = "Usage: oxidise binary IMAGE [--report FILE] > output.rs";
+    let path = args.next().ok_or(usage)?;
+    let report = match args.next() {
+        None => None,
+        Some(flag) if flag == "--report" => Some(args.next().ok_or(usage)?),
+        _ => return Err(usage.into()),
+    };
+    if args.next().is_some() {
+        return Err(usage.into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let result = oxidise::binary::translate(&bytes)?;
+    let count = result.graph.functions.len();
+    eprintln!(
+        "{} entry {:#x}, {} instructions, {count}/{} candidates emitted, {} views, {} skipped",
+        result.format,
+        result.entry,
+        result.instructions,
+        count + result.skipped.len(),
+        result.graph.structs.len(),
+        result.skipped.len()
+    );
+    if let Some(path) = report {
+        use std::io::Write;
+        let mut file =
+            std::fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        file.write_all(result.report().as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    if count == 0 {
+        return Err("no supported functions".into());
+    }
+    use std::io::Write;
+    io::stdout()
+        .lock()
+        .write_all(result.source().as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 fn batch(

@@ -1,8 +1,30 @@
 # 0xidise reference
 
+## From a binary
+
+```sh
+cargo run --release -- binary app.exe --report entries.tsv > app.rs
+```
+
+The report is optional. Give it a new path. Diagnostics go to stderr. The [library](src/binary/mod.rs) exposes the same result.
+
+```rust
+let image = std::fs::read(path)?;
+let translation = oxidise::binary::translate(&image)?;
+println!("{}", translation.source());
+```
+
+[Discovery](src/binary/discover.rs) starts at the entry point, available function symbols and runs of code pointers. It follows branches and direct calls even through functions the lifter skips. Candidate boundaries are estimates. [Images](src/binary/image.rs) use file-backed bytes at link-time addresses. There's no loader or relocation pass.
+
+The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and a valid return address. It tracks integer registers, partial writes and supported flag conditions. Each emitted function returns EAX and preserves ordered data reads, writes and faults. ESP must balance before `ret`. The return itself, caller stack cleanup, other live-out registers and final flags are outside the comparison.
+
+Calls, cycles, unknown conditions and unsupported instructions skip the candidate. A branch can nest 24 levels and a function can expand to 2,048 instructions including duplicated tails. See [tests](tests/binary.rs).
+
+The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. The command doesn't execute the image or supply its external APIs.
+
 ## From a lift
 
-The crate is called `oxidise`. Map the calling convention, registers and memory model in your adapter.
+The crate is called `oxidise`. Supply typed operations directly if you already have them.
 
 ```rust
 use oxidise::ir::{Block, Exit, Function, Op, Type::U32, Value::Slot};
@@ -62,7 +84,7 @@ Use `Linker::default().with_tail_loops()` only when re-entry needs no host effec
 
 ## Names and modules
 
-Feed the adapter's string references and call edges into one index for the whole image. Include rejected functions. They can still carry useful names.
+The binary path does this automatically. With your own lift, feed string references and call edges into one index for the whole image. Include rejected functions. They can still carry useful names.
 
 ```rust
 use oxidise::ir::{Linker, StringIndex, Symbols};
@@ -94,6 +116,18 @@ println!("{}", graph.source());
 
 [Known names](src/ir/symbols.rs) take priority. Supply `symbols.functions` by address, `globals` by address and width, or a `Record` at a function and input index. A layout must agree with the accessed offsets and widths. [Executable examples](tests/symbols.rs).
 
+## Layout evidence
+
+The [scanner](src/ir/layouts.rs) looks for rows of string pointers with callback columns, or member names and consecutive offsets followed by callbacks. With your own lift, run this per data section before linking. `words` are aligned guest words and `entries` contains discovered function addresses.
+
+```rust
+symbols.layouts.scan(base, &words, &entries, &symbols.strings);
+```
+
+The [model](examples/train_layouts.rs) scores the table and access pattern. A score of at least 0.95, a returned base and writes to at least two fields are required. Shared callbacks and conflicting names can veto a suggestion. Member names need an exact match for every observed 32-bit field. Naming never merges pointers or changes offsets.
+
+`entries.tsv` records the table address, score and any member names. Scores come from synthetic training data. They aren't measured probabilities for your binary.
+
 ## Operations
 
 `Function::suggest_concept()` ranks range checks, min/max, clamps and counters. The [interval pass](src/ir/interval.rs) checks integer results independently. [Counter updates](src/ir/counter.rs) require matching loads and stores in the right order.
@@ -105,7 +139,7 @@ println!("{}", graph.source());
 The trainers use synthetic examples. [Role benchmark](tests/role_benchmark.rs) · [Concept tests](tests/concepts.rs) · [Topic trainer](examples/train_topics.rs)
 
 ```sh
-for pair in names:roles-v2 concepts:concepts topics:topics; do
+for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts; do
     cargo run --release --offline --example "train_${pair%:*}" > "${TMPDIR:?}/weights.bin"
     cmp "models/${pair#*:}.bin" "$TMPDIR/weights.bin" || exit 1
 done

@@ -9,7 +9,9 @@ mod emit;
 mod flow;
 mod interval;
 mod islands;
+mod layouts;
 mod link;
+pub use layouts::{LayoutIndex, LayoutInference};
 mod memory;
 mod naming;
 mod simplify;
@@ -21,6 +23,9 @@ pub use topics::{Calibration, HitRate, ModuleHint, ModuleScore, StringIndex};
 mod validate;
 mod views;
 pub use concepts::Concept;
+pub(crate) fn check_stack(f: &Function, stack: StackLayout) -> Result<(), Error> {
+    validate::analyse(f, Some(stack), &Linker::default(), false).map(|_| ())
+}
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::Memory;

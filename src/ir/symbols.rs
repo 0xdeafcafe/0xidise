@@ -1,4 +1,4 @@
-//! Optional names from the adapter. None of these facts authorises a rewrite.
+//! Optional names from image metadata and caller hints. None of these facts authorises a rewrite.
 use super::{
     interval,
     validate::{Plan, valid_name},
@@ -15,13 +15,15 @@ pub struct Record {
 
 #[derive(Clone, Default)]
 pub struct Symbols {
+    /// Named callback and reflection tables found in the image.
+    pub layouts: LayoutIndex,
     /// Entry address to (module, function). Prefer these over predictions.
     pub functions: BTreeMap<u32, (String, String)>,
     /// Address to (width, module, value). Only absolute loads of that width match.
     pub globals: BTreeMap<u32, (Type, &'static str, &'static str)>,
     /// (Entry, original argument index) to known layout.
     pub records: BTreeMap<(u32, usize), Record>,
-    /// Actual string addresses from the adapter. Only simple labels may
+    /// Actual string addresses in the image. Only simple labels may
     /// supply an identifier for a pure literal-returning function.
     pub strings: BTreeMap<u32, String>,
     /// Weak hints group functions. A group alone cannot name an operation.
@@ -86,10 +88,56 @@ fn label_path(text: &str, topic: Option<&str>) -> Option<String> {
     Some(format!("{module}::{stem}_label_addr"))
 }
 
+// Describe literal stores to a single returned object. Do not assign a
+// meaning to the constants, even when they look like a sentinel.
+fn field_initializer(body: &Block, plan: &Plan) -> Option<String> {
+    let (Exit::Return(Value::Slot(base))
+    | Exit::ReturnWithStack {
+        value: Value::Slot(base),
+        ..
+    }) = body.exit
+    else {
+        return None;
+    };
+    let mut owner = None;
+    let mut offsets = std::collections::BTreeSet::new();
+    let mut all_max = true;
+    for (index, op) in body.ops.iter().enumerate() {
+        let Op::Store { value, .. } = op else {
+            continue;
+        };
+        let Value::Literal(Type::U32, n) = *value else {
+            return None;
+        };
+        let site = plan.fields.get(&index)?;
+        let stem = plan.labels.get(&index)?.stem.as_deref()?;
+        if site.slot != base || owner.replace(stem).is_some_and(|s| s != stem) {
+            return None;
+        }
+        offsets.insert(site.offset);
+        all_max &= n == u64::from(u32::MAX);
+    }
+    if offsets.len() < 2 {
+        return None;
+    }
+    let name = if all_max {
+        "set_fields_to_max"
+    } else {
+        "set_fields"
+    };
+    Some(format!("{}::{name}", owner?))
+}
+
 impl Symbols {
     pub(super) fn path(&self, id: u32, f: &Function, plan: &Plan, prefix: &str) -> Option<String> {
         if let Some((module, name)) = self.functions.get(&id) {
             return (module_name(module) && valid_name(name)).then(|| format!("{module}::{name}"));
+        }
+        if !plan.calls
+            && plan.writes
+            && let Some(path) = field_initializer(&f.body, plan)
+        {
+            return Some(path);
         }
         // Returning the address of a label does not perform the action it describes.
         if !plan.calls

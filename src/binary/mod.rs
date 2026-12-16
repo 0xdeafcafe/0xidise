@@ -1,0 +1,134 @@
+//! Offline 32-bit x86 analysis. No execution, project symbols or plugins.
+//! Functions project EAX and ordered data memory accesses. See [Translation].
+mod discover;
+mod image;
+mod lift;
+
+use crate::ir::{LinkedGraph, Linker, MEMORY_SOURCE, StackLayout, Symbols};
+use image::Image;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+const STACK: StackLayout = StackLayout {
+    pointer: 4,
+    first_argument: 4,
+    argument_stride: 4,
+};
+
+pub struct Translation {
+    pub format: &'static str,
+    pub entry: u32,
+    pub instructions: usize,
+    pub graph: LinkedGraph,
+    /// Every discovered entry that was not translated, with its first blocker.
+    pub skipped: BTreeMap<u32, &'static str>,
+}
+
+impl Translation {
+    pub fn source(&self) -> String {
+        let mut out =
+            String::from("// 32-bit x86. Results project EAX and ordered data memory effects.\n");
+        if self.graph.functions.values().any(|f| f.writes_memory) {
+            out.push_str(MEMORY_SOURCE);
+            out.push('\n');
+        }
+        out.push_str(&self.graph.source());
+        out
+    }
+
+    /// Keep diagnostic detail separate from the Rust.
+    pub fn report(&self) -> String {
+        let mut out = String::from("entry\tstatus\tname_or_reason\tviews\tevidence\n");
+        let mut views = BTreeMap::<u32, Vec<_>>::new();
+        for v in &self.graph.structs {
+            for id in &v.functions {
+                views.entry(*id).or_default().push(v);
+            }
+        }
+        let entries: BTreeSet<_> = self
+            .graph
+            .functions
+            .keys()
+            .chain(self.skipped.keys())
+            .collect();
+        for id in entries {
+            if let Some(f) = self.graph.functions.get(id) {
+                let vs = views.get(id).map_or(&[][..], Vec::as_slice);
+                let names = vs
+                    .iter()
+                    .map(|v| v.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let evidence = vs
+                    .iter()
+                    .filter_map(|v| v.inference.as_ref())
+                    .map(|e| {
+                        format!(
+                            "{:#x} score={:.3} {}",
+                            e.address,
+                            e.score,
+                            e.fields.join(",")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                writeln!(out, "{id:08x}\temitted\t{}\t{names}\t{evidence}", f.symbol).unwrap();
+            } else {
+                writeln!(out, "{id:08x}\tskipped\t{}\t\t", self.skipped[id]).unwrap();
+            }
+        }
+        out
+    }
+}
+
+/// Translate supported candidates from a file image. Detection is heuristic.
+/// A successful translation may still contain skipped functions.
+pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
+    let image = Image::parse(bytes)?;
+    let discovery = image.discover()?;
+    let mut symbols = Symbols {
+        strings: discovery.strings,
+        ..Symbols::default()
+    };
+    for (id, h) in discovery.index.suggest_modules() {
+        symbols.modules.insert(id, h.module);
+    }
+    let calibration = discovery.index.calibrate();
+    for (id, ranked) in discovery.index.neighbour_scores() {
+        if let Some(h) = calibration.preferred(&ranked) {
+            symbols.modules.insert(id, h.module.clone());
+        }
+    }
+    for (base, words) in image.data() {
+        symbols
+            .layouts
+            .scan(base, &words, &discovery.entries, &symbols.strings);
+    }
+    let mut skipped = BTreeMap::new();
+    let mut functions = BTreeMap::new();
+    for &entry in &discovery.entries {
+        match lift::lift(entry, &discovery.code).and_then(|f| {
+            crate::ir::check_stack(&f, STACK).map_err(|e| e.message)?;
+            Ok(f)
+        }) {
+            Ok(f) => {
+                functions.insert(entry, (f, Some(STACK)));
+            }
+            Err(reason) => {
+                skipped.insert(entry, reason);
+            }
+        }
+    }
+    let roots = functions.keys().copied().collect::<Vec<_>>();
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named(roots, |id| Ok(functions.remove(&id)))
+        .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
+    Ok(Translation {
+        format: image.format,
+        entry: image.entry,
+        instructions: discovery.code.len(),
+        graph,
+        skipped,
+    })
+}

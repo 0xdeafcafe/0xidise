@@ -2,7 +2,13 @@
 
 Leave your IR exposed to 0xidise and it starts to Rust.
 
-0xidise takes the intermediate representation (IR) from a lifter and turns it into Rust. I built it for the Halo 2 recompiler. The lifter and anything it knows about the game live in the adapter.
+Give it a 32-bit x86 binary or [bring your own IR](REFERENCE.md#from-a-lift). Both go through the same Rust generator. I built it for the Halo 2 recompiler.
+
+```sh
+cargo run --release -- binary app.exe --report entries.tsv > app.rs
+```
+
+It reads PE32, ELF32 and XBE. The report lists each candidate, what it became or why it got skipped.
 
 ## From this
 
@@ -29,47 +35,40 @@ pub mod unit {
 
 No symbol map for this one. The addresses point at `unit-enter-vehicle` and `unit-exit-vehicle`. A neural net picks up `unit` across the strings. The return value tells us these functions give you the address of a label. Neither of them puts anyone in a vehicle.
 
-What about a function with no strings? A second net looks at calls and the functions either side of it. I hide strings from functions that do have them to [measure how often it gets the word back](REFERENCE.md#names-and-modules). If there's enough evidence for the module alone, you get a name like `unit::sub_0009f9f0`.
+## What if there's no string in the function?
 
-## What if you already know something?
+At `0x000dc450`, the code looks up a pointer, writes six words and returns the pointer. Elsewhere in the binary there's a table with a row for `biped`. One of its callbacks points back to our function.
 
-Without any hints, `0x00016ac0` comes out as `in_range_00016ac0`. Tell the adapter that `0x00485898` is `render::view_kind` and you get this.
-
-```rust
-pub mod render {
-    pub fn is_view_kind_in_range<E>(
-        mut read: impl FnMut(u32, u8) -> Result<u32, E>,
-    ) -> Result<u32, E> {
-        let view_kind = read(0x485898_u32, 4)?;
-        Ok(u32::from((5..=7).contains(&(view_kind as i32))))
-    }
-}
-```
-
-0xidise works out the range and names the function. The `u32` is what the caller gets back in EAX.
-
-Sometimes the order matters. At `0x0032f6e0` there's a stack write halfway through incrementing a counter.
+Here's the end of `biped::set_fields_to_max`.
 
 ```rust
-let next_count = ecx_view.next_count(memory)?;
-memory.write(local_16_addr, 4, ecx)?;
-ecx_view.set_counter(memory, next_count)?;
+let biped_addr_view = BipedView(biped_addr);
+biped_addr_view.set_field_354(memory, u32::MAX)?;
+biped_addr_view.set_field_358(memory, u32::MAX)?;
+biped_addr_view.set_field_35c(memory, u32::MAX)?;
+biped_addr_view.set_field_360(memory, u32::MAX)?;
+biped_addr_view.set_field_364(memory, u32::MAX)?;
+biped_addr_view.set_field_350(memory, u32::MAX)?;
+Ok(biped_addr)
 ```
 
-If that write fails, the counter stays put. Where nothing gets in the way, the same operation comes out as `edx_view.increment_counter(memory)?;`.
+`BipedView` is a guess. We know the offsets and the order of the writes. We don't know what those six fields mean. Where a table also gives us member names and matching offsets, we can use those too.
 
 ## How it works
 
 ```mermaid
-flowchart LR
-    A[Lifted IR] --> B[Validate and simplify]
-    B --> C[Link calls and fields]
-    C --> D[Recover operations]
-    D --> E[Rust modules]
-    F[String references] --> N[Bundled models]
-    C --> N
-    N -. suggest names .-> E
-    S[Known symbols] --> E
+flowchart TD
+    A[Binary] --> B[Discover and lift x86]
+    B --> C[Typed IR]
+    L[Your lifter] --> C
+    C --> D[Validate, simplify and link]
+    D --> E[Recover fields and operations]
+    A --> F[Strings, tables and references]
+    L -. optional .-> F
+    F --> N[Bundled neural nets]
+    E --> N
+    E --> R[Rust modules]
+    N -. suggest names .-> R
 ```
 
 | Stage | What happens |
@@ -79,30 +78,14 @@ flowchart LR
 | 3. [Link](src/ir/link.rs) | Follow direct calls, drop unused arguments and leave unresolved scalar calls with the [host](src/ir/host.rs). |
 | 4. [Recover fields](src/ir/views.rs) | Follow a pointer across calls. Reads and writes at the same offset share an accessor pair. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
-| 6. [Name things](src/ir/symbols.rs) | Use known symbols and layouts. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
+| 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
 | 7. [Emit Rust](src/ir/emit.rs) | Flatten branches into early returns or `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
-| 8. [Replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
+| Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
 ## How much of Halo 2?
 
-I ran the whole static inventory through the adapter. Small functions are much easier to translate, so the instruction count matters here.
+I ran `binary` on the whole XBE. It discovered 15,354 candidates and emitted **1,727**. Of the 13,627 skipped, 7,114 hit a call and 4,010 hit an unsupported instruction. The x86 lifter handles a subset of integer leaf functions.
 
-| | Functions | Lifted instructions |
-|---|---:|---:|
-| Screened | 18,647 | 1,222,253 |
-| Compiled and replayed | 2,447 (13.12%) | 33,670 (2.75%) |
+I had a separate lift and interpreter for 1,611 of those 1,727. The compiled Rust agreed on 103,104 inputs and 549,852 injected memory faults. That leaves 116 without a comparison. Replay can't check the names.
 
-The Rust and the interpreter agreed on 156,608 inputs and 1,024,487 injected faults. That covered 5,123 of 6,868 branch edges in those functions. The largest blocker was an unresolved dependency in 5,564 functions.
-
-With the symbol map off, 81 emitted functions landed in named modules. 50 returned label addresses. The other 31 got a module from their neighbours. Replay can't check those names.
-
-## Try it
-
-The [example](examples/names.rs) prints a standalone Rust program.
-
-```sh
-cargo run --example names -- --plain
-cargo run --example names
-```
-
-[Adapter and CLI reference](REFERENCE.md) · [Naming and modules](tests/symbols.rs) · [Control flow](tests/flow.rs) · [Scalar maths](tests/math.rs)
+[Binary and IR reference](REFERENCE.md) · [Synthetic binary tests](tests/binary.rs) · [Try it without a binary](examples/names.rs)

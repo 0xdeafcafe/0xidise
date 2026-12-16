@@ -1,5 +1,5 @@
-//! Local candidate generation and differential testing. Adapters own the ABI,
-//! reference interpreter, memory model, and choice of observable effects.
+//! Translate file images or typed IR and check candidate behaviour.
+pub mod binary;
 pub mod hybrid;
 pub mod ir;
 mod mlp;

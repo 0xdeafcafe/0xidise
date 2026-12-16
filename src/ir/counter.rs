@@ -47,7 +47,10 @@ fn step(body: &Block, plan: &Plan, store: usize) -> Option<Step> {
     use Value::{Literal, Slot};
 
     let dest = plan.fields.get(&store)?;
-    if dest.record.is_some() || dest.role != Some("counter") {
+    if plan.labels.get(&store).is_some_and(|l| l.field.is_some())
+        || dest.record.is_some()
+        || dest.role != Some("counter")
+    {
         return None;
     }
     let Op::Store {

@@ -9,6 +9,8 @@ use std::fmt::Write;
 #[derive(Debug)]
 pub struct RecoveredStruct {
     pub name: String,
+    /// Optional supporting data for a proposed name. Never affects execution.
+    pub inference: Option<LayoutInference>,
     /// Functions that actually access fields, in guest address order.
     pub functions: Vec<u32>,
     pub fields: Vec<RecoveredField>,
@@ -77,8 +79,15 @@ fn field_name(role: Option<&str>, offset: u32, repeated: bool) -> String {
     }
 }
 
+pub(super) struct Label {
+    pub stem: Option<String>,
+    pub owner: Option<String>,
+    pub field: Option<String>,
+}
+
 #[derive(Default)]
 struct Evidence {
+    returned: BTreeSet<Base>,
     // Only bases used for memory, directly or through linked arguments,
     // enter this forest. A common scalar argument is not layout evidence.
     parents: BTreeMap<Base, Base>,
@@ -166,6 +175,17 @@ impl Evidence {
             };
             scope.push(value);
         }
+        if let Exit::Return(Value::Slot(slot))
+        | Exit::ReturnWithStack {
+            value: Value::Slot(slot),
+            ..
+        } = body.exit
+            && let Some(Site {
+                base, offset: 0, ..
+            }) = scope[slot]
+        {
+            self.returned.insert(base);
+        }
         if let Some(link) = &plan.link {
             let args = match &body.exit {
                 Exit::Call { arguments, .. }
@@ -204,6 +224,8 @@ pub(super) fn children(body: &Block, plan: &mut Plan, mut visit: impl FnMut(&Blo
 
 #[derive(Default)]
 struct Layout {
+    inference: Option<LayoutInference>,
+    returned: BTreeSet<u32>,
     steps: BTreeMap<u32, BTreeSet<counter::Action>>,
     functions: BTreeSet<u32>,
     fields: BTreeMap<u32, RecoveredField>,
@@ -320,6 +342,7 @@ impl Layout {
         source.push('}');
         RecoveredStruct {
             name,
+            inference: self.inference,
             functions: self.functions.into_iter().collect(),
             fields: self.fields.into_values().collect(),
             source,
@@ -366,6 +389,11 @@ pub(super) fn recover(
     }
     layouts.retain(|_, layout| layout.compatible());
     if let Some(symbols) = symbols {
+        for base in std::mem::take(&mut evidence.returned) {
+            if let Some(layout) = layouts.get_mut(&evidence.root(base)) {
+                layout.returned.insert(base.0);
+            }
+        }
         let mut hints = BTreeMap::<Base, BTreeSet<_>>::new();
         for (id, f, _) in bodies.iter() {
             for i in 0..f.inputs.len() {
@@ -378,7 +406,7 @@ pub(super) fn recover(
             }
         }
         let mut taken = BTreeSet::new();
-        for (base, keys) in hints {
+        for (&base, keys) in &hints {
             let Some(layout) = layouts.get_mut(&base) else {
                 continue;
             };
@@ -395,6 +423,35 @@ pub(super) fn recover(
                 }
             }
         }
+        let mut proposals = BTreeMap::new();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for (&base, layout) in &layouts {
+            if hints.contains_key(&base) {
+                continue;
+            }
+            if let Some(inference) =
+                symbols
+                    .layouts
+                    .infer(&layout.functions, &layout.returned, &layout.fields)
+            {
+                if let Some(name) = inference.type_name() {
+                    *counts.entry(name).or_default() += 1;
+                }
+                proposals.insert(base, inference);
+            }
+        }
+        for (base, inference) in proposals {
+            if let Some(name) = inference.type_name()
+                && (counts[&name] != 1 || taken.contains(name.as_str()))
+            {
+                continue;
+            }
+            let layout = layouts.get_mut(&base).unwrap();
+            for (field, label) in layout.fields.values_mut().zip(&inference.fields) {
+                field.name.clone_from(label);
+            }
+            layout.inference = Some(inference);
+        }
     }
     fn apply(
         body: &Block,
@@ -402,12 +459,23 @@ pub(super) fn recover(
         evidence: &mut Evidence,
         layouts: &BTreeMap<Base, Layout>,
     ) {
-        plan.fields.retain(|_, s| {
+        plan.fields.retain(|&index, s| {
             s.base = evidence.root(s.base);
             let Some(layout) = layouts.get(&s.base) else {
                 return false;
             };
             s.record = layout.record;
+            if let Some(hint) = &layout.inference {
+                plan.labels.insert(
+                    index,
+                    Label {
+                        owner: hint.type_name(),
+                        stem: hint.owner.clone(),
+                        field: (!hint.fields.is_empty())
+                            .then(|| layout.fields[&s.offset].name.clone()),
+                    },
+                );
+            }
             true
         });
         children(body, plan, |child, p| apply(child, p, evidence, layouts));
@@ -418,7 +486,12 @@ pub(super) fn recover(
     }
     if symbols.is_some() {
         for ((base, offset), (role, repeated)) in naming::annotate(bodies) {
-            if layouts[&base].record.is_some() {
+            if layouts[&base].record.is_some()
+                || layouts[&base]
+                    .inference
+                    .as_ref()
+                    .is_some_and(|i| !i.fields.is_empty())
+            {
                 continue;
             }
             let field = layouts
@@ -450,7 +523,11 @@ pub(super) fn recover(
     layouts
         .into_iter()
         .map(|(base, layout)| {
-            let name = layout.record.map_or_else(|| base.name(), |r| r.name.into());
+            let name = layout
+                .inference
+                .as_ref()
+                .and_then(LayoutInference::type_name)
+                .unwrap_or_else(|| layout.record.map_or_else(|| base.name(), |r| r.name.into()));
             layout.render(name)
         })
         .collect()
