@@ -227,6 +227,14 @@ fn fresh_name(prefix: &str, scope: &[Option<Expr>]) -> String {
     name
 }
 
+fn forwards_result(next: &Block, result: usize) -> bool {
+    let value = match next.exit {
+        Exit::Return(value) | Exit::ReturnWithStack { value, .. } => value,
+        _ => return false,
+    };
+    value == Value::Slot(result) && !next.ops.iter().any(|op| op.touches_memory())
+}
+
 fn block(
     body: &Block,
     plan: &Plan,
@@ -315,39 +323,78 @@ fn block(
         | Exit::TailCall {
             target, arguments, ..
         } => {
-            let Access::Memory(host) = access else {
-                unreachable!()
+            let (call, fallible) = if let Some(link) = &plan.link {
+                let mut args = link
+                    .parameters
+                    .iter()
+                    .map(|&(i, ty)| {
+                        let arg = resolve(arguments[i], &scope);
+                        if ty == Type::Bool {
+                            format!("{} != 0", arg.atom())
+                        } else {
+                            arg.text
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                if link.writes || link.calls {
+                    let Access::Memory(name) = access else {
+                        unreachable!()
+                    };
+                    args.push(name.clone());
+                } else if link.reads {
+                    args.push(match access {
+                        Access::Reader => "&mut read".to_string(),
+                        Access::Memory(name) => format!("|a, w| {name}.read(a, w)"),
+                        Access::Pure => unreachable!(),
+                    });
+                }
+                (
+                    format!("self::{}({})", link.name(), args.join(", ")),
+                    link.reads || link.writes || link.calls,
+                )
+            } else {
+                let Access::Memory(host) = access else {
+                    unreachable!()
+                };
+                let target = resolve(*target, &scope).text;
+                let args = arguments
+                    .iter()
+                    .map(|&v| resolve(v, &scope).text)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let kind = if matches!(body.exit, Exit::Call { .. }) {
+                    "Call"
+                } else {
+                    "Tail"
+                };
+                (
+                    format!("{host}.dispatch(Transfer::{kind}, {target}, &[{args}])"),
+                    true,
+                )
             };
-            let target = resolve(*target, &scope).text;
-            let args = arguments
-                .iter()
-                .map(|&v| resolve(v, &scope).text)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if let Exit::Call { next, .. } = &body.exit {
+            // A continuation that only forwards the result needs no binding.
+            // Keep the transfer kind and all observable operations intact.
+            if let Exit::Call { next, .. } = &body.exit
+                && !forwards_result(next, scope.len())
+            {
                 let child = &plan.children[0];
                 let name = if child.uses[scope.len()] == 0 {
                     "_".to_owned()
                 } else {
                     fresh_name("result", &scope)
                 };
-                writeln!(
-                    out,
-                    "{indent}let {name} = {host}.dispatch(Transfer::Call, {target}, &[{args}])?;"
-                )
-                .unwrap();
+                let propagate = if fallible { "?" } else { "" };
+                writeln!(out, "{indent}let {name} = {call}{propagate};").unwrap();
                 scope.push(Some(Expr {
                     text: name,
                     ty: Type::U32,
                     atomic: true,
                 }));
                 block(next, child, &scope, access, indent, out);
+            } else if !fallible && !matches!(access, Access::Pure) {
+                writeln!(out, "{indent}Ok({call})").unwrap();
             } else {
-                writeln!(
-                    out,
-                    "{indent}{host}.dispatch(Transfer::Tail, {target}, &[{args}])"
-                )
-                .unwrap();
+                writeln!(out, "{indent}{call}").unwrap();
             }
         }
         Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
@@ -372,7 +419,7 @@ fn block(
     }
 }
 
-pub(super) fn render(f: &Function, plan: &Plan) -> RustFunction {
+pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     let mut used_inputs = Vec::new();
     let mut args = Vec::new();
     let mut scope = Vec::new();
@@ -408,14 +455,24 @@ pub(super) fn render(f: &Function, plan: &Plan) -> RustFunction {
     };
     let mut source = if !matches!(access, Access::Pure) {
         format!(
-            "pub fn candidate<E>(\n    {},\n) -> Result<{ret}, E> {{\n",
+            "pub fn {symbol}<E>(\n    {},\n) -> Result<{ret}, E> {{\n",
             args.join(",\n    ")
         )
     } else {
-        format!("pub fn candidate({}) -> {ret} {{\n", args.join(", "))
+        format!("pub fn {symbol}({}) -> {ret} {{\n", args.join(", "))
     };
     block(&f.body, plan, &scope, &access, "    ", &mut source);
     source.push('}');
+    fn collect(plan: &Plan, targets: &mut Vec<u32>) {
+        if let Some(link) = &plan.link {
+            targets.push(link.target)
+        }
+        for child in &plan.children {
+            collect(child, targets)
+        }
+    }
+    let mut linked_targets = Vec::new();
+    collect(plan, &mut linked_targets);
     RustFunction {
         source,
         used_inputs,
@@ -423,5 +480,6 @@ pub(super) fn render(f: &Function, plan: &Plan) -> RustFunction {
         reads_memory: plan.reads,
         writes_memory: plan.writes,
         calls_host: plan.calls,
+        linked_targets,
     }
 }

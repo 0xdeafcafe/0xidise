@@ -4,10 +4,12 @@
 //! Branches inherit the enclosing slots and have separate local scopes.
 //! Loads, stores and calls execute in order, even when their results are dead.
 mod emit;
+mod link;
 mod memory;
 mod simplify;
 mod stack;
 mod validate;
+pub use link::Linker;
 pub use memory::Memory;
 pub use stack::StackLayout;
 include!("ir/host.rs");
@@ -209,29 +211,25 @@ pub struct RustFunction {
     /// Original parameter indices retained in the emitted signature.
     pub used_inputs: Vec<usize>,
     pub output: Type,
+    /// Includes reads performed by linked callees.
     pub reads_memory: bool,
-    /// Explicit stores require mutable [Memory] or the shared [Host].
+    /// Includes writes performed by linked callees.
     pub writes_memory: bool,
     /// If true the final argument is a mutable [Host], including for memory.
     pub calls_host: bool,
+    /// Directly linked targets, in source order, including repeated calls.
+    pub linked_targets: Vec<u32>,
 }
 
 impl Function {
     /// Validate every operation and both sides of each branch before emitting.
     pub fn compile(&self) -> Result<RustFunction, Error> {
-        self.compile_inner(None)
+        Linker::default().compile(self, None)
     }
 
     /// Recover fixed stack addresses and require a balanced frame on every
     /// return path. All accesses remain observable through the memory adapter.
     pub fn compile_with_stack(&self, layout: StackLayout) -> Result<RustFunction, Error> {
-        self.compile_inner(Some(layout))
-    }
-
-    fn compile_inner(&self, layout: Option<StackLayout>) -> Result<RustFunction, Error> {
-        let plan = validate::analyse(self, layout)?;
-        let function = simplify::run(self, &plan);
-        let plan = validate::analyse(&function, layout)?;
-        Ok(emit::render(&function, &plan))
+        Linker::default().compile(self, Some(layout))
     }
 }

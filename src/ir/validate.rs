@@ -10,6 +10,7 @@ pub(super) struct Plan {
     pub reads: bool,
     pub writes: bool,
     pub calls: bool,
+    pub link: Option<link::Signature>,
     pub children: Vec<Plan>,
 }
 
@@ -74,7 +75,11 @@ fn valid_name(s: &str) -> bool {
         )
 }
 
-pub(super) fn analyse(f: &Function, layout: Option<StackLayout>) -> Result<Plan, Error> {
+pub(super) fn analyse(
+    f: &Function,
+    layout: Option<StackLayout>,
+    linker: &Linker,
+) -> Result<Plan, Error> {
     let mut names = BTreeSet::new();
     if !f
         .inputs
@@ -96,7 +101,7 @@ pub(super) fn analyse(f: &Function, layout: Option<StackLayout>) -> Result<Plan,
             operation: None,
             message,
         })?;
-    block(&f.body, &inputs, &mut vec![], frame, 0)
+    block(&f.body, &inputs, &mut vec![], frame, 0, linker)
 }
 
 type Check = Result<Type, &'static str>;
@@ -191,6 +196,7 @@ fn block(
     path: &mut Vec<bool>,
     mut frame: Option<Frame>,
     depth: usize,
+    linker: &Linker,
 ) -> Result<Plan, Error> {
     let error = |operation, message| Error {
         path: path.clone(),
@@ -214,6 +220,7 @@ fn block(
     let mut reads = false;
     let mut writes = false;
     let mut calls = false;
+    let mut link = None;
     if let Exit::Call {
         target, arguments, ..
     }
@@ -221,12 +228,27 @@ fn block(
         target, arguments, ..
     } = &body.exit
     {
-        calls = true;
         for &v in std::iter::once(target).chain(arguments) {
             if ty(v, &types).map_err(|why| error(None, why))? != Type::U32 {
                 return Err(error(None, "call target and arguments must be u32"));
             }
-            used(&mut uses, v);
+        }
+        if let Some(signature) = linker
+            .resolve(*target, arguments.len())
+            .map_err(|why| error(None, why))?
+        {
+            for &(i, _) in &signature.parameters {
+                used(&mut uses, arguments[i]);
+            }
+            reads = signature.reads;
+            writes = signature.writes;
+            calls = signature.calls;
+            link = Some(signature.clone());
+        } else {
+            calls = true;
+            for &v in std::iter::once(target).chain(arguments) {
+                used(&mut uses, v);
+            }
         }
     }
     let (output, children) = match &body.exit {
@@ -237,7 +259,7 @@ fn block(
             if let Some(frame) = &mut after {
                 frame.push_call_result();
             }
-            let child = block(next, &scope, path, after, depth + 1)?;
+            let child = block(next, &scope, path, after, depth + 1, linker)?;
             (child.output, vec![child])
         }
         Exit::Return(_) | Exit::ReturnWithStack { .. } | Exit::TailCall { .. } => {
@@ -279,7 +301,7 @@ fn block(
             used(&mut uses, *condition);
             let mut visit = |side, child: &Block| {
                 path.push(side);
-                let result = block(child, &types, path, frame.clone(), depth + 1);
+                let result = block(child, &types, path, frame.clone(), depth + 1, linker);
                 path.pop();
                 result
             };
@@ -342,6 +364,7 @@ fn block(
         reads,
         writes,
         calls,
+        link,
         children,
     })
 }

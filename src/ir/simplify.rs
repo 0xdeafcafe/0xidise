@@ -190,6 +190,18 @@ impl Scope {
                 Some(Op::Binary(Sle, a, b)) => Keep(Op::Binary(Slt, b, a)),
                 _ => Keep(op),
             },
+            Op::Binary(k @ (And | Or | Xor | Add | Sub | Mul), Literal(_, x), Literal(_, y)) => {
+                let n = match k {
+                    And => x & y,
+                    Or => x | y,
+                    Xor => x ^ y,
+                    Add => x.wrapping_add(y),
+                    Sub => x.wrapping_sub(y),
+                    Mul => x.wrapping_mul(y),
+                    _ => unreachable!(),
+                };
+                Alias(Literal(ty, n & ty.mask()))
+            }
             Op::Binary(k, a, b) if a == b => match k {
                 Sub | Xor | Ne | Ult | Slt => Alias(zero),
                 Eq | Ule | Sle => Alias(one),
@@ -229,18 +241,6 @@ impl Scope {
                 }
                 _ => Keep(op),
             },
-            Op::Binary(k @ (And | Or | Xor | Add | Sub | Mul), Literal(_, x), Literal(_, y)) => {
-                let n = match k {
-                    And => x & y,
-                    Or => x | y,
-                    Xor => x ^ y,
-                    Add => x.wrapping_add(y),
-                    Sub => x.wrapping_sub(y),
-                    Mul => x.wrapping_mul(y),
-                    _ => unreachable!(),
-                };
-                Alias(Literal(ty, n & ty.mask()))
-            }
             Op::Select { condition, yes, no } => match condition {
                 Literal(_, n) => Alias(if n == 0 { no } else { yes }),
                 _ if yes == no => Alias(yes),

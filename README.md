@@ -50,9 +50,31 @@ Use a literal for a direct target or a slot for an indirect target. Targets, arg
 - `Exit::Call` runs `Host::dispatch(Transfer::Call, target, arguments)` once, even if the result is unused. On success the next block inherits the current slots and one new result slot. An error skips the continuation.
 - `Exit::TailCall` returns the result of `Host::dispatch(Transfer::Tail, target, arguments)` directly. Set `pointer` to `None` with `compile()` or supply the restored stack pointer with `compile_with_stack()`.
 
-Import `Host`, `Transfer` and `Memory` from `oxidise::ir`, or prepend `MEMORY_SOURCE` followed by `HOST_SOURCE` once. The host can invoke another translated function, implement a service or return an explicit error. Treat targets as guest identifiers. Resolve them through bindings and check the argument list before use. The memory flags only describe explicit loads and stores. Dispatch can also change the shared memory.
+Import `Host`, `Transfer` and `Memory` from `oxidise::ir`, or prepend `MEMORY_SOURCE` followed by `HOST_SOURCE` once. The host can invoke another translated function, implement a service or return an explicit error. Treat targets as guest identifiers. Resolve them through bindings and check the argument list before use. The memory flags include explicit accesses in linked functions. Host dispatch can also change the shared memory.
 
 The adapter must model stack cleanup and any changes to registers or flags visible to the continuation. Oxidise checks slot types and ordering. The host is responsible for matching the actual calling convention and service behavior.
+
+### Linking translated functions
+
+The [link example](examples/link.rs) passes three machine words at a call site. Only the second word affects the result. Both Rust functions take a single parameter.
+
+```sh
+cargo run --offline --example link
+```
+
+```rust
+pub fn sub_00000010(value: u32) -> u32 {
+    self::sub_00000020(value)
+}
+```
+
+Give [`Linker::define_all`](src/ir/link.rs) a `BTreeMap` from guest addresses to `(Function, Option<StackLayout>)`. It discovers constant targets after simplification and processes callees before callers. Emit the returned sources together in one Rust module. The batch leaves the linker unchanged on error. To add one definition at a time, use `define` in callee-first order. Use `Linker::compile` for a root that calls existing definitions.
+
+Each linked function returns a `u32` and declares one original input per argument word. Inputs may be `u32` or `bool` (nonzero means true). Supply all argument words in the original order. Oxidise checks the full list and uses the callee's live input indices to emit a smaller direct call. It propagates those dependencies through callers. Loads, stores and earlier calls still execute even if their results drop out of the argument list.
+
+`linked_targets` lists direct links in source order. The caller inherits the callee's memory and host requirements. Unresolved targets, dynamic destinations and recursive back edges retain the fallible host interface. Host dispatch is unnecessary for a fully linked graph of pure functions.
+
+This recovers the inputs needed for the adapter's chosen result and effects. The adapter still determines the machine calling convention. Only supply definitions whose word result and memory effects cover everything the caller observes. For example, if the callee changes a flag that the continuation reads, represent the extra output explicitly in the adapter or leave that transfer with the host.
 
 ### Recovering stack slots
 
