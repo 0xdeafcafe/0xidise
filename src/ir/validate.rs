@@ -6,7 +6,7 @@ pub(super) struct Plan {
     pub frame: Option<Frame>,
     pub types: Vec<Type>,
     pub uses: Vec<usize>,
-    pub output: Type,
+    pub outputs: Vec<Type>,
     pub reads: bool,
     pub writes: bool,
     pub calls: bool,
@@ -75,10 +75,17 @@ fn valid_name(s: &str) -> bool {
         )
 }
 
+#[derive(Clone, Copy)]
+struct Links<'a> {
+    linker: &'a Linker,
+    require_tuple_target: bool,
+}
+
 pub(super) fn analyse(
     f: &Function,
     layout: Option<StackLayout>,
     linker: &Linker,
+    require_tuple_target: bool,
 ) -> Result<Plan, Error> {
     let mut names = BTreeSet::new();
     if !f
@@ -101,7 +108,17 @@ pub(super) fn analyse(
             operation: None,
             message,
         })?;
-    block(&f.body, &inputs, &mut vec![], frame, 0, linker)
+    block(
+        &f.body,
+        &inputs,
+        &mut vec![],
+        frame,
+        0,
+        Links {
+            linker,
+            require_tuple_target,
+        },
+    )
 }
 
 type Check = Result<Type, &'static str>;
@@ -196,7 +213,7 @@ fn block(
     path: &mut Vec<bool>,
     mut frame: Option<Frame>,
     depth: usize,
-    linker: &Linker,
+    links: Links<'_>,
 ) -> Result<Plan, Error> {
     let error = |operation, message| Error {
         path: path.clone(),
@@ -224,6 +241,9 @@ fn block(
     if let Exit::Call {
         target, arguments, ..
     }
+    | Exit::CallMany {
+        target, arguments, ..
+    }
     | Exit::TailCall {
         target, arguments, ..
     } = &body.exit
@@ -233,10 +253,23 @@ fn block(
                 return Err(error(None, "call target and arguments must be u32"));
             }
         }
-        if let Some(signature) = linker
+        let signature = links
+            .linker
             .resolve(*target, arguments.len())
-            .map_err(|why| error(None, why))?
-        {
+            .map_err(|why| error(None, why))?;
+        if let Exit::CallMany { results, .. } = &body.exit {
+            if results.len() < 2 {
+                return Err(error(None, "tuple call requires at least two results"));
+            }
+            if let Some(sig) = signature {
+                if sig.outputs != *results {
+                    return Err(error(None, "linked result types differ from call"));
+                }
+            } else if links.require_tuple_target {
+                return Err(error(None, "tuple call requires a linked target"));
+            }
+        }
+        if let Some(signature) = signature {
             for &(i, _) in &signature.parameters {
                 used(&mut uses, arguments[i]);
             }
@@ -251,21 +284,27 @@ fn block(
             }
         }
     }
-    let (output, children) = match &body.exit {
-        Exit::Call { next, .. } => {
+    let (outputs, children) = match &body.exit {
+        Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
             let mut scope = types.clone();
-            scope.push(Type::U32);
+            let results = body.exit.call_results();
+            scope.extend_from_slice(results);
             let mut after = frame.clone();
             if let Some(frame) = &mut after {
-                frame.push_call_result();
+                for _ in results {
+                    frame.push_call_result();
+                }
             }
-            let child = block(next, &scope, path, after, depth + 1, linker)?;
-            (child.output, vec![child])
+            let child = block(next, &scope, path, after, depth + 1, links)?;
+            (child.outputs.clone(), vec![child])
         }
-        Exit::Return(_) | Exit::ReturnWithStack { .. } | Exit::TailCall { .. } => {
+        Exit::Return(_)
+        | Exit::ReturnWithStack { .. }
+        | Exit::ReturnMany { .. }
+        | Exit::TailCall { .. } => {
             let pointer = match &body.exit {
                 Exit::ReturnWithStack { pointer, .. } => Some(*pointer),
-                Exit::TailCall { pointer, .. } => *pointer,
+                Exit::TailCall { pointer, .. } | Exit::ReturnMany { pointer, .. } => *pointer,
                 _ => None,
             };
             match (&frame, pointer) {
@@ -284,15 +323,22 @@ fn block(
                 }
                 _ => {}
             }
-            let t = match &body.exit {
-                Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
-                    let t = ty(*value, &types).map_err(|why| error(None, why))?;
-                    used(&mut uses, *value);
-                    t
-                }
-                _ => Type::U32,
+            let mut field = |&value: &Value| {
+                let t = ty(value, &types).map_err(|why| error(None, why))?;
+                used(&mut uses, value);
+                Ok::<_, Error>(t)
             };
-            (t, vec![])
+            let outputs = match &body.exit {
+                Exit::Return(value) | Exit::ReturnWithStack { value, .. } => vec![field(value)?],
+                Exit::ReturnMany { values, .. } => {
+                    if values.len() < 2 {
+                        return Err(error(None, "tuple return requires at least two values"));
+                    }
+                    values.iter().map(field).collect::<Result<_, _>>()?
+                }
+                _ => vec![Type::U32],
+            };
+            (outputs, vec![])
         }
         Exit::Branch { condition, yes, no } => {
             if ty(*condition, &types).map_err(|why| error(None, why))? != Type::Bool {
@@ -301,19 +347,19 @@ fn block(
             used(&mut uses, *condition);
             let mut visit = |side, child: &Block| {
                 path.push(side);
-                let result = block(child, &types, path, frame.clone(), depth + 1, linker);
+                let result = block(child, &types, path, frame.clone(), depth + 1, links);
                 path.pop();
                 result
             };
             let children = vec![visit(true, yes)?, visit(false, no)?];
-            if children[0].output != children[1].output {
+            if children[0].outputs != children[1].outputs {
                 return Err(Error {
                     path: path.clone(),
                     operation: None,
                     message: "branch return types differ",
                 });
             }
-            (children[0].output, children)
+            (children[0].outputs.clone(), children)
         }
     };
     for child in &children {
@@ -360,7 +406,7 @@ fn block(
         frame,
         types,
         uses,
-        output,
+        outputs,
         reads,
         writes,
         calls,

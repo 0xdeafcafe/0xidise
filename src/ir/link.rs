@@ -15,6 +15,7 @@ pub struct Linker {
 pub(super) struct Signature {
     pub target: u32,
     pub parameters: Vec<(usize, Type)>,
+    pub outputs: Vec<Type>,
     pub reads: bool,
     pub writes: bool,
     pub calls: bool,
@@ -41,11 +42,13 @@ impl Linker {
                     targets(yes, out);
                     targets(no, out);
                 }
-                Exit::Call { target, .. } | Exit::TailCall { target, .. } => {
+                Exit::Call { target, .. }
+                | Exit::CallMany { target, .. }
+                | Exit::TailCall { target, .. } => {
                     if let Value::Literal(Type::U32, n) = *target {
                         out.push(n as u32);
                     }
-                    if let Exit::Call { next, .. } = &block.exit {
+                    if let Exit::Call { next, .. } | Exit::CallMany { next, .. } = &block.exit {
                         targets(next, out);
                     }
                 }
@@ -69,7 +72,11 @@ impl Linker {
                     let generated = pending.define(id, function, *layout).map_err(|e| (id, e))?;
                     code.insert(id, generated);
                 } else if visited.insert(id) {
-                    let (body, _) = self.prepare(function, *layout).map_err(|e| (id, e))?;
+                    // Discover targets before requiring tuple definitions. Only
+                    // the later define pass may emit code.
+                    let plan =
+                        validate::analyse(function, *layout, self, false).map_err(|e| (id, e))?;
+                    let body = simplify::run(function, &plan);
                     let mut edges = Vec::new();
                     targets(&body.body, &mut edges);
                     work.push((id, true));
@@ -81,7 +88,7 @@ impl Linker {
         Ok(code)
     }
 
-    /// Emit and register a function with a word result. Each original input
+    /// Emit and register a function with a primary word result. Each original input
     /// corresponds to a word at the call site. A nonzero word means true.
     /// No narrowing, register clobbers or stack adjustments are implicit.
     pub fn define(
@@ -99,7 +106,7 @@ impl Linker {
             return Err(error("duplicate link target"));
         }
         let (body, plan) = self.prepare(function, layout)?;
-        if plan.output != Type::U32
+        if plan.outputs[0] != Type::U32
             || body
                 .inputs
                 .iter()
@@ -111,6 +118,7 @@ impl Linker {
         }
         let signature = Signature {
             target,
+            outputs: plan.outputs.clone(),
             parameters: body
                 .inputs
                 .iter()
@@ -143,9 +151,9 @@ impl Linker {
         function: &Function,
         layout: Option<StackLayout>,
     ) -> Result<(Function, validate::Plan), Error> {
-        let plan = validate::analyse(function, layout, self)?;
+        let plan = validate::analyse(function, layout, self, false)?;
         let body = simplify::run(function, &plan);
-        let plan = validate::analyse(&body, layout, self)?;
+        let plan = validate::analyse(&body, layout, self, true)?;
         Ok((body, plan))
     }
 

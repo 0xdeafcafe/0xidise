@@ -320,6 +320,9 @@ fn block(
         Exit::Call {
             target, arguments, ..
         }
+        | Exit::CallMany {
+            target, arguments, ..
+        }
         | Exit::TailCall {
             target, arguments, ..
         } => {
@@ -372,24 +375,42 @@ fn block(
                     true,
                 )
             };
+            // Scalar calls to a tuple definition request the primary word.
+            let results = body.exit.call_results();
+            let (call, fallible) =
+                if results.len() <= 1 && plan.link.as_ref().is_some_and(|s| s.outputs.len() > 1) {
+                    let propagate = if fallible { "?" } else { "" };
+                    (format!("{call}{propagate}.0"), false)
+                } else {
+                    (call, fallible)
+                };
             // A continuation that only forwards the result needs no binding.
             // Keep the transfer kind and all observable operations intact.
-            if let Exit::Call { next, .. } = &body.exit
-                && !forwards_result(next, scope.len())
+            if let Exit::Call { next, .. } | Exit::CallMany { next, .. } = &body.exit
+                && (results.len() > 1 || !forwards_result(next, scope.len()))
             {
                 let child = &plan.children[0];
-                let name = if child.uses[scope.len()] == 0 {
-                    "_".to_owned()
+                let mut names = Vec::new();
+                for &ty in results {
+                    let name = if child.uses[scope.len()] == 0 {
+                        "_".to_owned()
+                    } else {
+                        fresh_name(if ty == Type::Bool { "flag" } else { "result" }, &scope)
+                    };
+                    scope.push(Some(Expr {
+                        text: name.clone(),
+                        ty,
+                        atomic: true,
+                    }));
+                    names.push(name);
+                }
+                let pattern = if names.len() == 1 {
+                    names.pop().unwrap()
                 } else {
-                    fresh_name("result", &scope)
+                    format!("({})", names.join(", "))
                 };
                 let propagate = if fallible { "?" } else { "" };
-                writeln!(out, "{indent}let {name} = {call}{propagate};").unwrap();
-                scope.push(Some(Expr {
-                    text: name,
-                    ty: Type::U32,
-                    atomic: true,
-                }));
+                writeln!(out, "{indent}let {pattern} = {call}{propagate};").unwrap();
                 block(next, child, &scope, access, indent, out);
             } else if !fallible && !matches!(access, Access::Pure) {
                 writeln!(out, "{indent}Ok({call})").unwrap();
@@ -397,8 +418,21 @@ fn block(
                 writeln!(out, "{indent}{call}").unwrap();
             }
         }
-        Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
-            let text = resolve(*value, &scope).text;
+        Exit::Return(_) | Exit::ReturnWithStack { .. } | Exit::ReturnMany { .. } => {
+            let text = match &body.exit {
+                Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
+                    resolve(*value, &scope).text
+                }
+                Exit::ReturnMany { values, .. } => format!(
+                    "({})",
+                    values
+                        .iter()
+                        .map(|&v| resolve(v, &scope).text)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                _ => unreachable!(),
+            };
             if !matches!(access, Access::Pure) {
                 writeln!(out, "{indent}Ok({text})").unwrap();
             } else {
@@ -434,7 +468,17 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             atomic: true,
         }));
     }
-    let ret = plan.output.rust();
+    let ret = match plan.outputs.as_slice() {
+        [t] => t.rust().to_owned(),
+        fields => format!(
+            "({})",
+            fields
+                .iter()
+                .map(|t| t.rust())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
     let access = if plan.calls || plan.writes {
         let (prefix, interface) = if plan.calls {
             ("host", "Host")
@@ -476,7 +520,8 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     RustFunction {
         source,
         used_inputs,
-        output: plan.output,
+        output: plan.outputs[0],
+        additional_outputs: plan.outputs[1..].to_vec(),
         reads_memory: plan.reads,
         writes_memory: plan.writes,
         calls_host: plan.calls,

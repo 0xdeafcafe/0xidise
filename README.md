@@ -70,11 +70,23 @@ pub fn sub_00000010(value: u32) -> u32 {
 
 Give [`Linker::define_all`](src/ir/link.rs) a `BTreeMap` from guest addresses to `(Function, Option<StackLayout>)`. It discovers constant targets after simplification and processes callees before callers. Emit the returned sources together in one Rust module. The batch leaves the linker unchanged on error. To add one definition at a time, use `define` in callee-first order. Use `Linker::compile` for a root that calls existing definitions.
 
-Each linked function returns a `u32` and declares one original input per argument word. Inputs may be `u32` or `bool` (nonzero means true). Supply all argument words in the original order. Oxidise checks the full list and uses the callee's live input indices to emit a smaller direct call. It propagates those dependencies through callers. Loads, stores and earlier calls still execute even if their results drop out of the argument list.
+Each linked function has a primary `u32` result and declares one original input per argument word. Inputs may be `u32` or `bool` (nonzero means true). Supply all argument words in the original order. Oxidise checks the full list and uses the callee's live input indices to emit a smaller direct call. It propagates those dependencies through callers. Loads, stores and earlier calls still execute even if their results drop out of the argument list.
 
-`linked_targets` lists direct links in source order. The caller inherits the callee's memory and host requirements. Unresolved targets, dynamic destinations and recursive back edges retain the fallible host interface. Host dispatch is unnecessary for a fully linked graph of pure functions.
+`linked_targets` lists direct links in source order. The caller inherits the callee's memory and host requirements. Scalar transfers to unresolved targets, dynamic destinations and recursive back edges retain the fallible host interface. Host dispatch is unnecessary for a fully linked graph of pure functions.
 
-This recovers the inputs needed for the adapter's chosen result and effects. The adapter still determines the machine calling convention. Only supply definitions whose word result and memory effects cover everything the caller observes. For example, if the callee changes a flag that the continuation reads, represent the extra output explicitly in the adapter or leave that transfer with the host.
+### Returning registers and flags
+
+The [multiple results example](examples/results.rs) emits an addition helper returning `(u32, bool)`. Its caller uses the carry flag to saturate the sum. The standalone program checks both functions against Rust's integer operations.
+
+```sh
+cargo run --offline --example results
+```
+
+Use `Exit::ReturnMany` to return at least two values. All return paths must agree on field count and types. In stack mode supply the restored pointer separately. The emitted function's `output` is the first field and `additional_outputs` lists the remaining field types in order.
+
+Use `Exit::CallMany` with the full list of result types. The continuation inherits the enclosing slots followed by one slot per tuple field. Oxidise checks the list against the linked definition, invokes it once and binds only the fields the continuation uses. A failed call skips the continuation. A tuple call that remains unresolved after simplification is a compile error because the host interface only returns one word. Ordinary `Call` and `TailCall` select the primary word of a linked tuple result.
+
+The adapter decides which machine values to preserve. When a callee can change a register that a caller reads later, return the final value on every path, using the incoming value on paths that preserve it. Keep the same field order across callers. The type checker cannot distinguish two registers of the same type. Check their values against the reference interpreter as well as the final result.
 
 ### Recovering stack slots
 

@@ -93,18 +93,27 @@ impl Scope {
             self.aliases.push(value);
             self.definitions.push(def);
         }
+        let result_count = block.exit.call_results().len();
         match &mut block.exit {
             Exit::Call {
                 target,
                 arguments,
                 next,
+            }
+            | Exit::CallMany {
+                target,
+                arguments,
+                next,
+                ..
             } => {
                 *target = self.resolve(*target);
                 for v in arguments {
                     *v = self.resolve(*v);
                 }
-                self.aliases.push(Slot(self.aliases.len()));
-                self.definitions.push(None);
+                for _ in 0..result_count {
+                    self.aliases.push(Slot(self.aliases.len()));
+                    self.definitions.push(None);
+                }
                 self.block(next, &plan.children[0]);
             }
             Exit::TailCall {
@@ -121,6 +130,14 @@ impl Scope {
                 }
             }
             Exit::Return(v) => *v = self.resolve(*v),
+            Exit::ReturnMany { values, pointer } => {
+                for v in values {
+                    *v = self.resolve(*v);
+                }
+                if let Some(v) = pointer {
+                    *v = self.resolve(*v);
+                }
+            }
             Exit::ReturnWithStack { value, pointer } => {
                 *value = self.resolve(*value);
                 *pointer = self.resolve(*pointer);

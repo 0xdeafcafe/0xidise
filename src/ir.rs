@@ -132,11 +132,25 @@ impl Op {
 #[derive(Clone, Debug)]
 pub enum Exit {
     Return(Value),
+    /// Return a Rust tuple of at least two values. All paths must agree on
+    /// field order and types. Supply the pre-return pointer in stack mode.
+    ReturnMany {
+        values: Vec<Value>,
+        pointer: Option<Value>,
+    },
     /// Dispatch a direct (literal) or indirect (slot) guest target. The
     /// continuation inherits all enclosing slots followed by one u32 result.
     Call {
         target: Value,
         arguments: Vec<Value>,
+        next: Box<Block>,
+    },
+    /// A linked tuple call appends one slot per result, in declaration order.
+    /// The entire signature must match a definition in the linker.
+    CallMany {
+        target: Value,
+        arguments: Vec<Value>,
+        results: Vec<Type>,
         next: Box<Block>,
     },
     /// Return the host result without a continuation. Supply the pre-transfer
@@ -157,6 +171,17 @@ pub enum Exit {
         yes: Box<Block>,
         no: Box<Block>,
     },
+}
+
+impl Exit {
+    /// Slots appended on entry to a call continuation.
+    fn call_results(&self) -> &[Type] {
+        match self {
+            Self::Call { .. } => &[Type::U32],
+            Self::CallMany { results, .. } => results,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -210,7 +235,10 @@ pub struct RustFunction {
     pub source: String,
     /// Original parameter indices retained in the emitted signature.
     pub used_inputs: Vec<usize>,
+    /// Scalar result, or the first field of a tuple.
     pub output: Type,
+    /// Remaining tuple fields in slot order. Empty for scalar functions.
+    pub additional_outputs: Vec<Type>,
     /// Includes reads performed by linked callees.
     pub reads_memory: bool,
     /// Includes writes performed by linked callees.
