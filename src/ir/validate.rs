@@ -14,6 +14,17 @@ pub(super) struct Plan {
     pub children: Vec<Plan>,
 }
 
+impl Plan {
+    pub fn link_depth(&self) -> usize {
+        self.children
+            .iter()
+            .map(Self::link_depth)
+            .chain(self.link.iter().map(|callee| callee.depth + 1))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 fn valid_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_lowercase())
         && s.bytes()

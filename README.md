@@ -74,6 +74,24 @@ Each linked function has a primary `u32` result and declares one original input 
 
 `linked_targets` lists direct links in source order. The caller inherits the callee's memory and host requirements. Scalar transfers to unresolved targets, dynamic destinations and recursive back edges retain the fallible host interface. Host dispatch is unnecessary for a fully linked graph of pure functions.
 
+### Discovering a call graph
+
+Start with one or more entry addresses and supply a resolver. The [graph example](examples/graph.rs) links a returning call, a tail call and a memory read. Its generated program checks the result and propagates a read error through both calls.
+
+```sh
+cargo run --offline --example graph
+```
+
+```rust
+let graph = linker.link_from([entry], |id| {
+    Ok(lift(id).map(|function| (function, None)))
+})?;
+```
+
+Return `Some((function, layout))` for a known address, `None` for an unavailable address or an error to abort. Oxidise simplifies the IR before following literal targets. It requests each reachable address at most once per operation, reuses registered dependencies and emits shared callees once. A missing or already registered root, a resolver error or a validation error leaves the linker unchanged. The error includes the failing address.
+
+`graph.functions` contains the new definitions. Emit them alongside any earlier definitions. Each function's `link_depth` counts the longest static chain of direct Rust calls and tail calls below it. A leaf has depth zero. `graph.boundaries` identifies each remaining host transfer in the new bodies by caller, transfer kind and reason (`Missing`, `Indirect` or `Recursive`). Check the root's `calls_host` to include host requirements inherited from earlier definitions. The host can only return a single word.
+
 ### Returning registers and flags
 
 The [multiple results example](examples/results.rs) emits an addition helper returning `(u32, bool)`. Its caller uses the carry flag to saturate the sum. The standalone program checks both functions against Rust's integer operations.

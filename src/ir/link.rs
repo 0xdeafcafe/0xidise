@@ -1,10 +1,13 @@
 //! Recover a word calling convention from validated callee inputs.
 use super::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Use [Linker::define_all] to discover callee-first order, or register
+/// Use [Linker::link_from] to discover a graph from entry points,
+/// [Linker::define_all] to link a complete batch, or register
 /// individual definitions with [Linker::define]. Resolved literal targets
-/// become Rust calls. Other transfers retain host dispatch.
+/// become Rust calls. Unresolved scalar transfers retain host dispatch.
+/// Unresolved calls requiring multiple results fail validation.
 /// Place the definitions and callers in the same Rust module.
 #[derive(Clone, Default)]
 pub struct Linker {
@@ -16,6 +19,7 @@ pub(super) struct Signature {
     pub target: u32,
     pub parameters: Vec<(usize, Type)>,
     pub outputs: Vec<Type>,
+    pub depth: usize,
     pub reads: bool,
     pub writes: bool,
     pub calls: bool,
@@ -28,64 +32,170 @@ impl Signature {
     }
 }
 
+/// Newly emitted functions and the dispatch sites left in their bodies.
+#[derive(Debug, Default)]
+pub struct LinkedGraph {
+    pub functions: BTreeMap<u32, RustFunction>,
+    pub boundaries: Vec<HostBoundary>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostBoundary {
+    pub caller: u32,
+    pub kind: Transfer,
+    pub target: HostTarget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostTarget {
+    Indirect,
+    Missing(u32),
+    Recursive(u32),
+}
+
+// The block tree has already passed the control-flow nesting limit.
+fn transfers(block: &Block, out: &mut Vec<(Transfer, Value)>) {
+    match &block.exit {
+        Exit::Branch { yes, no, .. } => {
+            transfers(yes, out);
+            transfers(no, out);
+        }
+        Exit::Call { target, next, .. } | Exit::CallMany { target, next, .. } => {
+            out.push((Transfer::Call, *target));
+            transfers(next, out);
+        }
+        Exit::TailCall { target, .. } => out.push((Transfer::Tail, *target)),
+        _ => {}
+    }
+}
+
+type Definition<'a> = (Cow<'a, Function>, Option<StackLayout>);
+
 impl Linker {
+    /// Resolve only the functions reachable from the supplied guest addresses.
+    /// The resolver returns None for an unavailable target, or an error to
+    /// abort the whole link. Each address is requested at most once.
+    /// Missing and already defined roots are errors. Previously defined
+    /// dependencies are reused. The linker is unchanged on failure.
+    pub fn link_from(
+        &mut self,
+        roots: impl IntoIterator<Item = u32>,
+        mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
+    ) -> Result<LinkedGraph, (u32, Error)> {
+        self.discover(roots, |id| {
+            Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
+        })
+    }
+
     /// Link a batch by guest address. Follow direct calls after simplification,
-    /// cutting recursive back edges at the host boundary. On error the original
-    /// definitions remain unchanged. The error includes the failing address.
+    /// cutting scalar recursive back edges at the host boundary. On error the
+    /// original definitions remain unchanged.
     pub fn define_all(
         &mut self,
         batch: &BTreeMap<u32, (Function, Option<StackLayout>)>,
     ) -> Result<BTreeMap<u32, RustFunction>, (u32, Error)> {
-        fn targets(block: &Block, out: &mut Vec<u32>) {
-            match &block.exit {
-                Exit::Branch { yes, no, .. } => {
-                    targets(yes, out);
-                    targets(no, out);
-                }
-                Exit::Call { target, .. }
-                | Exit::CallMany { target, .. }
-                | Exit::TailCall { target, .. } => {
-                    if let Value::Literal(Type::U32, n) = *target {
-                        out.push(n as u32);
-                    }
-                    if let Exit::Call { next, .. } | Exit::CallMany { next, .. } = &block.exit {
-                        targets(next, out);
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.discover(batch.keys().copied(), |id| {
+            Ok(batch
+                .get(&id)
+                .map(|(f, layout)| (Cow::Borrowed(f), *layout)))
+        })
+        .map(|graph| graph.functions)
+    }
 
+    fn discover<'a>(
+        &mut self,
+        roots: impl IntoIterator<Item = u32>,
+        mut resolve: impl FnMut(u32) -> Result<Option<Definition<'a>>, Error>,
+    ) -> Result<LinkedGraph, (u32, Error)> {
+        enum Work {
+            Visit(u32),
+            Emit(u32, Function, Option<StackLayout>, Vec<(Transfer, Value)>),
+        }
+        let roots: BTreeSet<_> = roots.into_iter().collect();
+        let error = |id, message| {
+            (
+                id,
+                Error {
+                    path: vec![],
+                    operation: None,
+                    message,
+                },
+            )
+        };
         let mut pending = self.clone();
-        let mut code = BTreeMap::new();
-        let mut visited = BTreeSet::new();
-        // Use an explicit DFS stack so long guest call chains don't consume
-        // the compiler's own call stack.
-        let mut work = Vec::new();
-        for &root in batch.keys() {
-            work.push((root, false));
-            while let Some((id, emit)) = work.pop() {
-                let Some((function, layout)) = batch.get(&id) else {
-                    continue;
-                };
-                if emit {
-                    let generated = pending.define(id, function, *layout).map_err(|e| (id, e))?;
-                    code.insert(id, generated);
-                } else if visited.insert(id) {
-                    // Discover targets before requiring tuple definitions. Only
-                    // the later define pass may emit code.
+        let mut graph = LinkedGraph::default();
+        let mut seen = BTreeSet::new();
+        let mut missing = BTreeSet::new();
+        // Keep the guest call chain off the compiler's own call stack.
+        let mut work: Vec<_> = roots.iter().rev().copied().map(Work::Visit).collect();
+        while let Some(step) = work.pop() {
+            match step {
+                Work::Visit(id) => {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if self.definitions.contains_key(&id) {
+                        if roots.contains(&id) {
+                            return Err(error(id, "duplicate link target"));
+                        }
+                        continue;
+                    }
+                    let Some((function, layout)) = resolve(id).map_err(|e| (id, e))? else {
+                        if roots.contains(&id) {
+                            return Err(error(id, "missing link root"));
+                        }
+                        missing.insert(id);
+                        continue;
+                    };
                     let plan =
-                        validate::analyse(function, *layout, self, false).map_err(|e| (id, e))?;
-                    let body = simplify::run(function, &plan);
+                        validate::analyse(&function, layout, self, false).map_err(|e| (id, e))?;
+                    let body = simplify::run(&function, &plan);
                     let mut edges = Vec::new();
-                    targets(&body.body, &mut edges);
-                    work.push((id, true));
-                    work.extend(edges.into_iter().rev().map(|t| (t, false)));
+                    transfers(&body.body, &mut edges);
+                    let targets: Vec<_> = edges
+                        .iter()
+                        .rev()
+                        .filter_map(|&(_, v)| match v {
+                            Value::Literal(Type::U32, n) => Some(Work::Visit(n as u32)),
+                            _ => None,
+                        })
+                        .collect();
+                    work.push(Work::Emit(id, body, layout, edges));
+                    work.extend(targets);
+                }
+                Work::Emit(id, body, layout, edges) => {
+                    // At postorder emission every direct target has been visited.
+                    // An available but unfinished definition is an ancestor.
+                    for (kind, v) in edges {
+                        let target = match v {
+                            Value::Slot(_) => HostTarget::Indirect,
+                            Value::Literal(_, n) => {
+                                let t = n as u32;
+                                if pending.definitions.contains_key(&t) {
+                                    continue;
+                                }
+                                if missing.contains(&t) {
+                                    HostTarget::Missing(t)
+                                } else {
+                                    HostTarget::Recursive(t)
+                                }
+                            }
+                        };
+                        graph.boundaries.push(HostBoundary {
+                            caller: id,
+                            kind,
+                            target,
+                        });
+                    }
+                    // Recompute liveness with the resolved signatures, using
+                    // the very same simplified body that supplied the edges.
+                    let generated = pending.register(id, &body, layout).map_err(|e| (id, e))?;
+                    graph.functions.insert(id, generated);
                 }
             }
         }
         *self = pending;
-        Ok(code)
+        Ok(graph)
     }
 
     /// Emit and register a function with a primary word result. Each original input
@@ -97,6 +207,17 @@ impl Linker {
         function: &Function,
         layout: Option<StackLayout>,
     ) -> Result<RustFunction, Error> {
+        let plan = validate::analyse(function, layout, self, false)?;
+        let body = simplify::run(function, &plan);
+        self.register(target, &body, layout)
+    }
+
+    fn register(
+        &mut self,
+        target: u32,
+        body: &Function,
+        layout: Option<StackLayout>,
+    ) -> Result<RustFunction, Error> {
         let error = |message| Error {
             path: vec![],
             operation: None,
@@ -105,7 +226,7 @@ impl Linker {
         if self.definitions.contains_key(&target) {
             return Err(error("duplicate link target"));
         }
-        let (body, plan) = self.prepare(function, layout)?;
+        let plan = validate::analyse(body, layout, self, true)?;
         if plan.outputs[0] != Type::U32
             || body
                 .inputs
@@ -119,6 +240,7 @@ impl Linker {
         let signature = Signature {
             target,
             outputs: plan.outputs.clone(),
+            depth: plan.link_depth(),
             parameters: body
                 .inputs
                 .iter()
@@ -131,7 +253,7 @@ impl Linker {
             calls: plan.calls,
             arity: body.inputs.len(),
         };
-        let code = emit::render(&body, &plan, &signature.name());
+        let code = emit::render(body, &plan, &signature.name());
         self.definitions.insert(target, signature);
         Ok(code)
     }
@@ -142,19 +264,10 @@ impl Linker {
         function: &Function,
         layout: Option<StackLayout>,
     ) -> Result<RustFunction, Error> {
-        let (body, plan) = self.prepare(function, layout)?;
-        Ok(emit::render(&body, &plan, "candidate"))
-    }
-
-    fn prepare(
-        &self,
-        function: &Function,
-        layout: Option<StackLayout>,
-    ) -> Result<(Function, validate::Plan), Error> {
         let plan = validate::analyse(function, layout, self, false)?;
         let body = simplify::run(function, &plan);
         let plan = validate::analyse(&body, layout, self, true)?;
-        Ok((body, plan))
+        Ok(emit::render(&body, &plan, "candidate"))
     }
 
     pub(super) fn resolve(

@@ -526,5 +526,6 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         writes_memory: plan.writes,
         calls_host: plan.calls,
         linked_targets,
+        link_depth: plan.link_depth(),
     }
 }

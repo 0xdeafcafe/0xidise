@@ -9,7 +9,7 @@ mod memory;
 mod simplify;
 mod stack;
 mod validate;
-pub use link::Linker;
+pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::Memory;
 pub use stack::StackLayout;
 include!("ir/host.rs");
@@ -247,6 +247,9 @@ pub struct RustFunction {
     pub calls_host: bool,
     /// Directly linked targets, in source order, including repeated calls.
     pub linked_targets: Vec<u32>,
+    /// Longest chain of direct Rust calls below this function, in edges.
+    /// Zero for a leaf or a function that only dispatches through the host.
+    pub link_depth: usize,
 }
 
 impl Function {
