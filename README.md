@@ -2,7 +2,30 @@
 
 Oxidise generates small Rust expressions locally and checks candidate translations against a reference implementation. The crate has no external dependencies. It runs offline on the CPU. Unsolved cases return `unsupported`. There is no remote model or paid fallback.
 
-## Local synthesis
+## Two inputs and conditional reads
+
+The [trace engine](src/trace.rs) takes successful examples of a single function. Each line contains two unsigned inputs, the return value, and up to two read triples in execution order. Each triple contains a byte address, width in bytes (1, 2 or 4) and the zero-extended word returned by the read. All numbers are decimal u32 values. Supply a separate input stream for each function.
+
+This example reads a pointer at `x + 4`. A null pointer returns `y`. Otherwise the candidate reads a word at the pointer plus eight and adds it to `y`.
+
+```sh
+cargo run --offline --release -- trace <<'DATA'
+100 7 7 104 4 0
+200 9 9 204 4 0
+300 7 12 304 4 1000 1008 2 5
+400 6 10 404 4 2000 2008 2 4
+600 205 214 604 4 200 208 2 9
+500 11 20 504 4 3000 3008 2 9
+DATA
+```
+
+The emitted function takes two words and a fallible read callback. It propagates the first read error. A path may skip one or both reads. Addresses can be absolute or an input or prior read plus a wrapping offset. The grammar allows one conditional, signed and unsigned comparisons, sign extension, zero tests, arithmetic, shifts, bitwise operations and low-byte or low-word replacement. Stores, loops, external calls and inferred type names remain outside this grammar.
+
+`trace` tries a fixed order. `trace-guided` trains a second local network on synthetic pairs to rank eight binary operations for groups of at least ten examples. Both check every successful trace, including read address, width and order. The network cannot prune alternatives. Fixed order avoids the cost of inference when there are few candidates. In Rust, reuse `trace::Engine` across functions and call `solve(&traces, guided)`.
+
+Examples can underdetermine branches and constants. Keep additional inputs for validation, cover both branch outcomes, and force a fault at each observed read. Never represent a failed or unavailable read as a successful zero.
+
+## Single-input synthesis
 
 The generator consumes observations of one deterministic `u32 -> u32` function. An adapter supplies the calling convention and runs a lifted-code interpreter or another reference implementation. Oxidise does not parse arbitrary C, recover types or infer a whole function's effects.
 
@@ -29,7 +52,7 @@ Reuse one engine per batch. The last argument can reject a candidate and resume 
 
 The network has 80 inputs, 16 ReLU units and eight outputs. Search tries up to 1,368 prefixes. The extra observations cover small values, word boundaries and every carry position near unsigned wraparound for an 8-bit addend. Some constants are indistinguishable on these inputs. The solver does not enumerate every possible constant.
 
-## CLI
+## Single-input CLI
 
 Build and exercise the two-operation search on a byte extractor.
 

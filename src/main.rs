@@ -7,6 +7,7 @@ use std::time::Instant;
 fn main() -> Result<(), String> {
     let mode = std::env::args().nth(1).unwrap_or_default();
     match mode.as_str() {
+        "trace" | "trace-guided" => trace(mode == "trace-guided")?,
         "probes" | "inputs" => {
             let mut xs = PROBES.to_vec();
             if mode == "inputs" {
@@ -44,7 +45,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise trace | trace-guided | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -172,4 +173,50 @@ fn benchmark() {
     };
     measure("neural", &|sig| net.propose(sig));
     measure("search", &Signature::search);
+}
+
+fn trace(guided: bool) -> Result<(), String> {
+    use oxidise::trace::{Engine, Read, Trace};
+    let mut traces = Vec::new();
+    for (n, line) in io::stdin().lock().lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        let words = line
+            .split_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("line {}: {e}", n + 1))?;
+        if !matches!(words.len(), 3 | 6 | 9) {
+            return Err(format!(
+                "line {}: expected x y output and at most two address width value triples",
+                n + 1
+            ));
+        }
+        let mut reads = Vec::new();
+        for &[address, width, value] in words[3..].as_chunks::<3>().0 {
+            let width =
+                u8::try_from(width).map_err(|_| format!("line {}: invalid read width", n + 1))?;
+            reads.push(Read {
+                address,
+                width,
+                value,
+            });
+        }
+        let t = Trace {
+            inputs: [words[0], words[1]],
+            output: words[2],
+            reads,
+        };
+        if !t.valid() {
+            return Err(format!("line {}: invalid read width or value", n + 1));
+        }
+        traces.push(t);
+    }
+    if traces.is_empty() {
+        return Err("empty trace set".into());
+    }
+    match Engine::default().solve(&traces, guided) {
+        Some(p) => println!("{}", p.rust()),
+        None => println!("unsupported"),
+    }
+    Ok(())
 }

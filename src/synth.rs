@@ -201,6 +201,12 @@ impl Network {
     pub(crate) fn train_with(
         example: impl Fn(usize, u32, &mut dyn FnMut() -> u32) -> Signature,
     ) -> Self {
+        Self::train_features(|label, k, rng| example(label, k, rng).features())
+    }
+
+    pub(crate) fn train_features(
+        example: impl Fn(usize, u32, &mut dyn FnMut() -> u32) -> [f32; INPUT],
+    ) -> Self {
         let mut seed = 0x915c_b77du32;
         let mut random = || {
             seed ^= seed << 13;
@@ -222,14 +228,18 @@ impl Network {
             } else {
                 random() | 1
             };
-            let sig = example(label, k, &mut random);
-            net.update(&sig.features(), label);
+            let features = example(label, k, &mut random);
+            net.update(&features, label);
         }
         net
     }
 
     pub(crate) fn ranking(&self, sig: &Signature) -> [usize; OUTPUT] {
-        let (_, logits) = self.forward(&sig.features());
+        self.rank_features(&sig.features())
+    }
+
+    pub(crate) fn rank_features(&self, features: &[f32; INPUT]) -> [usize; OUTPUT] {
+        let (_, logits) = self.forward(features);
         let mut order = array::from_fn(|i| i);
         order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
         order

@@ -2,4 +2,5 @@
 //! reference interpreter, memory model, and choice of observable effects.
 pub mod hybrid;
 pub mod synth;
+pub mod trace;
 pub mod verify;
