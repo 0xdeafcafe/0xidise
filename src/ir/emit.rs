@@ -254,7 +254,7 @@ fn block(
             scope.push(None);
             continue;
         }
-        let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) if j == i);
+        let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) | Exit::ReturnWithStack{value:Value::Slot(j),..} if j == i);
         // All remaining operations are pure and unused if this load is
         // returned directly. Earlier reads must still run in order.
         if returned
@@ -274,14 +274,20 @@ fn block(
             scope.push(None);
             continue;
         }
-        if load || plan.uses[i] > 1 || (!returned && expr.text.len() > 56) {
-            let prefix = match (load, ty) {
+        let location = plan.frame.as_ref().and_then(|frame| match op {
+            Op::Load { address, .. } => frame.name(address, ty.bits() / 8),
+            _ => frame
+                .name(Value::Slot(i), 1)
+                .map(|name| format!("{name}_addr")),
+        });
+        if load || plan.uses[i] > 1 || (!returned && (location.is_some() || expr.text.len() > 56)) {
+            let prefix = location.as_deref().unwrap_or(match (load, ty) {
                 (true, Type::U8) => "byte",
                 (true, Type::U16) => "halfword",
                 (true, _) => "word",
                 (_, Type::Bool) => "condition",
                 _ => "value",
-            };
+            });
             let mut name = prefix.to_owned();
             let mut n = 2;
             while scope.iter().flatten().any(|e| e.text == name) {
@@ -298,7 +304,7 @@ fn block(
         scope.push(Some(expr));
     }
     match &body.exit {
-        Exit::Return(value) => {
+        Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
             let text = resolve(*value, &scope).text;
             if !matches!(access, Access::Pure) {
                 writeln!(out, "{indent}Ok({text})").unwrap();

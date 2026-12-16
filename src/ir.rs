@@ -6,8 +6,10 @@
 mod emit;
 mod memory;
 mod simplify;
+mod stack;
 mod validate;
 pub use memory::Memory;
+pub use stack::StackLayout;
 
 /// Include this once in a standalone module containing generated writers.
 /// A caller linked to Oxidise can instead import [Memory].
@@ -124,6 +126,12 @@ impl Op {
 #[derive(Clone, Debug)]
 pub enum Exit {
     Return(Value),
+    /// Return value and stack pointer immediately before ABI return cleanup.
+    /// Use on every leaf when calling [Function::compile_with_stack].
+    ReturnWithStack {
+        value: Value,
+        pointer: Value,
+    },
     Branch {
         condition: Value,
         yes: Box<Block>,
@@ -191,9 +199,19 @@ pub struct RustFunction {
 impl Function {
     /// Validate every operation and both sides of each branch before emitting.
     pub fn compile(&self) -> Result<RustFunction, Error> {
-        let plan = validate::analyse(self)?;
+        self.compile_inner(None)
+    }
+
+    /// Recover fixed stack addresses and require a balanced frame on every
+    /// return path. All accesses remain observable through the memory adapter.
+    pub fn compile_with_stack(&self, layout: StackLayout) -> Result<RustFunction, Error> {
+        self.compile_inner(Some(layout))
+    }
+
+    fn compile_inner(&self, layout: Option<StackLayout>) -> Result<RustFunction, Error> {
+        let plan = validate::analyse(self, layout)?;
         let function = simplify::run(self, &plan);
-        let plan = validate::analyse(&function)?;
+        let plan = validate::analyse(&function, layout)?;
         Ok(emit::render(&function, &plan))
     }
 }

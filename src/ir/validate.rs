@@ -1,7 +1,9 @@
+use super::stack::Frame;
 use super::*;
 use std::collections::BTreeSet;
 
 pub(super) struct Plan {
+    pub frame: Option<Frame>,
     pub types: Vec<Type>,
     pub uses: Vec<usize>,
     pub output: Type,
@@ -71,7 +73,7 @@ fn valid_name(s: &str) -> bool {
         )
 }
 
-pub(super) fn analyse(f: &Function) -> Result<Plan, Error> {
+pub(super) fn analyse(f: &Function, layout: Option<StackLayout>) -> Result<Plan, Error> {
     let mut names = BTreeSet::new();
     if !f
         .inputs
@@ -85,7 +87,15 @@ pub(super) fn analyse(f: &Function) -> Result<Plan, Error> {
         });
     }
     let inputs: Vec<_> = f.inputs.iter().map(|(_, ty)| *ty).collect();
-    block(&f.body, &inputs, &mut vec![])
+    let frame = layout
+        .map(|layout| Frame::new(layout, &inputs))
+        .transpose()
+        .map_err(|message| Error {
+            path: vec![],
+            operation: None,
+            message,
+        })?;
+    block(&f.body, &inputs, &mut vec![], frame)
 }
 
 type Check = Result<Type, &'static str>;
@@ -174,7 +184,12 @@ fn used(uses: &mut [usize], v: Value) {
     }
 }
 
-fn block(body: &Block, outer: &[Type], path: &mut Vec<bool>) -> Result<Plan, Error> {
+fn block(
+    body: &Block,
+    outer: &[Type],
+    path: &mut Vec<bool>,
+    mut frame: Option<Frame>,
+) -> Result<Plan, Error> {
     let error = |operation, message| Error {
         path: path.clone(),
         operation,
@@ -188,13 +203,32 @@ fn block(body: &Block, outer: &[Type], path: &mut Vec<bool>) -> Result<Plan, Err
         let t = infer(op, &types).map_err(|why| error(Some(i), why))?;
         if op.produces_value() {
             types.push(t);
+            if let Some(frame) = &mut frame {
+                frame.push(op)
+            }
         }
     }
     let mut uses = vec![0; types.len()];
     let mut reads = false;
     let mut writes = false;
     let (output, children) = match &body.exit {
-        Exit::Return(value) => {
+        Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
+            match (&frame, &body.exit) {
+                (Some(frame), Exit::ReturnWithStack { pointer, .. }) => {
+                    ty(*pointer, &types).map_err(|why| error(None, why))?;
+                    if frame.offset(*pointer) != Some(0) {
+                        return Err(error(
+                            None,
+                            "cannot establish entry stack pointer at return",
+                        ));
+                    }
+                }
+                (Some(_), _) => return Err(error(None, "return requires a stack pointer")),
+                (None, Exit::ReturnWithStack { .. }) => {
+                    return Err(error(None, "stack return requires a stack layout"));
+                }
+                _ => {}
+            }
             let t = ty(*value, &types).map_err(|why| error(None, why))?;
             used(&mut uses, *value);
             (t, None)
@@ -206,7 +240,7 @@ fn block(body: &Block, outer: &[Type], path: &mut Vec<bool>) -> Result<Plan, Err
             used(&mut uses, *condition);
             let mut visit = |side, child: &Block| {
                 path.push(side);
-                let result = block(child, &types, path);
+                let result = block(child, &types, path, frame.clone());
                 path.pop();
                 result
             };
@@ -261,6 +295,7 @@ fn block(body: &Block, outer: &[Type], path: &mut Vec<bool>) -> Result<Plan, Err
         }
     }
     Ok(Plan {
+        frame,
         types,
         uses,
         output,

@@ -69,6 +69,11 @@ impl Scope {
                     ty,
                 },
             };
+            let mapped = plan
+                .frame
+                .as_ref()
+                .and_then(|frame| frame.canonical(i))
+                .unwrap_or(mapped);
             let mut def = None;
             let value = match self.fold(mapped, plan.types[i], &plan.types) {
                 Fold::Alias(v) => v,
@@ -90,6 +95,10 @@ impl Scope {
         }
         match &mut block.exit {
             Exit::Return(v) => *v = self.resolve(*v),
+            Exit::ReturnWithStack { value, pointer } => {
+                *value = self.resolve(*value);
+                *pointer = self.resolve(*pointer);
+            }
             Exit::Branch { condition, yes, no } => {
                 *condition = self.resolve(*condition);
                 let [a, b] = plan.children.as_deref().unwrap();

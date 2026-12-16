@@ -36,6 +36,20 @@ Import `oxidise::ir::Memory` in the generated module or prepend `oxidise::ir::ME
 
 Accesses on the chosen path execute in order, including repeated stores and unused reads. The first error propagates immediately. Earlier writes remain committed. Oxidise performs no rollback and makes no atomicity guarantee for an individual access or a sequence of accesses.
 
+### Recovering stack slots
+
+The [stack example](examples/stack.rs) loads a stack argument, saves it in a local slot, writes through another pointer and reads the slot back. That pointer can alias the slot.
+
+```sh
+cargo run --offline --example stack
+```
+
+For a downward-growing stack, pass a [`StackLayout`](src/ir/stack.rs) to `compile_with_stack`. Set `pointer` to the index of the entry stack pointer in the original inputs. Set `first_argument` and `argument_stride` in bytes according to the calling convention. Use `Exit::ReturnWithStack` on every leaf with the stack pointer immediately before the return instruction performs its own cleanup. The adapter supplies the actual pointer expression and models the return convention.
+
+Oxidise tracks constant offsets through wrapping 32-bit addition and subtraction. A select preserves a known offset only when both values have the same offset. Every return must restore the entry pointer, including branches later removed by simplification. Unknown offsets at return produce an error with the branch path. Ordinary `compile()` takes `Exit::Return` and makes no stack assumptions.
+
+With the first argument at +4 and a four-byte stride, `(sp - 8) + 12` becomes `sp.wrapping_add(4u32)` and the address is named `arg_1_addr`. The name `local_4_addr` denotes four bytes below the entry pointer. These names describe locations. They do not establish original source types, ownership or disjointness. Reads and writes still go through the memory adapter, including accesses used to save and restore registers.
+
 ### Simplifying lifted operations
 
 After validation the [simplifier](src/ir/simplify.rs) reuses pure expressions within their scope, removes redundant casts and masks, and recovers comparisons from arithmetic. For example, a zero test on `x.wrapping_sub(y)` becomes `x == y`. For signed less-than, the subtraction's sign bit alone is insufficient when the subtraction overflows. Oxidise checks for the corresponding overflow calculation on those same operands before emitting a signed comparison.
