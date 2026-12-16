@@ -503,6 +503,19 @@ fn main(){
 
 #[test]
 fn x87_arithmetic_rounds_at_the_store() {
+    // fld [eax]; fdiv [eax]; fstp [ecx]. Invalid results keep the x87 sign.
+    float_leaf(
+        "x87-invalid",
+        &[0xd9, 0, 0xd8, 0x30, 0xd9, 0x19, 0xc3],
+        r#"
+fn main() {
+    assert_eq!(run(0), [0xffc00000]);
+    assert_eq!(run(0x7f800000), [0xffc00000]);
+    assert_eq!(run(0x7f800123), [0x7fc00123]);
+    assert_eq!(run(0xffc00123), [0xffc00123]);
+    assert_eq!(run(1), [1f32.to_bits()]);
+}"#,
+    );
     // fld1; fld [eax]; fsubp st(1),st(0); fstp [ecx]
     float_leaf(
         "x87-sub",
@@ -530,6 +543,7 @@ fn main(){
         &[0xd9, 0, 0xd9, 0xfa, 0xd9, 0x19, 0xc3],
         r#"
 fn main(){
+    assert_eq!(run((-1.0f32).to_bits()),[0xffc00000]);
     for x in [-0.0f32,2.0,9.0,f32::from_bits(1)] {
         assert_eq!(run(x.to_bits()),[x.sqrt().to_bits()]);
     }

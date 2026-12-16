@@ -53,6 +53,42 @@ impl Stack {
 }
 
 impl Builder {
+    // The host can choose its own NaN sign and payload. x87 instead
+    // returns the negative indefinite for invalid arithmetic on numbers.
+    // With NaN operands, unsigned magnitudes rank NaNs above infinity,
+    // quiet above signalling, and larger payloads first. Ties keep ST(dst).
+    fn float_result(&mut self, result: Value, dst: Value, src: Option<Value>) -> Value {
+        let abs = 0x7fff_ffffu32.into();
+        let inf = 0x7f80_0000u32.into();
+        let magnitude = self.bin(B::And, dst, abs);
+        let operand = if let Some(src) = src {
+            let other = self.bin(B::And, src, abs);
+            let condition = self.bin(B::Ult, magnitude, other);
+            self.emit(Op::Select {
+                condition,
+                yes: src,
+                no: dst,
+            })
+        } else {
+            dst
+        };
+        let largest = self.bin(B::And, operand, abs);
+        let input_nan = self.bin(B::Ult, inf, largest);
+        let quiet = self.bin(B::Or, operand, 0x0040_0000u32.into());
+        let nan = self.emit(Op::Select {
+            condition: input_nan,
+            yes: quiet,
+            no: 0xffc0_0000u32.into(),
+        });
+        let magnitude = self.bin(B::And, result, abs);
+        let condition = self.bin(B::Ult, inf, magnitude);
+        self.emit(Op::Select {
+            condition,
+            yes: nan,
+            no: result,
+        })
+    }
+
     pub(super) fn x87(&mut self, i: &Instruction) -> Result<()> {
         use Code::*;
         let mut stack = self.state.fp;
@@ -116,7 +152,9 @@ impl Builder {
                 stack.slots[0] = Some(top);
             }
             Fsqrt => {
-                let bits = self.emit(Op::Unary(Unary::F32Sqrt, stack.get(0)?.operand()?));
+                let input = stack.get(0)?.operand()?;
+                let result = self.emit(Op::Unary(Unary::F32Sqrt, input));
+                let bits = self.float_result(result, input, None);
                 stack.slots[0] = Some(Float { bits, exact: false });
             }
             Fadd_m32fp | Fmul_m32fp | Fsub_m32fp | Fsubr_m32fp | Fdiv_m32fp | Fdivr_m32fp
@@ -133,6 +171,7 @@ impl Builder {
                     )
                 };
                 let mut left = stack.get(dst)?.operand()?;
+                let operands = (left, right);
                 let m = i.mnemonic();
                 if matches!(m, M::Fsubr | M::Fsubrp | M::Fdivr | M::Fdivrp) {
                     std::mem::swap(&mut left, &mut right);
@@ -143,7 +182,8 @@ impl Builder {
                     M::Fsub | M::Fsubp | M::Fsubr | M::Fsubrp => B::F32Sub,
                     _ => B::F32Div,
                 };
-                let bits = self.bin(op, left, right);
+                let result = self.bin(op, left, right);
+                let bits = self.float_result(result, operands.0, Some(operands.1));
                 stack.slots[dst] = Some(Float { bits, exact: false });
                 if matches!(
                     m,
