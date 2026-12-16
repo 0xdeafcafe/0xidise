@@ -128,10 +128,7 @@ fn recovers_only_exact_addresses_with_adapter_supplied_spacing() {
         })
         .unwrap();
     assert_eq!(code.used_inputs, [0, 2]);
-    assert!(
-        code.source
-            .contains("let arg_2_addr = sp.wrapping_add(16u32)")
-    );
+    assert!(code.source.contains("let arg_2_addr = sp.wrapping_add(16)"));
     assert!(code.source.contains("let arg_2_2 = read(arg_2_addr, 4)?"));
     assert!(code.source.contains("wrapping_add(arg_2)"));
     assert!(code.source.contains("let word = read("));
@@ -169,7 +166,7 @@ fn compiled_stack_accesses_preserve_aliases_wraparound_and_faults() {
     let code = f.compile_with_stack(LAYOUT).unwrap();
     assert!(
         code.source
-            .contains("let local_4_addr = sp.wrapping_sub(4u32)")
+            .contains("let local_4_addr = sp.wrapping_sub(4)")
     );
     assert!(
         code.source
@@ -179,7 +176,7 @@ fn compiled_stack_accesses_preserve_aliases_wraparound_and_faults() {
         code.source
             .contains("let local_4 = memory.read(local_4_addr, 4)?")
     );
-    assert!(!code.source.contains("wrapping_sub(8u32)"));
+    assert!(!code.source.contains("wrapping_sub(8)"));
     let mut src = format!("{MEMORY_SOURCE}\n{}", code.source);
     src.push_str(
         r#"

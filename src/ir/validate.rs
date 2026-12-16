@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Plan {
     pub restart: bool,
+    pub steps: Vec<counter::Step>,
     pub locals: std::collections::BTreeMap<usize, &'static str>,
     pub fields: std::collections::BTreeMap<usize, views::Site>,
     pub frame: Option<Frame>,
@@ -28,7 +29,7 @@ impl Plan {
     }
 }
 
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_lowercase())
         && s.bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
@@ -177,6 +178,9 @@ fn infer(op: Op, scope: &[Type]) -> Check {
         }
         Op::Unary(op, a) => {
             let t = get(a)?;
+            if op == Unary::F32Sqrt && t != U32 {
+                return Err("f32 square root expects u32 bits");
+            }
             if t == Bool && op != Unary::Not {
                 return Err("invalid boolean unary operation");
             }
@@ -184,6 +188,9 @@ fn infer(op: Op, scope: &[Type]) -> Check {
         }
         Op::Binary(op, a, b) => {
             let (x, y) = (get(a)?, get(b)?);
+            if matches!(op, F32Add | F32Sub | F32Mul | F32Div) && (x != U32 || y != U32) {
+                return Err("f32 arithmetic expects u32 bits");
+            }
             if matches!(op, Shl | Shr | Sar | RotateLeft | RotateRight) {
                 if x == Bool || y == Bool {
                     return Err("shift operands must be integers");
@@ -371,6 +378,7 @@ fn block(
     }
     let mut plan = Plan {
         restart: false,
+        steps: Vec::new(),
         locals: Default::default(),
         fields: Default::default(),
         frame,

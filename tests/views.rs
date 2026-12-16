@@ -27,6 +27,92 @@ fn tail(target: u32, slot: usize) -> Exit {
 }
 
 #[test]
+fn repeated_roles_keep_distinct_offsets_across_readers_and_writers() {
+    let graph = Linker::default()
+        .link_named([1], |id| {
+            let f = match id {
+                1 => node(
+                    vec![
+                        load(0, U32),
+                        Op::Binary(Add, Slot(1), 1u32.into()),
+                        Op::Store {
+                            address: Slot(0),
+                            value: Slot(2),
+                        },
+                        Op::Binary(Add, Slot(0), 40u32.into()),
+                        load(3, U32),
+                        Op::Binary(Sub, Slot(4), 1u32.into()),
+                        Op::Store {
+                            address: Slot(3),
+                            value: Slot(5),
+                        },
+                    ],
+                    tail(2, 0),
+                ),
+                2 => node(
+                    vec![
+                        load(0, U32),
+                        Op::Binary(Add, Slot(0), 40u32.into()),
+                        load(2, U32),
+                        Op::Binary(Add, Slot(1), Slot(3)),
+                    ],
+                    Exit::Return(Slot(4)),
+                ),
+                _ => panic!(),
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let view = &graph.structs[0];
+    let fields = view
+        .fields
+        .iter()
+        .map(|f| (f.offset, f.name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(fields, [(0, "counter_00"), (40, "counter_28")]);
+    for (offset, field) in fields {
+        assert!(view.source.contains(&format!("fn set_{field}<")));
+        assert!(
+            graph.functions[&2]
+                .source
+                .contains(&format!(".read_{field}(")),
+            "{offset}"
+        );
+    }
+    let mut source = format!(
+        "{MEMORY_SOURCE}\n{}\nuse self::{} as entry;\n",
+        view.source, graph.functions[&1].symbol
+    );
+    for f in graph.functions.values() {
+        source.push_str(&f.source);
+    }
+    source.push_str(
+        r#"
+struct Bus([u32;2]);
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()> {
+        assert_eq!(w,4);
+        assert!(matches!(a,0|40));
+        Ok(self.0[a as usize / 40])
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),()> {
+        assert_eq!(w,4);
+        assert!(matches!(a,0|40));
+        self.0[a as usize / 40]=v;
+        Ok(())
+    }
+}
+fn main(){
+    let mut bus=Bus([u32::MAX,0]);
+    assert_eq!(entry(0,&mut bus), Ok(u32::MAX));
+    assert_eq!(bus.0, [0,u32::MAX]);
+}"#,
+    );
+    common::compile_and_run("duplicate-counter-fields", &source);
+}
+
+#[test]
 fn joins_through_forwarders_and_preserves_every_fault_prefix() {
     let resolve = |id| {
         let f = match id {

@@ -1,0 +1,307 @@
+mod common;
+use oxidise::ir::{
+    Binary::*, Block, Exit, Function, Linker, Op, Record, StringIndex, Symbols, Type::*,
+    Value::Slot,
+};
+
+#[test]
+fn unfamiliar_terms_cluster_across_calls_and_ignore_shared_noise() {
+    let mut index = StringIndex::default();
+    for (i, s) in [
+        "glacier/open.dat",
+        "glacier/close.dat",
+        "beacon/init.dat",
+        "beacon/tick.dat",
+        "ledger/new.dat",
+        "ledger/free.dat",
+    ]
+    .iter()
+    .enumerate()
+    {
+        index.reference(i as u32, s);
+        index.reference(i as u32, "ERROR: runtime failure");
+    }
+    for i in [0, 2, 4] {
+        index.call(i, i + 1);
+    }
+    let hints = index.suggest_modules();
+    assert_eq!(hints.len(), 6, "{hints:?}");
+    assert_eq!(hints[&0].module, "glacier");
+    assert_eq!(hints[&1].distinct_strings, 2);
+    assert_eq!(hints[&2].module, "beacon");
+    assert_eq!(hints[&4].module, "ledger");
+    assert!(hints.values().all(|h| h.linked_neighbour));
+}
+
+#[test]
+fn one_shared_string_is_not_a_subsystem() {
+    let mut index = StringIndex::default();
+    for i in 0..10 {
+        index.call(i, i + 1);
+        for _ in 0..4 {
+            index.reference(i, "allocation failure at %s");
+        }
+        index.reference(i, "/* invalid */");
+    }
+    assert!(index.suggest_modules().is_empty());
+}
+
+const RECORD: Record = Record {
+    name: "Cart",
+    fields: &[(0, U32, "price"), (4, U32, "tax")],
+};
+
+fn graph(symbols: Symbols) -> oxidise::ir::LinkedGraph {
+    Linker::default()
+        .with_symbols(symbols)
+        .link_named([1], |id| {
+            let body = if id == 3 {
+                Block {
+                    ops: vec![
+                        Op::Load {
+                            address: Slot(0),
+                            ty: U32,
+                        },
+                        Op::Binary(Add, Slot(0), 4u32.into()),
+                        Op::Load {
+                            address: Slot(2),
+                            ty: U32,
+                        },
+                        Op::Binary(Add, Slot(1), Slot(3)),
+                    ],
+                    exit: Exit::Return(Slot(4)),
+                }
+            } else {
+                Block {
+                    ops: vec![],
+                    exit: Exit::TailCall {
+                        target: (id + 1).into(),
+                        arguments: vec![Slot(0)],
+                        pointer: None,
+                    },
+                }
+            };
+            Ok(Some((
+                Function {
+                    inputs: vec![("cart".into(), U32)],
+                    body,
+                },
+                None,
+            )))
+        })
+        .unwrap()
+}
+
+#[test]
+fn layout_and_calls_cross_module_boundaries() {
+    let mut symbols = Symbols::default();
+    symbols
+        .functions
+        .insert(2, ("store".into(), "balance".into()));
+    symbols.modules.insert(2, "wrong".into());
+    symbols
+        .functions
+        .insert(3, ("checkout".into(), "total".into()));
+    symbols.records.insert((1, 0), RECORD);
+    let g = graph(symbols);
+    assert_eq!(g.islands().len(), 1);
+    let src = g.source();
+    assert!(src.contains("let price = cart_view.read_price("), "{src}");
+    assert!(src.contains("let tax = cart_view.read_tax("));
+    assert!(src.contains("Cart(cart)"));
+    assert!(src.contains("super::checkout::total"));
+    assert!(src.contains("self::store::balance"));
+    common::compile_and_run(
+        "scope",
+        &format!(
+            "{src}
+fn main(){{
+    let mut events=vec![];
+    assert_eq!({}(8,|a,w|{{events.push((a,w));Ok::<_,()>(a)}}),Ok(20));
+    assert_eq!(events,[(8,4),(12,4)]);
+    assert_eq!(checkout::total(8,|a,_| Err(a)),Err(8));
+}}",
+            g.functions[&1].symbol
+        ),
+    );
+}
+
+#[test]
+fn bad_hints_are_discarded() {
+    let mut symbols = Symbols::default();
+    symbols
+        .functions
+        .insert(1, ("bad }}".into(), "panic".into()));
+    symbols.modules.insert(2, "mod".into());
+    symbols.records.insert(
+        (1, 0),
+        Record {
+            fields: &[(0, U32, "price"), (4, U16, "tax")],
+            ..RECORD
+        },
+    );
+    let g = graph(symbols.clone());
+    assert!(!g.source().contains("Cart"));
+    assert!(!g.source().contains("pub mod"));
+    symbols.records.insert((1, 0), RECORD);
+    symbols.records.insert(
+        (3, 0),
+        Record {
+            name: "Other",
+            ..RECORD
+        },
+    );
+    assert!(!graph(symbols).source().contains("Cart"));
+}
+
+#[test]
+fn a_named_global_and_proven_range_supply_the_function_name() {
+    let f = Function {
+        inputs: vec![],
+        body: Block {
+            ops: vec![
+                Op::Load {
+                    address: 128u32.into(),
+                    ty: U32,
+                },
+                Op::Binary(Ule, 3u32.into(), Slot(0)),
+                Op::Binary(Ule, Slot(0), 8u32.into()),
+                Op::Binary(And, Slot(1), Slot(2)),
+                Op::Cast(oxidise::ir::Cast::ZeroExtend, Slot(3), U32),
+            ],
+            exit: Exit::Return(Slot(4)),
+        },
+    };
+    let mut symbols = Symbols::default();
+    symbols.globals.insert(128, (U32, "queue", "depth"));
+    let g = Linker::default()
+        .with_symbols(symbols)
+        .link_named([7, 8], |_| Ok(Some((f.clone(), None))))
+        .unwrap();
+    assert_eq!(g.functions[&7].symbol, "queue::is_depth_in_range");
+    assert!(!g.functions[&8].symbol.contains("::"));
+    let src = g.source();
+    assert!(src.contains("let depth = read("));
+    common::compile_and_run(
+        "depth",
+        &format!(
+            "{src}
+fn main(){{
+    assert_eq!(queue::is_depth_in_range(|a,w|{{assert_eq!((a,w),(128,4));Ok::<_,()>(4)}}),Ok(1));
+    assert_eq!(queue::is_depth_in_range(|_,_|Err(())),Err(()));
+}}"
+        ),
+    );
+}
+
+#[test]
+fn returning_a_label_address_is_not_performing_the_action() {
+    let mut symbols = Symbols::default();
+    symbols.strings.insert(64, "cart-add-item".into());
+    symbols.strings.insert(96, "../untrusted.rs".into());
+    symbols.modules.insert(1, "cart".into());
+    let g = Linker::default()
+        .with_symbols(symbols)
+        .link_named([1, 2], |id| {
+            let addr = if id == 1 { 64u32 } else { 96u32 };
+            Ok(Some((
+                Function {
+                    inputs: vec![],
+                    body: Block::returning(addr.into()),
+                },
+                None,
+            )))
+        })
+        .unwrap();
+    assert_eq!(g.functions[&1].symbol, "cart::add_item_label_addr");
+    assert!(!g.source().contains("untrusted"));
+    common::compile_and_run(
+        "labels",
+        &format!(
+            "{}\nfn main(){{assert_eq!(cart::add_item_label_addr(),64);}}",
+            g.source()
+        ),
+    );
+}
+
+fn topics() -> StringIndex {
+    let mut index = StringIndex::default();
+    for (id, text) in [
+        (1, "glacier/open.dat"),
+        (2, "glacier/close.dat"),
+        (3, "glacier/thaw.dat"),
+        (4, "beacon/start.dat"),
+        (5, "beacon/pulse.dat"),
+        (6, "beacon/stop.dat"),
+        (7, "ledger/free.dat"),
+        (8, "ledger/add.dat"),
+        (9, "ledger/check.dat"),
+    ] {
+        index.reference(id, text);
+    }
+    index
+}
+
+#[test]
+fn masked_function_recovers_a_topic_from_independent_callers() {
+    use oxidise::ir::ModuleScore;
+    let mut index = topics();
+    index.call(1, 2);
+    index.call(3, 2);
+    index.hide(2);
+    let scores = index.neighbour_scores();
+    let top = ModuleScore::supported(&scores[&2]).unwrap_or_else(|| panic!("{scores:?}"));
+    assert_eq!(top.module, "glacier");
+    assert_eq!(top.anchors, [1, 3]);
+    assert_eq!(top.direct, 2);
+    assert!(!top.bracketed);
+    assert!(!scores.contains_key(&1));
+}
+
+#[test]
+fn repeated_paths_to_one_anchor_and_tied_neighbours_abstain() {
+    use oxidise::ir::ModuleScore;
+    let mut index = topics();
+    for (a, b) in [
+        (1, 10),
+        (1, 11),
+        (10, 12),
+        (11, 12),
+        (2, 13),
+        (3, 13),
+        (4, 13),
+        (5, 13),
+        (13, 14),
+        (14, 15),
+    ] {
+        index.call(a, b);
+    }
+    let scores = index.neighbour_scores();
+    assert_eq!(scores[&12][0].anchors, [1]);
+    assert!(ModuleScore::supported(&scores[&12]).is_none());
+    assert!(ModuleScore::supported(&scores[&13]).is_none());
+    assert!(!scores.contains_key(&15));
+}
+
+#[test]
+fn physical_proximity_needs_support_on_both_sides() {
+    use oxidise::ir::ModuleScore;
+    let mut index = topics();
+    index.function_order([11, 1, 2, 10, 3]);
+    let scores = index.neighbour_scores();
+    assert!(scores[&10][0].bracketed);
+    assert!(!scores[&11][0].bracketed);
+    assert!(ModuleScore::supported(&scores[&11]).is_none());
+}
+
+#[test]
+fn no_probability_without_trials_or_automatic_names_from_tiny_samples() {
+    use oxidise::ir::HitRate;
+    assert_eq!(HitRate::default().estimate(), None);
+    assert_eq!(HitRate { trials: 2, hits: 2 }.estimate(), Some(0.75));
+    let mut index = topics();
+    index.function_order([1, 10, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let scores = index.neighbour_scores();
+    let calibration = index.calibrate();
+    assert!(calibration.preferred(&scores[&10]).is_none());
+}

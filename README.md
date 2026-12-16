@@ -2,73 +2,107 @@
 
 Leave your IR exposed to 0xidise and it starts to Rust.
 
-0xidise takes the intermediate representation (IR) from a lifter and turns it into readable Rust. I built it for the Halo 2 recompiler, but the only bit specific to your lifter is the adapter.
+0xidise takes the intermediate representation (IR) from a lifter and turns it into Rust. I built it for the Halo 2 recompiler. The lifter and anything it knows about the game live in the adapter.
 
 ## From this
 
-Here's part of `0x0032f6e0` in Halo 2, with the lifted operations written as pseudocode.
+Two functions in Halo 2. Here's the lift in pseudocode.
 
 ```text
-v0 = load32(ecx + 0x28)
-v1 = add32(v0, 1)
-store32(stack - 0x10, ecx)
-store32(ecx + 0x28, v1)
+sub_0009ebe0: eax = 0x451e7c; ret
+sub_0009edc0: eax = 0x451e44; ret
 ```
 
 ## To this
 
 ```rust
-let counter = ecx_view.counter_28(memory)?;
-let value = counter.wrapping_add(1u32);
-memory.write(local_16_addr, 4, ecx)?;
-ecx_view.set_counter_28(memory, value)?;
+pub mod unit {
+    pub fn enter_vehicle_label_addr() -> u32 {
+        0x451e7c_u32
+    }
+    pub fn exit_vehicle_label_addr() -> u32 {
+        0x451e44_u32
+    }
+    // ...
+}
 ```
 
-The stack write is still there for a reason. If it fails, the counter shouldn't change.
+No symbol map for this one. The addresses point at `unit-enter-vehicle` and `unit-exit-vehicle`. A neural net picks up `unit` across the strings. The return value tells us these functions give you the address of a label. Neither of them puts anyone in a vehicle.
+
+What about a function with no strings? A second net looks at calls and the functions either side of it. I hide strings from functions that do have them to [measure how often it gets the word back](REFERENCE.md#names-and-modules). If there's enough evidence for the module alone, you get a name like `unit::sub_0009f9f0`.
+
+## What if you already know something?
+
+Without any hints, `0x00016ac0` comes out as `in_range_00016ac0`. Tell the adapter that `0x00485898` is `render::view_kind` and you get this.
+
+```rust
+pub mod render {
+    pub fn is_view_kind_in_range<E>(
+        mut read: impl FnMut(u32, u8) -> Result<u32, E>,
+    ) -> Result<u32, E> {
+        let view_kind = read(0x485898_u32, 4)?;
+        Ok(u32::from((5..=7).contains(&(view_kind as i32))))
+    }
+}
+```
+
+0xidise works out the range and names the function. The `u32` is what the caller gets back in EAX.
+
+Sometimes the order matters. At `0x0032f6e0` there's a stack write halfway through incrementing a counter.
+
+```rust
+let next_count = ecx_view.next_count(memory)?;
+memory.write(local_16_addr, 4, ecx)?;
+ecx_view.set_counter(memory, next_count)?;
+```
+
+If that write fails, the counter stays put. Where nothing gets in the way, the same operation comes out as `edx_view.increment_counter(memory)?;`.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Typed IR] --> B[Validate and simplify]
-    B --> C[Link functions]
-    C --> D[Recover fields]
-    D --> E[Emit Rust]
-    N[Bundled model] -. suggests names .-> E
-```
-
-Your adapter maps the lifter's output to [typed operations](src/ir.rs). Give 0xidise an entry point and a way to look up functions by address.
-
-```rust
-let graph = Linker::default().link_named([entry], |address| {
-    Ok(lift(address).map(|function| (function, None)))
-})?;
+    A[Lifted IR] --> B[Validate and simplify]
+    B --> C[Link calls and fields]
+    C --> D[Recover operations]
+    D --> E[Rust modules]
+    F[String references] --> N[Bundled models]
+    C --> N
+    N -. suggest names .-> E
+    S[Known symbols] --> E
 ```
 
 | Stage | What happens |
 |---|---|
-| 1. [Validate](src/ir/validate.rs) | Check operand widths and which values each branch can see. Both inputs to `add32` must be `u32`. |
-| 2. [Simplify](src/ir/simplify.rs) | Turn known flag patterns back into comparisons. With a [stack layout](src/ir/stack.rs), `stack - 0x10` becomes `local_16_addr`. |
-| 3. [Link](src/ir/link.rs) | Follow direct calls and drop arguments the callee never uses. Your [Host](src/ir/host.rs) handles unresolved scalar calls. |
-| 4. [Recover fields](src/ir/views.rs) | Follow a pointer across calls. The read and write at `+0x28` become a getter and setter on the same view. |
-| 5. [Name values](src/ir/naming.rs) | We read a field, increment it and write it back. That's enough for the bundled neural net to suggest `counter`. |
-| 6. [Emit Rust](src/ir/emit.rs) | Use early returns to flatten branches and `match` for chains of comparisons. [Self tail calls](src/ir/flow.rs) can become loops if you opt in. |
-| 7. [Find islands](src/ir/islands.rs) | Call `graph.islands()` to group functions by direct calls and shared views. Each group is a candidate for a separate crate. |
-| 8. [Replay](src/verify.rs) | Run both versions with the same inputs. Compare results, accesses and final state, then fail each access in turn. |
+| 1. [Validate](src/ir/validate.rs) | Check operand widths and which values each branch can see. |
+| 2. [Simplify](src/ir/simplify.rs) | Turn flag calculations back into comparisons and [stack offsets](src/ir/stack.rs) into locals. |
+| 3. [Link](src/ir/link.rs) | Follow direct calls, drop unused arguments and leave unresolved scalar calls with the [host](src/ir/host.rs). |
+| 4. [Recover fields](src/ir/views.rs) | Follow a pointer across calls. Reads and writes at the same offset share an accessor pair. |
+| 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
+| 6. [Name things](src/ir/symbols.rs) | Use known symbols and layouts. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
+| 7. [Emit Rust](src/ir/emit.rs) | Flatten branches into early returns or `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
+| 8. [Replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
-## Checking the output
+## How much of Halo 2?
 
-The 142 Halo 2 functions in my sample split into 24 islands. Each one compiled as a separate crate.
+I ran the whole static inventory through the adapter. Small functions are much easier to translate, so the instruction count matters here.
 
-I also ran the generated Rust and the lifted interpreter against the same inputs. They agreed on 599,808 results and 9,523,047 injected memory faults. That check only covers the paths we ran.
+| | Functions | Lifted instructions |
+|---|---:|---:|
+| Screened | 18,647 | 1,222,253 |
+| Compiled and replayed | 2,447 (13.12%) | 33,670 (2.75%) |
+
+The Rust and the interpreter agreed on 156,608 inputs and 1,024,487 injected faults. That covered 5,123 of 6,868 branch edges in those functions. The largest blocker was an unresolved dependency in 5,564 functions.
+
+With the symbol map off, 81 emitted functions landed in named modules. 50 returned label addresses. The other 31 got a module from their neighbours. Replay can't check those names.
 
 ## Try it
 
-The [example](examples/names.rs) prints a standalone Rust program. Run it twice to see what the model contributes.
+The [example](examples/names.rs) prints a standalone Rust program.
 
 ```sh
 cargo run --example names -- --plain
 cargo run --example names
 ```
 
-[Adapter and CLI reference](REFERENCE.md) · [Control flow examples](tests/flow.rs)
+[Adapter and CLI reference](REFERENCE.md) · [Naming and modules](tests/symbols.rs) · [Control flow](tests/flow.rs) · [Scalar maths](tests/math.rs)

@@ -27,8 +27,23 @@ struct Expr {
     text: String,
     ty: Type,
     atomic: bool,
+    float: Option<String>,
 }
 impl Expr {
+    fn from_float(value: String) -> Self {
+        Self {
+            text: format!("{value}.to_bits()"),
+            ty: Type::U32,
+            atomic: true,
+            float: Some(value),
+        }
+    }
+
+    fn as_float(&self) -> String {
+        self.float
+            .clone()
+            .unwrap_or_else(|| format!("f32::from_bits({})", self.text))
+    }
     fn atom(&self) -> String {
         if self.atomic {
             self.text.clone()
@@ -49,6 +64,7 @@ fn literal(t: Type, n: u64) -> Expr {
         text,
         ty: t,
         atomic: true,
+        float: None,
     }
 }
 
@@ -102,6 +118,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Unary::TrailingZeros => count("trailing_zeros"),
                 Unary::LeadingZeros => count("leading_zeros"),
                 Unary::EvenParity8 => (format!("({x} as u8).count_ones() & 1 == 0"), false),
+                Unary::F32Sqrt => return Expr::from_float(format!("{}.sqrt()", v.as_float())),
             }
         }
         Op::Cast(kind, a, to) => {
@@ -133,11 +150,31 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
         Op::Binary(op, a, b) => {
             let (left, right) = (get(a), get(b));
             let (x, y) = (left.atom(), right.atom());
-            let method = |m: &str| (format!("{x}.{m}({})", right.text), true);
+            let method = |m: &str| {
+                let arg = match b {
+                    Value::Literal(t, n) if n < t.mask() && n < 256 => n.to_string(),
+                    _ => right.text.clone(),
+                };
+                (format!("{x}.{m}({arg})"), true)
+            };
             match op {
                 Add => method("wrapping_add"),
                 Sub => method("wrapping_sub"),
                 Mul => method("wrapping_mul"),
+                F32Add | F32Sub | F32Mul | F32Div => {
+                    let symbol = match op {
+                        F32Add => "+",
+                        F32Sub => "-",
+                        F32Mul => "*",
+                        F32Div => "/",
+                        _ => unreachable!(),
+                    };
+                    return Expr::from_float(format!(
+                        "({} {symbol} {})",
+                        left.as_float(),
+                        right.as_float()
+                    ));
+                }
                 Shl | Shr | Sar | RotateLeft | RotateRight => {
                     let width = left.ty.bits();
                     let count = match b {
@@ -214,7 +251,12 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
             }
         }
     };
-    Expr { text, ty, atomic }
+    Expr {
+        text,
+        ty,
+        atomic,
+        float: None,
+    }
 }
 
 fn fresh_name(prefix: &str, scope: &[Option<Expr>]) -> String {
@@ -252,6 +294,7 @@ fn block(
         }
     };
     let cases = flow::cases(body, plan);
+    let summary = interval::recognise(body, plan);
     let mut scope = outer.to_vec();
     let resolve = |v: Value, scope: &[Option<Expr>]| match v {
         Value::Slot(i) => scope[i].as_ref().expect("live dependency").clone(),
@@ -260,6 +303,9 @@ fn block(
     let last_access = body.ops.iter().rposition(|op| op.touches_memory());
     let mut views = std::collections::BTreeMap::new();
     for (index, &op) in body.ops.iter().enumerate() {
+        if summary.as_ref().is_some_and(|s| index >= s.start) {
+            break;
+        }
         let field = plan.fields.get(&index).map(|site| {
             let name = views.entry(site.slot).or_insert_with(|| {
                 let base = resolve(Value::Slot(site.slot), &scope).text;
@@ -270,6 +316,13 @@ fn block(
             (name.as_str(), site.field_name())
         });
         if let Op::Store { address, value } = op {
+            if plan
+                .steps
+                .iter()
+                .any(|s| s.store == index && s.action.writes())
+            {
+                continue;
+            }
             let Access::Memory(name) = access else {
                 unreachable!()
             };
@@ -296,6 +349,41 @@ fn block(
             continue;
         }
         let ty = plan.types[i];
+        if let Some(step) = plan.steps.iter().find(|step| step.load == i) {
+            let (view, field) = field.expect("counter field");
+            let Access::Memory(memory) = access else {
+                unreachable!()
+            };
+            let method = step.action.method(&field);
+            let call = format!("{view}.{method}({memory})?");
+            if step.action.writes() && plan.uses[step.result] == 1 {
+                writeln!(out, "{indent}{call};").unwrap();
+                scope.push(None);
+            } else {
+                let name = fresh_name(
+                    if step.action.writes() {
+                        "count"
+                    } else {
+                        "next_count"
+                    },
+                    &scope,
+                );
+                writeln!(out, "{indent}let {name} = {call};").unwrap();
+                scope.push(Some(Expr {
+                    text: name,
+                    ty,
+                    atomic: true,
+                    float: None,
+                }));
+            }
+            continue;
+        }
+        if let Some(step) = plan.steps.iter().find(|step| step.result == i) {
+            // Only the arithmetic consumed this load. Its slot temporarily
+            // holds the new value until the original result slot is reached.
+            scope.push(scope[step.load].clone());
+            continue;
+        }
         let load = matches!(op, Op::Load { .. });
         if !load && plan.uses[i] == 0 {
             scope.push(None);
@@ -325,6 +413,7 @@ fn block(
                 text: format!("{getter}?"),
                 ty,
                 atomic: true,
+                float: None,
             }
         } else {
             expression(op, ty, access, |v| resolve(v, &scope))
@@ -357,9 +446,47 @@ fn block(
                 text: name,
                 ty,
                 atomic: true,
+                float: None,
             };
         }
         scope.push(Some(expr));
+    }
+    if let Some(summary) = summary {
+        use interval::Operation::*;
+        let argument = |slot| {
+            let key = resolve(Value::Slot(slot), &scope);
+            if summary.signed {
+                format!("{} as i32", key.atom())
+            } else {
+                key.text
+            }
+        };
+        let value = if summary.signed {
+            format!("({})", argument(summary.slot))
+        } else {
+            resolve(Value::Slot(summary.slot), &scope).atom()
+        };
+        let result = match summary.op {
+            Contains(low, high) => format!("u32::from(({low}..={high}).contains(&{value}))"),
+            op => {
+                let method = match op {
+                    Min(n) => format!("min({n})"),
+                    Max(n) => format!("max({n})"),
+                    MinOf(i) => format!("min({})", argument(i)),
+                    MaxOf(i) => format!("max({})", argument(i)),
+                    Clamp(lo, hi) => format!("clamp({lo}, {hi})"),
+                    Contains(..) => unreachable!(),
+                };
+                let cast = if summary.signed { " as u32" } else { "" };
+                format!("{value}.{method}{cast}")
+            }
+        };
+        if matches!(access, Access::Pure) {
+            finish(out, &result);
+        } else {
+            finish(out, &format!("Ok({result})"));
+        }
+        return;
     }
     match &body.exit {
         Exit::Call {
@@ -414,7 +541,12 @@ fn block(
                     });
                 }
                 (
-                    format!("self::{}({})", link.name(), args.join(", ")),
+                    format!(
+                        "{}::{}({})",
+                        if link.from_module { "super" } else { "self" },
+                        link.name(),
+                        args.join(", ")
+                    ),
                     link.reads || link.writes || link.calls,
                 )
             } else {
@@ -463,6 +595,7 @@ fn block(
                         text: name.clone(),
                         ty,
                         atomic: true,
+                        float: None,
                     }));
                     names.push(name);
                 }
@@ -593,6 +726,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             text: name.clone(),
             ty: *ty,
             atomic: true,
+            float: None,
         }));
     }
     let ret = match plan.outputs.as_slice() {
@@ -624,14 +758,36 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     } else {
         Access::Pure
     };
+    let local = symbol.rsplit("::").next().unwrap();
     let mut source = if !matches!(access, Access::Pure) {
         format!(
-            "pub fn {symbol}<E>(\n    {},\n) -> Result<{ret}, E> {{\n",
+            "pub fn {local}<E>(\n    {},\n) -> Result<{ret}, E> {{\n",
             args.join(",\n    ")
         )
     } else {
-        format!("pub fn {symbol}({}) -> {ret} {{\n", args.join(", "))
+        format!("pub fn {local}({}) -> {ret} {{\n", args.join(", "))
     };
+    // For scalar-only maths, convert each input once at the ABI boundary.
+    // Preserve the original expression tree and its intermediate rounding.
+    if matches!(f.body.exit, Exit::Return(Value::Slot(i)) if i >= f.inputs.len())
+        && f.body.ops.iter().all(|op| {
+            matches!(
+                op,
+                Op::Unary(Unary::F32Sqrt, _)
+                    | Op::Binary(
+                        Binary::F32Add | Binary::F32Sub | Binary::F32Mul | Binary::F32Div,
+                        ..
+                    )
+            )
+        })
+    {
+        for &i in &used_inputs {
+            let arg = scope[i].as_mut().unwrap();
+            let name = &arg.text;
+            writeln!(source, "    let {name} = f32::from_bits({name});").unwrap();
+            arg.float = Some(name.clone());
+        }
+    }
     if looping {
         source.push_str("    loop {\n");
         block(

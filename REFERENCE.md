@@ -31,8 +31,7 @@ Inputs get the first slots. Each operation adds one, except stores. Branches inh
 Return `Ok(None)` for a missing dependency. Scalar calls can use `Host::dispatch`. Missing roots and unresolved tuple calls fail the link. Inspect `graph.boundaries` and `calls_host`. Emit the views and functions together.
 
 ```rust
-for view in &graph.structs { println!("{}", view.source); }
-for f in graph.functions.values() { println!("{}", f.source); }
+println!("{}", graph.source());
 ```
 
 Readers take a callback. Writers share [Memory](src/ir/memory.rs). [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
@@ -61,13 +60,55 @@ direct self tail call       → loop, if the adapter opts in
 
 Use `Linker::default().with_tail_loops()` only when re-entry needs no host effects. It handles word inputs without a stack layout. Arguments update together. [Executable cases](tests/flow.rs).
 
-## Names
+## Names and modules
 
-The [model](models/roles-v2.bin) maps 23 features through 32 ReLU units to eight roles plus an unknown class. Scores below 0.85 keep the neutral name. The [trainer](examples/train_names.rs) uses synthetic patterns. The [benchmark](tests/role_benchmark.rs) checks emitted names and abstentions.
+Feed the adapter's string references and call edges into one index for the whole image. Include rejected functions. They can still carry useful names.
+
+```rust
+use oxidise::ir::{Linker, StringIndex, Symbols};
+
+let mut index = StringIndex::default();
+let mut symbols = Symbols::default();
+index.function_order(entries.iter().copied());
+for (caller, callee) in calls { index.call(caller, callee); }
+for (entry, address, text) in references {
+    index.reference(entry, text);
+    symbols.strings.insert(address, text.to_owned());
+}
+for (id, hint) in index.suggest_modules() {
+    symbols.modules.insert(id, hint.module);
+}
+let calibration = index.calibrate();
+for (id, ranked) in index.neighbour_scores() {
+    if let Some(hint) = calibration.preferred(&ranked) {
+        symbols.modules.insert(id, hint.module.clone());
+    }
+}
+let graph = Linker::default().with_symbols(symbols).link_named(roots, resolve)?;
+println!("{}", graph.source());
+```
+
+[Module scores](src/ir/topics.rs) rank terms shared by distinct strings. Functions without strings get a second pass over callers, callees, two-hop links and optionally the four functions on either side. Each source votes once. Predictions never feed back into the graph. `supported` needs two independent anchors and a lead of 0.20.
+
+`calibrate()` hides each function's strings in one of five folds, then groups the top predictions by score decile. `rate(&ranked)` gives the number of trials and exact token matches. `preferred` needs at least ten trials and a smoothed hit rate of 75%. That's an estimate of recovering a word in a hidden string. The original source name is still unknown.
+
+[Known names](src/ir/symbols.rs) take priority. Supply `symbols.functions` by address, `globals` by address and width, or a `Record` at a function and input index. A layout must agree with the accessed offsets and widths. [Executable examples](tests/symbols.rs).
+
+## Operations
+
+`Function::suggest_concept()` ranks range checks, min/max, clamps and counters. The [interval pass](src/ir/interval.rs) checks integer results independently. [Counter updates](src/ir/counter.rs) require matching loads and stores in the right order.
+
+`Unary::F32Sqrt` and `Binary::F32Add`, `F32Sub`, `F32Mul`, `F32Div` use `u32` bits at the boundary. The adapter must allow Rust's scalar rounding and NaN behaviour. Floating-point status flags, extended precision and approximate reciprocal roots are outside that contract. [Tests](tests/math.rs).
+
+## Rebuilding the models
+
+The trainers use synthetic examples. [Role benchmark](tests/role_benchmark.rs) · [Concept tests](tests/concepts.rs) · [Topic trainer](examples/train_topics.rs)
 
 ```sh
-cargo run --release --offline --example train_names > "${TMPDIR:?}/roles-v2.bin"
-cmp models/roles-v2.bin "${TMPDIR:?}/roles-v2.bin"
+for pair in names:roles-v2 concepts:concepts topics:topics; do
+    cargo run --release --offline --example "train_${pair%:*}" > "${TMPDIR:?}/weights.bin"
+    cmp "models/${pair#*:}.bin" "$TMPDIR/weights.bin" || exit 1
+done
 ```
 
 ## From traces

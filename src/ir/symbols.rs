@@ -1,0 +1,181 @@
+//! Optional names from the adapter. None of these facts authorises a rewrite.
+use super::{
+    interval,
+    validate::{Plan, valid_name},
+    *,
+};
+use std::collections::BTreeMap;
+
+/// A known guest layout anchored to an input, never inferred from size alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Record {
+    pub name: &'static str,
+    pub fields: &'static [(u32, Type, &'static str)],
+}
+
+#[derive(Clone, Default)]
+pub struct Symbols {
+    /// Entry address to (module, function). Prefer these over predictions.
+    pub functions: BTreeMap<u32, (String, String)>,
+    /// Address to (width, module, value). Only absolute loads of that width match.
+    pub globals: BTreeMap<u32, (Type, &'static str, &'static str)>,
+    /// (Entry, original argument index) to known layout.
+    pub records: BTreeMap<(u32, usize), Record>,
+    /// Actual string addresses from the adapter. Only simple labels may
+    /// supply an identifier for a pure literal-returning function.
+    pub strings: BTreeMap<u32, String>,
+    /// Weak hints group functions. A group alone cannot name an operation.
+    pub modules: BTreeMap<u32, String>,
+}
+
+pub(super) fn local_name(name: &str) -> bool {
+    valid_name(name)
+        && !matches!(name.trim_end_matches('_'), "memory" | "host")
+        && !name.ends_with("_view")
+}
+
+fn global(op: Op, symbols: &Symbols) -> Option<(&'static str, &'static str)> {
+    let Op::Load {
+        address: Value::Literal(Type::U32, a),
+        ty,
+    } = op
+    else {
+        return None;
+    };
+    let &(expected, module, name) = symbols.globals.get(&(a as u32))?;
+    (ty == expected && local_name(name)).then_some((module, name))
+}
+
+pub(super) fn module_name(s: &str) -> bool {
+    valid_name(s)
+        && !matches!(
+            s,
+            "u8" | "u16"
+                | "u32"
+                | "u64"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "f32"
+                | "bool"
+                | "std"
+                | "core"
+        )
+        && !s
+            .rsplit_once('_')
+            .is_some_and(|(_, part)| part.len() == 8 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn label_path(text: &str, topic: Option<&str>) -> Option<String> {
+    if !(4..=64).contains(&text.len())
+        || !text.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let label = text.to_ascii_lowercase().replace('-', "_");
+    let module = topic.filter(|m| module_name(m)).unwrap_or("labels");
+    let stem = label
+        .strip_prefix(module)
+        .and_then(|s| s.strip_prefix('_'))
+        .filter(|s| s.starts_with(|c: char| c.is_ascii_lowercase()))
+        .unwrap_or(&label);
+    Some(format!("{module}::{stem}_label_addr"))
+}
+
+impl Symbols {
+    pub(super) fn path(&self, id: u32, f: &Function, plan: &Plan, prefix: &str) -> Option<String> {
+        if let Some((module, name)) = self.functions.get(&id) {
+            return (module_name(module) && valid_name(name)).then(|| format!("{module}::{name}"));
+        }
+        // Returning the address of a label does not perform the action it describes.
+        if !plan.calls
+            && !plan.reads
+            && !plan.writes
+            && let Exit::Return(value) | Exit::ReturnWithStack { value, .. } = f.body.exit
+            && let Value::Literal(Type::U32, address) = value
+            && let Some(text) = self.strings.get(&(address as u32))
+            && let Some(path) = label_path(text, self.modules.get(&id).map(String::as_str))
+        {
+            return Some(path);
+        }
+        // One absolute read feeding a proven predicate, with no other effects.
+        if !self.globals.is_empty()
+            && !plan.calls
+            && !plan.writes
+            && let Some(s) = interval::recognise(&f.body, plan)
+            && matches!(s.op, interval::Operation::Contains(..))
+            && let Some(i) = s.slot.checked_sub(f.inputs.len())
+            && f.body.ops.iter().filter(|op| op.touches_memory()).count() == 1
+            && let Some((module, name)) = global(*f.body.ops.get(i)?, self)
+            && module_name(module)
+        {
+            return Some(format!("{module}::is_{name}_in_range"));
+        }
+        self.modules
+            .get(&id)
+            .filter(|m| module_name(m))
+            .map(|m| format!("{m}::{prefix}_{id:08x}"))
+    }
+
+    pub(super) fn annotate(&self, b: &Block, p: &mut Plan, nested: bool) {
+        if let Some(link) = &mut p.link {
+            link.from_module = nested;
+        }
+        for (i, &op) in b.ops.iter().enumerate() {
+            if let Some((_, name)) = global(op, self) {
+                p.locals.insert(i, name);
+            }
+        }
+        views::children(b, p, |child, plan| self.annotate(child, plan, nested));
+    }
+}
+
+impl LinkedGraph {
+    /// Render once, alongside the adapter's Memory and Host definitions.
+    /// The original guest address remains the key in `functions`.
+    pub fn source(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for view in &self.structs {
+            writeln!(out, "{}", view.source).unwrap();
+        }
+        let mut modules = BTreeMap::<_, Vec<_>>::new();
+        for (&id, f) in &self.functions {
+            if let Some((module, _)) = f.symbol.split_once("::") {
+                modules.entry(module).or_default().push((id, f));
+            } else {
+                writeln!(out, "{}", f.source).unwrap();
+            }
+        }
+        for (module, functions) in modules {
+            writeln!(out, "pub mod {module} {{").unwrap();
+            let mut imports = std::collections::BTreeSet::new();
+            for &(id, f) in &functions {
+                if f.calls_host {
+                    imports.extend(["Host", "Transfer"]);
+                } else if f.writes_memory {
+                    imports.insert("Memory");
+                }
+                for view in &self.structs {
+                    if view.functions.binary_search(&id).is_ok() {
+                        imports.insert(view.name.as_str());
+                    }
+                }
+            }
+            for name in imports {
+                writeln!(out, "    use super::{name};").unwrap();
+            }
+            for (_, f) in functions {
+                for line in f.source.lines() {
+                    writeln!(out, "    {line}").unwrap();
+                }
+            }
+            writeln!(out, "}}").unwrap();
+        }
+        out
+    }
+}

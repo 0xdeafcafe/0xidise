@@ -1,0 +1,219 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Model = crate::mlp::Mlp<8, 2, 12>;
+
+/// String cross-references and direct calls from any adapter. Each function
+/// contributes at most one vote per distinct string, regardless of site count.
+#[derive(Default, Clone)]
+pub struct StringIndex {
+    order: Vec<u32>,
+    pub(super) strings: BTreeMap<u32, BTreeSet<String>>,
+    neighbours: BTreeMap<u32, BTreeSet<u32>>,
+}
+
+#[derive(Default)]
+struct Term<'a> {
+    users: BTreeSet<u32>,
+    messages: BTreeSet<&'a str>,
+    sites: usize,
+    leading: usize,
+    path: usize,
+}
+
+pub struct Candidate<'a> {
+    pub id: u32,
+    pub token: &'a str,
+    pub users: usize,
+    pub messages: usize,
+    pub linked: bool,
+    pub input: [f32; 8],
+}
+
+impl StringIndex {
+    pub fn reference(&mut self, function: u32, text: &str) {
+        if (4..=1024).contains(&text.len()) {
+            self.strings
+                .entry(function)
+                .or_default()
+                .insert(text.to_ascii_lowercase());
+        }
+    }
+
+    pub fn call(&mut self, caller: u32, callee: u32) {
+        if caller != callee {
+            self.neighbours.entry(caller).or_default().insert(callee);
+            self.neighbours.entry(callee).or_default().insert(caller);
+        }
+    }
+
+    pub(crate) fn candidates(&self) -> Vec<Candidate<'_>> {
+        let mut terms = BTreeMap::<&str, Term>::new();
+        let mut local = BTreeMap::<(u32, &str), usize>::new();
+        for (&id, messages) in &self.strings {
+            for message in messages {
+                let mut seen = BTreeSet::new();
+                let path = message.contains(['/', '\\']);
+                for (i, t) in message
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|t| !t.is_empty())
+                    .enumerate()
+                {
+                    if !(4..=32).contains(&t.len())
+                        || !t.bytes().all(|c| c.is_ascii_lowercase())
+                        || !seen.insert(t)
+                    {
+                        continue;
+                    }
+                    let term = terms.entry(t).or_default();
+                    if term.users.insert(id) {
+                        term.sites += messages.len();
+                    }
+                    term.messages.insert(message);
+                    term.leading += usize::from(i == 0);
+                    term.path += usize::from(path);
+                    *local.entry((id, t)).or_default() += 1;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for ((id, token), count) in local {
+            let term = &terms[token];
+            let users = term.users.len();
+            let messages = term.messages.len();
+            if users < 2 || messages < 2 {
+                continue;
+            }
+            let linked = self
+                .neighbours
+                .get(&id)
+                .is_some_and(|peers| !peers.is_disjoint(&term.users));
+            let sites = term.sites;
+            let input = [
+                users.min(5) as f32 / 5.,
+                users as f32 / self.strings.len() as f32,
+                messages.min(5) as f32 / 5.,
+                count as f32 / self.strings[&id].len() as f32,
+                term.leading as f32 / sites as f32,
+                term.path as f32 / sites as f32,
+                f32::from(linked),
+                messages as f32 / sites as f32,
+            ];
+            out.push(Candidate {
+                id,
+                token,
+                users,
+                messages,
+                linked,
+                input,
+            });
+        }
+        out
+    }
+}
+
+pub type ContextModel = crate::mlp::Mlp<9, 2, 12>;
+
+pub struct Neighbour<'a> {
+    pub id: u32,
+    pub token: &'a str,
+    pub anchors: Vec<u32>,
+    pub direct: usize,
+    pub indirect: usize,
+    pub bracketed: bool,
+    pub input: [f32; 9],
+}
+
+impl StringIndex {
+    /// Optional physical order of *all* functions, including unlabelled ones.
+    pub fn function_order(&mut self, order: impl IntoIterator<Item = u32>) {
+        self.order = order.into_iter().collect();
+    }
+
+    /// Mask all references on an entry for held-out evaluation.
+    pub fn hide(&mut self, entry: u32) {
+        self.strings.remove(&entry);
+    }
+
+    // Expand once from original anchors. A prediction never votes for another.
+    pub(crate) fn context<'a>(&self, seeds: &BTreeMap<u32, (&'a str, f32)>) -> Vec<Neighbour<'a>> {
+        let ranks: BTreeMap<_, _> = self
+            .order
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
+        let mut votes = BTreeMap::<u32, BTreeMap<u32, u8>>::new();
+        for &seed in seeds.keys() {
+            let mut add = |id, kind| {
+                if !seeds.contains_key(&id) && !self.strings.contains_key(&id) {
+                    let level = votes.entry(id).or_default().entry(seed).or_insert(kind);
+                    *level = kind.min(*level);
+                }
+            };
+            if let Some(peers) = self.neighbours.get(&seed).filter(|p| p.len() <= 32) {
+                for &p in peers {
+                    add(p, 0);
+                    if let Some(others) = self.neighbours.get(&p).filter(|o| o.len() <= 12) {
+                        for &other in others {
+                            add(other, 1);
+                        }
+                    }
+                }
+            }
+            if let Some(&i) = ranks.get(&seed) {
+                for &id in self.order.iter().take(i + 5).skip(i.saturating_sub(4)) {
+                    add(id, 2);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (id, near) in votes {
+            let mut topics = BTreeMap::<_, Vec<_>>::new();
+            for &seed in near.keys() {
+                topics.entry(seeds[&seed].0).or_default().push(seed);
+            }
+            for (token, anchors) in topics {
+                let direct = anchors.iter().filter(|s| near[s] == 0).count();
+                let indirect = anchors.iter().filter(|s| near[s] == 1).count();
+                let mut left = false;
+                let mut right = false;
+                let mut adjacent = 0;
+                let mut strength = 0.;
+                for seed in &anchors {
+                    strength += seeds[seed].1;
+                    if let (Some(a), Some(b)) = (ranks.get(&id), ranks.get(seed))
+                        && a.abs_diff(*b) <= 4
+                    {
+                        left |= a > b;
+                        right |= a < b;
+                        adjacent += 1;
+                    }
+                }
+                let bracketed = left && right;
+                let n = anchors.len() as f32;
+                let degree = self.neighbours.get(&id).map_or(0, BTreeSet::len);
+                let input = [
+                    direct.min(3) as f32 / 3.,
+                    indirect.min(3) as f32 / 3.,
+                    adjacent as f32 / 8.,
+                    f32::from(bracketed),
+                    n / near.len() as f32,
+                    strength / n,
+                    degree.min(16) as f32 / 16.,
+                    direct as f32 / degree.max(1) as f32,
+                    n.min(5.) / 5.,
+                ];
+                out.push(Neighbour {
+                    id,
+                    token,
+                    anchors,
+                    direct,
+                    indirect,
+                    bracketed,
+                    input,
+                });
+            }
+        }
+        out
+    }
+}

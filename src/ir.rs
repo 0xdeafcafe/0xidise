@@ -3,16 +3,24 @@
 //! Slots start with function parameters. Each operation except a store appends one slot.
 //! Branches inherit the enclosing slots and have separate local scopes.
 //! Loads, stores and calls execute in order, even when their results are dead.
+mod concepts;
+mod counter;
 mod emit;
 mod flow;
+mod interval;
 mod islands;
 mod link;
 mod memory;
 mod naming;
 mod simplify;
 mod stack;
+mod symbols;
+mod topics;
+pub use symbols::{Record, Symbols};
+pub use topics::{Calibration, HitRate, ModuleHint, ModuleScore, StringIndex};
 mod validate;
 mod views;
+pub use concepts::Concept;
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::Memory;
@@ -71,6 +79,9 @@ pub enum Unary {
     TrailingZeros,
     LeadingZeros,
     EvenParity8,
+    /// Rust f32 square root, with input and result passed as u32 bits.
+    /// The adapter must not require FP status flags or a specific NaN payload.
+    F32Sqrt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -92,6 +103,12 @@ pub enum Binary {
     Ule,
     Slt,
     Sle,
+    /// Scalar Rust f32 arithmetic over u32 bit patterns. Each operation
+    /// rounds separately, including multiply followed by add.
+    F32Add,
+    F32Sub,
+    F32Mul,
+    F32Div,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -238,7 +255,7 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct RustFunction {
-    /// Identifier used by the definition and its linked callers.
+    /// Path from the generated root module. See [LinkedGraph::source].
     pub symbol: String,
     pub source: String,
     /// Original parameter indices retained in the emitted signature.

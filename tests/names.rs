@@ -57,14 +57,19 @@ fn shared_role_is_consistent_across_calls_and_future_links() {
     assert_eq!(g.structs.len(), 1);
     let view = &g.structs[0];
     assert_eq!(view.fields[0].name, "field_00");
-    assert_eq!(view.fields[1].name, "counter_10");
+    assert_eq!(view.fields[1].name, "counter");
+    assert_eq!(view.fields[1].offset, 0x10);
+    assert_eq!(raw.structs[0].fields[1].name, "field_10");
+    assert!(view.source.contains("fn counter<E>"));
+    assert!(view.source.contains("fn set_counter<E>"));
+    assert!(view.source.contains("fn read_counter<E>"));
     assert_eq!(g.functions[&2].symbol, "update_counter_00000002");
     assert!(
         g.functions[&2]
             .source
-            .contains("let counter_2 = counter_view.counter_10(")
+            .contains("counter_view.decrement_counter(")
     );
-    assert!(g.functions[&3].source.contains(".read_counter_10("));
+    assert!(g.functions[&3].source.contains(".read_counter("));
     assert!(
         g.functions[&1]
             .source
@@ -134,12 +139,12 @@ fn learns_roles_from_uses_including_a_scaled_address() {
         Exit::Return(Slot(6)),
     );
     assert!(
-        src.contains("let pointer = counter_view.pointer_00(")
-            || src.contains("let pointer = counter_view.read_pointer_00("),
+        src.contains("let pointer = counter_view.pointer(")
+            || src.contains("let pointer = counter_view.read_pointer("),
         "{src}"
     );
     assert!(
-        src.contains("let index = counter_view.read_index_18("),
+        src.contains("let index = counter_view.read_index("),
         "{src}"
     );
     let src = render(
@@ -264,7 +269,7 @@ fn pooled_conflicts_do_not_rename_the_shared_field() {
     assert_eq!(g.structs.len(), 1);
     assert_eq!(g.structs[0].fields[0].name, "field_00");
     for f in g.functions.values() {
-        assert!(!f.source.contains("pointer_00") && !f.source.contains("shift_00"));
+        assert!(f.source.contains(".read_field_00("), "{}", f.source);
     }
 }
 
@@ -283,5 +288,73 @@ fn addition_written_somewhere_else_is_not_a_counter() {
         Exit::Return(Slot(1)),
     );
     assert!(src.contains("let word = counter_view.field_00("), "{src}");
-    assert!(!src.contains("set_counter_04"));
+    assert!(src.contains(".set_field_04("), "{src}");
+}
+
+#[test]
+fn a_fallible_store_separates_the_counter_read_and_write() {
+    // The second address may alias the counter. Compute from the first
+    // read, keep both writes, and do not roll back a successful write.
+    let f = Function {
+        inputs: vec![("record".into(), U32), ("other".into(), U32)],
+        body: Block {
+            ops: vec![
+                load(0),
+                Op::Binary(Add, Slot(0), 40u32.into()),
+                load(3),
+                Op::Binary(Add, Slot(4), 1u32.into()),
+                Op::Store {
+                    address: Slot(1),
+                    value: 17u32.into(),
+                },
+                Op::Store {
+                    address: Slot(3),
+                    value: Slot(5),
+                },
+            ],
+            exit: Exit::Return(Slot(5)),
+        },
+    };
+    let g = Linker::default()
+        .link_named([4], |_| Ok(Some((f.clone(), None))))
+        .unwrap();
+    let code = &g.functions[&4];
+    assert!(
+        code.source.contains(".next_count(memory)?"),
+        "{}",
+        code.source
+    );
+    assert!(!code.source.contains(".increment_counter("));
+    let src = format!(
+        "{MEMORY_SOURCE}\n{}\n{}\nuse self::{} as entry;\n",
+        g.structs[0].source, code.source, code.symbol
+    );
+    common::compile_and_run(
+        "counter-split",
+        &(src
+            + r#"
+struct Bus { count:u32, events:Vec<u32>, fail:usize }
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self, a:u32, _:u8)->Result<u32,usize>{
+        self.events.push(a);
+        if self.events.len()==self.fail { return Err(self.fail); }
+        Ok(self.count)
+    }
+    fn write(&mut self, a:u32, _:u8,v:u32)->Result<(),usize>{
+        self.events.push(a);
+        if self.events.len()==self.fail { return Err(self.fail); }
+        self.count=v; Ok(())
+    }
+}
+fn main(){
+    for fail in 1..=5 {
+        let mut bus=Bus{ count:u32::MAX, events:vec![], fail };
+        let result=entry(100,140,&mut bus);
+        assert_eq!(bus.events, [100,140,140,140][..fail.min(4)]);
+        assert_eq!(result, if fail<=4{Err(fail)}else{Ok(0)});
+        assert_eq!(bus.count, match fail { 4=>17,5=>0,_=>u32::MAX });
+    }
+}"#),
+    );
 }

@@ -1,6 +1,5 @@
-//! Role suggestions run after validation, linking and field recovery. They can
-//! select identifier stems only. The model never receives source identifiers,
-//! absolute addresses or project data.
+//! Suggest roles after validation, linking and field recovery. A predicted
+//! role can guide a search, but only verified operations change the code.
 use super::{
     validate::Plan,
     views::{self, Base, Site},
@@ -15,7 +14,8 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 type Key = (Base, u32);
-type Roles = BTreeMap<Key, &'static str>;
+// Each field has one stem and a flag indicating a collision within its view.
+type Roles = BTreeMap<Key, (&'static str, bool)>;
 type Summaries = BTreeMap<u32, Vec<Uses>>;
 
 fn bundled() -> Model {
@@ -341,10 +341,17 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
             shared.entry(key(site)).or_default().merge(load.uses);
         }
     }
-    let roles: Roles = shared
-        .into_iter()
-        .filter_map(|(k, f)| Some((k, f.predict()?)))
-        .collect();
+    let mut roles = Roles::new();
+    let mut counts = BTreeMap::new();
+    for (field, uses) in shared {
+        if let Some(role) = uses.predict() {
+            *counts.entry((field.0, role)).or_insert(0usize) += 1;
+            roles.insert(field, (role, false));
+        }
+    }
+    for (&(base, _), (role, repeated)) in &mut roles {
+        *repeated = counts[&(base, *role)] > 1;
+    }
     fn apply(
         body: &Block,
         plan: &mut Plan,
@@ -352,17 +359,28 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
         loads: &mut impl Iterator<Item = LoadUse>,
     ) {
         for site in plan.fields.values_mut() {
-            site.role = roles.get(&key(*site)).copied();
+            if let Some(&(role, repeated)) = roles.get(&key(*site)) {
+                site.role = Some(role);
+                site.repeated = repeated;
+            }
         }
         for (index, op) in body.ops.iter().enumerate() {
             if let Op::Load { .. } = op {
                 let load = loads.next().unwrap();
                 let role = if let Some(site) = load.field {
-                    roles.get(&key(site)).copied()
+                    roles.get(&key(site)).map(|&(role, _)| role)
                 } else {
                     load.uses.predict()
                 };
-                if let Some(role) = role {
+                if let Some(site) = load.field
+                    && site.record.is_some()
+                {
+                    let record = site.record.unwrap();
+                    plan.locals.insert(
+                        index,
+                        record.fields.iter().find(|f| f.0 == site.offset).unwrap().2,
+                    );
+                } else if let Some(role) = role {
                     plan.locals.insert(index, role);
                 }
             }
@@ -380,7 +398,7 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
 // Summarise only known field effects. These templates keep the guest
 // address in the symbol and leave arbitrary or mixed calls unnamed.
 pub(super) fn function(
-    body: &Block,
+    function: &Function,
     plan: &mut Plan,
     defs: &BTreeMap<u32, link::Signature>,
 ) -> &'static str {
@@ -395,7 +413,7 @@ pub(super) fn function(
     }
     fn visit(b: &Block, p: &mut Plan, defs: &BTreeMap<u32, link::Signature>, e: &mut Effects) {
         if let Some(link) = &mut p.link {
-            link.prefix = defs[&link.target].prefix;
+            link.symbol.clone_from(&defs[&link.target].symbol);
         }
         for (i, &op) in b.ops.iter().enumerate() {
             let (Op::Load { address, .. } | Op::Store { address, .. }) = op else {
@@ -423,7 +441,23 @@ pub(super) fn function(
         views::children(b, p, |b, p| visit(b, p, defs, e));
     }
     let mut e = Effects::default();
-    visit(body, plan, defs, &mut e);
+    visit(&function.body, plan, defs, &mut e);
+    // Both models can abstain. A descriptive name for a numeric function
+    // needs an independent check of its result over the entire input domain.
+    if !plan.calls
+        && !plan.writes
+        && let Some(summary) = interval::recognise(&function.body, plan)
+        && let Some(hint) = concepts::predict(function)
+    {
+        use interval::Operation::*;
+        match (hint, summary.op) {
+            (Concept::Contains, Contains(..)) => return "in_range",
+            (Concept::Min, Min(_) | MinOf(_)) => return "min",
+            (Concept::Max, Max(_) | MaxOf(_)) => return "max",
+            (Concept::Clamp, Clamp(..)) => return "clamp",
+            _ => {}
+        }
+    }
     if plan.calls || e.unknown {
         return "sub";
     }

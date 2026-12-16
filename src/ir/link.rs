@@ -12,13 +12,15 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
 pub struct Linker {
     tail_loops: bool,
+    symbols: Symbols,
     definitions: BTreeMap<u32, Signature>,
 }
 
 #[derive(Clone)]
 pub(super) struct Signature {
     pub target: u32,
-    pub prefix: &'static str,
+    pub symbol: String,
+    pub from_module: bool,
     pub parameters: Vec<(usize, Type)>,
     pub outputs: Vec<Type>,
     pub depth: usize,
@@ -30,7 +32,7 @@ pub(super) struct Signature {
 
 impl Signature {
     pub fn name(&self) -> String {
-        format!("{}_{:08x}", self.prefix, self.target)
+        self.symbol.clone()
     }
 }
 
@@ -83,6 +85,13 @@ enum Style {
 }
 
 impl Linker {
+    /// Supply domain names for [Self::link_named]. Use [LinkedGraph::source]
+    /// to assemble the resulting modules.
+    pub fn with_symbols(mut self, symbols: Symbols) -> Self {
+        self.symbols = symbols;
+        self
+    }
+
     /// Treat a direct tail jump back to this function as a loop. Enable
     /// only when re-entry needs no host effects. Limited to non-stack
     /// definitions with word inputs. All other back edges retain dispatch.
@@ -258,13 +267,25 @@ impl Linker {
             }
         }
         if style != Style::Raw {
-            graph.structs = views::recover(&mut bodies, style == Style::Named);
+            graph.structs = views::recover(
+                &mut bodies,
+                (style == Style::Named).then_some(&self.symbols),
+            );
             if style == Style::Named {
+                let mut used: BTreeSet<_> =
+                    self.definitions.values().map(Signature::name).collect();
                 for (id, body, plan) in &mut bodies {
                     // Signatures are copied into plans in callee-first order.
                     // Keep the registered names in sync for later compilations.
-                    let prefix = naming::function(&body.body, plan, &pending.definitions);
-                    pending.definitions.get_mut(id).unwrap().prefix = prefix;
+                    let prefix = naming::function(body, plan, &pending.definitions);
+                    let path = self.symbols.path(*id, body, plan, prefix);
+                    let symbol = match path {
+                        Some(path) if used.insert(path.clone()) => path,
+                        _ => format!("{prefix}_{id:08x}"),
+                    };
+                    self.symbols
+                        .annotate(&body.body, plan, symbol.contains("::"));
+                    pending.definitions.get_mut(id).unwrap().symbol = symbol;
                 }
             }
             for (id, body, plan) in bodies {
@@ -327,7 +348,8 @@ impl Linker {
         }
         let signature = Signature {
             target,
-            prefix: "sub",
+            symbol: format!("sub_{target:08x}"),
+            from_module: false,
             outputs: plan.outputs.clone(),
             depth: plan.link_depth(),
             parameters: body

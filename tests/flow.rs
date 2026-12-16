@@ -275,3 +275,84 @@ fn main() {
 }"#),
     );
 }
+
+fn range_function(lower: Op, upper: Op, effect: bool) -> Function {
+    let zero = || Box::new(Block::returning(0u32.into()));
+    let mut ops = vec![upper];
+    if effect {
+        ops.push(Op::Load {
+            address: 12u32.into(),
+            ty: U32,
+        });
+    }
+    function(Block {
+        ops: vec![lower],
+        exit: Exit::Branch {
+            condition: Slot(1),
+            yes: zero(),
+            no: Box::new(Block {
+                ops,
+                exit: Exit::Branch {
+                    condition: Slot(2),
+                    yes: Box::new(Block::returning(1u32.into())),
+                    no: zero(),
+                },
+            }),
+        },
+    })
+}
+
+#[test]
+fn signed_and_unsigned_ranges_use_the_original_comparison_width() {
+    let signed = range_function(
+        Op::Binary(Sle, Slot(0), (-3i32 as u32).into()),
+        Op::Binary(Slt, Slot(0), 4u32.into()),
+        false,
+    )
+    .compile()
+    .unwrap()
+    .source;
+    assert!(signed.contains("(-2..=3).contains"), "{signed}");
+    let unsigned = range_function(
+        Op::Binary(Ult, Slot(0), 5u32.into()),
+        Op::Binary(Ule, Slot(0), 7u32.into()),
+        false,
+    )
+    .compile()
+    .unwrap()
+    .source;
+    assert!(unsigned.contains("(5..=7).contains"), "{unsigned}");
+    let src = signed.replace("candidate", "signed")
+        + &unsigned
+        + r#"
+fn main(){
+    for x in (0..256u32).chain(u32::MAX-255..=u32::MAX).chain([0x80000000,0x7fffffff]) {
+        assert_eq!(signed(x), u32::from((x as i32) > -3 && (x as i32) < 4));
+        assert_eq!(candidate(x), u32::from((5..=7).contains(&x)));
+    }
+}"#;
+    common::compile_and_run("range-signed", &src);
+}
+
+#[test]
+fn range_recovery_rejects_mixed_signs_and_preserves_a_fallible_read() {
+    let lower = Op::Binary(Slt, Slot(0), 5u32.into());
+    let mixed = range_function(lower, Op::Binary(Ule, Slot(0), 7u32.into()), false)
+        .compile()
+        .unwrap();
+    assert!(!mixed.source.contains(".contains("));
+    let f = range_function(lower, Op::Binary(Sle, Slot(0), 7u32.into()), true)
+        .compile()
+        .unwrap();
+    assert!(!f.source.contains(".contains("));
+    common::compile_and_run(
+        "range-read",
+        &(f.source
+            + r#"
+fn main(){
+    assert_eq!(candidate(4, |_,_| Err(42)),Ok(0));
+    assert_eq!(candidate(5, |a,_| Err(a)),Err(12));
+    assert_eq!(candidate(9, |a,_| Err(a)),Err(12));
+}"#),
+    );
+}

@@ -17,7 +17,7 @@ pub struct RecoveredStruct {
 
 #[derive(Debug)]
 pub struct RecoveredField {
-    /// Accessor stem including the original hexadecimal offset.
+    /// Accessor stem. Unknown and repeated roles include the hexadecimal offset.
     pub name: String,
     pub offset: u32,
     pub ty: Type,
@@ -40,17 +40,29 @@ impl Base {
 #[derive(Clone, Copy)]
 pub(super) struct Site {
     pub base: Base,
+    pub record: Option<Record>,
     pub role: Option<&'static str>,
+    pub repeated: bool,
     pub slot: usize,
     pub offset: u32,
 }
 
 impl Site {
     pub fn field_name(self) -> String {
-        field_name(self.role, self.offset)
+        if let Some(record) = self.record {
+            return record
+                .fields
+                .iter()
+                .find(|f| f.0 == self.offset)
+                .unwrap()
+                .2
+                .into();
+        }
+        field_name(self.role, self.offset, self.repeated)
     }
     pub fn name(self) -> String {
-        self.base.name()
+        self.record
+            .map_or_else(|| self.base.name(), |r| r.name.into())
     }
     fn shift(mut self, bytes: u32) -> Self {
         self.offset = self.offset.wrapping_add(bytes);
@@ -58,8 +70,11 @@ impl Site {
     }
 }
 
-fn field_name(role: Option<&str>, offset: u32) -> String {
-    format!("{}_{offset:02x}", role.unwrap_or("field"))
+fn field_name(role: Option<&str>, offset: u32, repeated: bool) -> String {
+    match role {
+        Some(stem) if !repeated => stem.into(),
+        _ => format!("{}_{offset:02x}", role.unwrap_or("field")),
+    }
 }
 
 #[derive(Default)]
@@ -131,7 +146,9 @@ impl Evidence {
                 Op::Load { ty: Type::U32, .. } => {
                     let s = Site {
                         role: None,
+                        repeated: false,
                         base: *next,
+                        record: None,
                         slot: scope.len(),
                         offset: 0,
                     };
@@ -187,11 +204,13 @@ pub(super) fn children(body: &Block, plan: &mut Plan, mut visit: impl FnMut(&Blo
 
 #[derive(Default)]
 struct Layout {
+    steps: BTreeMap<u32, BTreeSet<counter::Action>>,
     functions: BTreeSet<u32>,
     fields: BTreeMap<u32, RecoveredField>,
     readers: BTreeSet<u32>,
     memory: BTreeSet<u32>,
     conflict: bool,
+    record: Option<Record>,
 }
 
 impl Layout {
@@ -199,7 +218,7 @@ impl Layout {
         let offset = site.offset;
         self.functions.insert(site.base.0);
         let f = self.fields.entry(offset).or_insert(RecoveredField {
-            name: field_name(None, offset),
+            name: field_name(None, offset, false),
             offset,
             ty,
             reads: 0,
@@ -228,6 +247,31 @@ impl Layout {
                 }
                 end = f.offset + f.ty.bits() / 8;
                 true
+            })
+    }
+
+    fn accepts(&self, record: Record) -> bool {
+        let mut names = BTreeSet::new();
+        let mut offsets = BTreeSet::new();
+        record.name.starts_with(|c: char| c.is_ascii_uppercase())
+            && record.name.bytes().all(|c| c.is_ascii_alphanumeric())
+            && !record.name.starts_with("View")
+            && !matches!(
+                record.name,
+                "Self" | "Host" | "Memory" | "Transfer" | "Result" | "Ok" | "Err" | "E"
+            )
+            && record.fields.iter().all(|&(offset, _, name)| {
+                symbols::local_name(name)
+                    && !name.starts_with("set_")
+                    && !name.starts_with("read_")
+                    && names.insert(name)
+                    && offsets.insert(offset)
+            })
+            && self.fields.iter().all(|(&offset, field)| {
+                record
+                    .fields
+                    .iter()
+                    .any(|&(o, t, _)| offset == o && field.ty == t)
             })
     }
 
@@ -261,6 +305,17 @@ impl Layout {
                 };
                 writeln!(source, "    fn set_{field}<E>(self, memory: &mut impl Memory<Error = E>, value: {ty}) -> Result<(), E> {{\n        memory.write({address}, {width}, {word})\n    }}").unwrap();
             }
+            for &action in self.steps.get(&offset).into_iter().flatten() {
+                let method = action.method(field);
+                let op = action.arithmetic();
+                writeln!(source, "    fn {method}<E>(self, memory: &mut impl Memory<Error = E>) -> Result<{ty}, E> {{").unwrap();
+                if action.writes() {
+                    writeln!(source, "        let count = self.{field}(memory)?.{op}(1);\n        self.set_{field}(memory, count)?;\n        Ok(count)").unwrap();
+                } else {
+                    writeln!(source, "        Ok(self.{field}(memory)?.{op}(1))").unwrap();
+                }
+                writeln!(source, "    }}").unwrap();
+            }
         }
         source.push('}');
         RecoveredStruct {
@@ -272,7 +327,10 @@ impl Layout {
     }
 }
 
-pub(super) fn recover(bodies: &mut [(u32, Function, Plan)], named: bool) -> Vec<RecoveredStruct> {
+pub(super) fn recover(
+    bodies: &mut [(u32, Function, Plan)],
+    symbols: Option<&Symbols>,
+) -> Vec<RecoveredStruct> {
     let mut evidence = Evidence::default();
     // Discovery supplies callee-first order, so forwarding can follow any
     // number of direct links without traversing the guest graph recursively.
@@ -288,7 +346,9 @@ pub(super) fn recover(bodies: &mut [(u32, Function, Plan)], named: bool) -> Vec<
                     .is_some_and(|frame| frame.offset(Value::Slot(slot)).is_some());
                 (*ty == Type::U32 && !stack).then_some(Site {
                     role: None,
+                    repeated: false,
                     base: Base(*id, slot),
+                    record: None,
                     slot,
                     offset: 0,
                 })
@@ -305,6 +365,37 @@ pub(super) fn recover(bodies: &mut [(u32, Function, Plan)], named: bool) -> Vec<
             .add(s, ty, store, reader);
     }
     layouts.retain(|_, layout| layout.compatible());
+    if let Some(symbols) = symbols {
+        let mut hints = BTreeMap::<Base, BTreeSet<_>>::new();
+        for (id, f, _) in bodies.iter() {
+            for i in 0..f.inputs.len() {
+                if symbols.records.contains_key(&(*id, i)) {
+                    hints
+                        .entry(evidence.root(Base(*id, i)))
+                        .or_default()
+                        .insert((*id, i));
+                }
+            }
+        }
+        let mut taken = BTreeSet::new();
+        for (base, keys) in hints {
+            let Some(layout) = layouts.get_mut(&base) else {
+                continue;
+            };
+            let record = symbols.records[keys.first().unwrap()];
+            if keys.iter().all(|k| symbols.records[k] == record)
+                && layout.accepts(record)
+                && taken.insert(record.name)
+            {
+                layout.record = Some(record);
+                for &(offset, _, name) in record.fields {
+                    if let Some(f) = layout.fields.get_mut(&offset) {
+                        f.name = name.into();
+                    }
+                }
+            }
+        }
+    }
     fn apply(
         body: &Block,
         plan: &mut Plan,
@@ -313,7 +404,11 @@ pub(super) fn recover(bodies: &mut [(u32, Function, Plan)], named: bool) -> Vec<
     ) {
         plan.fields.retain(|_, s| {
             s.base = evidence.root(s.base);
-            layouts.contains_key(&s.base)
+            let Some(layout) = layouts.get(&s.base) else {
+                return false;
+            };
+            s.record = layout.record;
+            true
         });
         children(body, plan, |child, p| apply(child, p, evidence, layouts));
         plan.count_uses(body);
@@ -321,19 +416,42 @@ pub(super) fn recover(bodies: &mut [(u32, Function, Plan)], named: bool) -> Vec<
     for (_, f, plan) in bodies.iter_mut() {
         apply(&f.body, plan, &mut evidence, &layouts);
     }
-    if named {
-        for ((base, offset), role) in naming::annotate(bodies) {
+    if symbols.is_some() {
+        for ((base, offset), (role, repeated)) in naming::annotate(bodies) {
+            if layouts[&base].record.is_some() {
+                continue;
+            }
             let field = layouts
                 .get_mut(&base)
                 .unwrap()
                 .fields
                 .get_mut(&offset)
                 .unwrap();
-            field.name = field_name(Some(role), offset);
+            field.name = field_name(Some(role), offset, repeated);
+        }
+        fn steps(body: &Block, plan: &mut Plan, layouts: &mut BTreeMap<Base, Layout>) {
+            counter::recover(body, plan);
+            for step in &plan.steps {
+                let site = plan.fields[&step.store];
+                layouts
+                    .get_mut(&site.base)
+                    .unwrap()
+                    .steps
+                    .entry(site.offset)
+                    .or_default()
+                    .insert(step.action);
+            }
+            children(body, plan, |b, p| steps(b, p, layouts));
+        }
+        for (_, f, plan) in bodies.iter_mut() {
+            steps(&f.body, plan, &mut layouts);
         }
     }
     layouts
         .into_iter()
-        .map(|(base, layout)| layout.render(base.name()))
+        .map(|(base, layout)| {
+            let name = layout.record.map_or_else(|| base.name(), |r| r.name.into());
+            layout.render(name)
+        })
         .collect()
 }

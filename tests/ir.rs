@@ -126,7 +126,7 @@ fn simplifies_only_after_checking_both_arms() {
     let code = f.compile().unwrap();
     assert!(!code.reads_memory);
     assert_eq!(code.used_inputs, [0]);
-    assert!(code.source.contains("address.wrapping_add(1u32)"));
+    assert!(code.source.contains("address.wrapping_add(1)"));
     assert!(!code.source.contains("if "));
 }
 
@@ -189,8 +189,8 @@ fn identical_sibling_expressions_use_branch_local_values() {
     };
     let code = f.compile().unwrap();
     assert_eq!(code.source.matches("wrapping_mul").count(), 2);
-    assert!(code.source.contains("wrapping_add(1u32)"));
-    assert!(code.source.contains("wrapping_add(2u32)"));
+    assert!(code.source.contains("wrapping_add(1)"));
+    assert!(code.source.contains("wrapping_add(2)"));
 }
 
 // Compile exactly what the public API emits. The driver uses its own
