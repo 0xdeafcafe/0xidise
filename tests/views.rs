@@ -415,3 +415,186 @@ fn main(){
 }"#),
     );
 }
+
+#[test]
+fn nested_guest_views_keep_each_pointer_read_and_fault() {
+    use oxidise::ir::{Record, Symbols};
+    let mut symbols = Symbols::default();
+    symbols.records.insert(
+        (1, 0),
+        Record {
+            name: "Parent",
+            fields: &[(0, U32, "child"), (4, U32, "kind")],
+        },
+    );
+    symbols.records.insert(
+        (3, 0),
+        Record {
+            name: "Child",
+            fields: &[(0, U32, "first"), (8, U32, "last")],
+        },
+    );
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named([1], |id| {
+            let f = match id {
+                1 => node(
+                    vec![
+                        Op::Binary(Add, Slot(0), 4u32.into()),
+                        Op::Store {
+                            address: Slot(1),
+                            value: 7u32.into(),
+                        },
+                        load(0, U32),
+                    ],
+                    Exit::Call {
+                        target: 3u32.into(),
+                        arguments: vec![Slot(2)],
+                        next: Box::new(Block {
+                            ops: vec![],
+                            exit: tail(2, 0),
+                        }),
+                    },
+                ),
+                2 => node(vec![load(0, U32)], tail(3, 1)),
+                3 => node(
+                    vec![
+                        load(0, U32),
+                        Op::Binary(Add, Slot(0), 8u32.into()),
+                        load(2, U32),
+                    ],
+                    Exit::Return(Slot(3)),
+                ),
+                _ => panic!(),
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let parent = graph.structs.iter().find(|s| s.name == "Parent").unwrap();
+    assert_eq!(parent.fields[0].pointee.as_deref(), Some("Child"));
+    assert_eq!(parent.fields[0].ty, U32);
+    assert_eq!(parent.fields[0].reads, 2);
+    assert_eq!(parent.fields[1].pointee, None);
+    assert_eq!(graph.islands().len(), 1);
+    let mut source = format!(
+        "{MEMORY_SOURCE}\n{}\nuse self::{} as entry;\n",
+        graph.source(),
+        graph.functions[&1].symbol
+    );
+    source.push_str(
+        r#"
+struct Bus { stop: usize, events: Vec<u32> }
+impl Bus {
+    fn event(&mut self, a: u32) -> Result<(), usize> {
+        let i = self.events.len();
+        self.events.push(a);
+        if i == self.stop { Err(i) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, usize> {
+        assert_eq!(w, 4);
+        self.event(a)?;
+        // The pointer changes between the two visits to Parent.
+        Ok(if a != 100 { a } else if self.events.len() > 2 { 300 } else { 200 })
+    }
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), usize> {
+        assert_eq!((a,w,v), (104,4,7));
+        self.event(a)
+    }
+}
+fn main() {
+    let events = [104, 100, 200, 208, 100, 300, 308];
+    for stop in 0..=events.len() {
+        let mut bus = Bus { stop, events: vec![] };
+        let expected = if stop < events.len() { Err(stop) } else { Ok(308) };
+        assert_eq!(entry(100, &mut bus), expected);
+        assert_eq!(bus.events, &events[..(stop+1).min(events.len())]);
+    }
+    let mut bus = Bus { stop: 1, events: vec![] };
+    let child: Child = Parent(100).child_view(&mut bus).unwrap();
+    assert_eq!(child.0, 200);
+    assert_eq!(Parent(100).child_view(&mut bus).err(), Some(1));
+    assert_eq!(bus.events, [100, 100]);
+    let zero: Child = Parent(100).read_child_view(|a,w| {
+        assert_eq!((a,w), (100,4));
+        Ok::<_,()>(0)
+    }).unwrap();
+    assert_eq!(zero.0, 0);
+}"#,
+    );
+    common::compile_and_run("nested-guest-views", &source);
+}
+
+#[test]
+fn branch_local_targets_do_not_agree_just_because_slots_match() {
+    let branch = |at: u32| {
+        Box::new(Block {
+            ops: vec![
+                load(0, U32),
+                load(4, U32),
+                Op::Binary(Add, Slot(4), at.into()),
+                load(6, U32),
+            ],
+            exit: Exit::Return(Slot(7)),
+        })
+    };
+    let f = node(
+        vec![
+            Op::Binary(Add, Slot(0), 4u32.into()),
+            load(1, U32),
+            Op::Binary(oxidise::ir::Binary::Eq, Slot(2), 0u32.into()),
+        ],
+        Exit::Branch {
+            condition: Slot(3),
+            yes: branch(8),
+            no: branch(12),
+        },
+    );
+    let g = Linker::default()
+        .link_with_views([1], |_| Ok(Some((f.clone(), None))))
+        .unwrap();
+    assert_eq!(g.structs.len(), 3);
+    assert!(
+        g.structs
+            .iter()
+            .flat_map(|s| &s.fields)
+            .all(|f| f.pointee.is_none())
+    );
+}
+
+#[test]
+fn nested_views_require_compatible_children_and_consistent_parent_words() {
+    for (offset, store, extra_load, typed) in [
+        (8u32, 0u32, false, true),
+        (2, 0, false, false), // overlapping child fields
+        (8, 7, false, false), // unexplained non-null store
+        (8, 0, true, false),  // no target evidence from second load
+    ] {
+        let mut ops = vec![
+            Op::Binary(Add, Slot(0), 4u32.into()),
+            load(1, U32),
+            load(0, U32),
+            load(3, U32),
+            Op::Binary(Add, Slot(3), offset.into()),
+            load(5, U32),
+            Op::Store {
+                address: Slot(0),
+                value: store.into(),
+            },
+        ];
+        if extra_load {
+            ops.push(load(0, U32));
+        }
+        let f = node(ops, Exit::Return(Slot(6)));
+        let g = Linker::default()
+            .link_with_views([1], |_| Ok(Some((f.clone(), None))))
+            .unwrap();
+        let parent = &g.structs[0];
+        let target = typed.then(|| g.structs[1].name.as_str());
+        assert_eq!(parent.fields[0].pointee.as_deref(), target);
+        assert_eq!(parent.source.contains("fn field_00_view<"), typed);
+        assert_eq!(g.functions[&1].source.contains(".field_00_view("), typed);
+    }
+}

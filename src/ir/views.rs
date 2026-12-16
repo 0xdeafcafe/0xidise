@@ -23,6 +23,9 @@ pub struct RecoveredField {
     pub name: String,
     pub offset: u32,
     pub ty: Type,
+    /// Guest view reached by every observed load of this word. An address
+    /// can still be null, invalid or aliased. The storage type stays u32.
+    pub pointee: Option<String>,
     /// Static access sites in the simplified IR.
     pub reads: usize,
     pub writes: usize,
@@ -41,6 +44,7 @@ impl Base {
 
 #[derive(Clone, Copy)]
 pub(super) struct Site {
+    pub typed_pointer: bool,
     pub base: Base,
     pub record: Option<Record>,
     pub role: Option<&'static str>,
@@ -92,6 +96,9 @@ struct Evidence {
     // enter this forest. A common scalar argument is not layout evidence.
     parents: BTreeMap<Base, Base>,
     accesses: Vec<(Site, Type, bool, bool)>,
+    // Field -> fresh base from this particular load. Unknown writes veto
+    // a typed relationship, even if a different path dereferences the word.
+    pointers: Vec<(Site, Option<Base>)>,
 }
 
 impl Evidence {
@@ -149,11 +156,19 @@ impl Evidence {
                 self.parents.entry(s.base).or_insert(s.base);
                 self.accesses.push((s, ty, store, reader));
                 plan.fields.insert(index, s);
+                match op {
+                    Op::Load { ty: Type::U32, .. } => self.pointers.push((s, Some(*next))),
+                    Op::Store { value, .. } if ty == Type::U32 && value != 0u32.into() => {
+                        self.pointers.push((s, None));
+                    }
+                    _ => {}
+                }
             }
             let value = match op {
                 Op::Store { .. } => continue,
                 Op::Load { ty: Type::U32, .. } => {
                     let s = Site {
+                        typed_pointer: false,
                         role: None,
                         repeated: false,
                         base: *next,
@@ -209,6 +224,34 @@ impl Evidence {
             self.scan(child, p, &scope, next, reader)
         });
     }
+
+    fn resolve_pointers(&mut self, layouts: &mut BTreeMap<Base, Layout>) {
+        // Only compare roots after all directly linked arguments have been
+        // processed. Never unify two records just because their offsets fit.
+        let mut targets = BTreeMap::new();
+        for (site, loaded) in std::mem::take(&mut self.pointers) {
+            let field = (self.root(site.base), site.offset);
+            let target = loaded.map(|base| self.root(base));
+            let prior = targets.entry(field).or_insert(target);
+            if *prior != target {
+                *prior = None;
+            }
+        }
+        for ((parent, offset), target) in targets {
+            let Some(target) = target else { continue };
+            let Some(child) = layouts.get(&target) else {
+                continue;
+            };
+            let name = child.name(target);
+            if let Some(layout) = layouts.get_mut(&parent) {
+                let getter = format!("{}_view", layout.fields[&offset].name);
+                if layout.fields.values().any(|f| f.name == getter) {
+                    continue;
+                }
+                layout.fields.get_mut(&offset).unwrap().pointee = Some(name);
+            }
+        }
+    }
 }
 
 pub(super) fn children(body: &Block, plan: &mut Plan, mut visit: impl FnMut(&Block, &mut Plan)) {
@@ -245,6 +288,7 @@ impl Layout {
             name: field_name(None, offset, false),
             offset,
             ty,
+            pointee: None,
             reads: 0,
             writes: 0,
         });
@@ -299,7 +343,15 @@ impl Layout {
             })
     }
 
-    fn render(self, name: String) -> RecoveredStruct {
+    fn name(&self, base: Base) -> String {
+        self.inference
+            .as_ref()
+            .and_then(LayoutInference::type_name)
+            .unwrap_or_else(|| self.record.map_or_else(|| base.name(), |r| r.name.into()))
+    }
+
+    fn render(self, base: Base) -> RecoveredStruct {
+        let name = self.name(base);
         let mut source = format!("#[derive(Clone, Copy)]\nstruct {name}(u32);\n\nimpl {name} {{\n");
         for (&offset, f) in &self.fields {
             let field = &f.name;
@@ -317,9 +369,15 @@ impl Layout {
             };
             if self.readers.contains(&offset) {
                 writeln!(source, "    fn read_{field}<E>(self, read: impl FnOnce(u32, u8) -> Result<u32, E>) -> Result<{ty}, E> {{\n        read({address}, {width}){cast}\n    }}").unwrap();
+                if let Some(child) = &f.pointee {
+                    writeln!(source, "    fn read_{field}_view<E>(self, read: impl FnOnce(u32, u8) -> Result<u32, E>) -> Result<{child}, E> {{\n        self.read_{field}(read).map({child})\n    }}").unwrap();
+                }
             }
             if self.memory.contains(&offset) {
                 writeln!(source, "    fn {field}<E>(self, memory: &mut impl Memory<Error = E>) -> Result<{ty}, E> {{\n        memory.read({address}, {width}){cast}\n    }}").unwrap();
+                if let Some(child) = &f.pointee {
+                    writeln!(source, "    fn {field}_view<E>(self, memory: &mut impl Memory<Error = E>) -> Result<{child}, E> {{\n        self.{field}(memory).map({child})\n    }}").unwrap();
+                }
             }
             if f.writes != 0 {
                 let word = if f.ty == Type::U32 {
@@ -370,6 +428,7 @@ pub(super) fn recover(
                     .as_ref()
                     .is_some_and(|frame| frame.offset(Value::Slot(slot)).is_some());
                 (*ty == Type::U32 && !stack).then_some(Site {
+                    typed_pointer: false,
                     role: None,
                     repeated: false,
                     base: Base(*id, slot),
@@ -522,15 +581,18 @@ pub(super) fn recover(
             steps(&f.body, plan, &mut layouts);
         }
     }
+    evidence.resolve_pointers(&mut layouts);
+    fn mark_pointers(body: &Block, plan: &mut Plan, layouts: &BTreeMap<Base, Layout>) {
+        for site in plan.fields.values_mut() {
+            site.typed_pointer = layouts[&site.base].fields[&site.offset].pointee.is_some();
+        }
+        children(body, plan, |b, p| mark_pointers(b, p, layouts));
+    }
+    for (_, f, plan) in bodies.iter_mut() {
+        mark_pointers(&f.body, plan, &layouts);
+    }
     layouts
         .into_iter()
-        .map(|(base, layout)| {
-            let name = layout
-                .inference
-                .as_ref()
-                .and_then(LayoutInference::type_name)
-                .unwrap_or_else(|| layout.record.map_or_else(|| base.name(), |r| r.name.into()));
-            layout.render(name)
-        })
+        .map(|(base, layout)| layout.render(base))
         .collect()
 }

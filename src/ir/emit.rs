@@ -316,15 +316,15 @@ fn resolve(v: Value, scope: &[Option<Expr>]) -> Expr {
 
 // The recogniser guarantees that all live header expressions are single
 // use and none escape to the arms. Preserve slot numbering for both arms.
-fn while_condition(
+fn inline_condition(
     header: &Block,
     plan: &Plan,
-    shape: &flow::While<'_>,
+    condition: Value,
+    mut negate: bool,
     scope: &mut Vec<Option<Expr>>,
     access: &Access,
 ) -> String {
     use Binary::*;
-    let mut negate = shape.inverted;
     for &op in &header.ops {
         let i = scope.len();
         if plan.uses[i] == 0 {
@@ -333,7 +333,7 @@ fn while_condition(
         }
         let mut op = op;
         if negate
-            && shape.condition == Value::Slot(i)
+            && condition == Value::Slot(i)
             && let Op::Binary(cmp @ (Eq | Ne | Slt | Sle | Ult | Ule), a, b) = op
         {
             op = match cmp {
@@ -350,7 +350,7 @@ fn while_condition(
         let expr = expression(op, plan.types[i], access, |v| resolve(v, scope));
         scope.push(Some(expr));
     }
-    let test = resolve(shape.condition, scope);
+    let test = resolve(condition, scope);
     if negate {
         format!("!{}", test.atom())
     } else {
@@ -379,6 +379,10 @@ fn block(
     let mut scope = outer.to_vec();
     let last_access = body.ops.iter().rposition(|op| op.touches_memory());
     let mut views = std::collections::BTreeMap::new();
+    let mut field_uses = std::collections::BTreeMap::<usize, usize>::new();
+    for site in plan.fields.values() {
+        *field_uses.entry(site.slot).or_default() += 1;
+    }
     let addresses: std::collections::BTreeMap<_, _> = plan
         .labels
         .iter()
@@ -484,11 +488,29 @@ fn block(
             continue;
         }
         let returned = matches!(body.exit, Exit::Return(Value::Slot(j)) | Exit::ReturnWithStack{value:Value::Slot(j),..} if j == i);
-        let getter = field.map(|(view, field)| match access {
-            Access::Reader => format!("{view}.read_{field}(&mut read)"),
-            Access::Memory(name) => format!("{view}.{field}({name})"),
+        // Keep a typed child directly when every use is a field access
+        // in this block. Arithmetic, calls and escaping values need the word.
+        let nested = load
+            && plan.fields.get(&index).is_some_and(|s| s.typed_pointer)
+            && field_uses.get(&i) == Some(&plan.uses[i]);
+        let suffix = if nested { "_view" } else { "" };
+        let getter = field.as_ref().map(|(view, field)| match access {
+            Access::Reader => format!("{view}.read_{field}{suffix}(&mut read)"),
+            Access::Memory(name) => format!("{view}.{field}{suffix}({name})"),
             Access::Pure => unreachable!(),
         });
+        if nested {
+            let name = fresh_name(&format!("{}_record", field.as_ref().unwrap().1), &scope);
+            writeln!(out, "{indent}let {name} = {}?;", getter.unwrap()).unwrap();
+            views.insert(i, name.clone());
+            scope.push(Some(Expr {
+                text: name,
+                ty,
+                atomic: true,
+                float: None,
+            }));
+            continue;
+        }
         // All remaining operations are pure and unused if this load is
         // returned directly. Earlier reads must still run in order.
         if returned
@@ -609,7 +631,14 @@ fn block(
             let header = &plan.children[0];
             let nested = format!("{indent}    ");
             if let Some(shape) = flow::while_loop(inner, header) {
-                let test = while_condition(inner, header, &shape, &mut scope, access);
+                let test = inline_condition(
+                    inner,
+                    header,
+                    shape.condition,
+                    shape.inverted,
+                    &mut scope,
+                    access,
+                );
                 writeln!(out, "{indent}while {test} {{").unwrap();
                 // Header expressions belong to the condition and are out
                 // of scope after the test. The IR indices still include them.
@@ -854,6 +883,63 @@ fn block(
                 return;
             }
             let test = resolve(*condition, &scope);
+            if let Some(chain) = flow::guards(body, plan) {
+                // A zero return in a predicate means every check must pass.
+                // Otherwise stop at the first matching guard.
+                let all = chain.predicate.is_some() && matches!(chain.value, Value::Literal(_, 0));
+                let first = if chain.stop_on_true == all {
+                    format!("!{}", test.atom())
+                } else {
+                    test.text
+                };
+                let mut terms = vec![first];
+                for (header, p, condition, hit) in chain.tests {
+                    let start = scope.len();
+                    terms.push(inline_condition(
+                        header,
+                        p,
+                        condition,
+                        hit == all,
+                        &mut scope,
+                        access,
+                    ));
+                    scope[start..].fill(None);
+                }
+                let join = if all { "&&" } else { "||" };
+                let flat = terms.join(&format!(" {join} "));
+                let check = if indent.len() + flat.len() > 84 {
+                    terms.join(&format!("\n{inner}{join} "))
+                } else {
+                    flat
+                };
+                if let Some(ty) = chain.predicate {
+                    let value = if ty == Type::Bool {
+                        check
+                    } else {
+                        format!("{}::from({check})", ty.rust())
+                    };
+                    if matches!(access, Access::Pure) {
+                        finish(out, &value);
+                    } else {
+                        finish(out, &format!("Ok({value})"));
+                    }
+                } else {
+                    let value = resolve(chain.value, &scope).text;
+                    let result = if matches!(access, Access::Pure) {
+                        value
+                    } else {
+                        format!("Ok({value})")
+                    };
+                    writeln!(
+                        out,
+                        "{indent}if {check} {{\n{inner}return {result};\n{indent}}}"
+                    )
+                    .unwrap();
+                    let (rest, p) = chain.rest;
+                    block(rest, p, &scope, access, indent, out, end);
+                }
+                return;
+            }
             let (left, right) = (flow::has_branch(a), flow::has_branch(b));
             if left != right || matches!(yes.exit, Exit::Continue(_)) {
                 let (guard, g, rest, r, check) = if left {

@@ -95,6 +95,22 @@ pub(super) fn while_loop<'a>(header: &'a Block, plan: &'a Plan) -> Option<While<
         (false, true) => true,
         _ => return None,
     };
+    inline_test(header, plan, *condition)?;
+    let arms = [
+        (yes.as_ref(), &plan.children[0]),
+        (no.as_ref(), &plan.children[1]),
+    ];
+    Some(While {
+        condition: *condition,
+        inverted,
+        body: arms[usize::from(inverted)],
+        after: arms[usize::from(!inverted)],
+    })
+}
+
+// Shared by while headers and the right-hand side of a short circuit.
+// Every live intermediate needs exactly one use in the test itself.
+fn inline_test(header: &Block, plan: &Plan, condition: Value) -> Option<()> {
     if !plan.fields.is_empty() || !plan.steps.is_empty() {
         return None;
     }
@@ -107,7 +123,7 @@ pub(super) fn while_loop<'a>(header: &'a Block, plan: &'a Plan) -> Option<While<
     {
         return None;
     }
-    let test = match *condition {
+    let test = match condition {
         Value::Slot(i) if i >= start => header
             .ops
             .iter()
@@ -142,15 +158,85 @@ pub(super) fn while_loop<'a>(header: &'a Block, plan: &'a Plan) -> Option<While<
             _ => {}
         }
     }
-    let arms = [
-        (yes.as_ref(), &plan.children[0]),
-        (no.as_ref(), &plan.children[1]),
-    ];
-    Some(While {
-        condition: *condition,
-        inverted,
-        body: arms[usize::from(inverted)],
-        after: arms[usize::from(!inverted)],
+    Some(())
+}
+
+// A shared return can use any value from before the split. Slot numbers
+// allocated inside two sibling arms can be equal yet denote different values.
+fn plain_return(block: &Block, shared: usize) -> Option<Value> {
+    let (Exit::Return(value) | Exit::ReturnWithStack { value, .. }) = block.exit else {
+        return None;
+    };
+    if matches!(value, Value::Slot(i) if i >= shared)
+        || block.ops.iter().any(|op| op.touches_memory())
+    {
+        return None;
+    }
+    Some(value)
+}
+
+pub(super) struct Guards<'a> {
+    pub stop_on_true: bool,
+    pub value: Value,
+    pub tests: Vec<(&'a Block, &'a Plan, Value, bool)>,
+    pub rest: (&'a Block, &'a Plan),
+    pub predicate: Option<Type>,
+}
+
+// A sequence of guards returning the same value can share a single exit.
+// The tests remain ordered and each is evaluated only if its predecessor
+// fell through. Keep literal switches and whole-domain interval idioms.
+pub(super) fn guards<'a>(block: &'a Block, plan: &'a Plan) -> Option<Guards<'a>> {
+    let Exit::Branch { yes, no, .. } = &block.exit else {
+        return None;
+    };
+    let shared = plan.types.len();
+    let (value, stop_on_true, mut rest) = if let Some(v) = plain_return(yes, shared) {
+        (v, true, (no.as_ref(), &plan.children[1]))
+    } else {
+        (
+            plain_return(no, shared)?,
+            false,
+            (yes.as_ref(), &plan.children[0]),
+        )
+    };
+    let mut tests = vec![];
+    while let Exit::Branch { condition, yes, no } = &rest.0.exit {
+        let (header, p) = rest;
+        let hit = if plain_return(yes, shared) == Some(value) {
+            true
+        } else if plain_return(no, shared) == Some(value) {
+            false
+        } else {
+            break;
+        };
+        if inline_test(header, p, *condition).is_none()
+            || cases(header, p).is_some()
+            || interval::recognise(header, p).is_some()
+        {
+            break;
+        }
+        tests.push((header, p, *condition, hit));
+        rest = if hit {
+            (no, &p.children[1])
+        } else {
+            (yes, &p.children[0])
+        };
+    }
+    if tests.is_empty() {
+        return None;
+    }
+    let predicate = match (value, plain_return(rest.0, shared)) {
+        (Value::Literal(t, 0), Some(Value::Literal(_, 1)))
+        | (Value::Literal(t, 1), Some(Value::Literal(_, 0))) => Some(t),
+        _ => None,
+    };
+    Some(Guards {
+        stop_on_true,
+        value,
+        tests,
+        rest,
+        predicate,
     })
 }
 

@@ -617,3 +617,230 @@ fn main(){
 }"#),
     );
 }
+
+#[test]
+fn predicate_guards_short_circuit_in_original_read_order() {
+    // The second read of the same address may change or fault.
+    let reject = || Box::new(Block::returning(0u32.into()));
+    let f = function(Block {
+        ops: vec![Op::Binary(Ne, Slot(0), 0u32.into())],
+        exit: Exit::Branch {
+            condition: Slot(1),
+            no: reject(),
+            yes: Box::new(Block {
+                ops: vec![
+                    Op::Load {
+                        address: Slot(0),
+                        ty: U32,
+                    },
+                    Op::Binary(Eq, Slot(2), 0u32.into()),
+                ],
+                exit: Exit::Branch {
+                    condition: Slot(3),
+                    yes: reject(),
+                    no: Box::new(Block {
+                        ops: vec![
+                            Op::Load {
+                                address: Slot(0),
+                                ty: U32,
+                            },
+                            Op::Binary(Eq, Slot(4), 7u32.into()),
+                        ],
+                        exit: Exit::Branch {
+                            condition: Slot(5),
+                            yes: Box::new(Block::returning(1u32.into())),
+                            no: reject(),
+                        },
+                    }),
+                },
+            }),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert_eq!(f.source.matches(" && ").count(), 2, "{}", f.source);
+    assert!(f.source.contains("u32::from("));
+    common::compile_and_run(
+        "chain-predicate",
+        &(f.source
+            + r#"
+fn main(){
+    assert_eq!(candidate(0,|_,_|->Result<u32,()>{panic!()}), Ok(0));
+    for (values,want) in [
+        (vec![0],Ok(0)),(vec![3,7],Ok(1)),(vec![7,2],Ok(0)),
+        (vec![],Err(1)),(vec![7],Err(2))
+    ] {
+        let mut values=values.into_iter();
+        let mut n=0;
+        assert_eq!(candidate(16,|a,w|{
+            assert_eq!((a,w),(16,4));
+            n+=1;
+            values.next().ok_or(n)
+        }),want);
+        assert!(values.next().is_none());
+    }
+}"#),
+    );
+}
+
+#[test]
+fn repeated_early_return_keeps_the_fallthrough_lazy() {
+    let stop = || Box::new(Block::returning(Slot(0)));
+    let f = function(Block {
+        ops: vec![Op::Binary(Eq, Slot(0), 0u32.into())],
+        exit: Exit::Branch {
+            condition: Slot(1),
+            yes: stop(),
+            no: Box::new(Block {
+                ops: vec![
+                    Op::Load {
+                        address: Slot(0),
+                        ty: U32,
+                    },
+                    Op::Binary(Ne, Slot(2), 0u32.into()),
+                ],
+                exit: Exit::Branch {
+                    condition: Slot(3),
+                    no: stop(),
+                    yes: Box::new(Block {
+                        ops: vec![Op::Load {
+                            address: 40u32.into(),
+                            ty: U32,
+                        }],
+                        exit: Exit::Return(Slot(4)),
+                    }),
+                },
+            }),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert!(
+        f.source.contains(" || read(key, 4)? == 0u32"),
+        "{}",
+        f.source
+    );
+    assert_eq!(f.source.matches("return Ok(key)").count(), 1);
+    common::compile_and_run(
+        "chain-early-return",
+        &(f.source
+            + r#"
+fn main(){
+    assert_eq!(candidate(0,|_,_|->Result<u32,()>{panic!()}),Ok(0));
+    for (v,want,addresses) in [(0,8,vec![8]), (1,42,vec![8,40])] {
+        let mut log=vec![];
+        assert_eq!(candidate(8,|a,_|{log.push(a);Ok::<_,()>(if a==8{v}else{42})}),Ok(want));
+        assert_eq!(log,addresses);
+    }
+    for fault in [8,40] {
+        assert_eq!(candidate(8,|a,_|if a==fault {Err(a)} else {Ok(1)}),Err(fault));
+    }
+}"#),
+    );
+}
+
+#[test]
+fn guard_recovery_keeps_live_loads_and_effectful_returns() {
+    for effect in [true, false] {
+        let stop = || Box::new(Block::returning(0u32.into()));
+        let f = function(Block {
+            ops: vec![Op::Binary(Eq, Slot(0), 0u32.into())],
+            exit: Exit::Branch {
+                condition: Slot(1),
+                yes: stop(),
+                no: Box::new(Block {
+                    ops: vec![
+                        Op::Load {
+                            address: Slot(0),
+                            ty: U32,
+                        },
+                        Op::Binary(Eq, Slot(2), 0u32.into()),
+                    ],
+                    exit: Exit::Branch {
+                        condition: Slot(3),
+                        yes: if effect {
+                            Box::new(Block {
+                                ops: vec![Op::Load {
+                                    address: 99u32.into(),
+                                    ty: U32,
+                                }],
+                                exit: Exit::Return(0u32.into()),
+                            })
+                        } else {
+                            stop()
+                        },
+                        no: Box::new(Block::returning(if effect { 1u32.into() } else { Slot(2) })),
+                    },
+                }),
+            },
+        })
+        .compile()
+        .unwrap();
+        assert!(
+            !f.source.contains(" || ") && !f.source.contains(" && "),
+            "{}",
+            f.source
+        );
+        common::compile_and_run(
+            "chain-effects",
+            &format!(
+                r#"{}
+fn main(){{
+    let mut trace=vec![];
+    let result=candidate(8,|a,_|{{trace.push(a); if a==99 {{Err(99)}} else {{Ok(0)}}}});
+    if {effect} {{
+        assert_eq!(trace,[8,99]);
+        assert_eq!(result,Err(99));
+    }} else {{
+        assert_eq!(trace,[8]);
+        assert_eq!(result,Ok(0));
+    }}
+    let mut n=0;
+    assert_eq!(candidate(8,|_,_|{{n+=1;Ok::<_,()>(42)}}),Ok(if {effect} {{1}} else {{42}}));
+    assert_eq!(n,1);
+}}"#,
+                f.source
+            ),
+        );
+    }
+}
+
+#[test]
+fn sibling_slot_numbers_are_not_shared_values() {
+    let local = |value: u32| {
+        Box::new(Block {
+            ops: vec![Op::Binary(Add, Slot(0), value.into())],
+            exit: Exit::Return(Slot(3)),
+        })
+    };
+    let f = function(Block {
+        ops: vec![
+            Op::Binary(Eq, Slot(0), 0u32.into()),
+            Op::Binary(Eq, Slot(0), 1u32.into()),
+        ],
+        exit: Exit::Branch {
+            condition: Slot(1),
+            yes: local(4),
+            no: Box::new(Block {
+                ops: vec![],
+                exit: Exit::Branch {
+                    condition: Slot(2),
+                    yes: local(8),
+                    no: Box::new(Block::returning(99u32.into())),
+                },
+            }),
+        },
+    })
+    .compile()
+    .unwrap();
+    common::compile_and_run(
+        "chain-disjoint",
+        &(f.source
+            + r#"
+fn main(){
+    assert_eq!(candidate(0),4);
+    assert_eq!(candidate(1),9);
+    assert_eq!(candidate(2),99);
+}"#),
+    );
+}
