@@ -9,7 +9,8 @@ pub(super) struct Plan {
     pub output: Type,
     pub reads: bool,
     pub writes: bool,
-    pub children: Option<Box<[Plan; 2]>>,
+    pub calls: bool,
+    pub children: Vec<Plan>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -95,7 +96,7 @@ pub(super) fn analyse(f: &Function, layout: Option<StackLayout>) -> Result<Plan,
             operation: None,
             message,
         })?;
-    block(&f.body, &inputs, &mut vec![], frame)
+    block(&f.body, &inputs, &mut vec![], frame, 0)
 }
 
 type Check = Result<Type, &'static str>;
@@ -189,14 +190,15 @@ fn block(
     outer: &[Type],
     path: &mut Vec<bool>,
     mut frame: Option<Frame>,
+    depth: usize,
 ) -> Result<Plan, Error> {
     let error = |operation, message| Error {
         path: path.clone(),
         operation,
         message,
     };
-    if path.len() > 64 {
-        return Err(error(None, "branch nesting exceeds 64"));
+    if depth > 64 {
+        return Err(error(None, "control flow nesting exceeds 64"));
     }
     let mut types = outer.to_vec();
     for (i, &op) in body.ops.iter().enumerate() {
@@ -211,12 +213,43 @@ fn block(
     let mut uses = vec![0; types.len()];
     let mut reads = false;
     let mut writes = false;
+    let mut calls = false;
+    if let Exit::Call {
+        target, arguments, ..
+    }
+    | Exit::TailCall {
+        target, arguments, ..
+    } = &body.exit
+    {
+        calls = true;
+        for &v in std::iter::once(target).chain(arguments) {
+            if ty(v, &types).map_err(|why| error(None, why))? != Type::U32 {
+                return Err(error(None, "call target and arguments must be u32"));
+            }
+            used(&mut uses, v);
+        }
+    }
     let (output, children) = match &body.exit {
-        Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
-            match (&frame, &body.exit) {
-                (Some(frame), Exit::ReturnWithStack { pointer, .. }) => {
-                    ty(*pointer, &types).map_err(|why| error(None, why))?;
-                    if frame.offset(*pointer) != Some(0) {
+        Exit::Call { next, .. } => {
+            let mut scope = types.clone();
+            scope.push(Type::U32);
+            let mut after = frame.clone();
+            if let Some(frame) = &mut after {
+                frame.push_call_result();
+            }
+            let child = block(next, &scope, path, after, depth + 1)?;
+            (child.output, vec![child])
+        }
+        Exit::Return(_) | Exit::ReturnWithStack { .. } | Exit::TailCall { .. } => {
+            let pointer = match &body.exit {
+                Exit::ReturnWithStack { pointer, .. } => Some(*pointer),
+                Exit::TailCall { pointer, .. } => *pointer,
+                _ => None,
+            };
+            match (&frame, pointer) {
+                (Some(frame), Some(pointer)) => {
+                    ty(pointer, &types).map_err(|why| error(None, why))?;
+                    if frame.offset(pointer) != Some(0) {
                         return Err(error(
                             None,
                             "cannot establish entry stack pointer at return",
@@ -224,14 +257,20 @@ fn block(
                     }
                 }
                 (Some(_), _) => return Err(error(None, "return requires a stack pointer")),
-                (None, Exit::ReturnWithStack { .. }) => {
+                (None, Some(_)) => {
                     return Err(error(None, "stack return requires a stack layout"));
                 }
                 _ => {}
             }
-            let t = ty(*value, &types).map_err(|why| error(None, why))?;
-            used(&mut uses, *value);
-            (t, None)
+            let t = match &body.exit {
+                Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
+                    let t = ty(*value, &types).map_err(|why| error(None, why))?;
+                    used(&mut uses, *value);
+                    t
+                }
+                _ => Type::U32,
+            };
+            (t, vec![])
         }
         Exit::Branch { condition, yes, no } => {
             if ty(*condition, &types).map_err(|why| error(None, why))? != Type::Bool {
@@ -240,11 +279,11 @@ fn block(
             used(&mut uses, *condition);
             let mut visit = |side, child: &Block| {
                 path.push(side);
-                let result = block(child, &types, path, frame.clone());
+                let result = block(child, &types, path, frame.clone(), depth + 1);
                 path.pop();
                 result
             };
-            let children = Box::new([visit(true, yes)?, visit(false, no)?]);
+            let children = vec![visit(true, yes)?, visit(false, no)?];
             if children[0].output != children[1].output {
                 return Err(Error {
                     path: path.clone(),
@@ -252,16 +291,17 @@ fn block(
                     message: "branch return types differ",
                 });
             }
-            for child in children.iter() {
-                reads |= child.reads;
-                writes |= child.writes;
-                for (n, m) in uses.iter_mut().zip(&child.uses) {
-                    *n += m;
-                }
-            }
-            (children[0].output, Some(children))
+            (children[0].output, children)
         }
     };
+    for child in &children {
+        reads |= child.reads;
+        writes |= child.writes;
+        calls |= child.calls;
+        for (n, m) in uses.iter_mut().zip(&child.uses) {
+            *n += m;
+        }
+    }
     // Both kinds of access remain live. A store has no result slot.
     let mut slot = types.len();
     for &op in body.ops.iter().rev() {
@@ -301,6 +341,7 @@ fn block(
         output,
         reads,
         writes,
+        calls,
         children,
     })
 }

@@ -94,6 +94,32 @@ impl Scope {
             self.definitions.push(def);
         }
         match &mut block.exit {
+            Exit::Call {
+                target,
+                arguments,
+                next,
+            } => {
+                *target = self.resolve(*target);
+                for v in arguments {
+                    *v = self.resolve(*v);
+                }
+                self.aliases.push(Slot(self.aliases.len()));
+                self.definitions.push(None);
+                self.block(next, &plan.children[0]);
+            }
+            Exit::TailCall {
+                target,
+                arguments,
+                pointer,
+            } => {
+                *target = self.resolve(*target);
+                for v in arguments {
+                    *v = self.resolve(*v);
+                }
+                if let Some(v) = pointer {
+                    *v = self.resolve(*v);
+                }
+            }
             Exit::Return(v) => *v = self.resolve(*v),
             Exit::ReturnWithStack { value, pointer } => {
                 *value = self.resolve(*value);
@@ -101,7 +127,9 @@ impl Scope {
             }
             Exit::Branch { condition, yes, no } => {
                 *condition = self.resolve(*condition);
-                let [a, b] = plan.children.as_deref().unwrap();
+                let [a, b] = plan.children.as_slice() else {
+                    unreachable!()
+                };
                 if let Literal(Type::Bool, flag) = *condition {
                     // A child starts at the same slot as the next parent op.
                     let (child, path) = if flag != 0 { (yes, a) } else { (no, b) };

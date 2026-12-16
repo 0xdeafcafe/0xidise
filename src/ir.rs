@@ -2,7 +2,7 @@
 //!
 //! Slots start with function parameters. Each operation except a store appends one slot.
 //! Branches inherit the enclosing slots and have separate local scopes.
-//! Loads and stores execute in order, even when their results are dead.
+//! Loads, stores and calls execute in order, even when their results are dead.
 mod emit;
 mod memory;
 mod simplify;
@@ -10,8 +10,12 @@ mod stack;
 mod validate;
 pub use memory::Memory;
 pub use stack::StackLayout;
+include!("ir/host.rs");
 
-/// Include this once in a standalone module containing generated writers.
+/// Append once after [MEMORY_SOURCE] for standalone functions with calls.
+pub const HOST_SOURCE: &str = include_str!("ir/host.rs");
+
+/// Include this once in a standalone module containing writers or calls.
 /// A caller linked to Oxidise can instead import [Memory].
 pub const MEMORY_SOURCE: &str = include_str!("ir/memory.rs");
 
@@ -126,8 +130,22 @@ impl Op {
 #[derive(Clone, Debug)]
 pub enum Exit {
     Return(Value),
+    /// Dispatch a direct (literal) or indirect (slot) guest target. The
+    /// continuation inherits all enclosing slots followed by one u32 result.
+    Call {
+        target: Value,
+        arguments: Vec<Value>,
+        next: Box<Block>,
+    },
+    /// Return the host result without a continuation. Supply the pre-transfer
+    /// pointer when using [Function::compile_with_stack].
+    TailCall {
+        target: Value,
+        arguments: Vec<Value>,
+        pointer: Option<Value>,
+    },
     /// Return value and stack pointer immediately before ABI return cleanup.
-    /// Use on every leaf when calling [Function::compile_with_stack].
+    /// Use for ordinary returns with [Function::compile_with_stack].
     ReturnWithStack {
         value: Value,
         pointer: Value,
@@ -192,8 +210,10 @@ pub struct RustFunction {
     pub used_inputs: Vec<usize>,
     pub output: Type,
     pub reads_memory: bool,
-    /// Writers take one mutable [Memory] for all accesses, including loads.
+    /// Explicit stores require mutable [Memory] or the shared [Host].
     pub writes_memory: bool,
+    /// If true the final argument is a mutable [Host], including for memory.
+    pub calls_host: bool,
 }
 
 impl Function {

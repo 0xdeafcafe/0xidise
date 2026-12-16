@@ -40,6 +40,10 @@ impl Frame {
         }
     }
 
+    pub fn push_call_result(&mut self) {
+        self.offsets.push(None);
+    }
+
     // Called after type and scope validation. No inference through memory,
     // dynamic arithmetic or paths whose incoming displacements differ.
     pub fn push(&mut self, op: Op) {

@@ -217,6 +217,16 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
     Expr { text, ty, atomic }
 }
 
+fn fresh_name(prefix: &str, scope: &[Option<Expr>]) -> String {
+    let mut name = prefix.to_owned();
+    let mut n = 2;
+    while scope.iter().flatten().any(|e| e.text == name) {
+        name = format!("{prefix}_{n}");
+        n += 1;
+    }
+    name
+}
+
 fn block(
     body: &Block,
     plan: &Plan,
@@ -288,12 +298,7 @@ fn block(
                 (_, Type::Bool) => "condition",
                 _ => "value",
             });
-            let mut name = prefix.to_owned();
-            let mut n = 2;
-            while scope.iter().flatten().any(|e| e.text == name) {
-                name = format!("{prefix}_{n}");
-                n += 1;
-            }
+            let name = fresh_name(prefix, &scope);
             writeln!(out, "{indent}let {name} = {};", expr.text).unwrap();
             expr = Expr {
                 text: name,
@@ -304,6 +309,47 @@ fn block(
         scope.push(Some(expr));
     }
     match &body.exit {
+        Exit::Call {
+            target, arguments, ..
+        }
+        | Exit::TailCall {
+            target, arguments, ..
+        } => {
+            let Access::Memory(host) = access else {
+                unreachable!()
+            };
+            let target = resolve(*target, &scope).text;
+            let args = arguments
+                .iter()
+                .map(|&v| resolve(v, &scope).text)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if let Exit::Call { next, .. } = &body.exit {
+                let child = &plan.children[0];
+                let name = if child.uses[scope.len()] == 0 {
+                    "_".to_owned()
+                } else {
+                    fresh_name("result", &scope)
+                };
+                writeln!(
+                    out,
+                    "{indent}let {name} = {host}.dispatch(Transfer::Call, {target}, &[{args}])?;"
+                )
+                .unwrap();
+                scope.push(Some(Expr {
+                    text: name,
+                    ty: Type::U32,
+                    atomic: true,
+                }));
+                block(next, child, &scope, access, indent, out);
+            } else {
+                writeln!(
+                    out,
+                    "{indent}{host}.dispatch(Transfer::Tail, {target}, &[{args}])"
+                )
+                .unwrap();
+            }
+        }
         Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
             let text = resolve(*value, &scope).text;
             if !matches!(access, Access::Pure) {
@@ -313,7 +359,9 @@ fn block(
             }
         }
         Exit::Branch { condition, yes, no } => {
-            let [a, b] = plan.children.as_deref().unwrap();
+            let [a, b] = plan.children.as_slice() else {
+                unreachable!()
+            };
             let inner = format!("{indent}    ");
             writeln!(out, "{indent}if {} {{", resolve(*condition, &scope).text).unwrap();
             block(yes, a, &scope, access, &inner, out);
@@ -340,12 +388,17 @@ pub(super) fn render(f: &Function, plan: &Plan) -> RustFunction {
         }));
     }
     let ret = plan.output.rust();
-    let access = if plan.writes {
-        let mut name = "memory".to_owned();
+    let access = if plan.calls || plan.writes {
+        let (prefix, interface) = if plan.calls {
+            ("host", "Host")
+        } else {
+            ("memory", "Memory")
+        };
+        let mut name = prefix.to_owned();
         while f.inputs.iter().any(|(param, _)| param == &name) {
             name.push('_');
         }
-        args.push(format!("{name}: &mut impl Memory<Error = E>"));
+        args.push(format!("{name}: &mut impl {interface}<Error = E>"));
         Access::Memory(name)
     } else if plan.reads {
         args.push("mut read: impl FnMut(u32, u8) -> Result<u32, E>".into());
@@ -369,5 +422,6 @@ pub(super) fn render(f: &Function, plan: &Plan) -> RustFunction {
         output: plan.output,
         reads_memory: plan.reads,
         writes_memory: plan.writes,
+        calls_host: plan.calls,
     }
 }

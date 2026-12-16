@@ -12,9 +12,9 @@ Run the [standalone example](examples/ir.rs) to emit a Rust function that reads 
 cargo run --offline --example ir
 ```
 
-Inputs occupy the first slots. Each operation except a store appends one result. A block ends in a return or a branch. Child blocks inherit the parent slots and have separate local slots. Use branches for conditional memory access. A select chooses between values that have already been computed.
+Inputs occupy the first slots. Each operation except a store appends one result. A block ends in a return, branch, call or tail transfer. Child blocks inherit the parent slots and have separate local slots. Use branches for conditional effects. A select chooses between values that have already been computed.
 
-The compiler checks types, literal widths, slot availability and return types on both paths. It supports booleans and 8-, 16-, 32- and 64-bit integers. Arithmetic wraps at the operand width. The generated function drops unused inputs and pure computations. Its `used_inputs` metadata lists the retained parameter indices in order. Loops, atomic operations and external calls are outside this IR.
+The compiler checks types, literal widths, slot availability and return types on all paths. It supports booleans and 8-, 16-, 32- and 64-bit integers. Arithmetic wraps at the operand width. The generated function drops unused inputs and pure computations. Its `used_inputs` metadata lists the retained parameter indices in order. Loops and atomic operations are outside this IR.
 
 ### Reading and writing memory
 
@@ -26,15 +26,33 @@ cargo run --offline --example store
 
 `Op::Store { address, value }` takes a `u32` address. The value type selects the access width, with `u8`, `u16` and `u32` writing 1, 2 and 4 bytes respectively. A store allocates no slot. Use the compiled function's metadata to supply its final argument.
 
-| writes_memory | reads_memory | Extra argument |
-|---|---|---|
-| false | false | None |
-| false | true | A fallible `read(address, width_in_bytes)` callback |
-| true | either | A mutable [`Memory`](src/ir/memory.rs) shared by all reads and writes |
+| calls_host | writes_memory | reads_memory | Extra argument |
+|---|---|---|---|
+| false | false | false | None |
+| false | false | true | A fallible `read(address, width_in_bytes)` callback |
+| false | true | either | A mutable [`Memory`](src/ir/memory.rs) shared by all reads and writes |
+| true | either | either | A mutable [`Host`](src/ir/host.rs) shared by calls, reads and writes |
 
 Import `oxidise::ir::Memory` in the generated module or prepend `oxidise::ir::MEMORY_SOURCE` once for a standalone module. The adapter defines byte order, address mapping and failure behavior. Values crossing this interface are zero-extended to `u32`.
 
 Accesses on the chosen path execute in order, including repeated stores and unused reads. The first error propagates immediately. Earlier writes remain committed. Oxidise performs no rollback and makes no atomicity guarantee for an individual access or a sequence of accesses.
+
+### Calls and tail transfers
+
+The [calls example](examples/calls.rs) emits a standalone program. It calls a known service, passes the result to a runtime-selected destination and checks that an unknown destination returns an error.
+
+```sh
+cargo run --offline --example calls
+```
+
+Use a literal for a direct target or a slot for an indirect target. Targets, arguments and dispatch results are `u32` words. The adapter defines their meaning and order.
+
+- `Exit::Call` runs `Host::dispatch(Transfer::Call, target, arguments)` once, even if the result is unused. On success the next block inherits the current slots and one new result slot. An error skips the continuation.
+- `Exit::TailCall` returns the result of `Host::dispatch(Transfer::Tail, target, arguments)` directly. Set `pointer` to `None` with `compile()` or supply the restored stack pointer with `compile_with_stack()`.
+
+Import `Host`, `Transfer` and `Memory` from `oxidise::ir`, or prepend `MEMORY_SOURCE` followed by `HOST_SOURCE` once. The host can invoke another translated function, implement a service or return an explicit error. Treat targets as guest identifiers. Resolve them through bindings and check the argument list before use. The memory flags only describe explicit loads and stores. Dispatch can also change the shared memory.
+
+The adapter must model stack cleanup and any changes to registers or flags visible to the continuation. Oxidise checks slot types and ordering. The host is responsible for matching the actual calling convention and service behavior.
 
 ### Recovering stack slots
 
@@ -44,7 +62,7 @@ The [stack example](examples/stack.rs) loads a stack argument, saves it in a loc
 cargo run --offline --example stack
 ```
 
-For a downward-growing stack, pass a [`StackLayout`](src/ir/stack.rs) to `compile_with_stack`. Set `pointer` to the index of the entry stack pointer in the original inputs. Set `first_argument` and `argument_stride` in bytes according to the calling convention. Use `Exit::ReturnWithStack` on every leaf with the stack pointer immediately before the return instruction performs its own cleanup. The adapter supplies the actual pointer expression and models the return convention.
+For a downward-growing stack, pass a [`StackLayout`](src/ir/stack.rs) to `compile_with_stack`. Set `pointer` to the index of the entry stack pointer in the original inputs. Set `first_argument` and `argument_stride` in bytes according to the calling convention. Use `Exit::ReturnWithStack` for ordinary returns with the stack pointer immediately before the return instruction performs its own cleanup. The adapter supplies the actual pointer expression and models the return convention.
 
 Oxidise tracks constant offsets through wrapping 32-bit addition and subtraction. A select preserves a known offset only when both values have the same offset. Every return must restore the entry pointer, including branches later removed by simplification. Unknown offsets at return produce an error with the branch path. Ordinary `compile()` takes `Exit::Return` and makes no stack assumptions.
 
