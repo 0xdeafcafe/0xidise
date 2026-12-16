@@ -30,9 +30,9 @@ The stack write is still there for a reason. If it fails, the counter shouldn't 
 
 ```mermaid
 flowchart LR
-    A[Your lifter] --> B[Typed IR]
-    B --> C[Link calls]
-    C --> D[Recover fields and control flow]
+    A[Typed IR] --> B[Validate and simplify]
+    B --> C[Link functions]
+    C --> D[Recover fields]
     D --> E[Emit Rust]
     N[Bundled model] -. suggests names .-> E
 ```
@@ -45,15 +45,22 @@ let graph = Linker::default().link_named([entry], |address| {
 })?;
 ```
 
-The [linker](src/ir/link.rs) follows direct calls and drops unused arguments. It can follow the same pointer across functions, even when it changes registers. That's how `ecx + 0x28` becomes a [field](src/ir/views.rs).
-
-The [compiler](src/ir/emit.rs) turns chains of comparisons into `match` arms where it can.
-
-The [neural net](src/ir/naming.rs) ships with 0xidise. It suggests names based on how a value is used, even across function calls. In this case, we read a field, increment it and write it back to the same address. That's where `counter` comes from.
+| Stage | What happens |
+|---|---|
+| 1. [Validate](src/ir/validate.rs) | Check operand widths and which values each branch can see. Both inputs to `add32` must be `u32`. |
+| 2. [Simplify](src/ir/simplify.rs) | Turn known flag patterns back into comparisons. With a [stack layout](src/ir/stack.rs), `stack - 0x10` becomes `local_16_addr`. |
+| 3. [Link](src/ir/link.rs) | Follow direct calls and drop arguments the callee never uses. Your [Host](src/ir/host.rs) handles unresolved scalar calls. |
+| 4. [Recover fields](src/ir/views.rs) | Follow a pointer across calls. The read and write at `+0x28` become a getter and setter on the same view. |
+| 5. [Name values](src/ir/naming.rs) | We read a field, increment it and write it back. That's enough for the bundled neural net to suggest `counter`. |
+| 6. [Emit Rust](src/ir/emit.rs) | Use early returns to flatten branches and `match` for chains of comparisons. [Self tail calls](src/ir/flow.rs) can become loops if you opt in. |
+| 7. [Find islands](src/ir/islands.rs) | Call `graph.islands()` to group functions by direct calls and shared views. Each group is a candidate for a separate crate. |
+| 8. [Replay](src/verify.rs) | Run both versions with the same inputs. Compare results, accesses and final state, then fail each access in turn. |
 
 ## Checking the output
 
-I ran the compiled Rust and the lifted interpreter against the same inputs across 142 Halo 2 entry points. They agreed on 599,808 results and 9,523,047 injected memory faults. That check only covers the paths we ran.
+The 142 Halo 2 functions in my sample split into 24 islands. Each one compiled as a separate crate.
+
+I also ran the generated Rust and the lifted interpreter against the same inputs. They agreed on 599,808 results and 9,523,047 injected memory faults. That check only covers the paths we ran.
 
 ## Try it
 
