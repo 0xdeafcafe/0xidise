@@ -368,6 +368,43 @@ impl Linker {
         Ok(plan)
     }
 
+    /// Analyse a provisional ABI in callee-first order. Keep the full
+    /// result slots for callers, but only propagate arguments needed by
+    /// observable effects and requested outputs. Use a fresh linker per pass.
+    pub(crate) fn track_results(
+        &mut self,
+        id: u32,
+        f: &Function,
+        layout: StackLayout,
+        outputs: &[bool],
+        mut demand: impl FnMut(u32, usize),
+    ) -> Result<(), Error> {
+        fn visit(
+            b: &Block,
+            p: &mut validate::Plan,
+            outputs: &[bool],
+            demand: &mut dyn FnMut(u32, usize),
+        ) {
+            views::children(b, p, |child, plan| visit(child, plan, outputs, demand));
+            p.count_live(b, outputs);
+            if let Some(link) = &p.link {
+                for i in 0..b.exit.call_results().len() {
+                    if p.children[0].uses[p.types.len() + i] != 0 {
+                        demand(link.target, i);
+                    }
+                }
+            }
+        }
+        let mut plan = self.register(id, f, Some(layout))?;
+        visit(&f.body, &mut plan, outputs, &mut demand);
+        self.definitions
+            .get_mut(&id)
+            .unwrap()
+            .parameters
+            .retain(|&(i, _)| plan.uses[i] != 0);
+        Ok(())
+    }
+
     /// Compile a root against the definitions in this linker without exporting it.
     pub fn compile(
         &self,

@@ -1,4 +1,4 @@
-//! Lower a bounded, acyclic, flat-address x86 leaf to the portable IR.
+//! Lower bounded, acyclic, flat-address x86 functions to the portable IR.
 //! A branch inherits SSA bindings. Its two arms lower independently, including
 //! any shared suffix, so a join never silently picks one path's register state.
 use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
@@ -6,18 +6,86 @@ use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, O
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, &'static str>;
-const INPUTS: [&str; 8] = ["eax", "ecx", "edx", "ebx", "stack", "ebp", "esi", "edi"];
+pub(super) const INPUTS: [&str; 8] = ["eax", "ecx", "edx", "ebx", "stack", "ebp", "esi", "edi"];
 const MAX_DEPTH: usize = 24;
 const MAX_EXPANDED: usize = 2048;
 
-pub(super) fn lift(entry: u32, code: &BTreeMap<u32, Instruction>) -> Result<Function> {
+// ESP is accounted for by the checked frame and RET immediate. The
+// remaining registers have a fixed slot order during liveness analysis.
+pub(super) const RESULTS: [usize; 7] = [0, 1, 2, 3, 5, 6, 7];
+pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, false];
+
+#[derive(Default)]
+pub(super) struct Abi {
+    pub outputs: [bool; 7],
+    changed: [bool; 7],
+    cleanup: Option<u16>,
+    depth: usize,
+}
+
+pub(super) struct Context<'a> {
+    pub callees: &'a BTreeMap<u32, Abi>,
+    pub missing: Option<u32>,
+    pub abi: Abi,
+    saw_return: bool,
+    budget: usize,
+}
+
+impl<'a> Context<'a> {
+    pub fn new(callees: &'a BTreeMap<u32, Abi>, outputs: [bool; 7]) -> Self {
+        Self {
+            callees,
+            missing: None,
+            abi: Abi {
+                outputs,
+                ..Abi::default()
+            },
+            saw_return: false,
+            budget: MAX_EXPANDED,
+        }
+    }
+
+    fn finish(&mut self, state: State, cleanup: u16) -> Exit {
+        self.abi.cleanup = if self.saw_return {
+            self.abi.cleanup.filter(|&n| n == cleanup)
+        } else {
+            Some(cleanup)
+        };
+        self.saw_return = true;
+        let mut values = Vec::new();
+        for (i, reg) in RESULTS.into_iter().enumerate() {
+            let value = state.regs[reg];
+            self.abi.changed[i] |= i == 0 || value != Value::Slot(reg);
+            if self.abi.outputs[i] {
+                values.push(value);
+            }
+        }
+        let pointer = state.regs[4];
+        if values.len() == 1 {
+            Exit::ReturnWithStack {
+                value: values[0],
+                pointer,
+            }
+        } else {
+            Exit::ReturnMany {
+                values,
+                pointer: Some(pointer),
+            }
+        }
+    }
+}
+
+pub(super) fn lift(
+    entry: u32,
+    code: &BTreeMap<u32, Instruction>,
+    cx: &mut Context<'_>,
+) -> Result<Function> {
     let state = State {
         regs: std::array::from_fn(Value::Slot),
         next: INPUTS.len(),
         flags: None,
     };
-    let mut budget = MAX_EXPANDED;
-    let body = state.block(code, entry, BTreeSet::new(), 0, &mut budget)?;
+    let body = state.block(code, entry, BTreeSet::new(), 0, cx)?;
     Ok(Function {
         inputs: INPUTS.map(|name| (name.into(), Type::U32)).into(),
         body,
@@ -38,7 +106,7 @@ impl State {
         mut pc: u32,
         mut path: BTreeSet<u32>,
         depth: usize,
-        budget: &mut usize,
+        cx: &mut Context<'_>,
     ) -> Result<Block> {
         if depth > MAX_DEPTH {
             return Err("branch nesting limit");
@@ -51,7 +119,10 @@ impl State {
             if !path.insert(pc) {
                 return Err("cycle");
             }
-            *budget = budget.checked_sub(1).ok_or("expanded instruction limit")?;
+            cx.budget = cx
+                .budget
+                .checked_sub(1)
+                .ok_or("expanded instruction limit")?;
             let i = code.get(&pc).ok_or("missing instruction")?;
             if i.ip32() != pc || i.code_size() != CodeSize::Code32 || i.is_invalid() {
                 return Err("invalid 32-bit instruction");
@@ -65,9 +136,69 @@ impl State {
             }
             // ReturnWithStack observes ESP immediately before the return.
             if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
-                break Exit::ReturnWithStack {
-                    value: b.state.regs[0],
-                    pointer: b.state.regs[4],
+                let cleanup = if i.code() == Code::Retnd {
+                    0
+                } else {
+                    i.immediate16()
+                };
+                break cx.finish(b.state, cleanup);
+            }
+            if i.mnemonic() == M::Call {
+                if i.code() != Code::Call_rel32_32 {
+                    return Err("indirect or unsupported call");
+                }
+                let target = i.near_branch32();
+                let Some(callee) = cx.callees.get(&target) else {
+                    cx.missing = Some(target);
+                    return Err("unavailable callee");
+                };
+                let cleanup = callee.cleanup.ok_or("inconsistent callee cleanup")?;
+                cx.abi.depth = cx.abi.depth.max(callee.depth + 1);
+                if cx.abi.depth > MAX_DEPTH {
+                    return Err("call depth limit");
+                }
+
+                // CALL pushes the continuation even when the callee never
+                // reads it. Failure must stop before any callee effects.
+                let sp = b.state.regs[4];
+                let address = b.bin(B::Sub, sp, 4u32.into());
+                b.ops.push(Op::Store {
+                    address,
+                    value: i.next_ip32().into(),
+                });
+                let mut arguments = b.state.regs.to_vec();
+                arguments[4] = address;
+                // The callee balances its own frame. RET consumes the saved
+                // address, then optionally discards arguments on the stack.
+                if cleanup != 0 {
+                    b.state.regs[4] = b.bin(B::Add, sp, u32::from(cleanup).into());
+                }
+                b.state.flags = None;
+                let mut results = Vec::new();
+                for (n, reg) in RESULTS.into_iter().enumerate() {
+                    if callee.outputs[n] {
+                        if callee.changed[n] {
+                            b.state.regs[reg] = Value::Slot(b.state.next);
+                        }
+                        b.state.next += 1;
+                        results.push(Type::U32);
+                    }
+                }
+                let next = Box::new(b.state.block(code, i.next_ip32(), path, depth + 1, cx)?);
+                let target = target.into();
+                break if results.len() == 1 {
+                    Exit::Call {
+                        target,
+                        arguments,
+                        next,
+                    }
+                } else {
+                    Exit::CallMany {
+                        target,
+                        arguments,
+                        results,
+                        next,
+                    }
                 };
             }
             if i.is_jmp_short_or_near() || i.is_jcc_short_or_near() {
@@ -79,10 +210,8 @@ impl State {
                     continue;
                 }
                 let condition = b.condition(i.condition_code())?;
-                let yes = b.state.block(code, pc, path.clone(), depth + 1, budget)?;
-                let no = b
-                    .state
-                    .block(code, i.next_ip32(), path, depth + 1, budget)?;
+                let yes = b.state.block(code, pc, path.clone(), depth + 1, cx)?;
+                let no = b.state.block(code, i.next_ip32(), path, depth + 1, cx)?;
                 break Exit::Branch {
                     condition,
                     yes: Box::new(yes),
@@ -520,7 +649,6 @@ impl Builder {
                     self.write(dst, result);
                 }
             }
-            M::Call => return Err("call"),
             _ => return Err("unsupported instruction"),
         }
         Ok(())
@@ -556,7 +684,7 @@ mod tests {
             let ins = decoder.decode();
             code.insert(ins.ip32(), ins);
         }
-        lift(0x1000, &code)
+        lift(0x1000, &code, &mut Context::new(&BTreeMap::new(), PRIMARY))
     }
 
     #[test]

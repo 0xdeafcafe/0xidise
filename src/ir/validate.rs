@@ -401,12 +401,22 @@ impl Plan {
     // Field accessors use the original base instead of an address temporary.
     // Recount from the leaves up after choosing views, keeping all effects.
     pub fn count_uses(&mut self, body: &Block) {
+        self.count_live(body, &[]);
+    }
+
+    pub(super) fn count_live(&mut self, body: &Block, outputs: &[bool]) {
         let uses = &mut self.uses;
         uses.fill(0);
         let mut mark = |v| used(uses, v);
         match &body.exit {
             Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => mark(*v),
-            Exit::ReturnMany { values, .. } => values.iter().copied().for_each(mark),
+            Exit::ReturnMany { values, .. } => {
+                for (i, &v) in values.iter().enumerate() {
+                    if outputs.get(i).copied().unwrap_or(true) {
+                        mark(v);
+                    }
+                }
+            }
             Exit::Branch { condition, .. } => mark(*condition),
             Exit::Call {
                 target, arguments, ..

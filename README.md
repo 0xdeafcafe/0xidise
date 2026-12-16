@@ -75,7 +75,7 @@ flowchart TD
 |---|---|
 | 1. [Validate](src/ir/validate.rs) | Check operand widths and which values each branch can see. |
 | 2. [Simplify](src/ir/simplify.rs) | Turn flag calculations back into comparisons and [stack offsets](src/ir/stack.rs) into locals. |
-| 3. [Link](src/ir/link.rs) | Follow direct calls, drop unused arguments and leave unresolved scalar calls with the [host](src/ir/host.rs). |
+| 3. [Link](src/ir/link.rs) | Turn [direct calls](src/binary/calls.rs) into Rust calls. Drop unused arguments and return extra registers only when a caller uses them. |
 | 4. [Recover fields](src/ir/views.rs) | Follow a pointer across calls. Reads and writes at the same offset share an accessor pair. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
@@ -84,8 +84,15 @@ flowchart TD
 
 ## How much of Halo 2?
 
-I ran `binary` on the whole XBE. It discovered 15,354 candidates and emitted **1,727**. Of the 13,627 skipped, 7,114 hit a call and 4,010 hit an unsupported instruction. The x86 lifter handles a subset of integer leaf functions.
+I ran `binary` on the whole XBE. It found 15,354 candidates and emitted **1,935**. Of those, 1,727 are leaves and 208 call other generated functions, up to three levels deep.
 
-I had a separate lift and interpreter for 1,611 of those 1,727. The compiled Rust agreed on 103,104 inputs and 549,852 injected memory faults. That leaves 116 without a comparison. Replay can't check the names.
+| | Emitted | Replayed |
+|---|---:|---:|
+| Leaves | 1,727 | 1,611 |
+| Callers | 208 | 164 |
+
+The compiled Rust and a separate interpreter agreed on 113,600 inputs and 723,141 injected memory faults. Inputs reached a direct call in 150 of the 164 callers. All 10,792 calls matched the expected target and position in the memory trace. Replay can't check the names.
+
+The biggest gap is still dependencies. 5,850 candidates call something the [x86 lifter](REFERENCE.md#from-a-binary) can't translate yet.
 
 [Binary and IR reference](REFERENCE.md) · [Synthetic binary tests](tests/binary.rs) · [Try it without a binary](examples/names.rs)

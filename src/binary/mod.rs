@@ -1,5 +1,6 @@
 //! Offline 32-bit x86 analysis. No execution, project symbols or plugins.
 //! Functions project EAX and ordered data memory accesses. See [Translation].
+mod calls;
 mod discover;
 mod image;
 mod lift;
@@ -20,6 +21,9 @@ pub struct Translation {
     pub entry: u32,
     pub instructions: usize,
     pub graph: LinkedGraph,
+    /// When a caller consumes a changed register, its callee returns a
+    /// tuple. The first field is EAX, followed by these registers in order.
+    pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
     /// Every discovered entry that was not translated, with its first blocker.
     pub skipped: BTreeMap<u32, &'static str>,
 }
@@ -38,7 +42,9 @@ impl Translation {
 
     /// Keep diagnostic detail separate from the Rust.
     pub fn report(&self) -> String {
-        let mut out = String::from("entry\tstatus\tname_or_reason\tviews\tevidence\n");
+        let mut out = String::from(
+            "entry\tstatus\tname_or_reason\tviews\tevidence\tdepth\tcallees\textra_registers\n",
+        );
         let mut views = BTreeMap::<u32, Vec<_>>::new();
         for v in &self.graph.structs {
             for id in &v.functions {
@@ -72,9 +78,25 @@ impl Translation {
                     })
                     .collect::<Vec<_>>()
                     .join(" | ");
-                writeln!(out, "{id:08x}\temitted\t{}\t{names}\t{evidence}", f.symbol).unwrap();
+                let targets = f
+                    .linked_targets
+                    .iter()
+                    .map(|t| format!("{t:08x}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let extra = self
+                    .extra_registers
+                    .get(id)
+                    .map(|r| r.join(","))
+                    .unwrap_or_default();
+                writeln!(
+                    out,
+                    "{id:08x}\temitted\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}",
+                    f.symbol, f.link_depth
+                )
+                .unwrap();
             } else {
-                writeln!(out, "{id:08x}\tskipped\t{}\t\t", self.skipped[id]).unwrap();
+                writeln!(out, "{id:08x}\tskipped\t{}\t\t\t\t\t", self.skipped[id]).unwrap();
             }
         }
         out
@@ -86,6 +108,11 @@ impl Translation {
 pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
     let image = Image::parse(bytes)?;
     let discovery = image.discover()?;
+    let calls::Batch {
+        mut functions,
+        skipped,
+        extra_registers,
+    } = calls::lower(&discovery)?;
     let mut symbols = Symbols {
         strings: discovery.strings,
         ..Symbols::default()
@@ -104,31 +131,19 @@ pub fn translate(bytes: &[u8]) -> Result<Translation, String> {
             .layouts
             .scan(base, &words, &discovery.entries, &symbols.strings);
     }
-    let mut skipped = BTreeMap::new();
-    let mut functions = BTreeMap::new();
-    for &entry in &discovery.entries {
-        match lift::lift(entry, &discovery.code).and_then(|f| {
-            crate::ir::check_stack(&f, STACK).map_err(|e| e.message)?;
-            Ok(f)
-        }) {
-            Ok(f) => {
-                functions.insert(entry, (f, Some(STACK)));
-            }
-            Err(reason) => {
-                skipped.insert(entry, reason);
-            }
-        }
-    }
     let roots = functions.keys().copied().collect::<Vec<_>>();
     let graph = Linker::default()
         .with_symbols(symbols)
-        .link_named(roots, |id| Ok(functions.remove(&id)))
+        .link_named(roots, |id| {
+            Ok(functions.remove(&id).map(|f| (f, Some(STACK))))
+        })
         .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
     Ok(Translation {
         format: image.format,
         entry: image.entry,
         instructions: discovery.code.len(),
         graph,
+        extra_registers,
         skipped,
     })
 }

@@ -16,9 +16,13 @@ println!("{}", translation.source());
 
 [Discovery](src/binary/discover.rs) starts at the entry point, available function symbols and runs of code pointers. It follows branches and direct calls even through functions the lifter skips. Candidate boundaries are estimates. [Images](src/binary/image.rs) use file-backed bytes at link-time addresses. There's no loader or relocation pass.
 
-The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and a valid return address. It tracks integer registers, partial writes and supported flag conditions. Each emitted function returns EAX and preserves ordered data reads, writes and faults. ESP must balance before `ret`. The return itself, caller stack cleanup, other live-out registers and final flags are outside the comparison.
+The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance before each `ret`. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
 
-Calls, cycles, unknown conditions and unsupported instructions skip the candidate. A branch can nest 24 levels and a function can expand to 2,048 instructions including duplicated tails. See [tests](tests/binary.rs).
+[Direct calls](src/binary/calls.rs) become ordinary Rust calls when the entire chain can be lifted. The caller writes the continuation address to guest memory before entering the callee. Every return path must agree on how many argument bytes `ret` pops. Caller cleanup remains in the caller.
+
+If a caller consumes a changed register, the callee returns a tuple with EAX first. This propagates through nested calls. The report lists the maximum call depth, direct targets in source order and extra registers in tuple order. The library exposes the latter as `Translation::extra_registers`.
+
+Missing, indirect and recursive calls skip the caller. So do cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can nest 24 levels per function. Direct chains are limited to 24 edges. The lifter allows 2,048 expanded instructions per function including duplicated tails. See [executable examples](tests/binary.rs).
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. The command doesn't execute the image or supply its external APIs.
 
