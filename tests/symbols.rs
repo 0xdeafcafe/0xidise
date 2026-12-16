@@ -305,3 +305,110 @@ fn no_probability_without_trials_or_automatic_names_from_tiny_samples() {
     let calibration = index.calibrate();
     assert!(calibration.preferred(&scores[&10]).is_none());
 }
+
+// Neither the nouns nor the graph are used by train_topics. Every cluster
+// shares the same actions, so learning action names would cross boundaries.
+const DOMAINS: [&str; 8] = [
+    "Lantern", "Harbour", "Meteor", "Velvet", "Prism", "Cipher", "HTTP", "Marble",
+];
+const SHARED: &str = "RuntimeUnavailable";
+
+fn identifier_graph(flatten: bool) -> StringIndex {
+    let mut index = StringIndex::default();
+    for (group, domain) in DOMAINS.iter().enumerate() {
+        let base = group as u32 * 7;
+        // The last function in each group has only the shared diagnostic.
+        for id in base..=base + 6 {
+            index.reference(id, SHARED);
+            for peer in base..id {
+                index.call(id, peer);
+            }
+        }
+        for (i, action) in ["Read", "Write", "Attach", "Detach", "Bind", "Flush"]
+            .iter()
+            .enumerate()
+        {
+            let mut symbol = format!("{domain}{action}");
+            if flatten {
+                symbol.make_ascii_lowercase();
+            }
+            index.reference(base + i as u32, &symbol);
+        }
+    }
+    index
+}
+
+#[test]
+fn held_out_identifiers_and_shared_diagnostics_recover_their_domains() {
+    // The old representation flattened these to 48 unique tokens. Keep the
+    // model, graph, thresholds, noise and labels fixed in this comparison.
+    assert!(identifier_graph(true).suggest_modules().is_empty());
+    let mut index = identifier_graph(false);
+    let hints = index.suggest_modules();
+    assert_eq!(hints.len(), 48);
+    for (id, hint) in hints {
+        assert!(id % 7 < 6);
+        assert_eq!(hint.module, DOMAINS[id as usize / 7].to_ascii_lowercase());
+    }
+    // Hold out one full function per group before either scoring or
+    // calibration. Hidden labels cannot inform the cut-off or the anchors.
+    for id in (0..56).step_by(7) {
+        index.hide(id);
+    }
+    let calibration = index.calibrate();
+    let ranked = index.neighbour_scores();
+    assert_eq!(ranked.len(), 16);
+    for (group, domain) in DOMAINS.iter().enumerate() {
+        let base = group as u32 * 7;
+        for id in [base, base + 6] {
+            let scores = &ranked[&id];
+            let best = calibration
+                .preferred(scores)
+                .unwrap_or_else(|| panic!("{id}: {:?} {scores:?}", calibration.rate(scores)));
+            assert_eq!(best.module, domain.to_ascii_lowercase());
+            assert_eq!(best.anchors, (base + 1..base + 6).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn shared_diagnostics_cannot_override_local_evidence_or_break_ties() {
+    use oxidise::ir::ModuleScore;
+    let mut index = identifier_graph(false);
+    for id in [100, 101, 102] {
+        index.reference(id, SHARED);
+        index.call(id, 0);
+        index.call(id, 1);
+    }
+    index.reference(100, "IndependentLocalIdentifier");
+    // A message repeated within just one module is not global noise.
+    for id in [101, 0, 1] {
+        index.reference(id, "isolated notice");
+    }
+    index.call(102, 7);
+    index.call(102, 8);
+    let scores = index.neighbour_scores();
+    assert!(!scores.contains_key(&100));
+    assert!(!scores.contains_key(&101));
+    assert!(ModuleScore::supported(&scores[&102]).is_none());
+}
+
+#[test]
+fn mixed_case_label_retains_acronym_boundaries_and_address_semantics() {
+    let mut symbols = Symbols::default();
+    symbols.strings.insert(64, "HTTPServerState".into());
+    symbols.modules.insert(1, "http".into());
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named([1], |_| {
+            Ok(Some((
+                Function {
+                    inputs: vec![],
+                    body: Block::returning(64u32.into()),
+                },
+                None,
+            )))
+        })
+        .unwrap();
+    assert_eq!(graph.functions[&1].symbol, "http::server_state_label_addr");
+}

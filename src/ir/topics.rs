@@ -4,6 +4,7 @@ mod features;
 use super::symbols::module_name;
 use features::Model;
 pub use features::StringIndex;
+pub(super) use features::split_case;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]

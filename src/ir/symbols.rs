@@ -78,7 +78,7 @@ fn label_path(text: &str, topic: Option<&str>) -> Option<String> {
     {
         return None;
     }
-    let label = text.to_ascii_lowercase().replace('-', "_");
+    let label = topics::split_case(text).replace('-', "_");
     let module = topic.filter(|m| module_name(m)).unwrap_or("labels");
     let stem = label
         .strip_prefix(module)

@@ -2,6 +2,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type Model = crate::mlp::Mlp<8, 2, 12>;
 
+/// Keep identifier boundaries before folding case. In `HTTPServer` the
+/// last capital starts a new word. Preserve punctuation for path features.
+pub(crate) fn split_case(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut previous = ' ';
+    while let Some(c) = chars.next() {
+        if c.is_ascii_uppercase()
+            && (previous.is_ascii_lowercase()
+                || (previous.is_ascii_uppercase()
+                    && chars.peek().is_some_and(char::is_ascii_lowercase)))
+        {
+            result.push('_');
+        }
+        result.push(c.to_ascii_lowercase());
+        previous = c;
+    }
+    result
+}
+
 /// String cross-references and direct calls from any adapter. Each function
 /// contributes at most one vote per distinct string, regardless of site count.
 #[derive(Default, Clone)]
@@ -35,7 +55,7 @@ impl StringIndex {
             self.strings
                 .entry(function)
                 .or_default()
-                .insert(text.to_ascii_lowercase());
+                .insert(split_case(text));
         }
     }
 
@@ -134,8 +154,33 @@ impl StringIndex {
         self.strings.remove(&entry);
     }
 
+    // A generic diagnostic can be the only reference in an otherwise
+    // unlabelled function. Require the exact message in three independently
+    // named modules. A single additional local string still vetoes inference.
+    fn shared_only(&self, seeds: &BTreeMap<u32, (&str, f32)>) -> BTreeSet<u32> {
+        let mut sources = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for (&id, &(module, _)) in seeds {
+            if let Some(messages) = self.strings.get(&id) {
+                for message in messages {
+                    sources.entry(message).or_default().insert(module);
+                }
+            }
+        }
+        self.strings
+            .iter()
+            .filter(|(id, messages)| {
+                !seeds.contains_key(*id)
+                    && messages
+                        .iter()
+                        .all(|message| sources.get(message.as_str()).is_some_and(|s| s.len() >= 3))
+            })
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
     // Expand once from original anchors. A prediction never votes for another.
     pub(crate) fn context<'a>(&self, seeds: &BTreeMap<u32, (&'a str, f32)>) -> Vec<Neighbour<'a>> {
+        let shared_only = self.shared_only(seeds);
         let ranks: BTreeMap<_, _> = self
             .order
             .iter()
@@ -145,7 +190,9 @@ impl StringIndex {
         let mut votes = BTreeMap::<u32, BTreeMap<u32, u8>>::new();
         for &seed in seeds.keys() {
             let mut add = |id, kind| {
-                if !seeds.contains_key(&id) && !self.strings.contains_key(&id) {
+                if !seeds.contains_key(&id)
+                    && (!self.strings.contains_key(&id) || shared_only.contains(&id))
+                {
                     let level = votes.entry(id).or_default().entry(seed).or_insert(kind);
                     *level = kind.min(*level);
                 }
