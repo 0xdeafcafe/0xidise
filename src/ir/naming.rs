@@ -394,6 +394,8 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
                 } else if let Some(role) = role {
                     plan.locals.insert(index, role);
                 }
+            } else if let Some(name) = float_local(*op) {
+                plan.locals.insert(index, name);
             }
         }
         views::children(body, plan, |b, p| apply(b, p, roles, loads));
@@ -404,6 +406,118 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
     }
     assert!(loads.next().is_none());
     roles
+}
+
+// Describe the operation even when its enclosing function does too much
+// to name. In particular, keep the two roundings in a product then sum.
+fn float_local(op: Op) -> Option<&'static str> {
+    use Binary::*;
+    use Unary::*;
+    Some(match op {
+        Op::Binary(F32Mul | F32QuietMul | F80Mul, a, b) if a == b => "square",
+        Op::Binary(F32Mul | F32QuietMul | F80Mul, ..) => "product",
+        Op::Binary(F32Add | F32QuietAdd | F80Add, ..) => "sum",
+        Op::Binary(F32Sub | F32QuietSub | F80Sub | F80ReverseSub, ..) => "difference",
+        Op::Binary(F32Div | F32QuietDiv | F80Div | F80ReverseDiv, ..) => "quotient",
+        Op::Binary(F32ProductToI32, ..) => "rounded_product",
+        Op::Unary(F32Sqrt | F32QuietSqrt | F80Sqrt, _) => "root",
+        Op::Unary(F32RoundToI32 | F80RoundToI32, _) => "rounded",
+        Op::Unary(F32TruncToI32 | F80TruncToI32, _) => "truncated",
+        _ => return None,
+    })
+}
+
+// For output axis i, the two terms must be a[j]*b[k] - a[k]*b[j]
+// with (i,j,k) cyclic. Match the access sites, not the instruction order.
+// Repeated reads stay separate, even when they use the same address.
+fn cross_product(f: &Function, plan: &mut Plan) -> Option<&'static str> {
+    use Binary::*;
+    use Unary::*;
+    use Value::Slot;
+    let (Exit::Return(Slot(result))
+    | Exit::ReturnWithStack {
+        value: Slot(result),
+        ..
+    }) = f.body.exit
+    else {
+        return None;
+    };
+    let mut defs = Vec::new();
+    let mut outputs = [None; 3];
+    let mut loads = 0;
+    for (i, &op) in f.body.ops.iter().enumerate() {
+        match op {
+            Op::Load { ty: Type::U32, .. } if outputs == [None; 3] => loads += 1,
+            Op::Store { value, .. } => {
+                let dst = plan.fields.get(&i)?;
+                if dst.slot != result
+                    || !matches!(dst.offset, 0 | 4 | 8)
+                    || outputs[dst.offset as usize / 4].replace(value).is_some()
+                {
+                    return None;
+                }
+                continue;
+            }
+            _ if op.has_effect() => return None,
+            _ => {}
+        }
+        defs.push(i);
+    }
+    let index = |v| {
+        let Slot(slot) = v else { return None };
+        defs.get(slot.checked_sub(f.inputs.len())?).copied()
+    };
+    let op = |v| Some(f.body.ops[index(v)?]);
+    let mut bases = [None; 2];
+    let mut labels = BTreeMap::new();
+    for (axis, out) in outputs.into_iter().enumerate() {
+        let (extended, a, b) = match op(out?)? {
+            Op::Unary(F80ToF32, v) => match op(v)? {
+                Op::Binary(F80Sub, a, b) => (true, a, b),
+                Op::Binary(F80ReverseSub, a, b) => (true, b, a),
+                _ => return None,
+            },
+            Op::Binary(F32Sub | F32QuietSub, a, b) => (false, a, b),
+            _ => return None,
+        };
+        let j = (axis + 1) % 3;
+        let k = (axis + 2) % 3;
+        for (term, expected) in [(a, [j, k]), (b, [k, j])] {
+            let (x, y) = match op(term)? {
+                Op::Binary(F80Mul, x, y) if extended => (x, y),
+                Op::Binary(F32Mul | F32QuietMul, x, y) if !extended => (x, y),
+                _ => return None,
+            };
+            let mut seen = [false; 2];
+            for mut v in [x, y] {
+                if extended {
+                    if let Op::Unary(F80Quiet, raw) = op(v)? {
+                        v = raw;
+                    }
+                    let Op::Unary(F32ToF80, raw) = op(v)? else {
+                        return None;
+                    };
+                    v = raw;
+                }
+                let i = index(v)?;
+                let src = plan.fields.get(&i)?;
+                let side = expected.iter().position(|&n| src.offset == n as u32 * 4)?;
+                if seen[side] || bases[side].replace(src.slot).is_some_and(|s| s != src.slot) {
+                    return None;
+                }
+                seen[side] = true;
+                let names = [["lhs_x", "lhs_y", "lhs_z"], ["rhs_x", "rhs_y", "rhs_z"]];
+                labels.insert(i, names[side][expected[side]]);
+            }
+        }
+    }
+    if labels.len() != loads || bases[0] == bases[1] {
+        return None;
+    }
+    for (i, label) in labels {
+        plan.locals.entry(i).or_insert(label);
+    }
+    Some("cross_product")
 }
 
 // A predicted field role can describe a getter only when the function
@@ -424,13 +538,48 @@ fn memory_leaf(f: &Function, plan: &Plan) -> Option<&'static str> {
     let first = effects.next()?;
     let second = effects.next();
     let third = effects.next();
-    if effects.next().is_some() {
-        return None;
-    }
     let input = |v| matches!(v, Slot(i) if i < f.inputs.len());
     // All operations before the final store in these shapes produce a slot.
     let slot = |i| Slot(f.inputs.len() + i);
     let absolute = |v| matches!(v, Literal(Type::U32, _));
+    if let Some((_, fourth)) = effects.next() {
+        use Binary::*;
+        let Op::Store { address, value } = fourth else {
+            return None;
+        };
+        if effects.next().is_some() || !absolute(address) || !(input(result) || result == value) {
+            return None;
+        }
+        let source = |(i, op)| match op {
+            Op::Load {
+                address,
+                ty: Type::U32,
+            } if absolute(address) => Some(slot(i)),
+            _ => None,
+        };
+        let reads = [source(first)?, source(second?)?, source(third?)?];
+        let operands = |v| {
+            let Slot(out) = v else { return None };
+            let Op::Binary(op, a, b) = f.body.ops[out.checked_sub(f.inputs.len())?] else {
+                return None;
+            };
+            Some((op, a, b))
+        };
+        let (outer, x, y) = operands(value)?;
+        let (term, other) = if reads.contains(&x) { (y, x) } else { (x, y) };
+        let (inner, a, b) = operands(term)?;
+        // All three loads must contribute. Do not treat a multiply followed
+        // by an add as a fused multiply-add, even for the quiet variants.
+        if !reads.iter().all(|v| [a, b, other].contains(v)) {
+            return None;
+        }
+        return match (outer, inner) {
+            (F32Mul | F32QuietMul, F32Sub | F32QuietSub) => Some("store_f32_scaled_difference"),
+            (F32Mul | F32QuietMul, F32Add | F32QuietAdd) => Some("store_f32_scaled_sum"),
+            (F32Add | F32QuietAdd, F32Mul | F32QuietMul) => Some("store_f32_product_plus_term"),
+            _ => None,
+        };
+    }
     match (first, second, third) {
         ((i, Op::Load { address, ty }), None, None) if result == slot(i) => {
             if absolute(address) && ty == Type::U32 {
@@ -593,6 +742,12 @@ pub(super) fn function(
         }
     }
     if let Some(name) = memory_leaf(function, plan) {
+        return name;
+    }
+    if e.writes == 3
+        && (6..=12).contains(&e.reads)
+        && let Some(name) = cross_product(function, plan)
+    {
         return name;
     }
     if plan.calls || e.unknown {

@@ -140,6 +140,11 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
             };
             match op {
                 Unary::F32ToF80 => (format!("Extended::from_f32({})", v.text), true),
+                Unary::F64ToF80 => (format!("Extended::from_f64({})", v.text), true),
+                Unary::F80ToF64 => (format!("{x}.to_f64()"), true),
+                Unary::I64ToF80 => (format!("Extended::from_i64({})", v.text), true),
+                Unary::F80RoundToI64 => (format!("{x}.round_i64()"), true),
+                Unary::F80TruncToI64 => (format!("{x}.trunc_i64()"), true),
                 Unary::I32ToF80 => (format!("Extended::from_i32({})", v.text), true),
                 Unary::F80Quiet => (format!("{x}.quiet()"), true),
                 Unary::F80Neg => (format!("{x}.flipped()"), true),

@@ -55,11 +55,11 @@ write_vec3(memory, output.wrapping_add(28), axis_z)?;
 
 Why the `u32`s? They're the bits of each float. [Float32](src/ir/float32.rs) keeps the NaN payloads. Even the order of the adds matters.
 
-The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Thirteen functions call it directly at 53 sites. Another 53 reach it through those callers.
+The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Thirteen functions call it directly at 52 sites. Another 55 reach it through those callers.
 
 ## Where does it go?
 
-The Halo 2 export has 4,892 functions in 40 implementation crates, with 977 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 5,040 functions in 38 implementation crates, with 1,127 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -89,7 +89,7 @@ halo2-rust/
 ox_shared = { path = "../shared" }
 ```
 
-Here's the import in its `src/lib.rs` and a call in `src/part_000bae20.rs`.
+Here's the import in its `src/lib.rs` and a call in `src/part_000bc300.rs`.
 
 ```rust
 use ::ox_shared::compose_transform_00142a60;
@@ -106,7 +106,7 @@ Copy the rest of a function into both sides of an `if`. Do that a few times and 
 
 [0xidise follows nested branches](src/binary/lift/join.rs) to find where they meet. Each arm does its own reads and hands back the values the rest of the function needs. If two ways out of a loop have the same cleanup, Rust can `break` and do it once.
 
-In Halo 2, `0x00121280` takes 2,048 lines with [nested joins and shared loop exits](REFERENCE.md#control-flow) disabled. With both on it takes 128. Across the 22,235 standalone functions both settings recovered, that's 12% fewer lines.
+In Halo 2, `0x00121280` takes 2,048 lines with [nested joins and shared loop exits](REFERENCE.md#control-flow) disabled. With both on it takes 128. Across the 22,399 standalone functions both settings recovered, that's 13% fewer lines.
 
 ## Where do the names come from?
 
@@ -124,7 +124,9 @@ pub fn exit_vehicle_label_addr() -> u32 {
 
 The addresses point at `unit-enter-vehicle` and `unit-exit-vehicle`. A neural net picks up `unit` across the strings. The return value tells us these functions give you the address of a label. Neither of them puts anyone in a vehicle.
 
-In Burnout 3, 13,420 functions that used to get a `sub_` name have a more useful one. `copy_u32_0025e100` copies a word between two fixed addresses. `store_f32_difference_0025e120` reads two floats, subtracts them and stores the result. The [data flow](src/ir/naming.rs) tells us that much. What those numbers mean is still a guess.
+In Halo 1, `cross_product_00011270` gets its name from the maths. The [recogniser](src/ir/naming.rs) checks which components get multiplied and which way round the subtraction goes for all three outputs. Those reads become `lhs_x`, `rhs_y` and so on.
+
+In Burnout 3, `store_f32_scaled_difference_00283d40` reads two floats, subtracts them and scales the result. What those numbers mean is still a guess.
 
 Plenty of functions still get names like `sub_000ba160`. There's enough evidence to link the call, but very little to tell us what to call it.
 
@@ -186,37 +188,38 @@ I run the same build against all three original Xbox executables. Each address c
 
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,682 | 2,283 | 3,955 | 1,676 | 68,434 | 1,243,052 |
-| Halo 2 | 15,354 | 4,892 | 5,161 | 5,301 | 4,868 | 198,970 | 3,424,667 |
-| Burnout 3 | 21,268 | 15,943 | 2,677 | 2,648 | 15,926 | 741,970 | 3,269,436 |
-| **Total** | **44,542** | **22,517** | **10,121** | **11,904** | **22,470** | **1,009,374** | **7,937,155** |
+| Halo 1 | 7,920 | 1,709 | 2,356 | 3,855 | 1,703 | 69,535 | 1,274,908 |
+| Halo 2 | 15,354 | 5,040 | 5,359 | 4,955 | 5,015 | 203,510 | 3,652,951 |
+| Burnout 3 | 21,268 | 16,030 | 2,876 | 2,362 | 16,010 | 744,107 | 3,396,139 |
+| **Total** | **44,542** | **22,779** | **10,591** | **11,172** | **22,728** | **1,017,152** | **8,323,998** |
 
 Standalone is the default. You supply memory. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
-How many are actually functions? Of the 158 starts supplied by the image or reached by direct calls from those seeds, 39 skip. Include calls in disconnected code and it's 3,910 of 15,648. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
+How many are actually functions? Of the 158 starts supplied by the image or reached by direct calls from those seeds, 37 skip. Include calls in disconnected code and it's 3,402 of 15,648. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
 
 Some compilers call a helper to build a stack frame, move the return address and jump back. 0xidise [lifts the helper into the caller](REFERENCE.md#image-and-calling-constraints) and checks where it returns. A wrong address gives you a `TargetError`.
 
-217 standalone functions also check the stack pointer at runtime. If it comes back in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof of stack balance.
+248 standalone functions also check the stack pointer at runtime. If it comes back in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof of stack balance.
 
 I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
 
-22,470 entries matched on every call I could compare. The other 47 had no complete return within the [main replay limits](REFERENCE.md#replay-limits). Fourteen finished on longer runs and four more with specific inputs. That leaves 29 unchecked.
+22,728 entries matched on every call I could compare. Of the 51 that didn't return within the [main replay limits](REFERENCE.md#replay-limits), 15 finished on longer runs, six with specific inputs and one with its jump table loaded from the image. That leaves 29 unchecked.
 
 Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 123 start inside another decoded instruction. **121 still passed replay.** Matching the bytes from an address doesn't prove a function starts there. [boundaries.tsv](REFERENCE.md#candidates) shows what else reaches it.
 
 | Other checks | Result |
 |---|---|
 | [SSE comparisons and sign masks](tests/binary/packed.rs) | 11 standalone entries matched on 244 calls and 4,576 injected faults. Another 48 calls exercised a linked Burnout 3 routine across all 17 pointer slots |
-| [Stack helpers](tests/binary/stack_helpers.rs) | 17 standalone entries in the table above matched on 533 calls and 26,791 injected faults |
-| [Guest calls](REFERENCE.md#guest-calls) | Three callers ran against a scripted host. 69 complete runs, 1,230 injected failures and 84 incorrect stack returns rejected by the host. |
-| [Long loops](tests/binary/loop_flow.rs) | Fourteen more returns matched with higher limits, including a trace of 101,709 memory accesses. Faults sampled at 228 points. |
-| [Jump tables](tests/binary/jump_table.rs) | 4,404 calls matched across 661 distinct jumps from table to case, plus 85,814 injected faults |
+| [Stack helpers](tests/binary/stack_helpers.rs) | 19 standalone entries in the table above matched on 606 calls and 29,354 injected faults |
+| [Guest calls](REFERENCE.md#guest-calls) | Four callers ran against a scripted host. 81 complete runs, 1,302 injected failures and 84 incorrect stack returns rejected by the host. |
+| [Long loops](tests/binary/loop_flow.rs) | Fifteen more returns matched with higher limits, including a trace of 101,709 memory accesses. Faults sampled at 244 points. |
+| [Jump tables](tests/binary/jump_table.rs) | 5,996 calls matched across 801 distinct jumps from table to case, plus 222,483 injected faults |
 | [Integer division](tests/binary/divide.rs) | 645 divide faults across 76 entries matched through the last memory access, plus 12,365 injected faults |
-| [x87](src/binary/lift/x87.rs) | 511,664 operand pairs matched an independent implementation for add, subtract, multiply, divide, square root, comparison and conversion to binary32 and signed dword |
+| [x87](src/binary/lift/x87.rs) | 511,664 operand pairs matched an independent implementation for add, subtract, multiply, divide, square root, comparison and conversion to binary32, binary64 and signed 32- and 64-bit integers |
 | Halo 2 transform at `0x00142a60` | All 13 words matched a handwritten reference on 4,096 finite inputs. The rewrite matched the previous export on 2,560 calls and 81,920 injected faults across 64 buffer layouts. |
 | Halo 2 CRC table | All 256 entries and five output registers matched, plus 780 injected memory faults across three buffer layouts |
 | Handwritten Halo 2 code | Four node mask routines matched on EAX and the final eight words across 4,096 calls |
+| Halo 1 cross product at `0x00011270` | All three components matched on 4,096 vector pairs with a separate output buffer and with the result written over either input |
 | Halo 1 quaternion to matrix at `0x000b5f60` | All 13 output words matched the handwritten port on 4,096 inputs |
 | zlib, Linux ELF32 | 3 of 12 functions emitted. Both CRC routines matched across 2,048 calls |
 | zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
@@ -224,7 +227,7 @@ Of the standalone entries [found only through data pointers](REFERENCE.md#candid
 
 If two indirect calls leave 12 bytes on the stack, how many should each one have popped? 0xidise [compares return paths](REFERENCE.md#guest-calls) and counts pushes before each call. `cleanup.tsv` shows the contract your host has to verify.
 
-All three workspaces build in both modes. In Halo 2, `blockers.tsv` traces 377 callers back to one recursive call. `bridge_targets.tsv` finds 854 callers with a single missing host target.
+All three workspaces build in both modes. In Halo 2, `blockers.tsv` traces 388 callers back to one recursive call. `bridge_targets.tsv` finds 808 callers with a single missing host target.
 
 [Compare two exports](REFERENCE.md#compare-exports) of the same binary by address.
 

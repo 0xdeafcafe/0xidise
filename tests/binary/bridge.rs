@@ -106,11 +106,15 @@ fn shared_and_repeated_dependencies_count_once_but_mixed_callers_do_not() {
 
 #[test]
 fn the_host_can_supply_one_call_without_replacing_the_rust_callee() {
-    // The first call can forward XMM7. After it returns the second needs
-    // guest state outside the word result contract.
+    // Both calls can forward XMM7 unless the first writes to it. Then
+    // the second needs state outside the word result contract.
     let twice = [0xe8, 27, 0, 0, 0, 0xe8, 22, 0, 0, 0, 0xc3];
     let leaf = [0xf3, 0x0f, 0x2c, 0xc7, 0xc3]; // cvttss2si eax,xmm7
-    let t = profiled(OPT_IN, &twice, &leaf);
+    let linked = profiled(OPT_IN, &twice, &leaf);
+    assert!(!linked.graph.functions[&0x1000].calls_word_host);
+    // xorps xmm7,xmm7 after the conversion invalidates the second argument.
+    let overwritten = [0xf3, 0x0f, 0x2c, 0xc7, 0x0f, 0x57, 0xff, 0xc3];
+    let t = profiled(OPT_IN, &twice, &overwritten);
     let root = &t.graph.functions[&0x1000];
     assert_eq!(root.linked_targets, [0x1020]);
     assert!(root.calls_word_host);

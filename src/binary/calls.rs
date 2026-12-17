@@ -153,6 +153,7 @@ pub(super) fn lower(
                 if result.is_err()
                     && cx.missing.is_none()
                     && cx.missing_lanes.is_none()
+                    && cx.depth_boundary.is_none()
                     && retry.is_none()
                 {
                     retry = cx
@@ -191,6 +192,20 @@ pub(super) fn lower(
                         .blocked_at
                         .insert(id, (cx.pc, format!("{:?}", i.code())));
                 }
+                // A newly linked chain can exceed the caller's depth limit.
+                // Keep the deeper definition available to other callers.
+                // Only this edge crosses the host boundary, with the cleanup
+                // already established by lifting every exit of the callee.
+                if let Some((target, cleanup)) = cx.depth_boundary {
+                    if bridge {
+                        let pc = cx.pc;
+                        sites.entry(id).or_default().insert(pc, cleanup);
+                        batch.host_reasons.insert((id, target), "call depth limit");
+                        batch.bridges.insert(target, cleanup);
+                        continue;
+                    }
+                    retry_sites.insert(id);
+                }
                 // A back edge or missing SIMD argument can make just this
                 // call impossible to link. Never demote all callers of the
                 // same function. The host must provide any missing state.
@@ -217,6 +232,18 @@ pub(super) fn lower(
                     if active.contains(&target) {
                         batch.skipped.insert(id, "recursive call");
                     } else if !d.entries.contains(&target) {
+                        // A privately decoded switch arm can call a real
+                        // function outside the original discovery walk.
+                        // Inspect its exits before offering a checked host
+                        // contract. Never promote the arm to an entry point.
+                        if !bridge {
+                            retry_sites.insert(id);
+                        } else if checked.insert(target)
+                            && let Some(n) = return_cleanup(d, target, profile, image)
+                        {
+                            bridges.insert(target, n);
+                            continue;
+                        }
                         batch.skipped.insert(id, "missing call target");
                     } else if batch.skipped.contains_key(&target) {
                         if bridge

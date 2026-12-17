@@ -155,3 +155,108 @@ fn a_getter_can_share_the_counter_role_of_a_linked_writer() {
     assert_eq!(graph.functions[&2].symbol, "update_counter_00000002");
     assert_eq!(graph.functions[&3].symbol, "read_counter_00000003");
 }
+
+#[test]
+fn compound_float_stores_require_all_three_sources() {
+    let store = |inner, outer, third| {
+        leaf(
+            vec![
+                load(4u32),
+                load(8u32),
+                Op::Binary(inner, Slot(1), Slot(2)),
+                load(12u32),
+                Op::Binary(outer, third, Slot(3)),
+                save(Slot(5)),
+            ],
+            Slot(0),
+        )
+    };
+    for (inner, outer, name) in [
+        (F32QuietSub, F32Mul, "scaled_difference"),
+        (F32Add, F32QuietMul, "scaled_sum"),
+        (F32QuietMul, F32QuietAdd, "product_plus_term"),
+    ] {
+        assert_eq!(
+            symbol(store(inner, outer, Slot(4))),
+            format!("store_f32_{name}_00000001")
+        );
+        assert_eq!(symbol(store(inner, outer, Slot(1))), "sub_00000001");
+    }
+    assert_eq!(symbol(store(Sub, F32QuietMul, Slot(4))), "sub_00000001");
+}
+
+fn vector_difference(extended: bool, flip_y: bool) -> Function {
+    use oxidise::ir::Unary::*;
+    let mut ops = Vec::new();
+    let mut emit = |op| {
+        let v = Slot(3 + ops.len());
+        ops.push(op);
+        v
+    };
+    let mut stores = Vec::new();
+    for axis in [2u32, 0, 1] {
+        let j = (axis + 1) % 3;
+        let k = (axis + 2) % 3;
+        let address = emit(Op::Binary(Add, Slot(0), (axis * 4).into()));
+        let mut multiply = |left: u32, right: u32| {
+            let lhs = emit(Op::Binary(Add, Slot(1), (left * 4).into()));
+            let rhs = emit(Op::Binary(Add, Slot(2), (right * 4).into()));
+            let a = emit(load(lhs));
+            let b = emit(load(rhs));
+            if extended {
+                let x = emit(Op::Unary(F32ToF80, a));
+                let x = emit(Op::Unary(F80Quiet, x));
+                let y = emit(Op::Unary(F32ToF80, b));
+                emit(Op::Binary(F80Mul, x, y))
+            } else {
+                emit(Op::Binary(F32QuietMul, b, a))
+            }
+        };
+        let mut a = multiply(j, k);
+        let mut b = multiply(k, j);
+        if axis == 1 && flip_y {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let value = if extended {
+            let difference = emit(Op::Binary(F80ReverseSub, b, a));
+            emit(Op::Unary(F80ToF32, difference))
+        } else {
+            emit(Op::Binary(F32QuietSub, a, b))
+        };
+        stores.push(Op::Store { address, value });
+    }
+    ops.extend(stores);
+    Function {
+        inputs: vec![("out".into(), U32), ("a".into(), U32), ("b".into(), U32)],
+        body: Block {
+            ops,
+            exit: Exit::Return(Slot(0)),
+        },
+    }
+}
+
+#[test]
+fn cross_product_requires_all_axes_in_the_same_orientation() {
+    for extended in [false, true] {
+        let f = vector_difference(extended, false);
+        let graph = Linker::default()
+            .link_named([1], |_| Ok(Some((f.clone(), None))))
+            .unwrap();
+        let code = &graph.functions[&1];
+        assert_eq!(code.symbol, "cross_product_00000001");
+        assert!(code.source.contains("let lhs_y = "), "{}", code.source);
+        assert!(code.source.contains("let rhs_z = "), "{}", code.source);
+        if extended {
+            assert!(code.source.contains("let product = "), "{}", code.source);
+            assert_eq!(code.source.matches(".reverse_minus(").count(), 3);
+            assert_eq!(code.source.matches(".to_f32()").count(), 3);
+        }
+        assert_eq!(
+            symbol(vector_difference(extended, true)),
+            "write_fields_00000001"
+        );
+        let mut extra = f;
+        extra.body.ops.push(load(12u32));
+        assert_ne!(symbol(extra), "cross_product_00000001");
+    }
+}

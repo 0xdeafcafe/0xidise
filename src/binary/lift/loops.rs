@@ -95,6 +95,33 @@ fn again(state: State, regs: &[usize]) -> Exit {
     Exit::Continue(regs.iter().map(|&r| state.regs[r]).collect())
 }
 
+// A selector is always an ordinal supplied by Region::selector. A balanced
+// tree leaves room for the original branches inside each shared tail.
+fn select_header(
+    state: State,
+    selector: Value,
+    range: std::ops::Range<usize>,
+    depth: usize,
+    lower: &mut impl FnMut(State, usize, usize) -> Result<Block>,
+) -> Result<Block> {
+    if range.len() == 1 {
+        return lower(state, range.start, depth);
+    }
+    let mid = range.start + range.len() / 2;
+    let mut b = Builder { state, ops: vec![] };
+    let condition = b.bin(B::Ult, selector, (mid as u32).into());
+    let yes = select_header(b.state, selector, range.start..mid, depth + 1, lower)?;
+    let no = select_header(b.state, selector, mid..range.end, depth + 1, lower)?;
+    Ok(Block {
+        ops: b.ops,
+        exit: Exit::Branch {
+            condition,
+            yes: Box::new(yes),
+            no: Box::new(no),
+        },
+    })
+}
+
 impl State {
     pub(super) fn parameters(&mut self, regs: &[usize]) -> Vec<Value> {
         regs.iter()
@@ -166,7 +193,7 @@ pub(super) struct Region {
     // this to lanes with a known initial value. Others still require a
     // dominating definition in the body before every use.
     xmm: u32,
-    calls: bool,
+    xmm_preserved: u32,
     direction: Direction,
 }
 
@@ -245,10 +272,8 @@ impl Region {
         }
         state.flags = None;
         state.fp.comparison = None;
-        if self.calls {
-            // A previous iteration could have clobbered every XMM lane.
-            state.xmm = [[None; 4]; 8];
-        }
+        // Carry only lanes untouched by every call on a possible back edge.
+        xmm_input::retain(&mut state, self.xmm_preserved);
         for (r, lane) in state.xmm.iter_mut().flatten().enumerate() {
             if self.xmm & (1 << r) == 0 {
                 continue;
@@ -269,7 +294,25 @@ impl Region {
         path.retain(|&pc| pc == self.start || !self.contains(pc, cx));
         // The recursive block charges the header instruction.
         cx.budget += 1;
-        let body = if self.count != 0 {
+        let body = if cx.share_tails && self.count > 1 {
+            initial.push(self.selector(self.start)?);
+            let selector = Value::Slot(state.next);
+            state.next += 1;
+            let headers = self.headers().collect::<Vec<_>>();
+            path.extend(&headers);
+            select_header(
+                state,
+                selector,
+                0..headers.len(),
+                depth + 1,
+                &mut |state, index, level| {
+                    let entry = headers[index];
+                    let mut arm_path = path.clone();
+                    arm_path.remove(&entry);
+                    state.block(code, entry, arm_path, level, cx)
+                },
+            )?
+        } else if self.count != 0 {
             // Continue targets the nearest IR loop. Keep the two-header
             // selector boolean, and use an ordinal for more destinations.
             // Mark all other headers visited, so even a fallthrough to a
@@ -352,6 +395,11 @@ enum Cleanup {
 struct Stack {
     offset: i32,
     cleanup: Cleanup,
+    // Used only to avoid splitting a shared tail across a live x87 value.
+    // The actual loop boundary still checks the full floating-point state.
+    fp_delta: i32,
+    fp_conflict: bool,
+    status_ax: bool,
 }
 
 impl Stack {
@@ -373,6 +421,8 @@ impl Stack {
         if self.cleanup != other.cleanup {
             self.cleanup = Cleanup::Ambiguous;
         }
+        self.fp_conflict |= other.fp_conflict || self.fp_delta != other.fp_delta;
+        self.status_ax |= other.status_ax;
         Some(())
     }
 }
@@ -405,6 +455,53 @@ struct Order {
     // Keep privately decoded switch blocks out of function discovery.
     private: BTreeMap<u32, Instruction>,
     cases: BTreeMap<u32, Vec<u32>>,
+}
+
+// A loop can leave via several short paths, each adjusting a different
+// register before jumping to the same exit. Include those paths in the
+// dataflow scan, stopping just before the common continuation. Interior
+// nodes have one predecessor and one successor, so walks cannot overlap.
+fn include_exit_paths(
+    code: &BTreeMap<u32, Instruction>,
+    parents: &BTreeMap<u32, Vec<u32>>,
+    members: &mut BTreeSet<u32>,
+) {
+    let mut extra = Vec::new();
+    for (tail, edges) in parents {
+        if edges.len() < 2 || members.contains(tail) {
+            continue;
+        }
+        let start = extra.len();
+        let mut paths = 0;
+        for &edge in edges {
+            let mut pc = edge;
+            let before = extra.len();
+            while !members.contains(&pc) && extra.len() - before < parents.len() {
+                let Some([pred]) = parents.get(&pc).map(Vec::as_slice) else {
+                    break;
+                };
+                let Some(i) = code.get(&pc) else { break };
+                if i.has_rep_prefix()
+                    || i.has_repne_prefix()
+                    || !(i.flow_control() == FlowControl::Next
+                        || (direct_branch(i) && i.is_jmp_short_or_near()))
+                {
+                    break;
+                }
+                extra.push(pc);
+                pc = *pred;
+            }
+            if members.contains(&pc) {
+                paths += 1;
+            } else {
+                extra.truncate(before);
+            }
+        }
+        if paths < 2 {
+            extra.truncate(start);
+        }
+    }
+    members.extend(extra);
 }
 
 // On a cycle retry, separate blocks that can return to the header from
@@ -470,11 +567,14 @@ fn loop_order(code: &BTreeMap<u32, Instruction>, start: u32, cx: &Context<'_>) -
         }
     }
     let mut members = BTreeSet::new();
-    let mut todo = parents.remove(&start)?;
+    let mut todo = parents.get(&start)?.clone();
     while let Some(pc) = todo.pop() {
         if members.insert(pc) {
-            todo.extend(parents.remove(&pc).into_iter().flatten());
+            todo.extend(parents.get(&pc).into_iter().flatten().copied());
         }
+    }
+    if cx.share_tails {
+        include_exit_paths(code, &parents, &mut members);
     }
     Some(Order {
         ranks: postorder
@@ -513,9 +613,11 @@ pub(super) fn discover(
     let mut inner = [0; 32];
     let mut count = 0;
     let mut balanced_headers = BTreeMap::new();
-    let mut calls = false;
+    let mut incoming = BTreeMap::new();
+    let mut xmm_preserved = u32::MAX;
     let mut remaining = cx.budget + 1;
     let mut exit_fuel = remaining;
+    let mut linear = true;
     while let Some(((position, pc), (mut defined, mut stack))) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
         let i = code.get(&pc).or_else(|| order.as_ref()?.private.get(&pc))?;
@@ -555,6 +657,7 @@ pub(super) fn discover(
         // still emits all stack accesses, including continuation writes.
         let indirect = i.code() == Code::Call_rm32 && cx.indirect;
         let call = i.code() == Code::Call_rel32_32 || indirect;
+        linear &= call || i.flow_control() == FlowControl::Next;
         let delta = match i.code() {
             Code::Push_r32 | Code::Push_rm32 | Code::Pushd_imm32 | Code::Pushd_imm8 => Some(-4),
             Code::Pop_r32 if i.op0_register() != Register::ESP => Some(4),
@@ -588,11 +691,12 @@ pub(super) fn discover(
                 // prospective header. If the call falls straight through
                 // to RET before the branch, there is no path back here.
                 // Let the regular lift handle the call in caller scope.
-                if pc == start && returns_before(code, i.next_ip32(), limit, &mut exit_fuel) {
+                if (pc == start || linear)
+                    && returns_before(code, i.next_ip32(), limit, &mut exit_fuel)
+                {
                     return None;
                 }
                 let target = i.near_branch32();
-                calls = true;
                 live |= !defined;
                 if let Some(cleanup) = if indirect {
                     if cx.profile.target.abi == profile::Abi::Auto
@@ -607,6 +711,7 @@ pub(super) fn discover(
                 } else {
                     cx.bridge(pc, target)
                 } {
+                    xmm_preserved = 0;
                     // A host call replaces every register except the checked ESP.
                     for reg in RESULTS {
                         if reg != 5 || !cx.profile.target.preserve_host_ebp {
@@ -623,6 +728,7 @@ pub(super) fn discover(
                         cx.pc = pc;
                         return None;
                     };
+                    xmm_preserved &= abi.xmm_preserved;
                     if abi.volatile != 0 {
                         return None;
                     }
@@ -638,6 +744,19 @@ pub(super) fn discover(
         };
         stack.offset = stack.offset.wrapping_add(delta.unwrap_or(0));
         let regs = info.info(i).used_registers();
+        if cx.share_tails {
+            let change = i.fpu_stack_increment_info();
+            stack.fp_delta += change.increment();
+            stack.fp_conflict |= change.conditional();
+            if i.code() == Code::Fnstsw_AX {
+                stack.status_ax = true;
+            } else if regs.iter().any(|r| {
+                matches!(r.register(), Register::EAX | Register::AX)
+                    && r.access() == OpAccess::Write
+            }) {
+                stack.status_ax = false;
+            }
+        }
         let mut writes = 0u8;
         for reg in regs {
             let r = reg.register();
@@ -678,6 +797,14 @@ pub(super) fn discover(
                 Stack::default().merge(stack, cx)?;
                 end = Some(pc);
                 return Some(());
+            }
+            if cx.share_tails && order.is_some() {
+                let (first, shared, balanced) = incoming.entry(target).or_insert((pc, false, true));
+                *shared |= *first != pc;
+                *balanced &= stack.offset == 0
+                    && stack.fp_delta == 0
+                    && !stack.fp_conflict
+                    && !stack.status_ax;
             }
             let next = match &order {
                 Some(order) => order.ranks.get(&target).copied(),
@@ -730,6 +857,23 @@ pub(super) fn discover(
     if order.is_none() && count != 0 && end != limit {
         return None;
     }
+    // On an expansion retry only, let repeated edges resume one copy of
+    // their common suffix. This also covers a shared exit just outside the
+    // loop. As at a real backedge, no pending stack adjustment may cross
+    // the boundary. The fresh arm must define any flags it consumes.
+    for (target, (_, shared, balanced)) in incoming {
+        if shared
+            && balanced
+            && count < inner.len()
+            && !inner[..count].contains(&target)
+            && let Some(i) = code.get(&target)
+            && i.rflags_read() == 0
+            && i.flow_control() != FlowControl::Return
+        {
+            inner[count] = target;
+            count += 1;
+        }
+    }
     Some(Plan {
         members: order.map(|order| order.ranks.into_keys().collect()),
         region: Region {
@@ -742,7 +886,7 @@ pub(super) fn discover(
             carried: if count != 0 { written } else { written & live },
             live_in: live,
             xmm,
-            calls,
+            xmm_preserved,
             direction,
         },
     })

@@ -16,7 +16,7 @@ pub struct StackLayout {
 }
 
 #[derive(Clone)]
-pub(super) struct Frame {
+pub(crate) struct Frame {
     layout: StackLayout,
     offsets: Vec<Offset>,
 }
@@ -70,9 +70,14 @@ impl Frame {
         if layout.argument_stride == 0 || layout.first_argument > i32::MAX as u32 {
             return Err("invalid stack argument layout");
         }
-        let mut offsets = vec![Offset::Unknown; inputs.len()];
+        Ok(Self::at(layout, inputs.len()))
+    }
+
+    /// Start a new frame at a known stack slot in an enclosing IR block.
+    pub(crate) fn at(layout: StackLayout, slots: usize) -> Self {
+        let mut offsets = vec![Offset::Unknown; slots];
         offsets[layout.pointer] = Offset::Fixed(0);
-        Ok(Self { layout, offsets })
+        Self { layout, offsets }
     }
 
     fn expression(&self, v: Value) -> Offset {

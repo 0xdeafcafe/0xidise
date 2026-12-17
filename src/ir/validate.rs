@@ -222,6 +222,10 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
         Op::Unary(op, a) => {
             let t = get(a)?;
             match op {
+                Unary::F64ToF80 | Unary::I64ToF80 if t == U64 => return Ok(Some(F80)),
+                Unary::F80ToF64 | Unary::F80RoundToI64 | Unary::F80TruncToI64 if t == F80 => {
+                    return Ok(Some(U64));
+                }
                 Unary::F32ToF80 | Unary::I32ToF80 if t == U32 => return Ok(Some(F80)),
                 Unary::F80ToF32 | Unary::F80RoundToI32 | Unary::F80TruncToI32 if t == F80 => {
                     return Ok(Some(U32));
@@ -230,6 +234,11 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
                     return Ok(Some(F80));
                 }
                 Unary::F32ToF80
+                | Unary::I64ToF80
+                | Unary::F80RoundToI64
+                | Unary::F80TruncToI64
+                | Unary::F64ToF80
+                | Unary::F80ToF64
                 | Unary::I32ToF80
                 | Unary::F80ToF32
                 | Unary::F80RoundToI32

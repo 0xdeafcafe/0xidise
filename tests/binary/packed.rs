@@ -168,7 +168,7 @@ fn partial_or_clobbered_registers_cannot_supply_a_full_vector() {
         &[
             0xf3, 0x0f, 0x10, 9, 0xf3, 0x0f, 0x10, 0xc1, 0x0f, 0x11, 1, 0xc3,
         ],
-        // Even a linked call does not promise to preserve XMM0.
+        // With XMM analysis disabled, even a linked call invalidates XMM0.
         &[0x0f, 0x10, 0, 0xe8, 24, 0, 0, 0, 0x0f, 0x11, 1, 0xc3],
     ] {
         let t = profiled("[analysis]\nxmm_inputs=false", code, &[0xc3]);
@@ -320,9 +320,15 @@ fn main() {
         let bus = BUS.replace("0x1005", "0x1009");
         common::compile_and_run("xmm-forward", &(t.source() + &bus + &test));
     }
-    // A second call needs a fresh value, even if the guest callee is the same.
+    // A read-only callee leaves the original argument available at both calls.
     let twice = [0xe8, 27, 0, 0, 0, 0xe8, 22, 0, 0, 0, 0xc3];
     let t = profiled("", &twice, &leaf);
+    let root = &t.graph.functions[&0x1000];
+    assert_eq!(root.used_inputs, [4, 36]);
+    assert!(!root.calls_host);
+    // A callee writing XMM7 invalidates that argument, even after its last read.
+    let overwritten = [0xf3, 0x0f, 0x2c, 0xc7, 0x0f, 0x57, 0xff, 0xc3];
+    let t = profiled("", &twice, &overwritten);
     assert_eq!(t.skipped[&0x1000], "unknown XMM input");
     assert_eq!(t.blocked_at[&0x1000].0, 0x1005);
 }

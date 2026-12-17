@@ -713,10 +713,6 @@ fn x87_rejects_unmodelled_stack_effects() {
             &[0xd9, 0xe8, 0x49, 0x75, 0xfb, 0xd9, 0x19, 0xc3],
             "live x87 stack at boundary",
         ),
-        (
-            &[0xd9, 0xe8, 0xe8, 25, 0, 0, 0, 0xd9, 0x19, 0xc3],
-            "live x87 stack at boundary",
-        ),
         (&[0xd9, 0xe8].repeat(9), "x87 stack overflow"),
     ] {
         let t = translate(&caller(code, &[])).unwrap();
@@ -1521,8 +1517,14 @@ fn main(){
         0xe8, 19, 0, 0, 0, // call 1020
         0x49, 0x75, 0xf4, 0xc3,
     ];
+    assert!(
+        profiled("", &code, &[0xc3])
+            .graph
+            .functions
+            .contains_key(&0x1000)
+    );
     assert_eq!(
-        profiled("", &code, &[0xc3]).skipped[&0x1000],
+        profiled("", &code, &[0x0f, 0x57, 0xc0, 0xc3]).skipped[&0x1000],
         "unknown XMM input"
     );
     let missing = [0xf3, 0x0f, 0x58, 2, 0x49, 0x75, 0xf9, 0xc3];
@@ -1545,6 +1547,8 @@ mod segments;
 mod boundary_report;
 #[path = "binary/bridge.rs"]
 mod bridge;
+#[path = "binary/double.rs"]
+mod double;
 #[path = "binary/flow_recovery.rs"]
 mod flow_recovery;
 #[path = "binary/instructions.rs"]
@@ -1559,6 +1563,10 @@ mod loop_flow;
 mod stack_contracts;
 #[path = "binary/stack_helpers.rs"]
 mod stack_helpers;
+#[path = "binary/thunks.rs"]
+mod thunks;
+#[path = "binary/xmm_input.rs"]
+mod xmm_input;
 
 #[test]
 fn loop_finds_the_call_even_when_the_first_arm_skips_it() {

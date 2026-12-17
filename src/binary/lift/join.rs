@@ -134,6 +134,7 @@ impl State {
             b.state.check_volatile(i).ok()?;
             b.instruction(i, target).ok()?;
         }
+        b.restore_stack_slot(self.regs[4]);
         Some(b)
     }
 
@@ -191,7 +192,7 @@ impl State {
             let no = search.arm(self, fallthrough, pc, depth + 1, 6)?;
             (pc, yes, no, search.visited)
         };
-        let (state, yes, no) = self.merge(code, pc, yes, no, &visited)?;
+        let (state, yes, no) = self.merge(code, pc, yes, no, &visited, cx.share_tails)?;
         Some(Join {
             pc,
             state,
@@ -208,6 +209,7 @@ impl State {
         yes: Arm,
         no: Arm,
         visited: &[u32],
+        share_tails: bool,
     ) -> Option<(State, Block, Block)> {
         // Preserve the provenance used for stack and FP validation.
         for arm in [&yes.state, &no.state] {
@@ -247,11 +249,53 @@ impl State {
             *dst = match (lane(&yes.state), lane(&no.state)) {
                 (Some(a), Some(b)) => Some(merge(a, b)),
                 (None, None) => None,
+                // A missing lane cannot supply a value. On the retry let
+                // the continuation prove it is dead or overwrite it before
+                // use. A live read still requires the extended signature.
+                _ if share_tails => None,
                 _ => return None,
             };
         }
         self.next += y.len();
         Some((self, yes.finish(y), no.finish(n)))
+    }
+}
+
+impl Builder {
+    // A branch may push and pop a temporary. Follow only the arithmetic
+    // that produced its final ESP, retaining every intervening guest access.
+    // Never equate a popped word with the value at the earlier store.
+    fn restore_stack_slot(&mut self, incoming: Value) {
+        let mut sp = self.state.regs[4];
+        if sp == incoming {
+            return;
+        }
+        let mut delta = 0u32;
+        let mut next = self.state.next;
+        for &op in self.ops.iter().rev() {
+            if !op.produces_value() {
+                continue;
+            }
+            next -= 1;
+            if sp != Value::Slot(next) {
+                continue;
+            }
+            let Op::Binary(kind, base, Value::Literal(Type::U32, n)) = op else {
+                return;
+            };
+            delta = match kind {
+                B::Add => delta.wrapping_add(n as u32),
+                B::Sub => delta.wrapping_sub(n as u32),
+                _ => return,
+            };
+            sp = base;
+            if sp == incoming {
+                if delta == 0 {
+                    self.state.regs[4] = incoming;
+                }
+                return;
+            }
+        }
     }
 }
 
@@ -435,15 +479,21 @@ impl Search<'_, '_> {
                 }
                 b.state.check_volatile(i).ok()?;
                 let condition = b.condition(i.condition_code()).ok()?;
+                b.restore_stack_slot(state.regs[4]);
                 let target = i.near_branch32();
                 let fallthrough = i.next_ip32();
                 let meet = self.window.common(target, fallthrough)?;
                 let start = self.visited.len();
                 let yes = self.arm(b.state, target, meet, depth + 1, levels - 1)?;
                 let no = self.arm(b.state, fallthrough, meet, depth + 1, levels - 1)?;
-                let (merged, yes, no) =
-                    b.state
-                        .merge(self.code, meet, yes, no, &self.visited[start..])?;
+                let (merged, yes, no) = b.state.merge(
+                    self.code,
+                    meet,
+                    yes,
+                    no,
+                    &self.visited[start..],
+                    self.cx.share_tails,
+                )?;
                 let next = self.arm(merged, meet, end, depth, levels - 1)?;
                 return Some(Arm {
                     state: next.state,
@@ -468,6 +518,7 @@ impl Search<'_, '_> {
                 return None;
             }
         }
+        b.restore_stack_slot(state.regs[4]);
         Some(b.into())
     }
 }

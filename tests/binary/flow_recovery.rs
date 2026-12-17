@@ -143,3 +143,239 @@ fn main() {
     image[0x140] = 0x50; // push eax on just one arm
     assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
 }
+
+#[test]
+fn three_loop_exits_share_one_tail_without_raising_the_instruction_limit() {
+    let code = [
+        0x85, 0xc9, 0x74, 8, // test ecx,ecx; jz done
+        0x85, 0xd2, 0x74, 4, // test edx,edx; jz done
+        0x40, 0x49, 0x75, 0xf4, // inc eax; dec ecx; jnz start
+        0x83, 0xc0, 7, 0x89, 0x06, 0xc3, // done: add eax,7; mov [esi],eax; ret
+    ];
+    let limits = "[analysis]\nmax_expanded_instructions=10";
+    let t = profiled(limits, &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!(f.source.matches(".write(").count(), 1);
+    let test = r#"
+struct Bus(Option<u32>, bool);
+impl Memory for Bus {
+    type Error = ();
+    fn read(&mut self, _: u32, _: u8) -> Result<u32, ()> { unreachable!() }
+    fn write(&mut self, a: u32, w: u8, value: u32) -> Result<(), ()> {
+        assert_eq!((a, w, Some(value)), (20, 4, self.0.take()));
+        if self.1 { Err(()) } else { Ok(()) }
+    }
+}
+fn main() {
+    for (count, enabled, expected) in [(0, 1, 10), (4, 0, 10), (4, 1, 14)] {
+        for fault in [false, true] {
+            let mut bus = Bus(Some(expected), fault);
+            let result = ROOT(3, count, enabled, 20, &mut bus);
+            assert_eq!(result, if fault { Err(()) } else { Ok(expected) });
+            assert!(bus.0.is_none());
+        }
+    }
+}
+"#;
+    common::compile_and_run(
+        "three-loop-exits",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+    for cfg in [
+        format!("{limits}\nshared_loop_exits=false"),
+        limits.replace("10", "9"),
+    ] {
+        assert!(
+            profiled(&cfg, &code, &[]).skipped.contains_key(&0x1000),
+            "{cfg}"
+        );
+    }
+}
+
+#[test]
+fn a_balanced_push_pop_branch_keeps_the_actual_read_and_both_faults() {
+    let code = [
+        0x85, 0xc9, 0x74, 2, // test ecx,ecx; jz tail
+        0x50, 0x58, // push eax; pop eax
+        0x40, 0xc3, // tail: inc eax; ret
+    ];
+    let limits = "[analysis]\nmax_expanded_instructions=6";
+    let t = profiled(limits, &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    assert!(!f.checks_frame);
+    let test = r#"
+struct Bus(u8, u8);
+impl Memory for Bus {
+    type Error = u8;
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), u8> {
+        assert_eq!((self.0, a, w, v), (0, 96, 4, 10));
+        self.0 += 1;
+        if self.1 == 1 { Err(1) } else { Ok(()) }
+    }
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, u8> {
+        assert_eq!((self.0, a, w), (1, 96, 4));
+        self.0 += 1;
+        if self.1 == 2 { Err(2) } else { Ok(71) }
+    }
+}
+fn main() {
+    for stop in 1..=3 {
+        let mut bus = Bus(0, stop);
+        assert_eq!(ROOT(10, 0, 100, &mut bus), Ok(11));
+        assert_eq!(bus.0, 0);
+        let got = ROOT(10, 1, 100, &mut bus);
+        assert_eq!(got, if stop <= 2 { Err(stop) } else { Ok(72) });
+        assert_eq!(bus.0, stop.min(2));
+    }
+}
+"#;
+    common::compile_and_run(
+        "balanced-push-pop-join",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+    let mut drift = code;
+    drift[5] = 0x90; // nop instead of pop
+    assert!(profiled("", &drift, &[]).skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn only_dead_or_redefined_xmm_lanes_may_be_absent_at_a_join() {
+    let mut code = vec![
+        0x85, 0xc9, 0x74, 4, // test ecx,ecx; jz tail
+        0xf3, 0x0f, 0x10, 0x00, // movss xmm0,[eax]
+        0x40, 0xc3, // tail: inc eax; ret
+    ];
+    let cfg = "[analysis]\nxmm_inputs=false\nmax_expanded_instructions=5";
+    let t = profiled(cfg, &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    let test = r#"
+fn main() {
+    assert_eq!(ROOT(40, 0, |_, _| -> Result<u32, ()> { panic!() }), Ok(41));
+    assert_eq!(ROOT(40, 1, |a, w| { assert_eq!((a,w), (40,4)); Err(1) }), Err(1));
+}
+"#;
+    common::compile_and_run(
+        "dead-xmm-join",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+    code.splice(8..9, [0x66, 0x0f, 0x7e, 0xc0]); // movd eax,xmm0
+    assert!(profiled(cfg, &code, &[]).skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn out_of_line_exit_adjustments_feed_the_shared_suffix_once() {
+    let code = [
+        0x85, 0xc9, 0x74, 8, // test ecx,ecx; jz exhausted
+        0x85, 0xd2, 0x74, 7, // test edx,edx; jz cancelled
+        0x40, 0x49, 0xeb, 0xf4, // inc eax; dec ecx; jmp start
+        0x48, 0xeb, 3, // exhausted: dec eax; jmp done
+        0x83, 0xc0, 2, // cancelled: add eax,2
+        0x83, 0xc0, 7, 0xc3, // done: add eax,7; ret
+    ];
+    let limits = "[analysis]\nmax_expanded_instructions=12";
+    let t = profiled(limits, &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!(f.source.matches("wrapping_add(7)").count(), 1);
+    let test = r#"
+fn main() {
+    assert_eq!(ROOT(4, 0, 0), 10);
+    assert_eq!(ROOT(4, 1, 0), 13);
+    assert_eq!(ROOT(4, 5, 1), 15);
+}
+"#;
+    common::compile_and_run(
+        "adjusted-loop-exits",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+    let mut drift = code;
+    drift[12] = 0x50; // push eax on one exit only
+    assert!(profiled(limits, &drift, &[]).skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn shared_loop_latch_after_an_optional_call_preserves_registers_and_faults() {
+    let code = [
+        0x85, 0xc9, 0x74, 16, // test ecx,ecx; jz done
+        0x85, 0xd2, 0x74, 5, // test edx,edx; jz latch
+        0xe8, 19, 0, 0, 0, // call 1020
+        0x85, 0xdb, 0x74, 3, // latch: test ebx,ebx; jz done
+        0x49, 0x75, 0xec, // dec ecx; jnz start
+        0x83, 0xc0, 7, 0xc3, // done: add eax,7; ret
+    ];
+    let limits = "[analysis]\nmax_expanded_instructions=11";
+    let t = profiled(limits, &code, &[0x40, 0xc3]); // inc eax; ret
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!(f.linked_targets, [0x1020]);
+    let test = r#"
+struct Bus(usize, usize);
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, _: u32, _: u8) -> Result<u32, usize> { unreachable!() }
+    fn write(&mut self, a: u32, w: u8, value: u32) -> Result<(), usize> {
+        assert_eq!((a, w, value), (96, 4, 0x100d));
+        self.0 += 1;
+        if self.0 == self.1 { Err(self.0) } else { Ok(()) }
+    }
+}
+fn main() {
+    for stop in 1..=4 {
+        let mut bus = Bus(0, stop);
+        assert_eq!(ROOT(2, 3, 0, 1, 100, &mut bus), Ok(9));
+        assert_eq!(bus.0, 0);
+        let got = ROOT(2, 3, 1, 1, 100, &mut bus);
+        assert_eq!(got, if stop > 3 { Ok(12) } else { Err(stop) });
+        assert_eq!(bus.0, stop.min(3));
+    }
+    assert_eq!(ROOT(2, 3, 1, 0, 100, &mut Bus(0, 2)), Ok(10));
+}
+"#;
+    common::compile_and_run(
+        "shared-call-latch",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+}
+
+#[test]
+fn live_x87_value_stays_in_each_arm_until_the_balanced_exit() {
+    let code = [
+        0x85, 0xc9, 0x74, 13, // test ecx,ecx; jz done
+        0xd9, 0x06, // fld dword [esi]
+        0x85, 0xd2, 0x74, 2, // test edx,edx; jz store
+        0xd9, 0xe0, // fchs
+        0xd9, 0x1f, // store: fstp dword [edi]
+        0x49, 0x75, 0xef, // dec ecx; jnz start
+        0x83, 0xc0, 7, 0xc3, // done: add eax,7; ret
+    ];
+    // Both arms need their own store, decrement and latch. Only the
+    // post-loop arithmetic and return can be shared.
+    let limits = "[analysis]\nmax_expanded_instructions=14";
+    let t = profiled(limits, &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    let test = r#"
+struct Bus(usize, u32);
+impl Memory for Bus {
+    type Error = ();
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, ()> {
+        assert_eq!((a, w, self.0 % 2), (64, 4, 0));
+        self.0 += 1;
+        Ok(1.0f32.to_bits())
+    }
+    fn write(&mut self, a: u32, w: u8, value: u32) -> Result<(), ()> {
+        assert_eq!((a, w, self.0 % 2, value), (68, 4, 1, self.1));
+        self.0 += 1;
+        Ok(())
+    }
+}
+fn main() {
+    for negate in [0, 1] {
+        let mut bus = Bus(0, (if negate == 0 { 1.0f32 } else { -1.0f32 }).to_bits());
+        assert_eq!(ROOT(2, 3, negate, 64, 68, &mut bus), Ok(9));
+        assert_eq!(bus.0, 6);
+    }
+}
+"#;
+    common::compile_and_run(
+        "live-fp-loop-exit",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+}

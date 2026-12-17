@@ -145,3 +145,38 @@ pub(in crate::binary) fn table(
         cases,
     })
 }
+
+// For a masked index, require every slot. For a byte map or a dispatcher
+// without a local bound, scan up to 256 slots. The IR still loads the actual
+// destination and reject anything outside the collected set. This partial
+// set is never evidence for a callee's return cleanup or for new entries.
+pub(in crate::binary) fn indexed_cases(
+    image: &Image<'_>,
+    base: u32,
+    mask: Option<u32>,
+    budget: &mut usize,
+) -> Option<Vec<u32>> {
+    let count = mask.unwrap_or(255).checked_add(1)? as usize;
+    let mut cases = Vec::new();
+    let mut left = *budget;
+    for n in 0..count {
+        left = left.checked_sub(1)?;
+        let pc = entry(image, base, 4 * n as u32, 4)
+            .map(|raw| u32::from_le_bytes(raw.try_into().unwrap()));
+        match pc {
+            Some(pc) if image.section(pc).is_some_and(|s| s.code) => cases.push(pc),
+            // Compilers can leave null holes in a sparse switch. A
+            // runtime null still fails the destination check.
+            Some(0) if mask.is_none() => continue,
+            _ if mask.is_none() => break,
+            _ => return None,
+        }
+    }
+    if cases.len() < 2 {
+        return None;
+    }
+    cases.sort_unstable();
+    cases.dedup();
+    *budget = left;
+    Some(cases)
+}

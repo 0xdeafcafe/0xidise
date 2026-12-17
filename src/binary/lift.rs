@@ -5,6 +5,7 @@ mod carry;
 mod compare;
 mod dispatch;
 mod divide;
+mod float_call;
 mod frame;
 mod instructions;
 mod join;
@@ -13,7 +14,9 @@ mod packed;
 mod probe;
 mod scalar;
 mod stack_helper;
+mod thunk;
 mod x87;
+mod xmm_input;
 use super::profile::{self, ControlChange, Direction, Profile, Target};
 use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
 use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, OpKind, Register};
@@ -30,6 +33,7 @@ pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, 
 #[derive(Default)]
 pub(super) struct Abi {
     volatile: u8,
+    xmm_preserved: u32,
     // None uses the original eight-word signature. Otherwise bits select
     // demanded words in XMM0..7 (low word first), then FS and GS bases.
     extra_inputs: Option<u64>,
@@ -46,12 +50,14 @@ pub(super) struct Context<'a> {
     in_case: bool,
     continuations: usize,
     loop_exits: bool,
+    share_tails: bool,
     pub loop_members: Option<BTreeSet<u32>>,
     pub slots: Option<&'a super::externals::Slots>,
     profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
     pub missing_lanes: Option<u32>,
+    pub depth_boundary: Option<(u32, u16)>,
     pub indirect: bool,
     pub indirect_sites: BTreeMap<u32, u16>,
     pub pushed: BTreeMap<u32, u16>,
@@ -73,12 +79,14 @@ impl<'a> Context<'a> {
             in_case: false,
             continuations: 0,
             loop_exits: false,
+            share_tails: false,
             loop_members: None,
             slots: None,
             profile,
             callees,
             missing: None,
             missing_lanes: None,
+            depth_boundary: None,
             indirect: false,
             indirect_sites: BTreeMap::new(),
             pushed: BTreeMap::new(),
@@ -151,7 +159,7 @@ pub(super) fn lift(
     code: &BTreeMap<u32, Instruction>,
     cx: &mut Context<'_>,
 ) -> Result<Function> {
-    let result = with_inputs(entry, code, cx);
+    let mut result = with_inputs(entry, code, cx);
     // Resolve a known stack deficit first. Retrying with a fresh CFG here
     // would discard the call site's cleanup before the linker can check it.
     if matches!(result, Err("cycle"))
@@ -160,7 +168,19 @@ pub(super) fn lift(
     {
         cx.reset();
         cx.loop_exits = true;
-        return with_inputs(entry, code, cx);
+        result = with_inputs(entry, code, cx);
+    }
+    if matches!(
+        result,
+        Err("expanded instruction limit" | "branch nesting limit")
+    ) && cx.loop_cleanup.is_none()
+        && cx.profile.analysis.shared_loop_exits
+        && cx.profile.analysis.branch_joins
+    {
+        cx.reset();
+        cx.loop_exits = true;
+        cx.share_tails = true;
+        result = with_inputs(entry, code, cx);
     }
     result
 }
@@ -171,8 +191,8 @@ fn with_inputs(
     cx: &mut Context<'_>,
 ) -> Result<Function> {
     // Keep the small signature on the fast path. Retry only when an
-    // instruction or callee needs a lane or segment base. A call kills
-    // all XMM lanes. Segment bases stay fixed for a translated call chain.
+    // instruction or callee needs a lane or segment base. Only proven
+    // unchanged lanes survive a call. Segment bases stay fixed.
     if let Some(known) = cx.callees.get(&entry) {
         return lower(entry, code, cx, known.extra_inputs.is_some());
     }
@@ -196,6 +216,7 @@ impl Context<'_> {
             host_sites: self.host_sites,
             indirect: self.indirect,
             loop_exits: self.loop_exits,
+            share_tails: self.share_tails,
             ..Context::new(self.callees, self.abi.outputs, self.profile)
         };
     }
@@ -276,6 +297,7 @@ fn lower(
         flags: None,
     };
     let body = state.block(code, entry, BTreeSet::new(), 0, cx)?;
+    cx.abi.xmm_preserved = xmm_input::preserved(entry, code, cx);
     Ok(Function { inputs, body })
 }
 
@@ -479,6 +501,15 @@ impl State {
                 if b.state.status_ax.is_some() {
                     return Err("unavailable x87 status at call");
                 }
+                if float_call::inline(&mut b, i, code, cx) {
+                    pushed = 0;
+                    pc = i.next_ip32();
+                    continue;
+                }
+                if let Some(arms) = float_call::branched(&mut b, i, code, cx) {
+                    let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
+                    break arms.join(next);
+                }
                 b.state.fp.balanced()?;
                 if let Some(slot) = import_slot(i, code)
                     && let Some(sig) = cx.slots.and_then(|slots| slots.get(&slot))
@@ -511,7 +542,15 @@ impl State {
                         next: Box::new(next),
                     };
                 }
-                let indirect = i.code() == Code::Call_rm32 && cx.indirect;
+                let thunk = if cx.indirect
+                    && i.code() == Code::Call_rel32_32
+                    && !cx.callees.contains_key(&i.near_branch32())
+                {
+                    thunk::forwarder(code, i.near_branch32())
+                } else {
+                    None
+                };
+                let indirect = cx.indirect && (i.code() == Code::Call_rm32 || thunk.is_some());
                 if !indirect && i.code() != Code::Call_rel32_32 {
                     return Err("indirect or unsupported call");
                 }
@@ -554,11 +593,22 @@ impl State {
                                 }
                             })
                             .or_insert(pushed);
-                        b.operand(i, 0)?
+                        if thunk.is_none() {
+                            Some(b.operand(i, 0)?)
+                        } else {
+                            None
+                        }
                     } else {
-                        target.into()
+                        Some(target.into())
                     };
                     let (sp, address) = b.push_continuation(i);
+                    // A direct CALL pushes first. Its forwarding stub observes
+                    // the callee's ESP, including aliases of the saved PC.
+                    let destination = if let Some(stub) = thunk {
+                        b.forward_target(stub, address, cx)?
+                    } else {
+                        destination.unwrap()
+                    };
                     let mut arguments = b.state.regs.to_vec();
                     arguments[4] = address;
                     arguments.push(i.next_ip32().into());
@@ -600,6 +650,7 @@ impl State {
                 let cleanup = callee.cleanup.ok_or("inconsistent callee cleanup")?;
                 cx.abi.depth = cx.abi.depth.max(callee.depth + 1);
                 if cx.abi.depth > cx.profile.analysis.max_call_depth {
+                    cx.depth_boundary = Some((target, cleanup));
                     return Err("call depth limit");
                 }
 
@@ -621,7 +672,7 @@ impl State {
                     b.state.regs[4] = b.bin(B::Add, sp, u32::from(cleanup).into());
                 }
                 b.state.flags = None;
-                b.state.xmm = [[None; 4]; 8];
+                xmm_input::retain(&mut b.state, callee.xmm_preserved);
                 b.state.fp.comparison = None;
                 let mut results = Vec::new();
                 for (n, reg) in RESULTS.into_iter().enumerate() {
@@ -703,6 +754,9 @@ impl State {
                     yes: Box::new(yes),
                     no: Box::new(no),
                 };
+            }
+            if i.code() == Code::Jmp_rm32 && cx.profile.analysis.jump_tables {
+                break b.indexed_dispatch(i, code, path, depth, cx)?;
             }
             let before = b.state.regs[4];
             b.instruction(i, &cx.profile.target)?;

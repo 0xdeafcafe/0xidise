@@ -118,3 +118,79 @@ impl Builder {
         })
     }
 }
+
+impl Builder {
+    // Limit the proof to definitions in this block. Reaching the jump
+    // directly, or writing even part of the index, invalidates the proof.
+    fn local_definition(&self, value: Value) -> Option<Op> {
+        let Value::Slot(slot) = value else {
+            return None;
+        };
+        let distance = self.state.next.checked_sub(slot)?.checked_sub(1)?;
+        self.ops
+            .iter()
+            .rev()
+            .copied()
+            .filter(|op| op.produces_value())
+            .nth(distance)
+    }
+
+    pub(super) fn indexed_dispatch(
+        &mut self,
+        jump: &Instruction,
+        code: &BTreeMap<u32, Instruction>,
+        path: BTreeSet<u32>,
+        depth: usize,
+        cx: &mut Context<'_>,
+    ) -> Result<Exit> {
+        let reg = jump.memory_index();
+        if jump.op0_kind() != OpKind::Memory
+            || jump.memory_base() != Register::None
+            || !reg.is_gpr32()
+            || jump.memory_index_scale() != 4
+        {
+            return Err("unsupported instruction");
+        }
+        let input = self.state.regs[index(reg)?];
+        let mask = match self.local_definition(input) {
+            Some(Op::Binary(B::And, _, Value::Literal(Type::U32, mask))) => Some(mask as u32),
+            Some(Op::Cast(Cast::ZeroExtend, src, Type::U32))
+                if matches!(
+                    self.local_definition(src),
+                    Some(Op::Load { ty: Type::U8, .. })
+                ) =>
+            {
+                None
+            }
+            // A dispatcher can itself be the entry point, or LEA may
+            // rebase a nonzero first case. These forms have no local
+            // range guard. Only the checked destination is authoritative.
+            _ if path.len() == 1 => None,
+            Some(Op::Binary(B::Add, _, Value::Literal(Type::U32, offset)))
+                if (offset as i32) < 0 =>
+            {
+                None
+            }
+            _ => return Err("unsupported instruction"),
+        };
+        let image = cx.image.ok_or("unsupported instruction")?;
+        let cases = super::super::calls::switch::indexed_cases(
+            image,
+            jump.memory_displacement32(),
+            mask,
+            &mut cx.budget,
+        )
+        .ok_or("unsupported instruction")?;
+        let target = self.operand(jump, 0)?;
+        let arm = Builder {
+            state: self.state,
+            ops: vec![],
+        };
+        let outer = std::mem::replace(&mut cx.in_case, true);
+        let body = arm.cases(target, &cases, code, path, depth, cx);
+        cx.in_case = outer;
+        let body = body?;
+        self.ops.extend(body.ops);
+        Ok(body.exit)
+    }
+}

@@ -281,3 +281,123 @@ fn repeated_slots_still_cost_budget_but_share_one_checked_arm() {
     assert_eq!(entry.source.matches("return Err(TargetError").count(), 1);
     assert_eq!(entry.source.matches(".read(").count(), 1);
 }
+
+#[test]
+fn byte_remaps_without_a_compare_check_the_live_destination() {
+    // movzx ecx, byte [eax]; nop; nop; jmp [ecx*4+10c0]
+    let mut image = switch(DIRECT);
+    image[0x100..0x105].copy_from_slice(&[0x0f, 0xb6, 0x08, 0x90, 0x90]);
+    let t = translate(&image).unwrap();
+    let entry = &t.graph.functions[&0x1000];
+    assert!(entry.checks_target);
+    assert_eq!(t.graph.functions.len(), 1);
+    let test = r#"
+#[derive(Debug,PartialEq)]
+enum Fault { Access, Target(u32) }
+impl From<TargetError> for Fault {
+    fn from(e:TargetError)->Self { Self::Target(e.actual) }
+}
+struct Bus { step:usize, stop:usize, index:u32, target:u32 }
+impl Memory for Bus {
+    type Error=Fault;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,Fault>{
+        self.step+=1;
+        let (addr,width,value)=match self.step {
+            1=>(0x44,1,self.index),
+            2=>(0x10c0+4*self.index,4,self.target),
+            _=>unreachable!(),
+        };
+        assert_eq!((a,w),(addr,width));
+        if self.stop==self.step {Err(Fault::Access)} else {Ok(value)}
+    }
+    fn write(&mut self,_:u32,_:u8,_:u32)->Result<(),Fault>{unreachable!()}
+}
+fn main(){
+    for index in [0,1,2,255] {
+        for target in [0x1040,0x1050,0x1080] {
+            for stop in 1..=3 {
+                let mut bus=Bus{step:0,stop,index,target};
+                let got=ROOT(0x44,&mut bus);
+                assert_eq!(bus.step,stop.min(2));
+                assert_eq!(got,if stop<3 {Err(Fault::Access)} else {match target {
+                    0x1040=>Ok(11),0x1050=>Ok(22),_=>Err(Fault::Target(target)),
+                }});
+            }
+        }
+    }
+}"#;
+    common::compile_and_run(
+        "remapped-switch",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+    image[0x103..0x105].copy_from_slice(&[0xb5, 0]); // partial write to CH
+    assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn masked_switch_requires_every_slot_and_respects_the_budget() {
+    let mut image = switch(DIRECT);
+    image[0x100..0x105].copy_from_slice(&[0x83, 0xe1, 3, 0x90, 0x90]); // and ecx,3
+    assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
+    put(&mut image, 0x1cc, 0x1050);
+    assert!(translate(&image).unwrap().graph.functions[&0x1000].checks_target);
+    for switch in ["max_expanded_instructions=7", "jump_tables=false"] {
+        let p = oxidise::binary::Profile::from_toml(&format!("[analysis]\n{switch}")).unwrap();
+        assert!(
+            oxidise::binary::translate_with_profile(&image, &p)
+                .unwrap()
+                .skipped
+                .contains_key(&0x1000)
+        );
+    }
+}
+
+#[test]
+fn sparse_entry_dispatch_can_call_a_private_helper_with_checked_cleanup() {
+    // No compare. Slot 1 is null. Slot 2 calls a helper discovery has
+    // never visited. Only the helper can be delegated, never the case.
+    let mut image = switch(DIRECT);
+    image[0x100..0x107].copy_from_slice(DIRECT);
+    put(&mut image, 0x1c4, 0);
+    put(&mut image, 0x1c8, 0x1050);
+    let bare = translate(&image).unwrap();
+    let f = &bare.graph.functions[&0x1000];
+    assert!(f.checks_target);
+    let test = r#"
+#[derive(Debug,PartialEq)]
+struct Fault(u32);
+impl From<TargetError> for Fault {
+    fn from(e:TargetError)->Self { Self(e.actual) }
+}
+struct Bus(u32,u32);
+impl Memory for Bus {
+    type Error=Fault;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,Fault>{assert_eq!((a,w),(0x10c0+4*self.0,4));Ok(self.1)}
+    fn write(&mut self,_:u32,_:u8,_:u32)->Result<(),Fault>{unreachable!()}
+}
+fn main(){
+    for (index,destination,want) in [(0,0x1040,Ok(11)),(1,0,Err(Fault(0))),(2,0x1050,Ok(22)),(333,0x1060,Err(Fault(0x1060)))] {
+        let got=ROOT(index,&mut Bus(index,destination));
+        assert_eq!(got,want);
+    }
+}"#;
+    common::compile_and_run(
+        "sparse-entry",
+        &(bare.source() + &test.replace("ROOT", &f.symbol)),
+    );
+    image[0x150..0x156].copy_from_slice(&[0xe8, 0x2b, 0, 0, 0, 0xc3]);
+    image[0x180..0x183].copy_from_slice(&[0xb0, 0, 0xc3]);
+    assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
+    let profile = oxidise::binary::Profile::from_toml("[analysis]\nbridge_calls=true").unwrap();
+    let host = oxidise::binary::translate_with_profile(&image, &profile).unwrap();
+    assert_eq!(host.bridges.get(&0x1080), Some(&0));
+    assert!(host.graph.functions[&0x1000].calls_word_host);
+    assert!(!host.graph.functions.contains_key(&0x1050));
+    image[0x180..0x182].copy_from_slice(&[0xff, 0xe0]);
+    assert!(
+        oxidise::binary::translate_with_profile(&image, &profile)
+            .unwrap()
+            .skipped
+            .contains_key(&0x1000)
+    );
+}

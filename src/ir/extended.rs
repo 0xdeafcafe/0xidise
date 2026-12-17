@@ -121,72 +121,116 @@ impl Extended {
         Self::pack(value < 0, value.unsigned_abs().into(), 0, false)
     }
 
+    pub fn from_i64(bits: u64) -> Self {
+        let value = bits as i64;
+        Self::pack(value < 0, value.unsigned_abs().into(), 0, false)
+    }
+
     /// Retain the signalling bit until the load or arithmetic consumes it.
     pub fn from_f32(bits: u32) -> Self {
-        let negative = bits >> 31 != 0;
-        let exp = (bits >> 23) & 255;
-        let fraction = bits & 0x007f_ffff;
-        match exp {
-            255 => Self::new(negative, 0x7fff, Self::ONE | (u64::from(fraction) << 40)),
-            0 => Self::pack(negative, fraction.into(), -149, false),
-            _ => Self::pack(
+        Self::from_binary(bits.into(), 8, 23)
+    }
+
+    pub fn from_f64(bits: u64) -> Self {
+        Self::from_binary(bits, 11, 52)
+    }
+
+    fn from_binary(bits: u64, exponent_bits: u32, fraction_bits: u32) -> Self {
+        let negative = bits >> (exponent_bits + fraction_bits) != 0;
+        let max_exp = (1u64 << exponent_bits) - 1;
+        let exp = (bits >> fraction_bits) & max_exp;
+        let leading = 1u64 << fraction_bits;
+        let fraction = bits & (leading - 1);
+        if exp == max_exp {
+            return Self::new(
                 negative,
-                (fraction | (1 << 23)).into(),
-                exp as i32 - 150,
-                false,
-            ),
+                0x7fff,
+                Self::ONE | (fraction << (63 - fraction_bits)),
+            );
         }
+        let significand = if exp == 0 {
+            fraction
+        } else {
+            fraction | leading
+        };
+        let bias = (max_exp >> 1) as i32;
+        let scale = exp.max(1) as i32 - bias - fraction_bits as i32;
+        Self::pack(negative, significand.into(), scale, false)
     }
 
     pub fn to_f32(self) -> u32 {
-        let sign = u32::from(self.negative()) << 31;
+        self.to_binary(8, 23) as u32
+    }
+
+    pub fn to_f64(self) -> u64 {
+        self.to_binary(11, 52)
+    }
+
+    fn to_binary(self, exponent_bits: u32, fraction_bits: u32) -> u64 {
+        let sign = u64::from(self.negative()) << (exponent_bits + fraction_bits);
+        let max_exp = (1u64 << exponent_bits) - 1;
+        let infinity = sign | (max_exp << fraction_bits);
+        let shift = 63 - fraction_bits;
         if self.special() {
-            return sign | 0x7f80_0000 | ((self.quiet().significand >> 40) as u32 & 0x7f_ffff);
+            return infinity
+                | ((self.quiet().significand >> shift) & ((1u64 << fraction_bits) - 1));
         }
         if self.zero() {
             return sign;
         }
         let (sig, exp) = self.parts();
-        if exp > 127 {
-            return sign | 0x7f80_0000;
+        let bias = (max_exp >> 1) as i32;
+        if exp > bias {
+            return infinity;
         }
-        let rounded = Self::rounded(sig.into(), 40 + (-126 - exp).max(0), false);
-        // Add the explicit leading bit to the exponent. Rounding can
-        // carry a subnormal into normal range, or a normal to infinity.
-        sign | ((((exp + 126).max(0) as u32) << 23) + rounded as u32)
+        // Fold underflow into the same rounding step. Adding the explicit
+        // leading bit then carries across both normal and overflow boundaries.
+        let min = 1 - bias;
+        let rounded = Self::rounded(sig.into(), shift as i32 + (min - exp).max(0), false);
+        sign | ((((exp - min).max(0) as u64) << fraction_bits) + rounded as u64)
     }
 
     pub fn trunc_i32(self) -> u32 {
-        if self.zero() {
-            return 0;
-        }
-        let (sig, exp) = self.parts();
-        if exp < 0 {
-            return 0;
-        }
-        if exp >= 31 {
-            return i32::MIN as u32;
-        }
-        let n = (sig >> (63 - exp)) as u32;
-        if self.negative() { n.wrapping_neg() } else { n }
+        self.integer(31, false) as u32
     }
 
     pub fn round_i32(self) -> u32 {
+        self.integer(31, true) as u32
+    }
+
+    pub fn trunc_i64(self) -> u64 {
+        self.integer(63, false)
+    }
+
+    pub fn round_i64(self) -> u64 {
+        self.integer(63, true)
+    }
+
+    // Round before checking the signed limits. Invalid masked conversions
+    // produce the integer indefinite (the sign bit alone).
+    fn integer(self, sign_bit: i32, nearest: bool) -> u64 {
         if self.zero() {
             return 0;
         }
+        let indefinite = 1u64 << sign_bit;
         let (sig, exp) = self.parts();
-        if exp > 31 {
-            return i32::MIN as u32;
+        if exp > sign_bit {
+            return indefinite;
         }
-        let magnitude = Self::rounded(sig.into(), 63 - exp, false);
-        if magnitude >= 1 << 31 {
-            return i32::MIN as u32;
+        let shift = 63 - exp;
+        let magnitude = if nearest {
+            Self::rounded(sig.into(), shift, false) as u64
+        } else {
+            sig.checked_shr(shift as u32).unwrap_or(0)
+        };
+        let limit = indefinite - u64::from(!self.negative());
+        if magnitude > limit {
+            return indefinite;
         }
         if self.negative() {
-            (magnitude as u32).wrapping_neg()
+            magnitude.wrapping_neg()
         } else {
-            magnitude as u32
+            magnitude
         }
     }
 

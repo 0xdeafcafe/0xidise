@@ -1,10 +1,26 @@
 //! Keep stack slots in extended precision. A store projects a copy of
 //! ST(0) and leaves the original intact unless the instruction also pops.
 use super::*;
+use crate::ir::Wide;
+
+// An exact copy does not depend on the rounding-control field. Track
+// the smallest format guaranteed to represent every possible input.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Format {
+    Single,
+    Double,
+    Extended,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    value: Value,
+    format: Format,
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Stack {
-    slots: [Option<Value>; 8],
+    slots: [Option<Slot>; 8],
     pub(super) comparison: Option<(Value, Value)>,
 }
 
@@ -27,11 +43,15 @@ impl Stack {
         }
     }
 
-    fn get(self, n: usize) -> Result<Value> {
+    fn slot(&self, n: usize) -> Result<Slot> {
         self.slots[n].ok_or("unknown x87 input")
     }
 
-    fn push(&mut self, value: Value) -> Result<()> {
+    fn get(&self, n: usize) -> Result<Value> {
+        Ok(self.slot(n)?.value)
+    }
+
+    fn push(&mut self, value: Slot) -> Result<()> {
         if self.slots[7].is_some() {
             return Err("x87 stack overflow");
         }
@@ -52,11 +72,23 @@ impl Builder {
         if mode.exceptions != profile::Exceptions::Masked {
             return Err("unsupported x87 exception mode");
         }
-        let word = match mode.rounding {
-            NearestEven => self.emit(Op::Unary(Unary::F80RoundToI32, top)),
-            TowardZero => self.emit(Op::Unary(Unary::F80TruncToI32, top)),
+        let rounding = if i.mnemonic() == M::Fisttp {
+            TowardZero
+        } else {
+            mode.rounding
+        };
+        let wide = i.memory_size().size() == 8;
+        let op = match (rounding, wide) {
+            (NearestEven, true) => Unary::F80RoundToI64,
+            (TowardZero, true) => Unary::F80TruncToI64,
+            (NearestEven, false) => Unary::F80RoundToI32,
+            (TowardZero, false) => Unary::F80TruncToI32,
             _ => return Err("unsupported x87 conversion mode"),
         };
+        let word = self.emit(Op::Unary(op, top));
+        if wide {
+            return self.store_pair(i, word);
+        }
         let dst = self.place(i, 0)?;
         let result = if dst.ty() == Type::U16 {
             // Narrow only when the rounded dword fits. Dword indefinite
@@ -117,14 +149,52 @@ impl Builder {
         Ok(())
     }
 
+    fn load_pair(&mut self, i: &Instruction) -> Result<Value> {
+        // Keep the pair adjacent. One guest operand is one faultable
+        // access, including for unaligned addresses and unused results.
+        let address = self.address(i)?;
+        let [lo, hi] = [0, 1].map(|lane| {
+            self.emit(Op::Wide {
+                address,
+                width: Wide::Pair,
+                lane,
+                store: None,
+            })
+        });
+        let lo = self.emit(Op::Cast(Cast::ZeroExtend, lo, Type::U64));
+        let hi = self.emit(Op::Cast(Cast::ZeroExtend, hi, Type::U64));
+        let hi = self.bin(B::Shl, hi, 32u32.into());
+        Ok(self.bin(B::Or, hi, lo))
+    }
+
     fn x87_memory(&mut self, i: &Instruction) -> Result<Value> {
+        if i.memory_size().size() == 8 {
+            let bits = self.load_pair(i)?;
+            return Ok(self.emit(Op::Unary(Unary::F64ToF80, bits)));
+        }
         let bits = self.operand(i, 0)?;
         Ok(self.emit(Op::Unary(Unary::F32ToF80, bits)))
     }
 
+    fn store_pair(&mut self, i: &Instruction, bits: Value) -> Result<()> {
+        let address = self.address(i)?;
+        let lo = self.emit(Op::Cast(Cast::Truncate, bits, Type::U32));
+        let hi = self.bin(B::Shr, bits, 32u32.into());
+        let hi = self.emit(Op::Cast(Cast::Truncate, hi, Type::U32));
+        for (lane, word) in [lo, hi].into_iter().enumerate() {
+            self.ops.push(Op::Wide {
+                address,
+                width: Wide::Pair,
+                lane: lane as u8,
+                store: Some(word),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn x87(&mut self, i: &Instruction, mode: profile::X87) -> Result<()> {
         use Code::*;
-        // Loading binary32 and moving it through the stack are exact. Do
+        // Loading binary32/64 and moving them through the stack are exact. Do
         // not let a host cast or arithmetic op choose the guest rounding.
         let arithmetic = || {
             if mode != profile::X87::default() {
@@ -141,14 +211,14 @@ impl Builder {
             Fnstsw_AX => {
                 self.state.status_ax = Some(stack.comparison.ok_or("unknown x87 comparison")?);
             }
-            Fcom_m32fp | Fcomp_m32fp | Fcom_st0_sti | Fcomp_st0_sti | Fucom_st0_sti
-            | Fucomp_st0_sti | Fcompp | Fucompp => {
+            Fcom_m32fp | Fcomp_m32fp | Fcom_m64fp | Fcomp_m64fp | Fcom_st0_sti | Fcomp_st0_sti
+            | Fucom_st0_sti | Fucomp_st0_sti | Fcompp | Fucompp => {
                 if mode.exceptions != profile::Exceptions::Masked {
                     return Err("unsupported x87 exception mode");
                 }
                 let a = stack.get(0)?;
                 let b = match i.code() {
-                    Fcom_m32fp | Fcomp_m32fp => self.x87_memory(i)?,
+                    Fcom_m32fp | Fcomp_m32fp | Fcom_m64fp | Fcomp_m64fp => self.x87_memory(i)?,
                     Fcompp | Fucompp => stack.get(1)?,
                     _ => stack.get(i.op1_register().number())?,
                 };
@@ -160,21 +230,22 @@ impl Builder {
                     stack.pop();
                 }
             }
-            Fld_m32fp | Fld1 | Fldz | Fild_m16int | Fild_m32int => {
+            Fld_m32fp | Fld_m64fp | Fld1 | Fldz | Fild_m16int | Fild_m32int | Fild_m64int => {
                 if mode.exceptions != profile::Exceptions::Masked {
                     return Err("unsupported x87 exception mode");
-                }
-                if i.code() == Fild_m32int && mode.rounding != profile::Rounding::NearestEven {
-                    return Err("unsupported x87 conversion mode");
                 }
                 let value = match i.code() {
                     Fld1 | Fldz => {
                         let n = u32::from(i.code() == Fld1);
                         self.emit(Op::Unary(Unary::I32ToF80, n.into()))
                     }
-                    Fld_m32fp => {
+                    Fld_m32fp | Fld_m64fp => {
                         let raw = self.x87_memory(i)?;
                         self.emit(Op::Unary(Unary::F80Quiet, raw))
+                    }
+                    Fild_m64int => {
+                        let bits = self.load_pair(i)?;
+                        self.emit(Op::Unary(Unary::I64ToF80, bits))
                     }
                     _ => {
                         let mut n = self.operand(i, 0)?;
@@ -184,9 +255,16 @@ impl Builder {
                         self.emit(Op::Unary(Unary::I32ToF80, n))
                     }
                 };
-                stack.push(value)?;
+                stack.push(Slot {
+                    value,
+                    format: match i.code() {
+                        Fild_m64int => Format::Extended,
+                        Fld_m64fp | Fild_m32int => Format::Double,
+                        _ => Format::Single,
+                    },
+                })?;
             }
-            Fld_sti => stack.push(stack.get(i.op0_register().number())?)?,
+            Fld_sti => stack.push(stack.slot(i.op0_register().number())?)?,
             Fcomi_st0_sti | Fucomi_st0_sti | Fcomip_st0_sti | Fucomip_st0_sti => {
                 if mode.exceptions != profile::Exceptions::Masked {
                     return Err("unsupported x87 exception mode");
@@ -204,18 +282,32 @@ impl Builder {
                 stack.get(n)?;
                 stack.slots.swap(0, n);
             }
-            Fist_m16int | Fist_m32int | Fistp_m16int | Fistp_m32int => {
+            Fist_m16int | Fist_m32int | Fistp_m16int | Fistp_m32int | Fistp_m64int
+            | Fisttp_m16int | Fisttp_m32int | Fisttp_m64int => {
                 self.store_integer(i, stack.get(0)?, mode)?;
-                if i.mnemonic() == M::Fistp {
+                if matches!(i.mnemonic(), M::Fistp | M::Fisttp) {
                     stack.pop();
                 }
             }
-            Fst_m32fp | Fstp_m32fp | Fst_sti | Fstp_sti => {
-                let top = stack.get(0)?;
+            Fst_m32fp | Fstp_m32fp | Fst_m64fp | Fstp_m64fp | Fst_sti | Fstp_sti => {
+                let top = stack.slot(0)?;
                 if i.op0_kind() == OpKind::Memory {
-                    let dst = self.place(i, 0)?;
-                    let bits = self.emit(Op::Unary(Unary::F80ToF32, top));
-                    self.write(dst, bits);
+                    let format = if matches!(i.code(), Fst_m64fp | Fstp_m64fp) {
+                        Format::Double
+                    } else {
+                        Format::Single
+                    };
+                    if top.format > format && mode.rounding != profile::Rounding::NearestEven {
+                        return Err("unsupported x87 conversion mode");
+                    }
+                    if format == Format::Double {
+                        let bits = self.emit(Op::Unary(Unary::F80ToF64, top.value));
+                        self.store_pair(i, bits)?;
+                    } else {
+                        let dst = self.place(i, 0)?;
+                        let bits = self.emit(Op::Unary(Unary::F80ToF32, top.value));
+                        self.write(dst, bits);
+                    }
                 } else {
                     let n = i.op0_register().number();
                     stack.get(n)?;
@@ -234,9 +326,18 @@ impl Builder {
                         Unary::F80Sqrt
                     }
                 };
-                stack.slots[0] = Some(self.emit(Op::Unary(op, stack.get(0)?)));
+                let top = stack.slot(0)?;
+                stack.slots[0] = Some(Slot {
+                    value: self.emit(Op::Unary(op, top.value)),
+                    format: if i.code() == Fsqrt {
+                        Format::Extended
+                    } else {
+                        top.format
+                    },
+                });
             }
             Fadd_m32fp | Fmul_m32fp | Fsub_m32fp | Fsubr_m32fp | Fdiv_m32fp | Fdivr_m32fp
+            | Fadd_m64fp | Fmul_m64fp | Fsub_m64fp | Fsubr_m64fp | Fdiv_m64fp | Fdivr_m64fp
             | Fadd_st0_sti | Fmul_st0_sti | Fsub_st0_sti | Fsubr_st0_sti | Fdiv_st0_sti
             | Fdivr_st0_sti | Fadd_sti_st0 | Fmul_sti_st0 | Fsub_sti_st0 | Fsubr_sti_st0
             | Fdiv_sti_st0 | Fdivr_sti_st0 | Faddp_sti_st0 | Fmulp_sti_st0 | Fsubp_sti_st0
@@ -259,7 +360,10 @@ impl Builder {
                     M::Fdivr | M::Fdivrp => B::F80ReverseDiv,
                     _ => B::F80Div,
                 };
-                stack.slots[dst] = Some(self.bin(op, stack.get(dst)?, right));
+                stack.slots[dst] = Some(Slot {
+                    value: self.bin(op, stack.get(dst)?, right),
+                    format: Format::Extended,
+                });
                 if matches!(
                     m,
                     M::Faddp | M::Fmulp | M::Fsubp | M::Fsubrp | M::Fdivp | M::Fdivrp

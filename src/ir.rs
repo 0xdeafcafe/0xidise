@@ -48,7 +48,7 @@ pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::{FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
-pub(crate) use stack::{guard_returns, return_paths};
+pub(crate) use stack::{Frame, guard_returns, return_paths};
 
 /// Follow a failed validation path to recover its concrete frame imbalance.
 /// A frontend may propose a different call contract, then validate again.
@@ -173,8 +173,13 @@ pub enum Unary {
     /// Invalid conversions produce the integer indefinite (i32::MIN).
     F32RoundToI32,
     F32ToF80,
+    F64ToF80,
     I32ToF80,
+    I64ToF80,
+    F80RoundToI64,
+    F80TruncToI64,
     F80ToF32,
+    F80ToF64,
     F80RoundToI32,
     F80TruncToI32,
     F80Quiet,
