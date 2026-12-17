@@ -19,6 +19,7 @@ pub(super) struct Plan {
     pub calls: bool,
     pub word_calls: bool,
     pub wide: bool,
+    pub divides: bool,
     pub link: Option<link::Signature>,
     pub children: Vec<Plan>,
 }
@@ -166,6 +167,14 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
             }
             Ok(store.is_none().then_some(U32))
         }
+        Op::Divide {
+            high, low, divisor, ..
+        } => {
+            if get(high)? != U32 || get(low)? != U32 || get(divisor)? != U32 {
+                return Err("divide requires three u32 operands");
+            }
+            Ok(Some(U64))
+        }
         Op::StoreFence => Ok(None),
         Op::Store { address, value } => {
             let t = get(value)?;
@@ -195,7 +204,7 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
             if op == Unary::I32ToF32 && t != U32 {
                 return Err("i32 conversion expects u32 bits");
             }
-            if op == Unary::F32TruncToI32 && t != U32 {
+            if matches!(op, Unary::F32TruncToI32 | Unary::F32RoundToI32) && t != U32 {
                 return Err("f32 conversion expects u32 bits");
             }
             if matches!(op, Unary::F32Sqrt | Unary::F32QuietSqrt) && t != U32 {
@@ -223,6 +232,7 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
                     | F32QuietAdd
                     | F32QuietSub
                     | F32QuietMul
+                    | F32ProductToI32
                     | F32QuietDiv
             ) && (x != U32 || y != U32)
             {
@@ -282,6 +292,7 @@ fn block(
         return Err(error(None, "control flow nesting exceeds 64"));
     }
     let mut wide = false;
+    let mut divides = body.ops.iter().any(|op| matches!(op, Op::Divide { .. }));
     let mut next_group = 0;
     let mut types = outer.to_vec();
     for (i, &op) in body.ops.iter().enumerate() {
@@ -354,6 +365,7 @@ fn block(
             calls = signature.calls;
             word_calls = signature.word_calls;
             wide |= signature.wide;
+            divides |= signature.divides;
             link = Some(signature.clone());
         } else {
             calls = true;
@@ -492,6 +504,7 @@ fn block(
         calls |= child.calls;
         word_calls |= child.word_calls;
         wide |= child.wide;
+        divides |= child.divides;
     }
     let mut plan = Plan {
         restart: false,
@@ -510,6 +523,7 @@ fn block(
         calls,
         word_calls,
         wide,
+        divides,
         link,
         children,
     };
@@ -629,7 +643,7 @@ impl Plan {
             if op.produces_value() {
                 slot -= 1;
             }
-            if !op.touches_memory() && uses[slot] == 0 {
+            if !op.has_effect() && uses[slot] == 0 {
                 continue;
             }
             let mut mark = |v| used(uses, v);
@@ -647,6 +661,13 @@ impl Plan {
                     } else {
                         self.reads = true;
                     }
+                }
+                Op::Divide {
+                    high, low, divisor, ..
+                } => {
+                    mark(high);
+                    mark(low);
+                    mark(divisor);
                 }
                 Op::StoreFence => self.writes = true,
                 Op::Store { address, value } => {

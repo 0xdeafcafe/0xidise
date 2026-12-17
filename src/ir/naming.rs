@@ -209,7 +209,7 @@ fn collect(
         _ => Unknown,
     };
     for (index, &op) in body.ops.iter().enumerate() {
-        if !op.touches_memory() && plan.uses[scope.len()] == 0 {
+        if !op.has_effect() && plan.uses[scope.len()] == 0 {
             scope.push(Unknown);
             continue;
         }

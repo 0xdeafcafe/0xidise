@@ -36,6 +36,25 @@ impl Float32 {
         Self::result(f32::from_bits(a).sqrt(), a, 0)
     }
 
+    fn nearest_i32(value: f64) -> u32 {
+        let n = value.round_ties_even();
+        if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
+            n as i32 as u32
+        } else {
+            i32::MIN as u32
+        }
+    }
+
+    pub fn round_i32(bits: u32) -> u32 {
+        Self::nearest_i32(f64::from(f32::from_bits(bits)))
+    }
+
+    pub fn round_product_i32(a: u32, b: u32) -> u32 {
+        // Two binary32 significands need at most 48 bits. Both their
+        // product and its full finite exponent range fit in binary64.
+        Self::nearest_i32(f64::from(f32::from_bits(a)) * f64::from(f32::from_bits(b)))
+    }
+
     pub fn trunc_i32(bits: u32) -> u32 {
         let value = f32::from_bits(bits);
         // i32::MAX rounds up to 2^31 in binary32. Exclude that endpoint.

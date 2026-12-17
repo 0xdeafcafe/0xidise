@@ -14,7 +14,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
 | `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. |
 | `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
-| `bridges.tsv` | With [guest calls](#guest-calls) enabled, one row per direct host call site, including cleanup bytes. |
+| `bridges.tsv` | With [guest calls](#guest-calls) enabled, linked direct host edges and lifted indirect sites with the expected stack cleanup. Indirect sites are listed before branch folding. |
 | `bridge_targets.tsv` | In the same mode, rank targets by entries with no other host dependency. |
 | `controls.tsv` | Decoded instructions that change the execution mode. |
 | `profile.txt` | Effective target settings and analysis limits. |
@@ -54,6 +54,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `target.sse` | `flush_to_zero` and `denormals_are_zero` are booleans. |
 | `analysis.xmm_inputs` | Allow incoming XMM lanes as Rust arguments. On by default. Disable for callers that supply only integer registers. |
 | `analysis.segment_inputs` | Allow FS and GS bases as Rust arguments. On by default. Disable if the caller can't supply them. |
+| `target.preserve_host_ebp` | Require the guest host to verify EBP is unchanged on return. Off by default. Applies only to guest bridges. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
 
@@ -75,6 +76,8 @@ An explicit FS or GS memory operand takes `fs_base` or `gs_base` as a byte addre
 
 If a caller consumes a changed register, the callee returns a tuple with EAX first. This propagates through nested calls. The report lists the maximum call depth, direct targets in source order and extra registers in tuple order. The library exposes the latter as `Translation::extra_registers`.
 
+[32-bit division](src/binary/lift/divide.rs) uses EDX:EAX as the dividend. `div` and `idiv` return the quotient in EAX and remainder in EDX. A memory fault comes first. A zero divisor or overflowing quotient stops execution before either register changes. The flags become unknown.
+
 [Carry and shifts](src/binary/lift/carry.rs) covers `adc`, `sbb`, single-step `rcl` and `rcr`, and double shifts (`shld` and `shrd`). Memory destinations preserve the read and write as separate fault points, even when the effective count is zero. Reading a flag with no known definition blocks translation.
 
 [Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. A jump straight to the test can skip the first iteration. A backward jump to a straight-line return sequence is an exit. Loop discovery resolves a direct call's stack cleanup even if another branch skips the call and reaches the next iteration first. Constant `lea esp, [esp + offset]` adjustments count towards the stack balance. Stack offsets must agree at joins and balance on every back edge. Defined scalar XMM lanes can pass between iterations. Two nested loop headers can share one Rust loop when both have balanced stacks. A Boolean picks which header to resume. Deeper cycles and jumps back from outside the region can still block translation.
@@ -87,19 +90,27 @@ If a caller consumes a changed register, the callee returns a tuple with EAX fir
 
 [x87](src/binary/lift/x87.rs) assumes an empty stack on entry. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Comparisons can set integer flags directly or feed `fnstsw ax` followed by `sahf` or a supported `test ah`. The full status word, other precision modes and x87 return values are outside the projection.
 
+With masked exceptions, `fist` and `fistp` store signed 16 or 32-bit integers. Exact binary32 inputs support nearest-even and truncation. For nearest-even products of two binary32 inputs the lifter keeps both operands and rounds the exact product once. An original integer load can keep its full value. Invalid conversions produce the signed minimum for the destination width. Other cases that need unavailable precision stay skipped.
+
 By default, undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can normally nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. Functions marked `uses_wide_memory` also need `WideMemory`, even for reads. The command doesn't execute the image or supply its external APIs.
 
 ### Replay limits
 
-The [XBE results](README.md#how-much-gets-through) use a separate reference interpreter and synthetic memory. Each of the 48 inputs per entry gets up to 1,024 instructions, 256 data accesses, 32 stack frames and 64 iterations per repeated string instruction. The interpreter checks each return address and stack pointer. The return instruction's own stack read is outside the data trace.
+The [XBE results](README.md#how-much-gets-through) use a separate reference interpreter and synthetic memory. Each of the first 48 inputs per entry gets up to 1,024 instructions, 256 data accesses, 32 stack frames and 64 iterations per repeated string instruction. The interpreter checks each return address and stack pointer. The return instruction's own stack read is outside the data trace.
 
-When none of the inputs complete, the harness retries with direct instruction decoding at addresses missing from the reference lifter's function map. For entries still unchecked, it raises the limits to 8,192 instructions, 1,024 data accesses and 1,024 repetitions and stops at the first complete input. That last pass accounts for 117 functions with one checked input each.
+When none of the inputs complete, the harness retries with direct instruction decoding at addresses missing from the reference lifter's function map. For entries still unchecked, it raises the limits to 8,192 instructions, 1,024 data accesses and 1,024 repetitions and stops at the first complete input. The extended pass accounts for 125 functions with one checked input each.
 
-Six additional entries explicitly read the saved return address as data. A separate pass allows those reads and checks each one for faults. Writes to that slot remain excluded. FS inputs use four synthetic bases, including zero and one near the end of the address space.
+For the 72 entries still unchecked, a second set of 48 inputs uses small integer arguments and memory contents. It completes 16 more entries. Three longer traces get up to seven original inputs at 65,536 instructions and 8,192 accesses, then up to 16,384 accesses. Two complete.
 
-Only completed reference runs count. Unsupported instructions, indirect transfers and exceeded limits can leave an input unchecked. For each completed run, the generated Rust must match EAX, ordered accesses and final bytes. Failing each access in turn must produce the same trace up to the fault and preserve only earlier writes. This checks standalone functions on those inputs. It doesn't test host implementations or boot a game.
+For the remaining 54 entries the harness tries the original inputs with file-backed words from the local executable outside the synthetic stack area. It stops at the first completed input within 65,536 instructions and 16,384 accesses. This covers 24 entries. One more routine completes with a calendar record for 19 January 2038 at 03:14:07 UTC as its first argument. These extra inputs belong to the benchmark.
+
+Explicit reads of the saved return address count as data accesses. Writes to that slot remain excluded. FS inputs use four synthetic bases, including zero and one near the end of the address space.
+
+Only completed reference returns count in the main table. A separate check runs the first set of inputs against standalone functions that can divide. When the interpreter signals a divide fault, Rust must return an error with the same memory trace and final bytes. This check also injects faults at earlier memory accesses. The harness discards the specific error code. [Synthetic tests](tests/binary/divide.rs) distinguish a zero divisor from quotient overflow.
+
+Unsupported instructions, indirect transfers and exceeded limits can leave an input unchecked. For each completed run, the generated Rust must match EAX, ordered accesses and final bytes. Failing each access in turn must produce the same trace up to the fault and preserve only earlier writes. This checks standalone functions on those inputs. It doesn't test host implementations or boot a game.
 
 ### Guest calls
 
@@ -108,7 +119,9 @@ Only completed reference runs count. Unsupported instructions, indirect transfer
 bridge_calls = true
 ```
 
-[Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A host target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. That gives the host a contract to check. It doesn't prove the stack balances.
+[Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A direct guest target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. For [guarded jump tables](src/binary/calls/switch.rs), analysis checks the default and every indexed case against the file image. These case addresses stay out of the function list. The host still checks the actual return.
+
+For `call r/m32`, declared imports take priority. Otherwise Rust evaluates the target before pushing the continuation and passes the target to the host. A zero cleanup is tried first. In `auto` mode, a fixed stack deficit on a return path with one unresolved indirect call gives one cleanup to try. All exits must then pass stack validation. Ambiguous deficits stay skipped. The host must verify the inferred cleanup on each call. The full signature remains unknown.
 
 A recursive call or a call with an unavailable XMM argument can go to the host even when other calls to the same address link to Rust. Check `bridges.tsv` for the reason. The word interface carries no SIMD state. The host must supply any required XMM values from its own guest state or return an error.
 
@@ -121,6 +134,8 @@ A recursive call or a call with an unavailable XMM argument can go to the host e
 | `target` | Guest entry address |
 | `arguments[0..8]` | EAX, ECX, EDX, EBX, ESP after the push, EBP, ESI, EDI |
 | `arguments[8..10]` | Expected continuation and callee cleanup in bytes |
+| `arguments[10]`, when present | Register preservation mask. Bit 5 requires unchanged EBP. Reject any violation. |
+| `arguments[11]`, when present | Address of the indirect call instruction. Resolve the actual target or fail. |
 | `Ok([..])` | EAX, ECX, EDX, EBX, EBP, ESI, EDI after the return |
 
 The host must reject a different continuation, a final ESP other than `input_esp + 4 + cleanup` modulo 2³², backward direction, an unbalanced x87 stack or incompatible floating-point controls. The generated caller trusts the host. `--hooks` only covers declared external APIs.
@@ -302,6 +317,8 @@ The [model](examples/train_layouts.rs) scores the table and access pattern. A sc
 ## Operations
 
 `Function::suggest_concept()` ranks range checks, min/max, clamps and counters. The [interval pass](src/ir/interval.rs) checks integer results independently. [Counter updates](src/ir/counter.rs) require matching loads and stores in the right order.
+
+[Op::Divide](src/ir/division.rs) packs the remainder above the quotient in a `u64`. A pure divider returns `Result<T, DivideError>`. A fallible memory or host implementation needs an error type implementing `From<DivideError>`. Workspaces include the helper. For individual functions with `divides` set, import `oxidise::ir::DivideError` or include `DIVISION_SOURCE` once.
 
 `Unary::I32ToF32` converts a signed 32-bit integer to binary32. `Unary::F32Sqrt` and `Binary::F32Add`, `F32Sub`, `F32Mul`, `F32Div` use `u32` bits at the boundary. The adapter must allow Rust's scalar rounding and NaN behaviour or explicitly handle differences. `F32Eq`, `F32Lt` and `F32Unordered` compare two binary32 bit patterns and return a boolean. Unordered is true if either input is NaN. [Tests](tests/math.rs).
 

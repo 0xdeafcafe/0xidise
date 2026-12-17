@@ -177,3 +177,159 @@ fn recursive_edges_require_a_checked_host_contract() {
     let bad = profiled(OPT_IN, &[0xe8, 27, 0, 0, 0, 0xff, 0xe0], &b);
     assert!(!bad.bridges.contains_key(&0x1000));
 }
+
+#[test]
+fn indirect_call_reads_before_push_and_checks_the_inferred_cleanup() {
+    // push 42; call [esp]; ret. The callee must consume exactly four bytes.
+    let code = [0x6a, 42, 0xff, 0x14, 0x24, 0xc3];
+    assert!(profiled("", &code, &[]).skipped.contains_key(&0x1000));
+    let t = profiled(OPT_IN, &code, &[]);
+    assert_eq!(t.indirect_sites.get(&(0x1000, 0x1002)), Some(&4));
+    assert!(
+        t.bridge_report()
+            .contains("00001000\tindirect\t4\tcall at 00001002")
+    );
+    let test = r#"
+struct Bus { step:usize, stop:usize }
+impl Bus {
+    fn record(&mut self)->Result<(),usize>{
+        self.step+=1;
+        if self.stop==self.step { Err(self.step) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,usize>{
+        assert_eq!((self.step,a,w),(1,0xffc,4));
+        self.record()?;
+        Ok(42)
+    }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),usize>{
+        assert_eq!((self.step,a,w,x),if self.step==0 {(0,0xffc,4,42)}else{(2,0xff8,4,0x1005)});
+        self.record()
+    }
+}
+impl Host for Bus {
+    fn dispatch(&mut self,_:Transfer,_:u32,_:&[u32])->Result<u32,usize>{unreachable!()}
+}
+impl WordHost for Bus {
+    fn dispatch_words<const N:usize>(&mut self,target:u32,args:&[u32])->Result<[u32;N],usize>{
+        assert_eq!(self.step,3);
+        assert_eq!(target,42);
+        assert_eq!(args,[1,2,3,4,0xff8,6,7,8,0x1005,4,0,0x1002]);
+        self.record()?;
+        Ok([10,20,30,40,60,70,80].as_slice().try_into().unwrap())
+    }
+}
+fn main(){
+    for stop in 1..=5 {
+        let mut bus=Bus{step:0,stop};
+        let got=ROOT(1,2,3,4,0x1000,6,7,8,&mut bus);
+        assert_eq!(got,if stop<5{Err(stop)}else{Ok(10)});
+        assert_eq!(bus.step,stop.min(4));
+    }
+}"#;
+    common::compile_and_run(
+        "indirect_bridge",
+        &(t.source() + &test.replace("ROOT", &t.graph.functions[&0x1000].symbol)),
+    );
+}
+
+#[test]
+fn indirect_cleanup_rejects_ambiguous_or_inconsistent_stack_effects() {
+    for code in [
+        &[0x6a, 1, 0xff, 0xd0, 0xff, 0xd1, 0xc3][..],
+        &[
+            0x6a, 42, 0xff, 0xd0, 0x85, 0xc0, 0x74, 3, 0x83, 0xc4, 4, 0xc3,
+        ],
+    ] {
+        assert!(profiled(OPT_IN, code, &[]).skipped.contains_key(&0x1000));
+    }
+    let cdecl = "[target]\nabi='cdecl'\n[analysis]\nbridge_calls=true";
+    assert!(
+        profiled(cdecl, &[0x6a, 1, 0xff, 0xd0, 0xc3], &[])
+            .skipped
+            .contains_key(&0x1000)
+    );
+}
+
+#[test]
+fn folded_indirect_call_keeps_its_guest_abi_even_for_a_known_function() {
+    let mut image = caller(&[0xb8, 0x20, 0x10, 0, 0, 0xff, 0xd0, 0xc3], &[0xc3]);
+    put(&mut image, 0x200, 0x1000);
+    put(&mut image, 0x204, 0x1020);
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    assert!(t.graph.functions.contains_key(&0x1020));
+    assert!(t.graph.functions[&0x1000].calls_word_host);
+    assert_eq!(
+        t.graph.boundaries[0].target,
+        oxidise::ir::HostTarget::Indirect
+    );
+    assert_eq!(t.bridge_report().lines().count(), 2);
+}
+
+#[test]
+fn guarded_switch_checks_each_case_without_seeding_case_functions() {
+    // cmp eax,1; ja default; jmp [eax*4+0x1080]; default: ret
+    let mut image = caller(
+        &[0xe8, 27, 0, 0, 0, 0xc3],
+        &[
+            0x83, 0xf8, 1, 0x77, 7, 0xff, 0x24, 0x85, 0x80, 0x10, 0, 0, 0xc3,
+        ],
+    );
+    put(&mut image, 0x180, 0x1040);
+    put(&mut image, 0x184, 0x1050);
+    let p = Profile::from_toml(OPT_IN).unwrap();
+    let t = translate_with_profile(&image, &p).unwrap();
+    assert_eq!(t.bridges.get(&0x1020), Some(&0));
+    assert_eq!(t.graph.functions.len() + t.skipped.len(), 2);
+    assert!(t.skipped.contains_key(&0x1020));
+    for case in [&[0xc2, 4, 0][..], &[0xff, 0xe0]] {
+        image[0x150..0x150 + case.len()].copy_from_slice(case);
+        assert!(
+            translate_with_profile(&image, &p)
+                .unwrap()
+                .skipped
+                .contains_key(&0x1000)
+        );
+    }
+    image[0x150] = 0xc3;
+    put(&mut image, 0x184, 0x4000);
+    assert!(
+        translate_with_profile(&image, &p)
+            .unwrap()
+            .skipped
+            .contains_key(&0x1000)
+    );
+    put(&mut image, 0x184, 0x1050);
+    // Compare a different index, or enter the jump without the range check.
+    image[0x121] = 0xf9;
+    assert!(
+        translate_with_profile(&image, &p)
+            .unwrap()
+            .skipped
+            .contains_key(&0x1000)
+    );
+    image[0x121] = 0xf8;
+    image[0x123] = 0x76;
+    assert!(
+        translate_with_profile(&image, &p)
+            .unwrap()
+            .skipped
+            .contains_key(&0x1000)
+    );
+}
+
+#[test]
+fn separate_paths_can_require_different_indirect_cleanup() {
+    // test eax,eax; jz second; push 1; call eax; ret; second: push 1; push 2; call ecx; ret
+    let t = profiled(
+        OPT_IN,
+        &[
+            0x85, 0xc0, 0x74, 5, 0x6a, 1, 0xff, 0xd0, 0xc3, 0x6a, 1, 0x6a, 2, 0xff, 0xd1, 0xc3,
+        ],
+        &[],
+    );
+    assert_eq!(t.indirect_sites.get(&(0x1000, 0x1006)), Some(&4));
+    assert_eq!(t.indirect_sites.get(&(0x1000, 0x100d)), Some(&8));
+}

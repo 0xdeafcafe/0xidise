@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Linker {
     tail_loops: bool,
     host_signatures: BTreeSet<(u32, usize)>,
+    host_arity: Option<usize>,
     pub(super) word_calls: bool,
     symbols: Symbols,
     definitions: BTreeMap<u32, Signature>,
@@ -31,6 +32,7 @@ pub(super) struct Signature {
     pub calls: bool,
     pub word_calls: bool,
     pub wide: bool,
+    pub divides: bool,
     arity: usize,
 }
 
@@ -65,8 +67,16 @@ pub enum HostTarget {
     Explicit(u32),
 }
 
+#[derive(Clone, Copy)]
+struct Edge {
+    kind: Transfer,
+    target: Value,
+    arity: usize,
+    many: bool,
+}
+
 // The block tree has already passed the control-flow nesting limit.
-fn transfers(block: &Block, out: &mut Vec<(Transfer, Value, usize)>) {
+fn transfers(block: &Block, out: &mut Vec<Edge>) {
     match &block.exit {
         Exit::Loop { body, .. } => transfers(body, out),
         Exit::Branch { yes, no, .. } => {
@@ -84,12 +94,22 @@ fn transfers(block: &Block, out: &mut Vec<(Transfer, Value, usize)>) {
             next,
             ..
         } => {
-            out.push((Transfer::Call, *target, arguments.len()));
+            out.push(Edge {
+                kind: Transfer::Call,
+                target: *target,
+                arity: arguments.len(),
+                many: matches!(block.exit, Exit::CallMany { .. }),
+            });
             transfers(next, out);
         }
         Exit::TailCall {
             target, arguments, ..
-        } => out.push((Transfer::Tail, *target, arguments.len())),
+        } => out.push(Edge {
+            kind: Transfer::Tail,
+            target: *target,
+            arity: arguments.len(),
+            many: false,
+        }),
         _ => {}
     }
 }
@@ -108,6 +128,16 @@ impl Linker {
     /// translated target. Ordinary calls to that address still link.
     pub(crate) fn host_signature(&mut self, target: u32, arity: usize) {
         self.host_signatures.insert((target, arity));
+    }
+
+    // A runtime target can fold to a literal during simplification. Keep
+    // calls using the frontend's reserved ABI on the host in either case.
+    pub(crate) fn reserve_host_arity(&mut self, arity: usize) {
+        self.host_arity = Some(arity);
+    }
+
+    fn is_host(&self, id: u32, arity: usize) -> bool {
+        self.host_arity == Some(arity) || self.host_signatures.contains(&(id, arity))
     }
 
     /// Allow unresolved calls with u32 tuple results through [WordHost].
@@ -198,12 +228,7 @@ impl Linker {
     ) -> Result<LinkedGraph, (u32, Error)> {
         enum Work {
             Visit(u32),
-            Emit(
-                u32,
-                Function,
-                Option<StackLayout>,
-                Vec<(Transfer, Value, usize)>,
-            ),
+            Emit(u32, Function, Option<StackLayout>, Vec<Edge>),
         }
         let roots: BTreeSet<_> = roots.into_iter().collect();
         let error = |id, message| {
@@ -250,14 +275,18 @@ impl Linker {
                     let targets: Vec<_> = edges
                         .iter()
                         .rev()
-                        .filter_map(|&(_, v, arity)| match v {
-                            Value::Literal(Type::U32, n)
-                                if !pending.host_signatures.contains(&(n as u32, arity)) =>
-                            {
-                                Some(Work::Visit(n as u32))
-                            }
-                            _ => None,
-                        })
+                        .filter_map(
+                            |&Edge {
+                                 target: v, arity, ..
+                             }| match v {
+                                Value::Literal(Type::U32, n)
+                                    if !pending.is_host(n as u32, arity) =>
+                                {
+                                    Some(Work::Visit(n as u32))
+                                }
+                                _ => None,
+                            },
+                        )
                         .collect();
                     work.push(Work::Emit(id, body, layout, edges));
                     work.extend(targets);
@@ -265,12 +294,17 @@ impl Linker {
                 Work::Emit(id, body, layout, edges) => {
                     // At postorder emission every direct target has been visited.
                     // An available but unfinished definition is an ancestor.
-                    for (kind, v, arity) in edges {
+                    for Edge {
+                        kind,
+                        target: v,
+                        arity,
+                        many,
+                    } in edges
+                    {
                         let target = match v {
+                            _ if many && pending.host_arity == Some(arity) => HostTarget::Indirect,
                             Value::Slot(_) => HostTarget::Indirect,
-                            Value::Literal(_, n)
-                                if pending.host_signatures.contains(&(n as u32, arity)) =>
-                            {
+                            Value::Literal(_, n) if pending.is_host(n as u32, arity) => {
                                 HostTarget::Explicit(n as u32)
                             }
                             Value::Literal(_, n) => {
@@ -410,6 +444,7 @@ impl Linker {
             calls: plan.calls,
             word_calls: plan.word_calls,
             wide: plan.wide,
+            divides: plan.divides,
             arity: body.inputs.len(),
         };
         self.definitions.insert(target, signature);
@@ -474,7 +509,7 @@ impl Linker {
         let Value::Literal(Type::U32, n) = target else {
             return Ok(None);
         };
-        if self.host_signatures.contains(&(n as u32, arity)) {
+        if self.is_host(n as u32, arity) {
             return Ok(None);
         }
         let signature = self.definitions.get(&(n as u32));

@@ -1,5 +1,7 @@
 //! Close the direct call graph before handing it to the IR linker.
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
+mod switch;
+use super::image::Image;
 use super::{
     Profile, STACK,
     discover::Discovery,
@@ -13,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Batch {
     pub functions: BTreeMap<u32, Function>,
     pub bridges: BTreeMap<u32, u16>,
+    pub indirect_sites: BTreeMap<(u32, u32), u16>,
     pub host_reasons: BTreeMap<(u32, u32), &'static str>,
     pub skipped: BTreeMap<u32, &'static str>,
     pub blocked_by: BTreeMap<u32, super::BlockedCall>,
@@ -26,8 +29,12 @@ pub(super) fn linker(profile: &Profile, reasons: &BTreeMap<(u32, u32), &'static 
     let mut links = Linker::default();
     if profile.analysis.bridge_calls {
         links = links.with_word_calls();
+        links.reserve_host_arity(12);
         for &(_, target) in reasons.keys() {
-            links.host_signature(target, lift::INPUTS.len() + 2);
+            links.host_signature(
+                target,
+                lift::INPUTS.len() + 2 + usize::from(profile.target.preserve_host_ebp),
+            );
         }
     }
     links
@@ -37,6 +44,7 @@ pub(super) fn lower(
     d: &Discovery,
     profile: &Profile,
     slots: &super::externals::Slots,
+    image: &Image<'_>,
 ) -> Result<Batch, String> {
     let mut headers = BTreeMap::new();
     for i in d.code.values() {
@@ -82,14 +90,35 @@ pub(super) fn lower(
                 active.insert(id);
                 let mut cx = Context::new(&abis, [true; 7], profile);
                 cx.host_sites = sites.get(&id);
+                cx.indirect = bridge;
                 cx.slots = Some(slots);
                 cx.bridges = Some(&bridges);
                 cx.headers = Some(&headers);
+                let mut retry = None;
                 let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
-                    let uses = ir::checked_inputs(&f, STACK).map_err(|e| e.message)?;
-                    cx.abi.record_inputs(&uses);
-                    Ok(f)
+                    match ir::checked_inputs(&f, STACK) {
+                        Ok(uses) => {
+                            cx.abi.record_inputs(&uses);
+                            Ok(f)
+                        }
+                        Err(e) => {
+                            // One unresolved cleanup and a fixed deficit give
+                            // one contract to try. Never split the deficit
+                            // across calls. Require a second full validation
+                            // and a host check on every actual return.
+                            if profile.target.abi == super::profile::Abi::Auto
+                                && !cx.indirect_sites.is_empty()
+                            {
+                                retry = infer_cleanup(&f, &e, &cx.indirect_sites);
+                            }
+                            Err(e.message)
+                        }
+                    }
                 });
+                if let Some((pc, n)) = retry {
+                    sites.entry(id).or_default().insert(pc, n);
+                    continue;
+                }
                 if result.is_err()
                     && let Some(i) = d.code.get(&cx.pc)
                 {
@@ -108,13 +137,16 @@ pub(super) fn lower(
                 if let Some((target, reason)) = boundary {
                     if !bridge {
                         retry_sites.insert(id);
-                    } else if let Some(n) = return_cleanup(d, target, profile) {
+                    } else if let Some(n) = return_cleanup(d, target, profile, image) {
                         let pc = cx.pc;
                         sites.entry(id).or_default().insert(pc, n);
                         batch.host_reasons.insert((id, target), reason);
                         batch.bridges.insert(target, n);
                         continue;
                     }
+                }
+                if !bridge && matches!(result, Err("indirect or unsupported call")) {
+                    retry_sites.insert(id);
                 }
                 if let Some(target) = cx.missing {
                     if active.contains(&target) {
@@ -124,7 +156,7 @@ pub(super) fn lower(
                     } else if batch.skipped.contains_key(&target) {
                         if bridge
                             && checked.insert(target)
-                            && let Some(n) = return_cleanup(d, target, profile)
+                            && let Some(n) = return_cleanup(d, target, profile, image)
                         {
                             bridges.insert(target, n);
                             continue;
@@ -211,34 +243,65 @@ pub(super) fn lower(
     for (id, f) in &mut batch.functions {
         let mut cx = Context::new(&abis, needed[id], profile);
         cx.host_sites = sites.get(id);
+        cx.indirect = profile.analysis.bridge_calls;
         cx.slots = Some(slots);
         cx.bridges = Some(&bridges);
         cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
+        for (site, cleanup) in cx.indirect_sites {
+            batch.indirect_sites.insert((*id, site), cleanup);
+        }
     }
     batch.bridges.extend(bridges);
     Ok(batch)
+}
+
+// Different arms can each have a single unresolved call. Only count
+// sites on the failing path. Previously checked contracts remain fixed.
+fn infer_cleanup(f: &Function, e: &ir::Error, sites: &BTreeMap<u32, u16>) -> Option<(u32, u16)> {
+    let mut unresolved = Vec::new();
+    let delta = ir::return_displacement(f, STACK, e, |args| {
+        if let [.., ir::Value::Literal(ir::Type::U32, pc)] = args
+            && args.len() == 12
+            && sites.get(&(*pc as u32)) == Some(&0)
+        {
+            unresolved.push(*pc as u32);
+        }
+    })?;
+    let [pc] = unresolved.as_slice() else {
+        return None;
+    };
+    let bytes = u16::try_from(delta.checked_neg()?).ok()?;
+    (bytes != 0).then_some((*pc, bytes))
 }
 
 // A skipped callee has no validated IR frame. Inspect reachable returns
 // independently of arithmetic support. An unresolved exit, differing cleanup
 // or exhausted budget rules the bridge out. This is a contract for the host
 // to check on return, not proof that the callee actually balances its stack.
-fn return_cleanup(d: &Discovery, target: u32, profile: &Profile) -> Option<u16> {
+fn return_cleanup(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<u16> {
     use iced_x86::{Code, FlowControl};
     let mut seen = BTreeSet::new();
     let mut work = vec![target];
+    let mut budget = profile.analysis.max_expanded_instructions;
     let mut result = None;
     while let Some(pc) = work.pop() {
         if !seen.insert(pc) {
             continue;
         }
-        if seen.len() > profile.analysis.max_expanded_instructions {
-            return None;
-        }
-        let i = d.code.get(&pc)?;
-        if lift::direct_branch(i) {
+        budget = budget.checked_sub(1)?;
+        let decoded;
+        let i = match d.code.get(&pc) {
+            Some(i) => i,
+            None => {
+                decoded = switch::decode(image, pc)?;
+                &decoded
+            }
+        };
+        if let Some(edges) = switch::targets(image, i, &mut budget) {
+            work.extend(edges);
+        } else if lift::direct_branch(i) {
             work.push(i.near_branch32());
             if !i.is_jmp_short_or_near() {
                 work.push(i.next_ip32());

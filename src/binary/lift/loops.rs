@@ -298,7 +298,8 @@ pub(super) fn discover(
         // The loop does not carry ESP. Track exact displacements and
         // require the original value at every back edge. The regular lift
         // still emits all stack accesses, including continuation writes.
-        let call = i.code() == Code::Call_rel32_32;
+        let indirect = i.code() == Code::Call_rm32 && cx.indirect;
+        let call = i.code() == Code::Call_rel32_32 || indirect;
         let delta = match i.code() {
             Code::Push_r32 | Code::Push_rm32 | Code::Pushd_imm32 | Code::Pushd_imm8 => Some(-4),
             Code::Pop_r32 if i.op0_register() != Register::ESP => Some(4),
@@ -322,7 +323,7 @@ pub(super) fn discover(
             {
                 Some(i.memory_displacement32() as i32)
             }
-            Code::Call_rel32_32 => {
+            Code::Call_rel32_32 | Code::Call_rm32 if call => {
                 if import_slot(i, code)
                     .is_some_and(|s| cx.slots.is_some_and(|slots| slots.contains_key(&s)))
                 {
@@ -331,10 +332,16 @@ pub(super) fn discover(
                 let target = i.near_branch32();
                 calls = true;
                 live |= !defined;
-                if let Some(cleanup) = cx.bridge(pc, target) {
+                if let Some(cleanup) = if indirect {
+                    Some(cx.indirect_cleanup(pc))
+                } else {
+                    cx.bridge(pc, target)
+                } {
                     // A host call replaces every register except the checked ESP.
                     for reg in RESULTS {
-                        written |= 1 << reg;
+                        if reg != 5 || !cx.profile.target.preserve_host_ebp {
+                            written |= 1 << reg;
+                        }
                     }
                     Some(i32::from(cleanup))
                 } else {

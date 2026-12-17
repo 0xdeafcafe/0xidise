@@ -25,12 +25,12 @@ pub(super) fn join(condition: Value, yes: &Block, no: &Block, plan: &Plan) -> Op
         .take_while(|(x, y)| x == y)
         .count();
     let &first = left.ops.get(common)?;
-    if left.ops[..=common].iter().any(|op| op.touches_memory()) {
+    if left.ops[..=common].iter().any(|op| op.has_effect()) {
         return None;
     }
     // Leave simple returns to the predicate and range recognisers.
     let suffix = &left.ops[common + 1..];
-    if !matches!(left.exit, Exit::Branch { .. }) && !suffix.iter().any(|op| op.touches_memory()) {
+    if !matches!(left.exit, Exit::Branch { .. }) && !suffix.iter().any(|op| op.has_effect()) {
         return None;
     }
     let slot = plan.types.len() + common;
@@ -39,7 +39,7 @@ pub(super) fn join(condition: Value, yes: &Block, no: &Block, plan: &Plan) -> Op
         // Both arms compute a value in the same slot. All uses after it
         // must agree exactly, even in the children of subsequent branches.
         let op = right.ops[common];
-        if op.touches_memory()
+        if op.has_effect()
             || *b.types.get(slot)? != ty
             || suffix != &right.ops[common + 1..]
             || left.exit != right.exit
@@ -110,6 +110,13 @@ fn remap(block: &mut Block, map: &impl Fn(Value) -> Value) -> Option<()> {
                 if let Some(v) = store {
                     replace(v);
                 }
+            }
+            Op::Divide {
+                high, low, divisor, ..
+            } => {
+                replace(high);
+                replace(low);
+                replace(divisor);
             }
             Op::StoreFence => {}
             Op::Unary(_, x) | Op::Cast(_, x, _) | Op::Load { address: x, .. } => replace(x),

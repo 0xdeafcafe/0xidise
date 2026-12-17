@@ -144,6 +144,9 @@ impl LinkedGraph {
         let mut files = Files::default();
         let host = self.functions.values().any(|f| f.calls_host);
         let mut runtime = MEMORY_SOURCE.to_string();
+        if self.functions.values().any(|f| f.divides) {
+            runtime.push_str(super::DIVISION_SOURCE);
+        }
         if self.functions.values().any(RustFunction::uses_float32) {
             runtime.push_str(super::FLOAT32_SOURCE);
         }
@@ -344,10 +347,9 @@ impl Unit<'_> {
         let dir = format!("crates/{name}");
         let mut manifest = manifest(&format!("ox_{name}"));
         let mut lib = String::new();
-        let runtime = self
-            .functions
-            .values()
-            .any(|f| f.writes_memory || f.uses_wide_memory || f.calls_host || f.uses_float32());
+        let runtime = self.functions.values().any(|f| {
+            f.divides || f.writes_memory || f.uses_wide_memory || f.calls_host || f.uses_float32()
+        });
         if runtime || !imports.is_empty() {
             manifest.push_str("\n[dependencies]\n");
         }
@@ -437,6 +439,9 @@ impl Unit<'_> {
                 let path = format!("{dir}/src/{file}");
                 let mut uses = BTreeSet::new();
                 for &(id, f) in part {
+                    if f.divides {
+                        uses.insert("::ox_runtime::DivideError".to_owned());
+                    }
                     if f.uses_wide_memory {
                         uses.insert("::ox_runtime::WideMemory".to_owned());
                     }

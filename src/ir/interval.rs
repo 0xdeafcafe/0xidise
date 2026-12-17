@@ -60,7 +60,7 @@ impl Domain {
             Some(())
         };
         let suffix = &body.ops[start..];
-        if suffix.iter().any(|op| op.touches_memory()) {
+        if suffix.iter().any(|op| op.has_effect()) {
             return None;
         }
         let base = plan.types.len() - suffix.len();
@@ -185,8 +185,7 @@ pub(super) fn recognise(body: &Block, plan: &Plan) -> Option<Summary> {
     let mut first = plan.types.len();
     let mut start = body.ops.len();
     for (i, &op) in body.ops.iter().enumerate().rev() {
-        if op.touches_memory() || (plan.uses[first - 1] != 0 && !allowed(op, plan.types[first - 1]))
-        {
+        if op.has_effect() || (plan.uses[first - 1] != 0 && !allowed(op, plan.types[first - 1])) {
             break;
         }
         first -= 1;

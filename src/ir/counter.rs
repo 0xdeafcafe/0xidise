@@ -89,9 +89,7 @@ fn step(body: &Block, plan: &Plan, store: usize) -> Option<Step> {
     {
         return None;
     }
-    let adjacent = !body.ops[index + 1..store]
-        .iter()
-        .any(|op| op.touches_memory());
+    let adjacent = !body.ops[index + 1..store].iter().any(|op| op.has_effect());
     let action = match (adjacent, increment) {
         (true, true) => Action::Increment,
         (true, false) => Action::Decrement,

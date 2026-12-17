@@ -1492,6 +1492,8 @@ fn main(){
     );
 }
 
+#[path = "binary/divide.rs"]
+mod divide;
 #[path = "binary/float_conversion.rs"]
 mod float_conversion;
 #[path = "binary/packed.rs"]

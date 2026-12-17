@@ -126,9 +126,10 @@ fn binary() -> Result<(), String> {
             .filter(|f| f.calls_word_host)
             .count();
         eprintln!(
-            "{} emitted without guest bridges, {bridged} require a WordHost for {} guest targets",
+            "{} emitted without guest bridges, {bridged} require a WordHost for {} direct targets and {} indirect sites",
             count - bridged,
-            result.bridges.len()
+            result.bridges.len(),
+            result.indirect_sites.len()
         );
     }
     if !result.controls.is_empty() {

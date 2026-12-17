@@ -84,7 +84,7 @@ impl Graph {
                     lane,
                     store,
                 } => (address, Some(width), lane, store),
-                _ if op.touches_memory() => return None,
+                _ if op.has_effect() => return None,
                 _ => continue,
             };
             let (base, offset) = addresses[slot(address)?]?;

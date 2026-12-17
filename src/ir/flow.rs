@@ -27,7 +27,7 @@ pub(super) fn cases<'a>(mut block: &'a Block, mut plan: &'a Plan) -> Option<Case
             break;
         }
         if !arms.is_empty()
-            && (block.ops.iter().any(|op| op.touches_memory())
+            && (block.ops.iter().any(|op| op.has_effect())
                 || (start..plan.types.len()).any(|i| i != *test && plan.uses[i] != 0))
         {
             break;
@@ -134,7 +134,7 @@ fn inline_test(header: &Block, plan: &Plan, condition: Value) -> Option<()> {
     let mut read = false;
     for (&op, i) in header.ops.iter().zip(start..) {
         match op {
-            Op::Wide { .. } | Op::Store { .. } | Op::StoreFence => return None,
+            Op::Divide { .. } | Op::Wide { .. } | Op::Store { .. } | Op::StoreFence => return None,
             Op::Load { .. } if read || plan.uses[i] != 1 => return None,
             Op::Load { .. } => {
                 // Inlining is safe for a direct operand of a comparison.
@@ -167,8 +167,7 @@ fn plain_return(block: &Block, shared: usize) -> Option<Value> {
     let (Exit::Return(value) | Exit::ReturnWithStack { value, .. }) = block.exit else {
         return None;
     };
-    if matches!(value, Value::Slot(i) if i >= shared)
-        || block.ops.iter().any(|op| op.touches_memory())
+    if matches!(value, Value::Slot(i) if i >= shared) || block.ops.iter().any(|op| op.has_effect())
     {
         return None;
     }

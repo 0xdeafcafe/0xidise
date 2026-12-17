@@ -5,7 +5,11 @@
 //! Loads, stores, fences and calls execute in order, even when their results are dead.
 mod concepts;
 mod counter;
+mod division;
 mod emit;
+pub use division::DivideError;
+/// Include once for standalone functions with checked integer division.
+pub const DIVISION_SOURCE: &str = include_str!("ir/division.rs");
 mod float32;
 pub use float32::Float32;
 mod flow;
@@ -40,6 +44,55 @@ pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::{Memory, WideMemory};
 pub use stack::StackLayout;
+
+/// Follow a failed validation path to recover its concrete frame imbalance.
+/// A frontend may propose a different call contract, then validate again.
+pub(crate) fn return_displacement(
+    f: &Function,
+    layout: StackLayout,
+    failure: &Error,
+    mut visit_word_call: impl FnMut(&[Value]),
+) -> Option<i32> {
+    if failure.message != "cannot establish entry stack pointer at return" {
+        return None;
+    }
+    let inputs = f.inputs.iter().map(|(_, t)| *t).collect::<Vec<_>>();
+    let mut frame = stack::Frame::new(layout, &inputs).ok()?;
+    let mut block = &f.body;
+    let mut path = failure.path.iter();
+    loop {
+        for &op in &block.ops {
+            if op.produces_value() {
+                frame.push(op);
+            }
+        }
+        for _ in 0..block.exit.child_slots() {
+            frame.push_unknown();
+        }
+        block = match &block.exit {
+            Exit::Branch { yes, no, .. } => {
+                if *path.next()? {
+                    yes
+                } else {
+                    no
+                }
+            }
+            Exit::Call { next, .. } => next,
+            Exit::CallMany {
+                arguments, next, ..
+            } => {
+                visit_word_call(arguments);
+                next
+            }
+            Exit::ReturnWithStack { pointer, .. }
+            | Exit::ReturnMany {
+                pointer: Some(pointer),
+                ..
+            } => return frame.offset(*pointer),
+            _ => return None,
+        };
+    }
+}
 pub use views::{RecoveredField, RecoveredStruct};
 include!("ir/host.rs");
 
@@ -108,6 +161,9 @@ pub enum Unary {
     /// Truncate binary32 bits toward zero, returning i32 bits. Non-finite
     /// and out-of-range values produce the integer indefinite (i32::MIN).
     F32TruncToI32,
+    /// Round binary32 bits to the nearest signed dword, ties to even.
+    /// Invalid conversions produce the integer indefinite (i32::MIN).
+    F32RoundToI32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -140,6 +196,9 @@ pub enum Binary {
     F32QuietSub,
     F32QuietMul,
     F32QuietDiv,
+    /// Round the exact product of two binary32 words to a signed dword,
+    /// ties to even. Invalid conversions produce i32::MIN.
+    F32ProductToI32,
     /// Ordered comparisons on binary32 bits. Either NaN makes both false.
     F32Eq,
     F32Lt,
@@ -202,6 +261,15 @@ pub enum Op {
         lane: u8,
         store: Option<Value>,
     },
+    /// Divide a double-word numerator by a word, all inputs u32. The u64
+    /// result packs the quotient in the low word and remainder in the high.
+    /// A zero divisor or out-of-range quotient stops execution immediately.
+    Divide {
+        high: Value,
+        low: Value,
+        divisor: Value,
+        signed: bool,
+    },
     /// Order prior guest stores before subsequent stores. Produces no slot.
     StoreFence,
 }
@@ -214,10 +282,14 @@ impl Op {
         )
     }
 
-    fn touches_memory(self) -> bool {
+    fn has_effect(self) -> bool {
         matches!(
             self,
-            Self::Load { .. } | Self::Wide { .. } | Self::Store { .. } | Self::StoreFence
+            Self::Divide { .. }
+                | Self::Load { .. }
+                | Self::Wide { .. }
+                | Self::Store { .. }
+                | Self::StoreFence
         )
     }
 }
@@ -355,6 +427,8 @@ pub struct RustFunction {
     pub writes_memory: bool,
     /// Includes wide accesses through linked functions.
     pub uses_wide_memory: bool,
+    /// A division in this function or a callee can raise [DivideError].
+    pub divides: bool,
     /// If true the final argument is a mutable [Host], including for memory.
     pub calls_host: bool,
     /// This function or a transitive dependency uses [WordHost].

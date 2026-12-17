@@ -157,7 +157,7 @@ impl Symbols {
             && let Some(s) = interval::recognise(&f.body, plan)
             && matches!(s.op, interval::Operation::Contains(..))
             && let Some(i) = s.slot.checked_sub(f.inputs.len())
-            && f.body.ops.iter().filter(|op| op.touches_memory()).count() == 1
+            && f.body.ops.iter().filter(|op| op.has_effect()).count() == 1
             && let Some((module, name)) = global(*f.body.ops.get(i)?, self)
             && module_name(module)
         {
@@ -188,6 +188,9 @@ impl LinkedGraph {
     pub fn source(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
+        if self.functions.values().any(|f| f.divides) {
+            out.push_str(DIVISION_SOURCE);
+        }
         if self.functions.values().any(RustFunction::uses_float32) {
             out.push_str(FLOAT32_SOURCE);
         }
@@ -206,6 +209,9 @@ impl LinkedGraph {
             writeln!(out, "pub mod {module} {{").unwrap();
             let mut imports = std::collections::BTreeSet::new();
             for &(id, f) in &functions {
+                if f.divides {
+                    imports.insert("DivideError");
+                }
                 if f.uses_wide_memory {
                     imports.insert("WideMemory");
                 }

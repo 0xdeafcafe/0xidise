@@ -73,6 +73,17 @@ impl Scope {
                     }
                     continue;
                 }
+                Op::Divide {
+                    high,
+                    low,
+                    divisor,
+                    signed,
+                } => Op::Divide {
+                    high: self.resolve(high),
+                    low: self.resolve(low),
+                    divisor: self.resolve(divisor),
+                    signed,
+                },
                 Op::StoreFence => continue,
                 Op::Store { address, value } => {
                     *op = Op::Store {
@@ -104,7 +115,7 @@ impl Scope {
                 Fold::Alias(v) => v,
                 Fold::Keep(new) => {
                     *op = new;
-                    if new.touches_memory() {
+                    if new.has_effect() {
                         Slot(i)
                     } else if let Some(&v) = self.available.get(&new) {
                         v

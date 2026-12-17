@@ -75,6 +75,7 @@ fn literal(t: Type, n: u64) -> Expr {
 // contain no effects or only reads.
 enum Access {
     Pure,
+    Arithmetic,
     Reader,
     Memory(String),
 }
@@ -84,7 +85,7 @@ impl Access {
         match self {
             Self::Memory(name) => format!("{name}.read({address}, {width})"),
             Self::Reader => format!("read({address}, {width})"),
-            Self::Pure => unreachable!(),
+            Self::Pure | Self::Arithmetic => unreachable!(),
         }
     }
 }
@@ -94,6 +95,23 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
     let (text, atomic) = match op {
         Op::Wide { .. } | Op::Store { .. } | Op::StoreFence => {
             unreachable!("memory effect has no result")
+        }
+        Op::Divide {
+            high,
+            low,
+            divisor,
+            signed,
+        } => {
+            let method = if signed { "signed" } else { "unsigned" };
+            (
+                format!(
+                    "DivideError::{method}({}, {}, {})?",
+                    get(high).text,
+                    get(low).text,
+                    get(divisor).text
+                ),
+                true,
+            )
         }
         Op::Load { address, .. } => {
             let addr = get(address).text;
@@ -127,6 +145,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Unary::F32Sqrt => return Expr::from_float(format!("{}.sqrt()", v.as_float())),
                 Unary::F32QuietSqrt => (format!("Float32::sqrt({})", v.text), true),
                 Unary::F32TruncToI32 => (format!("Float32::trunc_i32({})", v.text), true),
+                Unary::F32RoundToI32 => (format!("Float32::round_i32({})", v.text), true),
             }
         }
         Op::Cast(kind, a, to) => {
@@ -186,11 +205,12 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                     ),
                     true,
                 ),
-                F32QuietAdd | F32QuietSub | F32QuietMul | F32QuietDiv => {
+                F32QuietAdd | F32QuietSub | F32QuietMul | F32QuietDiv | F32ProductToI32 => {
                     let name = match op {
                         F32QuietAdd => "add",
                         F32QuietSub => "sub",
                         F32QuietMul => "mul",
+                        F32ProductToI32 => "round_product_i32",
                         F32QuietDiv => "div",
                         _ => unreachable!(),
                     };
@@ -317,7 +337,7 @@ fn forwards_result(next: &Block, result: usize) -> bool {
         Exit::Return(value) | Exit::ReturnWithStack { value, .. } => value,
         _ => return false,
     };
-    value == Value::Slot(result) && !next.ops.iter().any(|op| op.touches_memory())
+    value == Value::Slot(result) && !next.ops.iter().any(|op| op.has_effect())
 }
 
 // Follow all arms and call continuations. A nested loop owns its own
@@ -441,7 +461,7 @@ fn block(
     let cases = flow::cases(body, plan);
     let summary = interval::recognise(body, plan);
     let mut scope = outer.to_vec();
-    let last_access = body.ops.iter().rposition(|op| op.touches_memory());
+    let last_access = body.ops.iter().rposition(|op| op.has_effect());
     let mut views = std::collections::BTreeMap::new();
     let addresses: std::collections::BTreeMap<_, _> = plan
         .labels
@@ -615,7 +635,7 @@ fn block(
             scope.push(scope[step.load].clone());
             continue;
         }
-        let load = matches!(op, Op::Load { .. });
+        let load = matches!(op, Op::Load { .. } | Op::Divide { .. });
         if !load && plan.uses[i] == 0 {
             scope.push(None);
             continue;
@@ -628,7 +648,7 @@ fn block(
         let getter = field.as_ref().map(|(view, field)| match access {
             Access::Reader => format!("{view}.read_{field}{suffix}(&mut read)"),
             Access::Memory(name) => format!("{view}.{field}{suffix}({name})"),
-            Access::Pure => unreachable!(),
+            Access::Pure | Access::Arithmetic => unreachable!(),
         });
         if nested {
             let name = fresh_name(&format!("{}_record", field.as_ref().unwrap().1), &scope);
@@ -684,6 +704,7 @@ fn block(
                 .or_else(|| label.and_then(|l| l.field.as_deref()))
                 .or_else(|| plan.locals.get(&index).copied())
                 .unwrap_or(match (load, ty) {
+                    (true, Type::U64) => "quotient_remainder",
                     (true, Type::U8) => "byte",
                     (true, Type::U16) => "halfword",
                     (true, _) => "word",
@@ -877,7 +898,7 @@ fn block(
                     args.push(match access {
                         Access::Reader => "&mut read".to_string(),
                         Access::Memory(name) => format!("|a, w| {name}.read(a, w)"),
-                        Access::Pure => unreachable!(),
+                        Access::Pure | Access::Arithmetic => unreachable!(),
                     });
                 }
                 (
@@ -887,7 +908,7 @@ fn block(
                         link.name(),
                         args.join(", ")
                     ),
-                    link.reads || link.writes || link.calls,
+                    link.reads || link.writes || link.calls || link.divides,
                 )
             } else {
                 let Access::Memory(host) = access else {
@@ -952,6 +973,14 @@ fn block(
                 let propagate = if fallible { "?" } else { "" };
                 writeln!(out, "{indent}let {pattern} = {call}{propagate};").unwrap();
                 block(next, child, &scope, access, indent, out, end);
+            } else if fallible
+                && !matches!(access, Access::Arithmetic)
+                && plan
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| link.divides && !link.reads && !link.writes && !link.calls)
+            {
+                finish(out, &format!("{call}.map_err(Into::into)"));
             } else if !fallible && !matches!(access, Access::Pure) {
                 finish(out, &format!("Ok({call})"));
             } else {
@@ -1170,13 +1199,25 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     } else if plan.reads {
         args.push("mut read: impl FnMut(u32, u8) -> Result<u32, E>".into());
         Access::Reader
+    } else if plan.divides {
+        Access::Arithmetic
     } else {
         Access::Pure
     };
     let local = symbol.rsplit("::").next().unwrap();
-    let mut source = if !matches!(access, Access::Pure) {
+    let mut source = if matches!(access, Access::Arithmetic) {
         format!(
-            "pub fn {local}<E>(\n    {},\n) -> Result<{ret}, E> {{\n",
+            "pub fn {local}({}) -> Result<{ret}, DivideError> {{\n",
+            args.join(", ")
+        )
+    } else if !matches!(access, Access::Pure) {
+        let error = if plan.divides {
+            "E: From<DivideError>"
+        } else {
+            "E"
+        };
+        format!(
+            "pub fn {local}<{error}>(\n    {},\n) -> Result<{ret}, E> {{\n",
             args.join(",\n    ")
         )
     } else {
@@ -1254,6 +1295,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         reads_memory: plan.reads,
         writes_memory: plan.writes,
         uses_wide_memory: plan.wide,
+        divides: plan.divides,
         calls_host: plan.calls,
         calls_word_host: plan.word_calls,
         linked_targets,

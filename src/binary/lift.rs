@@ -3,6 +3,8 @@
 //! any shared suffix, so a join never silently picks one path's register state.
 mod carry;
 mod compare;
+mod divide;
+mod frame;
 mod loops;
 mod packed;
 mod scalar;
@@ -39,6 +41,8 @@ pub(super) struct Context<'a> {
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
     pub missing_lanes: Option<u32>,
+    pub indirect: bool,
+    pub indirect_sites: BTreeMap<u32, u16>,
     pub host_sites: Option<&'a BTreeMap<u32, u16>>,
     pub bridges: Option<&'a BTreeMap<u32, u16>>,
     pub pc: u32,
@@ -56,6 +60,8 @@ impl<'a> Context<'a> {
             callees,
             missing: None,
             missing_lanes: None,
+            indirect: false,
+            indirect_sites: BTreeMap::new(),
             host_sites: None,
             bridges: None,
             pc: 0,
@@ -67,6 +73,13 @@ impl<'a> Context<'a> {
             saw_return: false,
             budget: profile.analysis.max_expanded_instructions,
         }
+    }
+
+    fn indirect_cleanup(&self, pc: u32) -> u16 {
+        self.host_sites
+            .and_then(|m| m.get(&pc))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn bridge(&self, pc: u32, target: u32) -> Option<u16> {
@@ -134,6 +147,7 @@ pub(super) fn lift(
         headers: cx.headers,
         bridges: cx.bridges,
         host_sites: cx.host_sites,
+        indirect: cx.indirect,
         ..Context::new(cx.callees, cx.abi.outputs, cx.profile)
     };
     lower(entry, code, cx, true)
@@ -436,20 +450,34 @@ impl State {
                         next: Box::new(next),
                     };
                 }
-                if i.code() != Code::Call_rel32_32 {
+                let indirect = i.code() == Code::Call_rm32 && cx.indirect;
+                if !indirect && i.code() != Code::Call_rel32_32 {
                     return Err("indirect or unsupported call");
                 }
                 if b.state.volatile != 0 {
                     return Err("unavailable register input after external call");
                 }
                 let target = i.near_branch32();
-                if let Some(cleanup) = cx.bridge(pc, target) {
+                let cleanup = if indirect {
+                    Some(cx.indirect_cleanup(pc))
+                } else {
+                    cx.bridge(pc, target)
+                };
+                if let Some(cleanup) = cleanup {
                     // The host gets the actual register file at callee entry,
                     // the continuation and the checked stack delta. It must
                     // reject a different return address, stack or control mode.
                     if b.state.direction != Direction::Forward {
                         return Err("guest bridge requires forward direction");
                     }
+                    // Evaluate r/m32 *before* pushing the continuation.
+                    // In particular CALL [esp] reads the old top of stack.
+                    let destination = if indirect {
+                        cx.indirect_sites.insert(pc, cleanup);
+                        b.operand(i, 0)?
+                    } else {
+                        target.into()
+                    };
                     let (sp, address) = b.push_continuation(i);
                     let mut arguments = b.state.regs.to_vec();
                     arguments[4] = address;
@@ -461,13 +489,18 @@ impl State {
                     b.state.flags = None;
                     b.state.xmm = [[None; 4]; 8];
                     b.state.fp.comparison = None;
-                    for reg in RESULTS {
-                        b.state.regs[reg] = Value::Slot(b.state.next);
-                        b.state.next += 1;
+                    frame::host_results(
+                        &mut b.state,
+                        &mut arguments,
+                        cx.profile.target.preserve_host_ebp,
+                    );
+                    if indirect {
+                        arguments.resize(11, 0u32.into());
+                        arguments.push(pc.into());
                     }
                     let next = b.state.block(code, i.next_ip32(), path, depth + 1, cx)?;
                     break Exit::CallMany {
-                        target: target.into(),
+                        target: destination,
                         arguments,
                         results: vec![Type::U32; RESULTS.len()],
                         next: Box::new(next),
@@ -924,6 +957,7 @@ impl Builder {
         let m = i.mnemonic();
         match m {
             M::Nop => {}
+            M::Div | M::Idiv => self.divide(i)?,
             M::Sfence => self.ops.push(Op::StoreFence),
             M::Lahf => {
                 // Floating comparisons clear SF and AF. Bit one is fixed.

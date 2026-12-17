@@ -37,6 +37,8 @@ pub struct Translation {
     pub profile: Profile,
     /// Guest implementations required by surviving word calls and their RET cleanup in bytes.
     pub bridges: BTreeMap<u32, u16>,
+    /// Register and memory calls keyed by (caller, instruction address).
+    pub indirect_sites: BTreeMap<(u32, u32), u16>,
     host_reasons: BTreeMap<(u32, u32), &'static str>,
     /// Address, instruction and effect of decoded execution-mode writes.
     pub controls: BTreeMap<u32, (String, ControlChange)>,
@@ -78,7 +80,7 @@ impl Translation {
             .write_workspace(dir, runtime.as_deref(), &reports)
     }
 
-    /// List actual host edges. The register contract is shared by all sites.
+    /// List linked direct host edges and lifted indirect sites before branch folding.
     pub fn bridge_report(&self) -> String {
         let mut report = String::from("caller\ttarget\tcleanup_bytes\treason\n");
         for edge in &self.graph.boundaries {
@@ -98,6 +100,13 @@ impl Translation {
                 )
                 .unwrap();
             }
+        }
+        for (&(caller, pc), cleanup) in &self.indirect_sites {
+            writeln!(
+                report,
+                "{caller:08x}\tindirect\t{cleanup}\tcall at {pc:08x}"
+            )
+            .unwrap();
         }
         report
     }
@@ -367,12 +376,13 @@ pub fn translate_with_externals(
     let calls::Batch {
         mut functions,
         mut bridges,
+        indirect_sites,
         host_reasons,
         blocked_at,
         blocked_by,
         skipped,
         extra_registers,
-    } = calls::lower(&discovery, profile, &slots)?;
+    } = calls::lower(&discovery, profile, &slots, &image)?;
     let controls = discovery
         .code
         .iter()
@@ -417,6 +427,7 @@ pub fn translate_with_externals(
         .collect();
     bridges.retain(|id, _| reached.contains(id));
     Ok(Translation {
+        indirect_sites,
         evidence: discovery.evidence,
         bridges,
         host_reasons,

@@ -37,7 +37,7 @@ impl Profile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Analysis {
-    /// Allow host execution of rejected direct callees with known cleanup.
+    /// Allow checked host calls to rejected callees and indirect targets.
     pub bridge_calls: bool,
     /// Expose live incoming XMM lanes as explicit binary32 word arguments.
     pub xmm_inputs: bool,
@@ -69,6 +69,8 @@ pub struct Target {
     pub abi: Abi,
     pub result: ResultRegisters,
     pub direction: Direction,
+    /// Require WordHost to reject any guest call that changes EBP.
+    pub preserve_host_ebp: bool,
     pub x87: X87,
     pub sse: Sse,
 }
@@ -81,6 +83,7 @@ impl Default for Target {
             abi: Abi::Auto,
             result: ResultRegisters::Eax,
             direction: Direction::Forward,
+            preserve_host_ebp: false,
             x87: X87::default(),
             sse: Sse::default(),
         }
