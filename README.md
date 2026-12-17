@@ -2,7 +2,7 @@
 
 <p>
   <img align="right" width="24%" src="assets/lifted-ir.png" alt="Oxidising agent, C air and lifted IR">
-  <img width="58%" src="assets/warning.png" alt="Warning. Binaries may oxidise into suspiciously well-structured Rust.">
+  <img width="58%" src="assets/warning.svg" alt="Warning. Binaries may oxidise into suspiciously well-structured Rust.">
 </p>
 
 Give it a binary or [your own IR](REFERENCE.md#from-a-lift). You get a Rust workspace and a report on what got skipped.
