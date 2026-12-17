@@ -9,7 +9,9 @@ mod frame;
 mod join;
 mod loops;
 mod packed;
+mod probe;
 mod scalar;
+mod stack_helper;
 mod x87;
 use super::profile::{self, ControlChange, Direction, Profile, Target};
 use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
@@ -56,6 +58,7 @@ pub(super) struct Context<'a> {
     pub pc: u32,
     pub headers: Option<&'a BTreeMap<u32, u32>>,
     pub abi: Abi,
+    pub inlined_leave: bool,
     saw_return: bool,
     budget: usize,
 }
@@ -84,6 +87,7 @@ impl<'a> Context<'a> {
                 outputs,
                 ..Abi::default()
             },
+            inlined_leave: false,
             saw_return: false,
             budget: profile.analysis.max_expanded_instructions,
         }
@@ -511,6 +515,16 @@ impl State {
                     return Err("unavailable register input after external call");
                 }
                 let target = i.near_branch32();
+                // Loop analysis requires a fixed call delta at every latch.
+                if !indirect
+                    && b.state.region.is_none()
+                    && cx.profile.analysis.stack_helpers
+                    && (probe::inline(&mut b, i, code, cx)?
+                        || stack_helper::inline(&mut b, i, code, cx)?)
+                {
+                    pc = i.next_ip32();
+                    continue;
+                }
                 let cleanup = if indirect {
                     Some(cx.indirect_cleanup(pc))
                 } else {

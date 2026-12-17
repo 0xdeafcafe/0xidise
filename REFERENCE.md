@@ -59,7 +59,8 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.nested_joins` | Follow nested conditions when looking for a shared tail. Requires `branch_joins`. On by default. |
 | `analysis.shared_loop_exits` | Retry unresolved cycles using control flow to distinguish the loop body from its exits. On by default. |
 | `analysis.jump_tables` | Lift [bounded jump tables](#jump-tables) into Rust. On by default. |
-| `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call obscures a saved frame. On by default. |
+| `analysis.stack_helpers` | Inline [frame helpers and stack probes](#image-and-calling-constraints) at direct calls. On by default. |
+| `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
 
@@ -73,9 +74,13 @@ In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot
 
 ### Image and calling constraints
 
-The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance before each `ret`. The [stack checker](src/ir/stack.rs) can cancel a variable adjustment when the same value is added back. Loading it twice from the same address doesn't establish equality. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
+The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance at each function return. The [stack checker](src/ir/stack.rs) can cancel a variable adjustment when the same value is added back. Loading it twice from the same address doesn't establish equality. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
 
-A call can spill and reload EBP from guest memory. When treating its returned EBP as the original frame pointer would balance the stack, 0xidise can emit a [runtime check](tests/binary/bridge.rs). It uses the actual register result for every instruction. At the return it compares the computed ESP with the entry ESP. A mismatch stops the caller with `FrameError { expected, actual }`. Earlier accesses can fault and earlier writes remain visible. A known imbalance or a missing original frame still blocks translation.
+Some compilers call a helper to set up or tear down a frame. The helper moves its own return address, so it has no fixed stack delta. The [lifter](src/binary/lift/stack_helper.rs) follows the load back to the slot written by `call` and emits the helper's instructions inside the caller. A [stack probe](src/binary/lift/probe.rs) also needs a known allocation size. The decoded loop supplies the page stride. Each executed instruction counts against the expansion budget, including repeated page touches.
+
+Both paths keep the actual memory accesses. If the moved address differs from the continuation, the caller stops with `TargetError` before it resumes. This sets `checks_target`, just like a [jump table](#jump-tables). If an entry reaches a shared teardown without an established frame, host mode can retry through the usual [guest call](#guest-calls) checks.
+
+A call can obscure EBP, or the code can save a frame pointer to memory and read it back later. The [stack checker](src/ir/stack.rs) tracks fixed stack slots, drops overwritten saves and keeps only facts shared by both arms of a join. It uses this evidence to decide where to try a runtime check. The Rust still uses the actual register or loaded word. At return it compares ESP with the entry ESP. A mismatch gives `FrameError { expected, actual }`. Earlier accesses can fault and earlier writes remain visible. A known imbalance or a missing original frame still blocks translation.
 
 With `checks_frame = true` in `entries.tsv`, the memory error type must implement `From<FrameError>`. The generated hooks preserve the error as `HookError::Frame`. The unit error type discards the details. Set `analysis.runtime_stack_checks` to false for static checks only.
 
@@ -123,11 +128,13 @@ With `checks_target = true`, pass a `Memory` implementation whose error type imp
 
 ### Replay limits
 
-The [XBE results](README.md#how-much-gets-through) use a separate reference interpreter and synthetic memory. Each of the first 48 inputs per entry gets up to 1,024 instructions, 256 data accesses, 32 stack frames and 64 iterations per repeated string instruction. The interpreter checks each return address and stack pointer. The return instruction's own stack read is outside the data trace.
+The [XBE results](README.md#how-much-gets-through) use a separate reference interpreter and synthetic memory. Each of the first 48 inputs per entry gets up to 1,024 instructions, 256 data accesses, 32 stack frames and 64 iterations per repeated string instruction. The interpreter checks every return address. It requires the stack pointer at each return to match the one at entry, except at identified helper returns that move the address. It still checks the enclosing function's stack. The return instruction's own stack read is outside the data trace.
 
 If no input completes, the harness retries with direct decoding where the reference lifter has no instruction. It then tries up to 8,192 instructions, 1,024 accesses and 1,024 repetitions. It repeats these passes with small integer arguments and memory contents if needed.
 
 Longer traces get up to 65,536 instructions and 16,384 accesses. The harness tries seven of the original inputs, then file-backed memory outside the synthetic stack, then a calendar record for 19 January 2038 at 03:14:07 UTC as the first argument. The extended and long passes stop at the first complete input. These inputs are specific to the benchmark.
+
+The main table includes 16 entries with relocated returns. Fifteen complete within those limits. Halo 2 at `0x00210280` needs the higher repetition limit below. Its full trace and all 2,172 fault prefixes match.
 
 Eight long loops complete with up to 2 million instructions, 500,000 data accesses and file-backed memory outside the synthetic stack and input buffers. Four more complete with the repeated string limit raised to 65,536. These runs check the complete trace and inject faults at powers of two and at the final access.
 

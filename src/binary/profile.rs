@@ -47,6 +47,8 @@ pub struct Analysis {
     pub shared_loop_exits: bool,
     /// Recover bounded indirect branches with a runtime destination check.
     pub jump_tables: bool,
+    /// Inline frame setup, teardown and stack probes that move the return address.
+    pub stack_helpers: bool,
     /// Allow a checked return when calls obscure an established frame.
     pub runtime_stack_checks: bool,
     /// Expose live incoming XMM lanes as explicit binary32 word arguments.
@@ -66,6 +68,7 @@ impl Default for Analysis {
             nested_joins: true,
             shared_loop_exits: true,
             jump_tables: true,
+            stack_helpers: true,
             runtime_stack_checks: true,
             xmm_inputs: true,
             segment_inputs: true,

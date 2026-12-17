@@ -136,7 +136,7 @@ fn binary() -> Result<(), String> {
         .filter(|f| f.checks_target)
         .count();
     if targets != 0 {
-        eprintln!("{targets} entries check jump table destinations, including checks in callees");
+        eprintln!("{targets} entries check control-flow targets, including checks in callees");
     }
     if profile.analysis.bridge_calls {
         let bridged = result

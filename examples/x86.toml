@@ -23,6 +23,7 @@ branch_joins = true
 nested_joins = true
 shared_loop_exits = true
 jump_tables = true
+stack_helpers = true
 runtime_stack_checks = true
 xmm_inputs = true
 segment_inputs = true

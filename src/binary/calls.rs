@@ -59,6 +59,16 @@ pub(super) fn lower(
     let mut sites = BTreeMap::<u32, BTreeMap<u32, u16>>::new();
     let mut retry_sites = BTreeSet::new();
     let mut guarded = BTreeSet::new();
+    let mut host_frames = BTreeSet::new();
+    let mut without_helpers = *profile;
+    without_helpers.analysis.stack_helpers = false;
+    let settings = |host_frame| {
+        if host_frame {
+            &without_helpers
+        } else {
+            profile
+        }
+    };
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();
     // Freeze the complete graph first. Exploring a previously blocked path
@@ -89,7 +99,7 @@ pub(super) fn lower(
                     continue;
                 }
                 active.insert(id);
-                let mut cx = Context::new(&abis, [true; 7], profile);
+                let mut cx = Context::new(&abis, [true; 7], settings(host_frames.contains(&id)));
                 cx.image = Some(image);
                 cx.host_sites = sites.get(&id);
                 cx.indirect = bridge;
@@ -138,6 +148,20 @@ pub(super) fn lower(
                 if let Some((pc, n)) = retry {
                     sites.entry(id).or_default().insert(pc, n);
                     continue;
+                }
+                // An entry can reach a shared teardown without establishing
+                // its frame. Try the ordinary checked guest-call contract
+                // once, only in host mode. Reproduce that choice on relift.
+                if cx.inlined_leave
+                    && matches!(
+                        result,
+                        Err("cannot establish entry stack pointer at return")
+                    )
+                {
+                    if bridge && host_frames.insert(id) {
+                        continue;
+                    }
+                    retry_sites.insert(id);
                 }
                 if result.is_err()
                     && let Some(i) = d
@@ -265,7 +289,7 @@ pub(super) fn lower(
         }
     }
     for (id, f) in &mut batch.functions {
-        let mut cx = Context::new(&abis, needed[id], profile);
+        let mut cx = Context::new(&abis, needed[id], settings(host_frames.contains(id)));
         cx.host_sites = sites.get(id);
         cx.image = Some(image);
         cx.indirect = profile.analysis.bridge_calls;

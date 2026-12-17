@@ -1,6 +1,7 @@
 //! Track exact offsets from an adapter-supplied entry stack pointer.
-use super::{Binary, Op, Type, Value};
+use super::{Binary, Block, Exit, Op, Type, Value};
 use Value::{Literal, Slot};
+use std::collections::BTreeMap;
 
 /// A downward-growing stack with 32-bit wrapping addresses. Offsets and
 /// argument spacing are in bytes. Naming describes locations, not ownership.
@@ -133,6 +134,101 @@ impl Frame {
     }
 }
 
+// Both keys and values are fixed byte offsets from the entry pointer.
+// A matching store is evidence for trying a check, never a forwarded load.
+type Saves = BTreeMap<i32, i32>;
+
+#[derive(Clone)]
+struct Trial {
+    frame: Frame,
+    saves: Saves,
+}
+
+impl Trial {
+    fn invalidate(&mut self, address: Value, width: u32) -> Option<i32> {
+        let Some(at) = self.frame.offset(address) else {
+            self.saves.clear();
+            return None;
+        };
+        // Either range can straddle the wrapping address boundary.
+        self.saves.retain(|&start, _| {
+            start.wrapping_sub(at) as u32 >= width && at.wrapping_sub(start) as u32 >= 4
+        });
+        Some(at)
+    }
+
+    fn observe(&mut self, op: Op) {
+        match op {
+            Op::Store { address, value } => {
+                // Every scalar store is at most four bytes. Only u32
+                // values can carry an entry-relative offset.
+                if let Some(at) = self.invalidate(address, 4)
+                    && let Some(delta) = self.frame.offset(value)
+                {
+                    self.saves.insert(at, delta);
+                }
+            }
+            Op::Wide {
+                address,
+                width,
+                store: Some(_),
+                lane: 0,
+            } => {
+                self.invalidate(address, width.words() as u32 * 4);
+            }
+            Op::Load {
+                address,
+                ty: Type::U32,
+            } => {
+                let saved = self
+                    .frame
+                    .offset(address)
+                    .and_then(|at| self.saves.get(&at));
+                self.frame
+                    .offsets
+                    .push(saved.copied().map_or(Offset::Unknown, Offset::Fixed));
+            }
+            _ if op.produces_value() => self.frame.push(op),
+            _ => {}
+        }
+    }
+
+    fn arm(mut self, mut block: &Block) -> (Vec<Option<i32>>, Saves) {
+        loop {
+            for &op in &block.ops {
+                self.observe(op);
+            }
+            match &block.exit {
+                Exit::Join { yes, no, next, .. } => {
+                    self.join(yes, no);
+                    block = next;
+                }
+                Exit::Yield(values) => {
+                    return (
+                        values.iter().map(|&v| self.frame.offset(v)).collect(),
+                        self.saves,
+                    );
+                }
+                _ => return Default::default(), // invalid arm, rejected by validation
+            }
+        }
+    }
+
+    fn join(&mut self, yes: &Block, no: &Block) {
+        let (left, mut saves) = self.clone().arm(yes);
+        let (right, other) = self.clone().arm(no);
+        saves.retain(|at, delta| other.get(at) == Some(&*delta));
+        self.saves = saves;
+        // Equal private slot numbers in sibling arms do not prove equality.
+        for (i, delta) in left.into_iter().enumerate() {
+            self.frame.offsets.push(match delta {
+                Some(n) if right.get(i) == Some(&Some(n)) => Offset::Fixed(n),
+                _ => Offset::Unknown,
+            });
+        }
+    }
+}
+
 // A second, speculative frame only decides where to try a runtime check.
 // Never use its offsets for code generation or for the stack validator.
 pub(crate) fn guard_returns(
@@ -140,7 +236,6 @@ pub(crate) fn guard_returns(
     layout: StackLayout,
     preserved: impl Fn(Value, &[Value]) -> Option<(usize, Value)>,
 ) -> bool {
-    use super::{Block, Exit};
     // A loop may pass a saved frame through several calls. Accept only the
     // same input or its corresponding call result on every back edge.
     fn carried(
@@ -185,20 +280,27 @@ pub(crate) fn guard_returns(
     fn walk(
         block: &mut Block,
         mut exact: Frame,
-        mut trial: Frame,
+        mut trial: Trial,
         preserved: &impl Fn(Value, &[Value]) -> Option<(usize, Value)>,
     ) -> bool {
         for &op in &block.ops {
             if op.produces_value() {
                 exact.push(op);
-                trial.push(op);
             }
+            trial.observe(op);
         }
         let start = exact.offsets.len();
         for _ in 0..block.exit.child_slots() {
             exact.push_unknown();
-            trial.push_unknown();
         }
+        if let Exit::Join { yes, no, next, .. } = &mut block.exit {
+            trial.join(yes, no);
+            return walk(next, exact, trial, preserved);
+        }
+        trial
+            .frame
+            .offsets
+            .resize(exact.offsets.len(), Offset::Unknown);
         match &mut block.exit {
             Exit::Branch { yes, no, .. } => {
                 let left = walk(yes, exact.clone(), trial.clone(), preserved);
@@ -206,18 +308,20 @@ pub(crate) fn guard_returns(
                 left || right
             }
             Exit::Loop { body, initial } => {
+                // A later iteration may have overwritten an outer spill.
+                trial.saves.clear();
                 for (i, &before) in initial.iter().enumerate() {
-                    if let Some(offset) = trial.offset(before)
+                    if let Some(offset) = trial.frame.offset(before)
                         && carried(body, start + initial.len(), i, Slot(start + i), preserved)
                     {
-                        trial.offsets[start + i] = Offset::Fixed(offset);
+                        trial.frame.offsets[start + i] = Offset::Fixed(offset);
                     }
                 }
                 walk(body, exact, trial, preserved)
             }
-            Exit::Join { next, .. } | Exit::Call { next, .. } => {
-                walk(next, exact, trial, preserved)
-            }
+            // A call can modify saved words. Keep them as candidates only:
+            // the actual reload and the final check still run after the call.
+            Exit::Call { next, .. } => walk(next, exact, trial, preserved),
             Exit::CallMany {
                 target,
                 arguments,
@@ -226,9 +330,9 @@ pub(crate) fn guard_returns(
             } => {
                 if let Some((index, before)) = preserved(*target, arguments)
                     && index < results.len()
-                    && let Some(offset) = trial.offset(before)
+                    && let Some(offset) = trial.frame.offset(before)
                 {
-                    trial.offsets[start + index] = Offset::Fixed(offset);
+                    trial.frame.offsets[start + index] = Offset::Fixed(offset);
                 }
                 walk(next, exact, trial, preserved)
             }
@@ -236,7 +340,7 @@ pub(crate) fn guard_returns(
             | Exit::ReturnMany {
                 pointer: Some(pointer),
                 ..
-            } if exact.offset(*pointer).is_none() && trial.offset(*pointer) == Some(0) => {
+            } if exact.offset(*pointer).is_none() && trial.frame.offset(*pointer) == Some(0) => {
                 block.ops.push(Op::CheckFrame {
                     actual: *pointer,
                     expected: Slot(exact.layout.pointer),
@@ -250,20 +354,215 @@ pub(crate) fn guard_returns(
     let Ok(frame) = Frame::new(layout, &inputs) else {
         return false;
     };
-    walk(&mut f.body, frame.clone(), frame, &preserved)
+    let trial = Trial {
+        frame: frame.clone(),
+        saves: Saves::new(),
+    };
+    walk(&mut f.body, frame, trial, &preserved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{Block, Exit, Function};
+    use crate::ir::Function;
     use Binary::{Add, Sub};
+
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/mod.rs"));
 
     const LAYOUT: StackLayout = StackLayout {
         pointer: 0,
         first_argument: 4,
         argument_stride: 4,
     };
+
+    fn load(address: Value) -> Op {
+        Op::Load {
+            address,
+            ty: Type::U32,
+        }
+    }
+
+    fn spilled() -> Function {
+        Function {
+            inputs: vec![("sp".into(), Type::U32)],
+            body: Block {
+                ops: vec![
+                    Op::Binary(Sub, Slot(0), 4u32.into()),
+                    Op::Binary(Sub, Slot(0), 8u32.into()),
+                    Op::Store {
+                        address: Slot(2),
+                        value: Slot(1),
+                    },
+                    load(Slot(2)),
+                    load(Slot(3)),
+                    Op::Binary(Add, Slot(3), 4u32.into()),
+                ],
+                exit: Exit::ReturnWithStack {
+                    value: Slot(4),
+                    pointer: Slot(5),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn a_spill_uses_the_actual_reload_and_faults_before_the_frame_check() {
+        let mut f = spilled();
+        assert!(f.compile_with_stack(LAYOUT).is_err());
+        assert!(guard_returns(&mut f, LAYOUT, |_, _| None));
+        let code = f.compile_with_stack(LAYOUT).unwrap();
+        assert!(code.checks_frame);
+        let source = crate::ir::MEMORY_SOURCE.to_owned() + &code.source;
+        compile_and_run(
+            "spilled-frame",
+            &(source
+                + r#"
+#[derive(Debug, PartialEq)]
+enum Fault { Access, Frame(FrameError) }
+impl From<FrameError> for Fault {
+    fn from(e: FrameError) -> Self { Self::Frame(e) }
+}
+struct Bus { step: u8, reload: u32, stop: u8 }
+impl Memory for Bus {
+    type Error = Fault;
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), Fault> {
+        assert_eq!((self.step, a, w, v), (0, 92, 4, 96));
+        self.step += 1;
+        if self.stop == 1 { Err(Fault::Access) } else { Ok(()) }
+    }
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, Fault> {
+        assert_eq!((a, w), [(92, 4), (self.reload, 4)][self.step as usize - 1]);
+        self.step += 1;
+        if self.stop == self.step { return Err(Fault::Access); }
+        Ok(if self.step == 2 { self.reload } else { 42 })
+    }
+}
+fn main() {
+    for (reload, stop, expected) in [
+        (96, 0, Ok(42)),
+        (12, 0, Err(Fault::Frame(FrameError { actual: 16, expected: 100 }))),
+        (12, 1, Err(Fault::Access)), (12, 2, Err(Fault::Access)), (12, 3, Err(Fault::Access)),
+    ] {
+        let mut bus = Bus { step: 0, reload, stop };
+        assert_eq!(candidate(100, &mut bus), expected);
+        assert_eq!(bus.step, if stop == 0 { 3 } else { stop });
+    }
+}
+"#),
+        );
+    }
+
+    #[test]
+    fn a_spill_requires_an_intact_word_and_a_balanced_return() {
+        for (index, replacement) in [
+            (2, Op::StoreFence),
+            (
+                2,
+                Op::Store {
+                    address: Slot(2),
+                    value: 96u32.into(),
+                },
+            ),
+            (3, load(Slot(1))),
+            (5, Op::Binary(Add, Slot(3), 8u32.into())),
+        ] {
+            let mut f = spilled();
+            f.body.ops[index] = replacement;
+            assert!(!guard_returns(&mut f, LAYOUT, |_, _| None));
+        }
+        for address in [Slot(2), 92u32.into()] {
+            let mut f = spilled();
+            f.body.ops.insert(
+                3,
+                Op::Store {
+                    address,
+                    value: Literal(Type::U8, 0),
+                },
+            );
+            assert!(!guard_returns(&mut f, LAYOUT, |_, _| None));
+        }
+    }
+
+    #[test]
+    fn wide_overwrites_include_the_last_byte_across_wrapping_offsets() {
+        for (distance, expected) in [(7u32, None), (8, Some(0))] {
+            let mut trial = Trial {
+                frame: Frame::new(LAYOUT, &[Type::U32]).unwrap(),
+                saves: Saves::new(),
+            };
+            trial.observe(Op::Binary(Add, Slot(0), (i32::MIN as u32).into()));
+            trial.observe(Op::Binary(Sub, Slot(1), distance.into()));
+            trial.observe(Op::Store {
+                address: Slot(1),
+                value: Slot(0),
+            });
+            for lane in 0..2 {
+                trial.observe(Op::Wide {
+                    address: Slot(2),
+                    width: crate::ir::Wide::Pair,
+                    lane,
+                    store: Some(0u32.into()),
+                });
+            }
+            trial.observe(load(Slot(1)));
+            assert_eq!(trial.frame.offset(Slot(3)), expected);
+        }
+    }
+
+    #[test]
+    fn joins_agree_on_both_the_saved_value_and_the_reload_location() {
+        let arm = |value, depth: u32| {
+            Box::new(Block {
+                ops: vec![
+                    Op::Store {
+                        address: Slot(2),
+                        value,
+                    },
+                    Op::Binary(Sub, Slot(0), depth.into()),
+                ],
+                exit: Exit::Yield(vec![Slot(4)]),
+            })
+        };
+        for (value, depth, matches) in
+            [(Slot(3), 8, true), (Slot(0), 8, false), (Slot(3), 4, false)]
+        {
+            let nested = Block {
+                ops: vec![],
+                exit: Exit::Join {
+                    condition: Slot(1),
+                    yes: arm(value, depth),
+                    no: arm(Slot(3), 8),
+                    next: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::Yield(vec![Slot(4)]),
+                    }),
+                },
+            };
+            let mut f = Function {
+                inputs: vec![("sp".into(), Type::U32), ("flag".into(), Type::Bool)],
+                body: Block {
+                    ops: vec![
+                        Op::Binary(Sub, Slot(0), 8u32.into()),
+                        Op::Binary(Sub, Slot(0), 4u32.into()),
+                    ],
+                    exit: Exit::Join {
+                        condition: Slot(1),
+                        yes: Box::new(nested),
+                        no: arm(Slot(3), 8),
+                        next: Box::new(Block {
+                            ops: vec![load(Slot(4)), Op::Binary(Add, Slot(5), 4u32.into())],
+                            exit: Exit::ReturnWithStack {
+                                value: Slot(5),
+                                pointer: Slot(6),
+                            },
+                        }),
+                    },
+                },
+            };
+            assert_eq!(guard_returns(&mut f, LAYOUT, |_, _| None), matches);
+            assert_eq!(f.compile_with_stack(LAYOUT).is_ok(), matches);
+        }
+    }
 
     #[test]
     fn only_a_cancelled_size_restores_the_frame() {

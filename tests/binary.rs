@@ -1509,6 +1509,8 @@ mod joins;
 mod jump_table;
 #[path = "binary/loop_flow.rs"]
 mod loop_flow;
+#[path = "binary/stack_helpers.rs"]
+mod stack_helpers;
 
 #[test]
 fn loop_finds_the_call_even_when_the_first_arm_skips_it() {

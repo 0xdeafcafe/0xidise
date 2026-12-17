@@ -1,0 +1,113 @@
+use super::*;
+use oxidise::binary::{Profile, translate_with_profile};
+
+fn frame_pair() -> Vec<u8> {
+    let mut image = caller(
+        &[
+            0x6a, 0, // reserve a word for EBP
+            0xe8, 25, 0, 0, 0, // call 1020
+            0xe8, 52, 0, 0, 0, // call 1040
+            0xc3,
+        ],
+        &[
+            0x89, 0x6c, 0x24, 4, // mov [esp+4],ebp
+            0x8d, 0x6c, 0x24, 4, // lea ebp,[esp+4]
+            0x2b, 0xe0, // sub esp,eax
+            0x8b, 0x55, 0xfc, // mov edx,[ebp-4]
+            0x52, 0xc3, // push edx; ret
+        ],
+    );
+    image[0x140..0x144].copy_from_slice(&[0x59, 0xc9, 0x51, 0xc3]); // pop ecx; leave; push ecx; ret
+    image
+}
+
+#[test]
+fn frame_helpers_keep_memory_order_and_check_both_destinations() {
+    let t = translate(&frame_pair()).unwrap();
+    let f = &t.graph.functions[&0x1000];
+    assert!(f.checks_target);
+    assert!(!f.calls_host && !f.checks_frame);
+    assert_eq!(f.used_inputs, [0, 4, 5]);
+    let test = r#"
+struct Bus { step:usize, bad:usize }
+impl From<TargetError> for usize {
+    fn from(e:TargetError)->Self { assert_eq!(e.actual, 0xbad); e.expected as usize }
+}
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,usize>{
+        let (addr,value)=match self.step {3=>(0xff8,0x1007),6=>(0xfd4,0x100c),7=>(0xffc,42),_=>panic!()};
+        assert_eq!((a,w),(addr,4));
+        self.step+=1;
+        Ok(if self.bad==self.step {0xbad} else {value})
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),usize>{
+        let (addr,value)=match self.step {
+            0=>(0xffc,0),1=>(0xff8,0x1007),2=>(0xffc,42),
+            4=>(0xfd4,if self.bad==4 {0xbad} else {0x1007}),
+            5=>(0xfd4,0x100c),8=>(0xffc,if self.bad==7 {0xbad} else {0x100c}),_=>panic!()
+        };
+        assert_eq!((a,w,v),(addr,4,value));
+        self.step+=1;
+        Ok(())
+    }
+}
+fn main(){
+    for (bad,steps,result) in [(0,9,Ok(32)),(4,5,Err(0x1007)),(7,9,Err(0x100c))] {
+        let mut bus=Bus{step:0,bad};
+        assert_eq!(ROOT(32,0x1000,42,&mut bus),result);
+        assert_eq!(bus.step,steps);
+    }
+}"#;
+    common::compile_and_run(
+        "frame-pair",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+}
+
+#[test]
+fn require_the_call_slot_and_respect_profile_limits() {
+    for limits in [
+        "stack_helpers=false",
+        "max_call_depth=0",
+        "max_expanded_instructions=13",
+    ] {
+        let profile = Profile::from_toml(&format!("[analysis]\n{limits}")).unwrap();
+        let t = translate_with_profile(&frame_pair(), &profile).unwrap();
+        assert!(!t.graph.functions.contains_key(&0x1000), "{limits}");
+    }
+    let mut wrong_slot = frame_pair();
+    wrong_slot[0x12c] = 0; // load saved EBP instead of the continuation
+    let t = translate(&wrong_slot).unwrap();
+    assert!(!t.graph.functions.contains_key(&0x1000));
+}
+
+#[test]
+fn shared_teardown_without_a_frame_still_requires_a_checked_host() {
+    let image = caller(&[0xe8, 27, 0, 0, 0, 0xc3], &[0x59, 0xc9, 0x51, 0xc3]);
+    assert!(
+        !translate(&image)
+            .unwrap()
+            .graph
+            .functions
+            .contains_key(&0x1000)
+    );
+    let profile = Profile::from_toml("[analysis]\nbridge_calls=true").unwrap();
+    let t = translate_with_profile(&image, &profile).unwrap();
+    assert!(t.graph.functions[&0x1000].calls_word_host);
+}
+
+#[test]
+fn a_backward_jump_into_a_shared_teardown_is_not_a_loop() {
+    let mut image = frame_pair();
+    image[0x107..0x114].copy_from_slice(&[
+        0x85, 0xc0, // test eax,eax
+        0x74, 6, // je 1011
+        0xe8, 48, 0, 0, 0, // call 1040
+        0xc3, 0x40, // inc eax
+        0xeb, 0xf7, // jmp 100b
+    ]);
+    let t = translate(&image).unwrap();
+    let f = &t.graph.functions[&0x1000];
+    assert!(f.checks_target && !f.calls_host);
+}

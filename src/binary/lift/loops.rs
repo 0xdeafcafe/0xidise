@@ -497,6 +497,13 @@ pub(super) fn discover(
                 {
                     return None;
                 }
+                // A backward jump into a shared epilogue also seeds a
+                // prospective header. If the call falls straight through
+                // to RET before the branch, there is no path back here.
+                // Let the regular lift handle the call in caller scope.
+                if pc == start && returns_before(code, i.next_ip32(), limit, &mut exit_fuel) {
+                    return None;
+                }
                 let target = i.near_branch32();
                 calls = true;
                 live |= !defined;

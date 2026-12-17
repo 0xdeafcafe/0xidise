@@ -9,7 +9,7 @@ impl From<FrameError> for () {
     fn from(_: FrameError) {}
 }
 
-/// A guest jump selected a target other than the one in the translated case.
+/// A guest jump or relocated return selected an unexpected destination.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TargetError {
     pub expected: u32,

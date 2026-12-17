@@ -277,8 +277,8 @@ pub enum Op {
         actual: Value,
         expected: Value,
     },
-    /// Fail if a dynamic jump would leave its selected case. The guard
-    /// produces no slot and runs before any effects of that case.
+    /// Check a selected jump destination or a relocated return address
+    /// before entering the continuation. Produces no slot.
     CheckTarget {
         actual: Value,
         expected: u32,
@@ -471,7 +471,7 @@ pub struct RustFunction {
     pub divides: bool,
     /// A return in the call tree can raise [FrameError].
     pub checks_frame: bool,
-    /// A jump in the call tree can raise [TargetError].
+    /// A jump or relocated return in the call tree can raise [TargetError].
     pub checks_target: bool,
     /// If true the final argument is a mutable [Host], including for memory.
     pub calls_host: bool,
