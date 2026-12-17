@@ -6,6 +6,8 @@
 mod concepts;
 mod counter;
 mod emit;
+mod float32;
+pub use float32::Float32;
 mod flow;
 mod interval;
 mod islands;
@@ -41,6 +43,10 @@ pub const HOST_SOURCE: &str = include_str!("ir/host.rs");
 /// Include this once in a standalone module containing writers or calls.
 /// A caller linked to Oxidise can instead import [Memory].
 pub const MEMORY_SOURCE: &str = include_str!("ir/memory.rs");
+
+/// Include once for standalone [RustFunction]s that use [Float32].
+/// Linked graphs and workspaces include the helper automatically.
+pub const FLOAT32_SOURCE: &str = include_str!("ir/float32.rs");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -89,6 +95,8 @@ pub enum Unary {
     /// Rust f32 square root, with input and result passed as u32 bits.
     /// The adapter must not require FP status flags or a specific NaN payload.
     F32Sqrt,
+    /// Like F32Sqrt with the explicit NaN rules of [Float32].
+    F32QuietSqrt,
     /// Signed i32 to nearest-even binary32, with both passed as u32 bits.
     I32ToF32,
 }
@@ -118,6 +126,11 @@ pub enum Binary {
     F32Sub,
     F32Mul,
     F32Div,
+    /// Binary32 with the explicit NaN rules of [Float32].
+    F32QuietAdd,
+    F32QuietSub,
+    F32QuietMul,
+    F32QuietDiv,
     /// Ordered comparisons on binary32 bits. Either NaN makes both false.
     F32Eq,
     F32Lt,
@@ -309,6 +322,13 @@ pub struct RustFunction {
     /// Longest chain of direct Rust calls below this function, in edges.
     /// Zero for a leaf or a function that only dispatches through the host.
     pub link_depth: usize,
+}
+
+impl RustFunction {
+    /// Whether this function needs [Float32] in scope.
+    pub fn uses_float32(&self) -> bool {
+        self.source.contains("Float32::")
+    }
 }
 
 impl Function {

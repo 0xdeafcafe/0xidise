@@ -250,3 +250,83 @@ fn main() {
     );
     common::compile_and_run("f32-predicates", &src);
 }
+
+#[test]
+fn explicit_nan_policy_shares_one_helper_across_named_functions() {
+    let mut symbols = oxidise::ir::Symbols::default();
+    let ops = [F32QuietAdd, F32QuietSub, F32QuietMul, F32QuietDiv];
+    for (i, name) in ["plus", "minus", "times", "over"].iter().enumerate() {
+        symbols
+            .functions
+            .insert(i as u32, ("math".into(), name.to_string()));
+    }
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named(0..4, |i| {
+            Ok(Some((
+                word(vec![Op::Binary(ops[i as usize], Slot(0), Slot(1))], ret(2)),
+                None,
+            )))
+        })
+        .unwrap();
+    let src = graph.source();
+    assert_eq!(src.matches("impl Float32 {").count(), 1);
+    assert_eq!(src.matches("use super::Float32;").count(), 1);
+    // This crate has no writers or host calls to pull in the runtime for it.
+    let dir = std::env::temp_dir().join(format!("oxidise-float-{}", std::process::id()));
+    graph.write_project(&dir).unwrap();
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+    assert!(read("crates/topic_math/Cargo.toml").contains("ox_runtime ="));
+    assert!(read("crates/topic_math/src/modules/math.rs").contains("use ::ox_runtime::Float32;"));
+    assert_eq!(
+        read("crates/runtime/src/lib.rs")
+            .matches("impl Float32 {")
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    for f in graph.functions.values() {
+        assert!(f.uses_float32());
+        assert!(!f.source.contains("is_nan"));
+    }
+    common::compile_and_run(
+        "float-policy",
+        &(src
+            + r#"
+fn main() {
+    for f in [math::plus, math::minus, math::times, math::over] {
+        assert_eq!(f(0xff800123, 0x7fc00456), 0xffc00123);
+        assert_eq!(f(0x7fc00456, 0xff800123), 0x7fc00456);
+        assert_eq!(f(0, 0xff800123), 0xffc00123);
+    }
+    let inf = f32::INFINITY.to_bits();
+    assert_eq!(math::plus(inf, (-f32::INFINITY).to_bits()), 0xffc00000);
+    assert_eq!(math::minus(inf, inf), 0xffc00000);
+    assert_eq!(math::times(0, inf), 0xffc00000);
+    assert_eq!(math::over(0, 0), 0xffc00000);
+    let a = 6f32.to_bits();
+    let b = 2f32.to_bits();
+    assert_eq!([math::plus(a,b), math::minus(a,b), math::times(a,b), math::over(a,b)],
+               [8f32,4.,12.,3.].map(f32::to_bits));
+    assert_eq!(math::times(0x80000000, a), 0x80000000);
+    assert_eq!(math::plus(1, 1), 2);
+}"#),
+    );
+}
+
+#[test]
+fn quiet_float_ops_reject_narrow_inputs_and_leave_native_math_alone() {
+    for op in [F32QuietAdd, F32QuietSub, F32QuietMul, F32QuietDiv] {
+        let mut f = word(vec![Op::Binary(op, Slot(0), Slot(1))], ret(2));
+        for (_, ty) in &mut f.inputs {
+            *ty = U8;
+        }
+        assert!(f.compile().is_err());
+    }
+    let mut root = word(vec![Op::Unary(Unary::F32QuietSqrt, Slot(0))], ret(2));
+    assert!(root.compile().unwrap().uses_float32());
+    root.inputs[0].1 = U8;
+    assert!(root.compile().is_err());
+    let plain = word(vec![Op::Binary(F32Div, Slot(0), Slot(1))], ret(2));
+    assert!(!plain.compile().unwrap().uses_float32());
+}

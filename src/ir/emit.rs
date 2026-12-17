@@ -123,6 +123,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Unary::EvenParity8 => (format!("({x} as u8).count_ones() & 1 == 0"), false),
                 Unary::I32ToF32 => return Expr::from_float(format!("({x} as i32 as f32)")),
                 Unary::F32Sqrt => return Expr::from_float(format!("{}.sqrt()", v.as_float())),
+                Unary::F32QuietSqrt => (format!("Float32::sqrt({})", v.text), true),
             }
         }
         Op::Cast(kind, a, to) => {
@@ -182,6 +183,19 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                     ),
                     true,
                 ),
+                F32QuietAdd | F32QuietSub | F32QuietMul | F32QuietDiv => {
+                    let name = match op {
+                        F32QuietAdd => "add",
+                        F32QuietSub => "sub",
+                        F32QuietMul => "mul",
+                        F32QuietDiv => "div",
+                        _ => unreachable!(),
+                    };
+                    (
+                        format!("Float32::{name}({}, {})", left.text, right.text),
+                        true,
+                    )
+                }
                 F32Add | F32Sub | F32Mul | F32Div => {
                     let symbol = match op {
                         F32Add => "+",

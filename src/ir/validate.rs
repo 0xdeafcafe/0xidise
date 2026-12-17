@@ -186,7 +186,7 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
             if op == Unary::I32ToF32 && t != U32 {
                 return Err("i32 conversion expects u32 bits");
             }
-            if op == Unary::F32Sqrt && t != U32 {
+            if matches!(op, Unary::F32Sqrt | Unary::F32QuietSqrt) && t != U32 {
                 return Err("f32 square root expects u32 bits");
             }
             if t == Bool && op != Unary::Not {
@@ -202,7 +202,18 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
                 }
                 return Ok(Some(Bool));
             }
-            if matches!(op, F32Add | F32Sub | F32Mul | F32Div) && (x != U32 || y != U32) {
+            if matches!(
+                op,
+                F32Add
+                    | F32Sub
+                    | F32Mul
+                    | F32Div
+                    | F32QuietAdd
+                    | F32QuietSub
+                    | F32QuietMul
+                    | F32QuietDiv
+            ) && (x != U32 || y != U32)
+            {
                 return Err("f32 arithmetic expects u32 bits");
             }
             if matches!(op, Shl | Shr | Sar | RotateLeft | RotateRight) {

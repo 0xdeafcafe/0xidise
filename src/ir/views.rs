@@ -326,7 +326,7 @@ impl Layout {
             && !record.name.starts_with("View")
             && !matches!(
                 record.name,
-                "Self" | "Host" | "Memory" | "Transfer" | "Result" | "Ok" | "Err" | "E"
+                "Self" | "Float32" | "Host" | "Memory" | "Transfer" | "Result" | "Ok" | "Err" | "E"
             )
             && record.fields.iter().all(|&(offset, _, name)| {
                 symbols::local_name(name)

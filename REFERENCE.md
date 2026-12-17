@@ -236,6 +236,10 @@ The [model](examples/train_layouts.rs) scores the table and access pattern. A sc
 
 `Unary::I32ToF32` converts a signed 32-bit integer to binary32. `Unary::F32Sqrt` and `Binary::F32Add`, `F32Sub`, `F32Mul`, `F32Div` use `u32` bits at the boundary. The adapter must allow Rust's scalar rounding and NaN behaviour or explicitly handle differences. `F32Eq`, `F32Lt` and `F32Unordered` compare two binary32 bit patterns and return a boolean. Unordered is true if either input is NaN. [Tests](tests/math.rs).
 
+For explicit NaN bits use `F32QuietAdd`, `F32QuietSub`, `F32QuietMul`, `F32QuietDiv` and `F32QuietSqrt`. They preserve the first NaN's sign and payload, set its quiet bit and return `0xffc00000` for invalid arithmetic on numbers. The x86 frontend uses this policy for scalar SSE. x87 has its own operand selection rules.
+
+Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::source()` includes it once when needed. For standalone functions where `uses_float32()` is true, import `oxidise::ir::Float32` or include `FLOAT32_SOURCE` once.
+
 ## Rebuilding the models
 
 [Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)

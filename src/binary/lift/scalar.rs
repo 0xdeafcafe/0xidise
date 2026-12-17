@@ -42,32 +42,6 @@ impl Builder {
         self.state.xmm[lane(reg)?].ok_or("unknown XMM input")
     }
 
-    // Rust arithmetic doesn't specify the sign or payload of a NaN.
-    // Masked SSE quiets the first NaN input, or returns the negative
-    // indefinite for an invalid operation on numbers (e.g. zero / zero).
-    fn scalar_result(&mut self, result: Value, first: Value, second: Option<Value>) -> Value {
-        let is_nan = |builder: &mut Self, v: Value| {
-            let magnitude = builder.bin(B::And, v, 0x7fff_ffffu32.into());
-            builder.bin(B::Ult, 0x7f80_0000u32.into(), magnitude)
-        };
-        let mut nan = 0xffc0_0000u32.into();
-        for input in second.into_iter().chain([first]) {
-            let condition = is_nan(self, input);
-            let quiet = self.bin(B::Or, input, 0x0040_0000u32.into());
-            nan = self.emit(Op::Select {
-                condition,
-                yes: quiet,
-                no: nan,
-            });
-        }
-        let condition = is_nan(self, result);
-        self.emit(Op::Select {
-            condition,
-            yes: nan,
-            no: result,
-        })
-    }
-
     pub(super) fn scalar(&mut self, i: &Instruction, mode: profile::Sse) -> Result<()> {
         let m = i.mnemonic();
         if matches!(m, M::Addss | M::Subss | M::Mulss | M::Divss | M::Sqrtss)
@@ -131,26 +105,18 @@ impl Builder {
                     no: right,
                 })
             }
-            M::Sqrtss => {
-                let result = self.emit(Op::Unary(Unary::F32Sqrt, right));
-                self.scalar_result(result, right, None)
-            }
+            M::Sqrtss => self.emit(Op::Unary(Unary::F32QuietSqrt, right)),
             _ => {
                 let left = self.xmm(i.op0_register())?;
                 let op = match m {
                     M::Xorps => B::Xor,
-                    M::Addss => B::F32Add,
-                    M::Subss => B::F32Sub,
-                    M::Mulss => B::F32Mul,
-                    M::Divss => B::F32Div,
+                    M::Addss => B::F32QuietAdd,
+                    M::Subss => B::F32QuietSub,
+                    M::Mulss => B::F32QuietMul,
+                    M::Divss => B::F32QuietDiv,
                     _ => return Err("unsupported scalar arithmetic"),
                 };
-                let result = self.bin(op, left, right);
-                if op == B::Xor {
-                    result
-                } else {
-                    self.scalar_result(result, left, Some(right))
-                }
+                self.bin(op, left, right)
             }
         };
         self.state.xmm[dst] = Some(result);

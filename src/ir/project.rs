@@ -138,6 +138,9 @@ impl LinkedGraph {
         let mut files = Files::default();
         let host = self.functions.values().any(|f| f.calls_host);
         let mut runtime = MEMORY_SOURCE.to_string();
+        if self.functions.values().any(RustFunction::uses_float32) {
+            runtime.push_str(super::FLOAT32_SOURCE);
+        }
         if host {
             runtime.push_str(HOST_SOURCE);
             runtime.push_str(hooks.unwrap_or_default());
@@ -289,7 +292,7 @@ impl Unit<'_> {
         let runtime = self
             .functions
             .values()
-            .any(|f| f.writes_memory || f.calls_host);
+            .any(|f| f.writes_memory || f.calls_host || f.uses_float32());
         if runtime || !imports.is_empty() {
             manifest.push_str("\n[dependencies]\n");
         }
@@ -379,6 +382,9 @@ impl Unit<'_> {
                 let path = format!("{dir}/src/{file}");
                 let mut uses = BTreeSet::new();
                 for &(id, f) in part {
+                    if f.uses_float32() {
+                        uses.insert("::ox_runtime::Float32".to_owned());
+                    }
                     if f.calls_host {
                         uses.insert("::ox_runtime::Host".to_owned());
                         if f.source.contains("Transfer::") {

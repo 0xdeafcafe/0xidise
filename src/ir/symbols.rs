@@ -188,6 +188,9 @@ impl LinkedGraph {
     pub fn source(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
+        if self.functions.values().any(RustFunction::uses_float32) {
+            out.push_str(FLOAT32_SOURCE);
+        }
         for view in &self.structs {
             writeln!(out, "{}", view.source).unwrap();
         }
@@ -203,6 +206,9 @@ impl LinkedGraph {
             writeln!(out, "pub mod {module} {{").unwrap();
             let mut imports = std::collections::BTreeSet::new();
             for &(id, f) in &functions {
+                if f.uses_float32() {
+                    imports.insert("Float32");
+                }
                 if f.calls_host {
                     imports.extend(["Host", "Transfer"]);
                 } else if f.writes_memory {
