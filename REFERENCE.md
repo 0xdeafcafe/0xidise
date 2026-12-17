@@ -11,6 +11,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 
 | File | What to look for |
 |---|---|
+| `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
 | `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. |
 | `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
 | `bridges.tsv` | With [guest calls](#guest-calls) enabled, one row per direct host call site, including cleanup bytes. |
@@ -49,9 +50,13 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 
 These are entry assumptions. Non-default floating-point modes skip arithmetic that would require emulation. Independent integer code and supported exact moves can still translate. The optional `--controls` report lists decoded mode writes by address, even past an earlier blocker. A control word read from memory can change at runtime. The lifter stops at `fldcw`, `ldmxcsr` and unsupported state changes instead of assuming the entry mode still holds.
 
-### Image and calling constraints
+### Candidates
 
 [Discovery](src/binary/discover.rs) starts at the entry point, available function symbols and runs of code pointers. It follows branches and direct calls even through functions the lifter skips. Candidate boundaries are estimates. [Images](src/binary/image.rs) use file-backed bytes at link-time addresses. There's no loader or relocation pass.
+
+In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot` and `call_site` give the lowest addresses of a qualifying pointer and a direct call, when present. `inside_instructions` lists decoded instructions that span the start. Check entries found only through data first. On x86, starting a byte late can drop an instruction prefix and change the operation. Overlapping instructions can also be deliberate, so discovery keeps both decodes.
+
+### Image and calling constraints
 
 The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance before each `ret`. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
 

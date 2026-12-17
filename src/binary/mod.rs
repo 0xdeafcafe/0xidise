@@ -32,6 +32,7 @@ pub struct BlockedCall {
 }
 
 pub struct Translation {
+    evidence: BTreeMap<u32, discover::Evidence>,
     slots: externals::Slots,
     pub profile: Profile,
     /// Guest implementations required by surviving word calls and their RET cleanup in bytes.
@@ -64,6 +65,7 @@ impl Translation {
             (hooks && !self.graph.boundaries.is_empty()).then(|| externals::runtime(&self.slots));
         let mut reports = vec![
             ("entries.tsv", self.report()),
+            ("candidates.tsv", self.candidate_report()),
             ("blockers.tsv", self.blocker_report()),
             ("controls.tsv", self.control_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
@@ -188,6 +190,31 @@ impl Translation {
         }
         out.push_str(&self.graph.source());
         out
+    }
+
+    /// One row per proposed function start. None of the evidence is proof
+    /// that an address is a function boundary, even if its Rust builds.
+    pub fn candidate_report(&self) -> String {
+        let mut report =
+            String::from("entry\timage_seed\tdata_slot\tcall_site\tinside_instructions\n");
+        for (entry, source) in &self.evidence {
+            write!(report, "{entry:08x}\t{}", source.image_seed).unwrap();
+            for addr in [source.data_slot, source.call_site] {
+                report.push('\t');
+                if let Some(addr) = addr {
+                    write!(report, "{addr:08x}").unwrap();
+                }
+            }
+            report.push('\t');
+            for (i, pc) in source.inside.iter().enumerate() {
+                if i > 0 {
+                    report.push(',');
+                }
+                write!(report, "{pc:08x}").unwrap();
+            }
+            report.push('\n');
+        }
+        report
     }
 
     pub fn control_report(&self) -> String {
@@ -390,6 +417,7 @@ pub fn translate_with_externals(
         .collect();
     bridges.retain(|id, _| reached.contains(id));
     Ok(Translation {
+        evidence: discovery.evidence,
         bridges,
         host_reasons,
         slots,

@@ -76,6 +76,7 @@ halo2-rust/
 │       └── weapon.rs
 ├── index.tsv                          address → crate, file, line and calls
 ├── entries.tsv                        what got through and what didn't
+├── candidates.tsv                     why each address looks like a function
 └── blockers.tsv                       which callees held up the most callers
 ```
 
@@ -180,7 +181,9 @@ Standalone is the default. You supply memory. Set `bridge_calls = true` under `[
 
 I try 48 inputs per standalone function against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
 
-20,598 functions matched on every call I could compare. The other 61 had no complete [reference run](REFERENCE.md#replay-limits).
+20,598 entries matched on every call I could compare. The other 61 had no complete [reference run](REFERENCE.md#replay-limits).
+
+Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 108 start inside another decoded instruction. **106 still passed replay.** Matching the bytes from an address doesn't prove a function starts there.
 
 | Other checks | Result |
 |---|---|

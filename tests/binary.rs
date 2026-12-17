@@ -45,6 +45,31 @@ fn fixture(table: &[u32]) -> Vec<u8> {
     image
 }
 
+#[test]
+fn candidate_sources_survive_overlapping_decodes() {
+    // All four immediate bytes also decode as RET when entered separately.
+    // 1001 is data only, 1002 is also called, 1005 is a true boundary.
+    let mut image = fixture(&[0x1000, 0x1001, 0x1002, 0x1005, 0x1001]);
+    image[0x100..0x10b].copy_from_slice(&[
+        0xb8, 0xc3, 0xc3, 0xc3, 0xc3, // mov eax,imm32
+        0xe8, 0xf8, 0xff, 0xff, 0xff, // call 1002
+        0xc3,
+    ]);
+    let t = translate(&image).unwrap();
+    assert_eq!(
+        t.candidate_report(),
+        concat!(
+            "entry\timage_seed\tdata_slot\tcall_site\tinside_instructions\n",
+            "00001000\ttrue\t00004000\t\t\n",
+            "00001001\tfalse\t00004004\t\t00001000\n",
+            "00001002\tfalse\t00004008\t00001005\t00001000\n",
+            "00001005\tfalse\t0000400c\t\t\n",
+        )
+    );
+    assert!(t.graph.functions.contains_key(&0x1001));
+    assert!(t.graph.functions.contains_key(&0x1002));
+}
+
 const REGISTRY: [u32; 12] = [
     0x4080, 0, 0x1000, 0x1020, 0x4090, 0, 0x1030, 0x1040, 0x40a0, 0, 0x1050, 0x1060,
 ];

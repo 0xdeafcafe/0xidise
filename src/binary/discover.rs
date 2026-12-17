@@ -5,7 +5,16 @@ use crate::ir::StringIndex;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
+pub(super) struct Evidence {
+    pub image_seed: bool,
+    pub data_slot: Option<u32>,
+    pub call_site: Option<u32>,
+    pub inside: Vec<u32>,
+}
+
 pub(super) struct Discovery {
+    pub evidence: BTreeMap<u32, Evidence>,
     pub entries: BTreeSet<u32>,
     pub code: BTreeMap<u32, Instruction>,
     pub strings: BTreeMap<u32, String>,
@@ -58,11 +67,15 @@ impl Image<'_> {
 
     pub(super) fn discover(&self) -> Result<Discovery, String> {
         let mut entries = self.seeds.clone();
+        let mut evidence = BTreeMap::<u32, Evidence>::new();
+        for &seed in &entries {
+            evidence.entry(seed).or_default().image_seed = true;
+        }
         let mut strings = BTreeMap::new();
         let mut index = StringIndex::default();
         // An isolated small integer is poor evidence of a function pointer.
         // Look for runs in data. Do not decode every byte as an entry.
-        for (_, words) in self.data() {
+        for (base, words) in self.data() {
             // A run describes possible peers, never calls. Do not join
             // neighbouring tables across a non-code word or a section.
             for run in words.split(|&w| self.bytes_at(w, true).is_none()) {
@@ -78,6 +91,11 @@ impl Image<'_> {
                             .is_some_and(|&a| self.bytes_at(a, true).is_some())
                     }) {
                         entries.insert(word);
+                        evidence
+                            .entry(word)
+                            .or_default()
+                            .data_slot
+                            .get_or_insert(base + 4 * i as u32);
                     }
                 } else if let Some(text) = self.text(word) {
                     strings.insert(word, text);
@@ -113,6 +131,8 @@ impl Image<'_> {
                         if self.bytes_at(target, true).is_some() {
                             if ins.flow_control() == FlowControl::Call {
                                 entries.insert(target);
+                                let site = &mut evidence.entry(target).or_default().call_site;
+                                *site = Some(site.map_or(pc, |prev| prev.min(pc)));
                             }
                             work.push(target);
                         }
@@ -177,7 +197,18 @@ impl Image<'_> {
                 work.push(ins.next_ip32());
             }
         }
+        // Only a preceding instruction can straddle the candidate. A valid
+        // x86 instruction is at most 15 bytes. Record every conflicting
+        // decode, including alternatives with a different prefix.
+        for (&entry, source) in &mut evidence {
+            for (&pc, ins) in code.range(entry.saturating_sub(14)..entry) {
+                if ins.next_ip32() > entry {
+                    source.inside.push(pc);
+                }
+            }
+        }
         Ok(Discovery {
+            evidence,
             entries,
             code,
             strings,

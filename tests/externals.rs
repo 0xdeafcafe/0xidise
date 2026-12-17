@@ -293,6 +293,7 @@ fn binary_defaults_to_a_project_and_keeps_stdout_explicit() {
         "Cargo.toml",
         "src/lib.rs",
         "entries.tsv",
+        "candidates.tsv",
         "controls.tsv",
         "profile.txt",
         "index.tsv",
