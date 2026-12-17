@@ -223,3 +223,167 @@ fn main() {
 "#),
     );
 }
+
+#[test]
+fn nested_arm_forwards_only_live_values_and_keeps_faults_local() {
+    let code = Function {
+        inputs: vec![
+            ("outer".into(), Bool),
+            ("inner".into(), Bool),
+            ("selected".into(), U32),
+            ("unused".into(), U32),
+        ],
+        body: Block {
+            ops: vec![],
+            exit: Exit::Join {
+                condition: Slot(0),
+                yes: Box::new(Block {
+                    ops: vec![],
+                    exit: Exit::Join {
+                        condition: Slot(1),
+                        yes: arm(vec![read(4), read(8)], vec![Slot(3), Slot(5)]),
+                        no: arm(vec![read(12)], vec![Slot(3), Slot(4)]),
+                        next: arm(vec![], vec![Slot(4), Slot(5)]),
+                    },
+                }),
+                no: arm(vec![], vec![Slot(3), Slot(2)]),
+                next: Box::new(Block {
+                    ops: vec![read(16), Op::Binary(Add, Slot(5), Slot(6))],
+                    exit: Exit::Return(Slot(7)),
+                }),
+            },
+        },
+    }
+    .compile()
+    .unwrap();
+    assert_eq!(code.used_inputs, [0, 1, 2], "{}", code.source);
+    assert_eq!(code.source.matches(" = if ").count(), 1, "{}", code.source);
+    assert_eq!(code.source.matches("read(16u32, 4)").count(), 1);
+    common::compile_and_run(
+        "join-nested",
+        &(code.source
+            + r#"
+fn main() {
+    for (outer, inner, path, value) in [
+        (false, true, vec![16], 115),
+        (true, false, vec![12,16], 28),
+        (true, true, vec![4,8,16], 24),
+    ] {
+        for stop in 0..=path.len() {
+            let mut seen = Vec::new();
+            let result = candidate(outer, inner, 99, |addr, width| {
+                assert_eq!(width, 4);
+                seen.push(addr);
+                if seen.len() == stop {Err(stop)} else {Ok(addr)}
+            });
+            assert_eq!(result, if stop == 0 {Ok(value)} else {Err(stop)});
+            assert_eq!(seen, path[..if stop == 0 {path.len()} else {stop}]);
+        }
+    }
+}
+"#),
+    );
+}
+
+#[test]
+fn nested_arm_reorders_and_repeats_results_without_shadowing_a_live_input() {
+    let code = Function {
+        inputs: vec![
+            ("outer".into(), Bool),
+            ("inner".into(), Bool),
+            ("selected".into(), U32),
+        ],
+        body: Block {
+            ops: vec![],
+            exit: Exit::Join {
+                condition: Slot(0),
+                yes: Box::new(Block {
+                    ops: vec![],
+                    exit: Exit::Join {
+                        condition: Slot(1),
+                        yes: arm(vec![], vec![8u32.into(), 7u32.into()]),
+                        no: arm(vec![], vec![Slot(2), 3u32.into()]),
+                        next: arm(vec![], vec![Slot(4), Slot(3), Slot(3)]),
+                    },
+                }),
+                no: arm(vec![], vec![2u32.into(), 4u32.into(), 6u32.into()]),
+                next: Box::new(Block {
+                    ops: vec![],
+                    exit: Exit::ReturnMany {
+                        values: vec![Slot(3), Slot(4), Slot(5), Slot(2)],
+                        pointer: None,
+                    },
+                }),
+            },
+        },
+    }
+    .compile()
+    .unwrap();
+    common::compile_and_run(
+        "join-permuted",
+        &(code.source
+            + r#"
+fn main() {
+    assert_eq!(candidate(true, true, 42), (7,8,8,42));
+    assert_eq!(candidate(true, false, 42), (3,42,42,42));
+    assert_eq!(candidate(false, false, 42), (2,4,6,42));
+}
+"#),
+    );
+}
+
+#[test]
+fn a_nested_dead_result_only_keeps_the_conditions_that_guard_a_read() {
+    for effect in [true, false] {
+        let code = Function {
+            inputs: vec![("outer".into(), Bool), ("inner".into(), Bool)],
+            body: Block {
+                ops: vec![],
+                exit: Exit::Join {
+                    condition: Slot(0),
+                    yes: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::Join {
+                            condition: Slot(1),
+                            yes: arm(
+                                if effect { vec![read(8)] } else { vec![] },
+                                vec![1u32.into()],
+                            ),
+                            no: arm(vec![], vec![2u32.into()]),
+                            next: arm(vec![], vec![Slot(2)]),
+                        },
+                    }),
+                    no: arm(vec![], vec![3u32.into()]),
+                    next: Box::new(Block::returning(4u32.into())),
+                },
+            },
+        }
+        .compile()
+        .unwrap();
+        if effect {
+            assert_eq!(code.used_inputs, [0, 1]);
+            common::compile_and_run(
+                "join-nested-effect",
+                &(code.source
+                    + r#"
+fn main() {
+    for (outer, inner) in [(false,true), (true,false), (true,true)] {
+        let result = candidate(outer, inner, |addr,width| {
+            assert_eq!((addr,width), (8,4));
+            Err(1)
+        });
+        assert_eq!(result, if outer && inner {Err(1)} else {Ok(4)});
+    }
+}
+"#),
+            );
+        } else {
+            assert!(code.used_inputs.is_empty(), "{}", code.source);
+            assert!(!code.source.contains("if "));
+            common::compile_and_run(
+                "join-nested-dead",
+                &(code.source + "fn main(){ assert_eq!(candidate(),4); }"),
+            );
+        }
+    }
+}

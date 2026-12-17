@@ -110,7 +110,7 @@ impl State {
     }
 }
 
-// This is the innermost IR loop. Leaving its address range permanently
+// This is the innermost IR loop. Leaving its body permanently
 // disarms its continue, so an out-of-line path cannot bypass the analysis.
 #[derive(Clone, Copy)]
 pub(super) struct Region {
@@ -130,6 +130,13 @@ pub(super) struct Region {
 }
 
 impl Region {
+    pub(super) fn contains(&self, pc: u32, cx: &Context<'_>) -> bool {
+        match &cx.loop_members {
+            Some(body) => body.contains(&pc),
+            None => (self.start..=self.end).contains(&pc),
+        }
+    }
+
     fn registers(self) -> Vec<usize> {
         (0..8).filter(|r| self.carried & (1 << r) != 0).collect()
     }
@@ -218,7 +225,7 @@ impl Region {
         // loop. Emit that test again after the first actual body, this time
         // with loop parameters. Keep the outer path and the header marker
         // so leaving the region cannot silently restart the enclosing loop.
-        path.retain(|&pc| pc <= self.start || pc > self.end);
+        path.retain(|&pc| pc == self.start || !self.contains(pc, cx));
         // The recursive block charges the header instruction.
         cx.budget += 1;
         let body = if self.count != 0 {
@@ -329,7 +336,90 @@ impl Stack {
     }
 }
 
-/// Follow forward edges in address order. At a join, a register is defined
+pub(super) struct Plan {
+    region: Region,
+    members: Option<BTreeSet<u32>>,
+}
+
+impl Plan {
+    pub(super) fn lower(
+        self,
+        state: State,
+        code: &BTreeMap<u32, Instruction>,
+        path: BTreeSet<u32>,
+        depth: usize,
+        cx: &mut Context<'_>,
+    ) -> Result<Exit> {
+        // An exit may start its own loop. Restore the caller's membership
+        // before lowering the next arm, even if an input or callee is missing.
+        let outer = std::mem::replace(&mut cx.loop_members, self.members);
+        let result = self.region.lower(state, code, path, depth, cx);
+        cx.loop_members = outer;
+        result
+    }
+}
+
+// On a cycle retry, separate blocks that can return to the header from
+// shared exits, independent of where the compiler placed them. Reverse
+// postorder makes every edge except DFS backedges a forward dataflow edge.
+fn loop_order(
+    code: &BTreeMap<u32, Instruction>,
+    start: u32,
+    mut fuel: usize,
+) -> Option<BTreeMap<u32, usize>> {
+    let mut seen = BTreeSet::new();
+    let mut parents = BTreeMap::<u32, Vec<u32>>::new();
+    let mut postorder = Vec::new();
+    let mut work = vec![(start, false)];
+    while let Some((pc, finish)) = work.pop() {
+        if finish {
+            postorder.push(pc);
+            continue;
+        }
+        if !seen.insert(pc) {
+            continue;
+        }
+        fuel = fuel.checked_sub(1)?;
+        let i = code.get(&pc)?;
+        work.push((pc, true));
+        let mut edge = |child| {
+            parents.entry(child).or_default().push(pc);
+            work.push((child, false));
+        };
+        if direct_branch(i) {
+            edge(i.near_branch32());
+            if !i.is_jmp_short_or_near() {
+                edge(i.next_ip32());
+            }
+        } else {
+            match i.flow_control() {
+                FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {
+                    edge(i.next_ip32())
+                }
+                FlowControl::Return => {}
+                _ => return None,
+            }
+        }
+    }
+    let mut members = BTreeSet::new();
+    let mut todo = parents.remove(&start)?;
+    while let Some(pc) = todo.pop() {
+        if members.insert(pc) {
+            todo.extend(parents.remove(&pc).into_iter().flatten());
+        }
+    }
+    Some(
+        postorder
+            .into_iter()
+            .rev()
+            .filter(|pc| members.contains(pc))
+            .enumerate()
+            .map(|(index, pc)| (pc, index))
+            .collect(),
+    )
+}
+
+/// Follow forward edges in scan order. At a join, a register is defined
 /// only if every predecessor wrote it. Exits can still use the old value.
 pub(super) fn discover(
     code: &BTreeMap<u32, Instruction>,
@@ -337,9 +427,15 @@ pub(super) fn discover(
     limit: u32,
     cx: &mut Context<'_>,
     direction: Direction,
-) -> Option<Region> {
+) -> Option<Plan> {
     let mut info = InstructionInfoFactory::new();
-    let mut pending = BTreeMap::from([(start, (0u8, Stack::default()))]);
+    let order = if cx.loop_exits {
+        loop_order(code, start, cx.budget + 1)
+    } else {
+        None
+    };
+    let first = if order.is_some() { 0 } else { start as usize };
+    let mut pending = BTreeMap::from([((first, start), (0u8, Stack::default()))]);
     let mut written = 0u8;
     let mut xmm = 0u32;
     let mut live = 0u8;
@@ -350,10 +446,10 @@ pub(super) fn discover(
     let mut calls = false;
     let mut remaining = cx.budget + 1;
     let mut exit_fuel = remaining;
-    while let Some((pc, (mut defined, mut stack))) = pending.pop_first() {
+    while let Some(((position, pc), (mut defined, mut stack))) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
         let i = code.get(&pc)?;
-        if pc != start && stack.offset == 0 && cx.headers?.contains_key(&pc) {
+        if pc != start && stack.offset == 0 && (order.is_some() || cx.headers?.contains_key(&pc)) {
             balanced_headers.insert(pc, defined);
         }
         // DF isn't a loop parameter. A direction write could change the
@@ -487,12 +583,23 @@ pub(super) fn discover(
             if target == start {
                 Stack::default().merge(stack, cx)?;
                 end = Some(pc);
-            } else if target < start
-                || target > limit
-                || (target < pc && returns_before(code, target, pc, &mut exit_fuel))
-            {
+                return Some(());
+            }
+            let next = match &order {
+                Some(ranks) => ranks.get(&target).copied(),
+                None if target < start
+                    || target > limit
+                    || (target < pc && returns_before(code, target, pc, &mut exit_fuel)) =>
+                {
+                    None
+                }
+                None => Some(target as usize),
+            };
+            let Some(next) = next else {
                 live |= !defined;
-            } else if target <= pc {
+                return Some(());
+            };
+            if next <= position {
                 // Only resume an already scanned header. Both its
                 // forward predecessors and its latches must agree on ESP.
                 let forward = *balanced_headers.get(&target)?;
@@ -504,7 +611,7 @@ pub(super) fn discover(
                     count += 1;
                 }
             } else {
-                let (mask, prior) = pending.entry(target).or_insert((defined, stack));
+                let (mask, prior) = pending.entry((next, target)).or_insert((defined, stack));
                 prior.merge(stack, cx)?;
                 *mask &= defined;
             }
@@ -522,21 +629,24 @@ pub(super) fn discover(
         }
     }
     let end = end?;
-    if count != 0 && end != limit {
+    if order.is_none() && count != 0 && end != limit {
         return None;
     }
-    Some(Region {
-        start,
-        end,
-        inner,
-        count,
-        // A write in the outer body can kill a register on entry while
-        // the inner backedge still needs to carry it between iterations.
-        carried: if count != 0 { written } else { written & live },
-        live_in: live,
-        xmm,
-        calls,
-        direction,
+    Some(Plan {
+        members: order.map(|ranks| ranks.into_keys().collect()),
+        region: Region {
+            start,
+            end,
+            inner,
+            count,
+            // A write in the outer body can kill a register on entry while
+            // the inner backedge still needs to carry it between iterations.
+            carried: if count != 0 { written } else { written & live },
+            live_in: live,
+            xmm,
+            calls,
+            direction,
+        },
     })
 }
 

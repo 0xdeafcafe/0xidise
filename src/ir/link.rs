@@ -80,7 +80,7 @@ struct Edge {
 // The block tree has already passed the control-flow nesting limit.
 fn transfers(block: &Block, out: &mut Vec<Edge>) {
     match &block.exit {
-        // Join arms terminate directly in Yield. Only the continuation can call.
+        // Join arms contain only operations and other joins. Only the continuation can call.
         Exit::Loop { body, .. } | Exit::Join { next: body, .. } => transfers(body, out),
         Exit::Branch { yes, no, .. } => {
             transfers(yes, out);

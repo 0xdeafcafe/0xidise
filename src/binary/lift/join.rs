@@ -125,19 +125,7 @@ impl State {
         };
         for pc in arm {
             let i = code.get(pc)?;
-            if i.has_segment_prefix()
-                || i.has_lock_prefix()
-                || i.has_rep_prefix()
-                || i.has_repne_prefix()
-                || i.is_invalid()
-                || i.code_size() != CodeSize::Code32
-                || i.ip32() != *pc
-                || compare::decode(i).is_some()
-                || loops::string_op(i).is_some()
-                || ControlChange::detect(i.mnemonic())
-                    .and_then(ControlChange::blocker)
-                    .is_some()
-            {
+            if !allowed(i, *pc) {
                 return None;
             }
             if i.is_jmp_short_or_near() {
@@ -146,45 +134,92 @@ impl State {
             b.state.check_volatile(i).ok()?;
             b.instruction(i, target).ok()?;
         }
-        // Never convert a stack adjustment or an FP stack value into an
-        // opaque parameter. The validator needs their original provenance.
-        (b.state.regs[4] == self.regs[4]
-            && b.state.fp == self.fp
-            && b.state.direction == self.direction
-            && b.state.status_ax == self.status_ax
-            && b.state.volatile == self.volatile)
-            .then_some(b)
+        Some(b)
     }
 
     pub(super) fn join(
-        mut self,
+        self,
         code: &CodeMap,
         taken: u32,
         fallthrough: u32,
         path: &BTreeSet<u32>,
+        depth: usize,
         cx: &Context<'_>,
     ) -> Option<Join> {
         let left = trace(code, taken, path, cx);
         let right = trace(code, fallthrough, path, cx);
-        let (a, b) = left
+        let direct = left
             .iter()
             .enumerate()
-            .find_map(|(a, pc)| right.iter().position(|other| other == pc).map(|b| (a, b)))?;
-        let pc = left[a];
-        // Don't obscure a plain conditional return or a range idiom.
-        if a + b == 0 || a + b >= cx.budget || code[&pc].flow_control() == FlowControl::Return {
-            return None;
+            .find_map(|(a, pc)| right.iter().position(|other| other == pc).map(|b| (a, b)));
+        let (pc, yes, no, visited) = if let Some((a, b)) = direct {
+            let pc = left[a];
+            if a + b == 0 || a + b >= cx.budget || code[&pc].flow_control() == FlowControl::Return {
+                return None;
+            }
+            let visited: Vec<_> = left[..a].iter().chain(&right[..b]).copied().collect();
+            if let Some(region) = self.region
+                && visited.iter().any(|at| !region.contains(*at, cx))
+            {
+                return None;
+            }
+            let yes = self.straight(code, &left[..a], &cx.profile.target)?;
+            let no = self.straight(code, &right[..b], &cx.profile.target)?;
+            (pc, yes.into(), no.into(), visited)
+        } else {
+            if !cx.profile.analysis.nested_joins
+                || ![left.last()?, right.last()?]
+                    .iter()
+                    .any(|at| code[*at].is_jcc_short_or_near())
+            {
+                return None;
+            }
+            let window = Window::build(code, [taken, fallthrough], path, cx);
+            let pc = window.common(taken, fallthrough)?;
+            if code[&pc].flow_control() == FlowControl::Return {
+                return None;
+            }
+            let mut search = Search {
+                code,
+                cx,
+                window,
+                visited: Vec::new(),
+            };
+            // Leave room under the IR depth limit even at the maximum
+            // configured nesting and flat-continuation budgets.
+            let yes = search.arm(self, taken, pc, depth + 1, 6)?;
+            let no = search.arm(self, fallthrough, pc, depth + 1, 6)?;
+            (pc, yes, no, search.visited)
+        };
+        let (state, yes, no) = self.merge(code, pc, yes, no, &visited)?;
+        Some(Join {
+            pc,
+            state,
+            yes,
+            no,
+            visited,
+        })
+    }
+
+    fn merge(
+        mut self,
+        code: &CodeMap,
+        pc: u32,
+        yes: Arm,
+        no: Arm,
+        visited: &[u32],
+    ) -> Option<(State, Block, Block)> {
+        // Preserve the provenance used for stack and FP validation.
+        for arm in [&yes.state, &no.state] {
+            if arm.regs[4] != self.regs[4]
+                || arm.fp != self.fp
+                || arm.direction != self.direction
+                || arm.status_ax != self.status_ax
+                || arm.volatile != self.volatile
+            {
+                return None;
+            }
         }
-        let visited: Vec<_> = left[..a].iter().chain(&right[..b]).copied().collect();
-        if let Some(region) = self.region
-            && visited
-                .iter()
-                .any(|at| !(region.start..=region.end).contains(at))
-        {
-            return None;
-        }
-        let yes = self.straight(code, &left[..a], &cx.profile.target)?;
-        let no = self.straight(code, &right[..b], &cx.profile.target)?;
         if visited.iter().any(|at| code[at].rflags_modified() != 0) {
             if !flags_dead(code, pc) {
                 return None;
@@ -216,18 +251,223 @@ impl State {
             };
         }
         self.next += y.len();
-        Some(Join {
-            pc,
-            state: self,
-            visited,
-            yes: Block {
-                ops: yes.ops,
-                exit: Exit::Yield(y),
+        Some((self, yes.finish(y), no.finish(n)))
+    }
+}
+
+fn allowed(i: &Instruction, pc: u32) -> bool {
+    !(i.has_segment_prefix()
+        || i.has_lock_prefix()
+        || i.has_rep_prefix()
+        || i.has_repne_prefix()
+        || i.is_invalid()
+        || i.code_size() != CodeSize::Code32
+        || i.ip32() != pc
+        || compare::decode(i).is_some()
+        || loops::string_op(i).is_some()
+        || ControlChange::detect(i.mnemonic())
+            .and_then(ControlChange::blocker)
+            .is_some())
+}
+
+// A bounded postdominator search. A frontier node contributes only itself:
+// we cannot assume that code past a call, loop or missing instruction rejoins.
+struct Window {
+    pcs: Vec<u32>,
+    ids: BTreeMap<u32, usize>,
+    required: Vec<u128>,
+}
+
+impl Window {
+    fn build(code: &CodeMap, starts: [u32; 2], path: &BTreeSet<u32>, cx: &Context<'_>) -> Self {
+        let mut pcs = Vec::new();
+        let mut ids = BTreeMap::new();
+        let mut pending = std::collections::VecDeque::from(starts);
+        let mut edges = Vec::new();
+        while let Some(pc) = pending.pop_front() {
+            if pcs.len() >= (cx.budget + 1).min(128) {
+                break;
+            }
+            if ids.contains_key(&pc) || path.contains(&pc) {
+                continue;
+            }
+            let Some(i) = code.get(&pc) else { continue };
+            ids.insert(pc, pcs.len());
+            pcs.push(pc);
+            let successors = if cx.headers.is_some_and(|h| h.contains_key(&pc)) {
+                None
+            } else if direct_branch(i) && i.is_jcc_short_or_near() {
+                Some([i.near_branch32(), i.next_ip32()])
+            } else if direct_branch(i) && i.is_jmp_short_or_near() {
+                Some([i.near_branch32(); 2])
+            } else if i.flow_control() == FlowControl::Next {
+                Some([i.next_ip32(); 2])
+            } else {
+                None
+            };
+            if let Some([a, b]) = successors {
+                pending.push_back(a);
+                if a != b {
+                    pending.push_back(b);
+                }
+            }
+            edges.push(successors);
+        }
+        let edges: Vec<_> = edges
+            .into_iter()
+            .map(|edge| {
+                let [a, b] = edge?;
+                Some((*ids.get(&a)?, *ids.get(&b)?))
+            })
+            .collect();
+        // Grow from singleton sets. A cycle cannot make its exit mandatory
+        // just because all terminating paths reach it.
+        let mut required: Vec<_> = (0..pcs.len()).map(|i| 1u128 << i).collect();
+        loop {
+            let mut changed = false;
+            for (i, edge) in edges.iter().enumerate().rev() {
+                let Some((a, b)) = *edge else { continue };
+                let shared = required[a] & required[b];
+                changed |= shared & !required[i] != 0;
+                required[i] |= shared;
+            }
+            if !changed {
+                break;
+            }
+        }
+        Self { pcs, ids, required }
+    }
+
+    fn common(&self, a: u32, b: u32) -> Option<u32> {
+        let mut bits = self.required[*self.ids.get(&a)?] & self.required[*self.ids.get(&b)?];
+        // The earliest common block must also reach all later common blocks.
+        let common = bits;
+        while bits != 0 {
+            let id = bits.trailing_zeros() as usize;
+            if self.required[id] & common == common {
+                return Some(self.pcs[id]);
+            }
+            bits &= bits - 1;
+        }
+        None
+    }
+}
+
+struct Search<'a, 'b> {
+    code: &'a CodeMap,
+    cx: &'a Context<'b>,
+    window: Window,
+    visited: Vec<u32>,
+}
+
+// Each arm owns its operations. Fill in the final yield only after comparing
+// both end states, including when a nested conditional ends at the same pc.
+struct Arm {
+    state: State,
+    block: Block,
+}
+
+impl Arm {
+    fn finish(mut self, values: Vec<Value>) -> Block {
+        let mut end = &mut self.block;
+        loop {
+            match &mut end.exit {
+                Exit::Join { next, .. } => end = next,
+                Exit::Yield(out) => {
+                    *out = values;
+                    break;
+                }
+                _ => unreachable!(),
+            }
+        }
+        self.block
+    }
+}
+
+impl From<Builder> for Arm {
+    fn from(b: Builder) -> Self {
+        Self {
+            state: b.state,
+            block: Block {
+                ops: b.ops,
+                exit: Exit::Yield(Vec::new()),
             },
-            no: Block {
-                ops: no.ops,
-                exit: Exit::Yield(n),
-            },
-        })
+        }
+    }
+}
+
+impl Search<'_, '_> {
+    fn arm(
+        &mut self,
+        state: State,
+        mut pc: u32,
+        end: u32,
+        depth: usize,
+        levels: usize,
+    ) -> Option<Arm> {
+        let mut b = Builder {
+            state,
+            ops: Vec::new(),
+        };
+        // A corrupt graph must not be able to loop inside speculative lifting.
+        let mut seen = 0u128;
+        while pc != end {
+            let bit = 1u128 << *self.window.ids.get(&pc)?;
+            if seen & bit != 0 || self.visited.len() + 1 >= self.cx.budget.min(256) {
+                return None;
+            }
+            seen |= bit;
+            if state
+                .region
+                .is_some_and(|region| !region.contains(pc, self.cx))
+                || self.cx.headers.is_some_and(|h| h.contains_key(&pc))
+            {
+                return None;
+            }
+            self.visited.push(pc);
+            let i = self.code.get(&pc)?;
+            if !allowed(i, pc) {
+                return None;
+            }
+            if i.is_jcc_short_or_near() && direct_branch(i) {
+                if depth >= self.cx.profile.analysis.max_branch_depth || levels == 0 {
+                    return None;
+                }
+                b.state.check_volatile(i).ok()?;
+                let condition = b.condition(i.condition_code()).ok()?;
+                let target = i.near_branch32();
+                let fallthrough = i.next_ip32();
+                let meet = self.window.common(target, fallthrough)?;
+                let start = self.visited.len();
+                let yes = self.arm(b.state, target, meet, depth + 1, levels - 1)?;
+                let no = self.arm(b.state, fallthrough, meet, depth + 1, levels - 1)?;
+                let (merged, yes, no) =
+                    b.state
+                        .merge(self.code, meet, yes, no, &self.visited[start..])?;
+                let next = self.arm(merged, meet, end, depth, levels - 1)?;
+                return Some(Arm {
+                    state: next.state,
+                    block: Block {
+                        ops: b.ops,
+                        exit: Exit::Join {
+                            condition,
+                            yes: Box::new(yes),
+                            no: Box::new(no),
+                            next: Box::new(next.block),
+                        },
+                    },
+                });
+            }
+            if i.is_jmp_short_or_near() && direct_branch(i) {
+                pc = i.near_branch32();
+            } else if i.flow_control() == FlowControl::Next {
+                b.state.check_volatile(i).ok()?;
+                b.instruction(i, &self.cx.profile.target).ok()?;
+                pc = i.next_ip32();
+            } else {
+                return None;
+            }
+        }
+        Some(b.into())
     }
 }

@@ -140,3 +140,123 @@ fn extra_loop_headers_require_balanced_stacks_fresh_flags_and_branch_budget() {
     let limited = profiled("[analysis]\nmax_branch_depth=2", NESTED, &[]);
     assert_eq!(limited.skipped.get(&0x1000), Some(&"branch nesting limit"));
 }
+
+// Even iterations leave the numeric interval from the header to the latch,
+// store the new accumulator, then jump back to the common decrement.
+const OUT_OF_LINE: &[u8] = &[
+    0x85, 0xc9, 0x74, 9, // test ecx,ecx; jz done
+    0xf6, 0xc1, 1, 0x74, 5,    // test cl,1; jz even
+    0x40, // inc eax
+    0x49, 0x75, 0xf3, 0xc3, // latch: dec ecx; jnz start; done: ret
+    0x01, 0xd0, 0x89, 0x06, // even: add eax,edx; mov [esi],eax
+    0x83, 0xc6, 4, 0xeb, 0xf3, // add esi,4; jmp latch
+];
+
+#[test]
+fn out_of_line_arm_rejoins_with_live_values_and_preserves_store_faults() {
+    let disabled = profiled("[analysis]\nshared_loop_exits=false", OUT_OF_LINE, &[]);
+    assert_eq!(disabled.skipped.get(&0x1000), Some(&"cycle"));
+    compiled_leaf(
+        "out-of-line-loop",
+        OUT_OF_LINE,
+        r#"
+struct Bus { step: usize, stop: usize }
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, _: u32, _: u8) -> Result<u32, usize> { unreachable!() }
+    fn write(&mut self, addr: u32, width: u8, value: u32) -> Result<(), usize> {
+        assert_eq!((addr, width, value), [(0x20, 4, 12), (0x24, 4, 23)][self.step]);
+        self.step += 1;
+        if self.step == self.stop { Err(self.step) } else { Ok(()) }
+    }
+}
+fn main() {
+    for stop in 1..=3 {
+        let mut bus = Bus { step: 0, stop };
+        assert_eq!(ROOT(1, 0, 10, 0x20, &mut bus), Ok(1));
+        assert_eq!(ROOT(1, 5, 10, 0x20, &mut bus), if stop <= 2 { Err(stop) } else { Ok(24) });
+        assert_eq!(bus.step, stop.min(2));
+    }
+}
+"#,
+    );
+    let mut drift = OUT_OF_LINE.to_vec();
+    drift[14..16].copy_from_slice(&[0x50, 0x90]); // push eax; nop
+    assert!(profiled("", &drift, &[]).skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn restoring_esp_in_a_shared_earlier_epilogue_is_not_a_loop_update() {
+    let code = [
+        0x55, 0x89, 0xe5, // push ebp; mov ebp,esp
+        0x85, 0xc9, 0x75, 5, // test ecx,ecx; jnz body
+        0x89, 0xec, 0x5d, 0xeb, 6, // cleanup: mov esp,ebp; pop ebp; jmp done
+        0x40, 0x49, 0x75, 0xf3, // body: inc eax; dec ecx; jnz header
+        0xeb, 0xf5, 0xc3, // jmp cleanup; done: ret
+    ];
+    compiled_leaf(
+        "shared-earlier-epilogue",
+        &code,
+        r#"
+struct Bus(u32);
+impl Memory for Bus {
+    type Error = ();
+    fn read(&mut self, addr: u32, width: u8) -> Result<u32, ()> {
+        assert_eq!((self.0, addr, width), (1, 0xfc, 4));
+        self.0 += 1;
+        Ok(42)
+    }
+    fn write(&mut self, addr: u32, width: u8, value: u32) -> Result<(), ()> {
+        assert_eq!((self.0, addr, width, value), (0, 0xfc, 4, 42));
+        self.0 += 1;
+        Ok(())
+    }
+}
+fn main() {
+    for n in [0u32, 1, 9] {
+        let mut bus = Bus(0);
+        assert_eq!(ROOT(7, n, 0x100, 42, &mut bus), Ok(7 + n));
+        assert_eq!(bus.0, 2);
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn matching_loop_exits_share_one_faulting_cleanup() {
+    let code = [
+        0x85, 0xc9, 0x74, 8, // test ecx,ecx; jz done
+        0x85, 0xd2, 0x74, 4, // test edx,edx; jz done
+        0x40, 0x49, 0xeb, 0xf4, // inc eax; dec ecx; jmp start
+        0x89, 0x46, 4, 0xc3, // done: mov [esi+4],eax; ret
+    ];
+    let t = profiled("", &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    assert!(f.source.contains("break;"), "{}", f.source);
+    assert_eq!(f.source.matches(".write(").count(), 1, "{}", f.source);
+    compiled_leaf(
+        "shared-faulting-exit",
+        &code,
+        r#"
+struct Bus(Option<u32>,bool);
+impl Memory for Bus {
+    type Error = ();
+    fn read(&mut self, _:u32,_:u8)->Result<u32,()> { unreachable!() }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()> {
+        assert_eq!((a,w,Some(x)),(36,4,self.0.take()));
+        if self.1 { Err(()) } else { Ok(()) }
+    }
+}
+fn main(){
+    for (count,run,x) in [(0,1,7),(4,0,7),(4,1,11)]{
+        for fault in [true,false]{
+            let mut bus=Bus(Some(x),fault);
+            assert_eq!(ROOT(7,count,run,32,&mut bus),if fault {Err(())} else {Ok(x)});
+            assert_eq!(bus.0,None);
+        }
+    }
+}
+"#,
+    );
+}

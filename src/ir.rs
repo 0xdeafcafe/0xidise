@@ -315,7 +315,7 @@ impl Op {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exit {
-    /// Evaluate just the selected arm. Both arms must end directly in Yield,
+    /// Evaluate just the selected arm. Both arms must end in Yield (possibly after nested joins),
     /// with the same result types. The continuation sees the enclosing slots
     /// followed by those results, never either arm's private temporaries.
     Join {
@@ -324,7 +324,7 @@ pub enum Exit {
         no: Box<Block>,
         next: Box<Block>,
     },
-    /// Values passed from a straight-line Join arm to its continuation.
+    /// Values passed from a Join arm to its continuation.
     Yield(Vec<Value>),
     /// Enter a loop. The body inherits the outer slots followed by one
     /// mutable slot per initial value. Returns leave the function.
@@ -380,10 +380,16 @@ impl Exit {
     fn child_slots(&self) -> usize {
         match self {
             Self::Loop { initial, .. } => initial.len(),
-            Self::Join { yes, .. } => match &yes.exit {
-                Self::Yield(values) => values.len(),
-                _ => 0,
-            },
+            Self::Join { yes, .. } => {
+                let mut arm = yes;
+                while let Self::Join { next, .. } = &arm.exit {
+                    arm = next;
+                }
+                match &arm.exit {
+                    Self::Yield(values) => values.len(),
+                    _ => 0,
+                }
+            }
             _ => self.call_results().len(),
         }
     }

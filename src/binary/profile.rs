@@ -41,6 +41,10 @@ pub struct Analysis {
     pub bridge_calls: bool,
     /// Pass changed values to a shared continuation after straight-line branches.
     pub branch_joins: bool,
+    /// Follow nested conditional paths to a common continuation.
+    pub nested_joins: bool,
+    /// Retry cycles with control-flow based loop exit discovery.
+    pub shared_loop_exits: bool,
     /// Recover bounded indirect branches with a runtime destination check.
     pub jump_tables: bool,
     /// Allow a checked return when calls obscure an established frame.
@@ -59,6 +63,8 @@ impl Default for Analysis {
         Self {
             bridge_calls: false,
             branch_joins: true,
+            nested_joins: true,
+            shared_loop_exits: true,
             jump_tables: true,
             runtime_stack_checks: true,
             xmm_inputs: true,

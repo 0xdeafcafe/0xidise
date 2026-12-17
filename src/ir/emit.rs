@@ -398,6 +398,7 @@ enum End<'a> {
     Value,
     Guard,
     Iteration,
+    While { after: &'a Block, start: usize },
     Yield(&'a [usize]),
 }
 
@@ -452,6 +453,23 @@ fn inline_condition(
     }
 }
 
+// A nested if can supply the enclosing arm's value directly. Compare only
+// live results, in order. A permutation or repeated slot needs its own let.
+fn forwards_yields(next: &Block, plan: &Plan, start: usize, end: End<'_>) -> bool {
+    let (Exit::Yield(values), End::Yield(uses)) = (&next.exit, end) else {
+        return false;
+    };
+    next.ops.is_empty()
+        && values
+            .iter()
+            .zip(uses)
+            .filter(|&(_, &n)| n != 0)
+            .map(|(&v, _)| v)
+            .eq((start..plan.uses.len())
+                .filter(|&i| plan.uses[i] != 0)
+                .map(Value::Slot))
+}
+
 // Each arm inherits the same outer slots. Only the yielded values used by
 // the continuation escape. Even an arm with no live results can fault.
 fn join(
@@ -461,6 +479,7 @@ fn join(
     access: &Access,
     indent: &str,
     out: &mut String,
+    forward: bool,
 ) {
     let Exit::Join {
         condition, yes, no, ..
@@ -484,20 +503,22 @@ fn join(
     }
     let test = resolve(*condition, scope);
     let mut names = Vec::new();
-    for (&ty, &count) in a.outputs.iter().zip(uses) {
-        if count == 0 {
-            scope.push(None);
-            continue;
+    if !forward {
+        for (&ty, &count) in a.outputs.iter().zip(uses) {
+            if count == 0 {
+                scope.push(None);
+                continue;
+            }
+            let name = fresh_name(if ty == Type::Bool { "flag" } else { "selected" }, scope);
+            names.push(name.clone());
+            scope.push(Some(Expr {
+                text: name,
+                ty,
+                atomic: true,
+                float: None,
+                view: None,
+            }));
         }
-        let name = fresh_name(if ty == Type::Bool { "flag" } else { "selected" }, scope);
-        names.push(name.clone());
-        scope.push(Some(Expr {
-            text: name,
-            ty,
-            atomic: true,
-            float: None,
-            view: None,
-        }));
     }
     if left.is_empty() {
         writeln!(out, "{indent}if !{} {{\n{right}{indent}}}", test.atom()).unwrap();
@@ -528,6 +549,12 @@ fn block(
     out: &mut String,
     end: End<'_>,
 ) {
+    if let End::While { after, start } = end
+        && suffix::same_cleanup(after, start, body, outer.len())
+    {
+        writeln!(out, "{indent}break;").unwrap();
+        return;
+    }
     let finish = |out: &mut String, text: &str| {
         if end != End::Value {
             writeln!(out, "{indent}return {text};").unwrap();
@@ -854,8 +881,12 @@ fn block(
     }
     match &body.exit {
         Exit::Join { next, .. } => {
-            join(&body.exit, plan, &mut scope, access, indent, out);
-            block(next, &plan.children[2], &scope, access, indent, out, end);
+            let continuation = &plan.children[2];
+            let forward = forwards_yields(next, continuation, scope.len(), end);
+            join(&body.exit, plan, &mut scope, access, indent, out, forward);
+            if !forward {
+                block(next, continuation, &scope, access, indent, out, end);
+            }
         }
         Exit::Yield(values) => {
             let End::Yield(uses) = end else {
@@ -923,7 +954,18 @@ fn block(
                 // of scope after the test. The IR indices still include them.
                 scope[start + initial.len()..].fill(None);
                 let (body, p) = shape.body;
-                block(body, p, &scope, access, &nested, out, End::Iteration);
+                block(
+                    body,
+                    p,
+                    &scope,
+                    access,
+                    &nested,
+                    out,
+                    End::While {
+                        after: shape.after.0,
+                        start: scope.len(),
+                    },
+                );
                 writeln!(out, "{indent}}}").unwrap();
                 let (after, p) = shape.after;
                 block(after, p, &scope, access, indent, out, end);
@@ -958,7 +1000,7 @@ fn block(
                     .unwrap();
                 }
             }
-            if end != End::Iteration {
+            if !matches!(end, End::Iteration | End::While { .. }) {
                 writeln!(out, "{indent}continue;").unwrap();
             }
         }

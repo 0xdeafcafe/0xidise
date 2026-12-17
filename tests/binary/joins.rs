@@ -122,3 +122,78 @@ fn a_join_cannot_mask_an_unbalanced_arm_or_an_invalid_prefix() {
         assert!(profiled("", &bytes, &[]).skipped.contains_key(&0x1000));
     }
 }
+
+#[test]
+fn nested_branches_share_both_continuations_and_only_read_the_selected_address() {
+    let code = [
+        0x85, 0xc9, 0x74, 13, // test ecx,ecx; jz outer_else
+        0x85, 0xd2, 0x74, 4, // test edx,edx; jz inner_else
+        0x8b, 0x03, 0xeb, 2, // mov eax,[ebx]; jmp inner_tail
+        0x8b, 0x06, // inner_else: mov eax,[esi]
+        0x40, 0xeb, 2, // inner_tail: inc eax; jmp outer_tail
+        0x8b, 0x07, // outer_else: mov eax,[edi]
+        0x83, 0xc0, 7, 0xc3, // outer_tail: add eax,7; ret
+    ];
+    let limits = "[analysis]\nmax_branch_depth=2\nmax_expanded_instructions=12";
+    let t = profiled(limits, &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!(f.used_inputs, [1, 2, 3, 6, 7]);
+    assert_eq!(
+        f.source.matches("wrapping_add(7)").count(),
+        1,
+        "{}",
+        f.source
+    );
+    let test = r#"
+fn main(){
+    for (x,y,addr,expected) in [(0,0,32,39),(0,1,32,39),(1,0,16,24),(1,1,u32::MAX,7)]{
+        for fault in [false,true]{
+            let mut pending = Some(addr);
+            let result = ROOT(x,y,u32::MAX,16,32,|a,w| {
+                assert_eq!((pending.take(),w),(Some(a),4));
+                if fault { Err(a) } else { Ok(a) }
+            });
+            assert_eq!(result,if fault {Err(addr)} else {Ok(expected)});
+            assert_eq!(pending,None);
+        }
+    }
+}
+"#;
+    common::compile_and_run(
+        "nested-loads",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+    for cfg in [
+        format!("{limits}\nnested_joins=false"),
+        limits.replace("12", "11"),
+        limits.replace("depth=2", "depth=1"),
+    ] {
+        assert!(
+            profiled(&cfg, &code, &[]).skipped.contains_key(&0x1000),
+            "{cfg}"
+        );
+    }
+}
+
+#[test]
+fn a_side_return_cannot_be_folded_into_the_shared_path() {
+    let code = [
+        0x85, 0xc9, 0x74, 6, // test ecx,ecx; jz tail
+        0x85, 0xd2, 0x74, 2, // test edx,edx; jz tail
+        0x40, 0xc3, // inc eax; ret
+        0x83, 0xc0, 7, 0xc3, // tail: add eax,7; ret
+    ];
+    let t = profiled("", &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    let test = r#"
+fn main(){
+    for (x,y,result) in [(0,0,12),(0,1,12),(1,0,12),(1,1,6)]{
+        assert_eq!(ROOT(5,x,y),result);
+    }
+}
+"#;
+    common::compile_and_run(
+        "side-return",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+}

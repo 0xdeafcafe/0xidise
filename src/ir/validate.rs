@@ -309,7 +309,7 @@ fn block(
     }
     match (&body.exit, links.join_arm) {
         (Exit::Yield(_), false) => return Err(error(None, "yield outside join arm")),
-        (Exit::Yield(_), true) | (_, false) => {}
+        (Exit::Yield(_) | Exit::Join { .. }, true) | (_, false) => {}
         (_, true) => return Err(error(None, "join arm must end in yield")),
     }
     let mut wide = false;
@@ -647,8 +647,29 @@ impl Plan {
         if matches!(body.exit, Exit::Loop { .. }) {
             return;
         }
-        views::children(body, self, |b, p| p.count_iteration(b, outputs, live));
+        if let Exit::Join { next, .. } = &body.exit {
+            // Only the continuation can reach this loop's back edge.
+            self.children[2].count_iteration(next, outputs, live);
+        } else {
+            views::children(body, self, |b, p| p.count_iteration(b, outputs, live));
+        }
         self.count_block(body, outputs, live);
+    }
+
+    // Inside a join arm the enclosing yield mask belongs to the final
+    // continuation. Each nested pair of arms has its own mask, derived
+    // from that continuation's uses, not the enclosing result positions.
+    fn count_arm(&mut self, body: &Block, outputs: &[bool]) {
+        if let Exit::Join { next, .. } = &body.exit {
+            self.children[2].count_arm(next, outputs);
+        }
+        self.count_block(body, outputs, &[]);
+    }
+
+    fn arm_has_effects(&self) -> bool {
+        // These flags include every nested arm and its continuation.
+        // Fences, frame checks and target checks use the write channel.
+        self.reads || self.writes || self.divides
     }
 
     fn count_block(&mut self, body: &Block, outputs: &[bool], live: &[bool]) {
@@ -663,10 +684,10 @@ impl Plan {
                 .iter()
                 .map(|&count| count != 0)
                 .collect();
-            left.count_block(yes, &values, &[]);
-            right.count_block(no, &values, &[]);
+            left.count_arm(yes, &values);
+            right.count_arm(no, &values);
             test_needed =
-                values.contains(&true) || yes.ops.iter().chain(&no.ops).any(|op| op.has_effect());
+                values.contains(&true) || left.arm_has_effects() || right.arm_has_effects();
         }
         let uses = &mut self.uses;
         uses.fill(0);
@@ -890,6 +911,72 @@ mod tests {
         assert_eq!(plan.children[0].uses, [0, 1, 1, 0]);
         assert_eq!(plan.children[1].uses, [0, 1]);
         assert!(plan.reads);
+    }
+
+    #[test]
+    fn nested_joins_recount_inner_values_in_outer_yield_order() {
+        let mut inner = joined(
+            arm(vec![Slot(1), Slot(3)]),
+            arm(vec![Slot(1), 8u32.into()]),
+            arm(vec![Slot(5), Slot(4)]),
+        )
+        .body;
+        let Exit::Join { condition, .. } = &mut inner.exit else {
+            unreachable!()
+        };
+        *condition = Slot(2);
+        let mut f = joined(
+            inner,
+            arm(vec![0u32.into(), Slot(1)]),
+            Block::returning(Slot(4)),
+        );
+        f.inputs
+            .extend([("other".into(), Type::Bool), ("selected".into(), Type::U32)]);
+        let analyse_join = |f: &Function| analyse(f, None, &Linker::default(), false).unwrap();
+        let plan = analyse_join(&f);
+        // The continuation uses only the first outer yield. That selects
+        // the second inner yield, so the first input word is dead.
+        assert_eq!(plan.uses, [1, 0, 1, 1]);
+        assert_eq!(&plan.children[0].children[2].uses[4..], &[0, 1]);
+        let Exit::Join { next, .. } = &mut f.body.exit else {
+            unreachable!()
+        };
+        next.exit = Exit::Return(0u32.into());
+        assert_eq!(analyse_join(&f).uses, [0; 4]);
+        let Exit::Join { yes: inner, .. } = &mut f.body.exit else {
+            unreachable!()
+        };
+        let Exit::Join { yes, .. } = &mut inner.exit else {
+            unreachable!()
+        };
+        yes.ops.push(Op::CheckTarget {
+            actual: Slot(3),
+            expected: 8,
+        });
+        let plan = analyse_join(&f);
+        assert!(plan.checks_target);
+        assert_eq!(plan.uses, [1, 0, 1, 1]);
+    }
+
+    #[test]
+    fn nested_continuations_must_yield_in_their_own_scope() {
+        let inspect = |next: Block| {
+            let inner = joined(arm(vec![Slot(1)]), arm(vec![Slot(1)]), next).body;
+            joined(inner, arm(vec![Slot(1)]), Block::returning(Slot(2)))
+                .compile()
+                .unwrap_err()
+        };
+        let err = inspect(Block::returning(Slot(2)));
+        assert_eq!(err.path, [true]);
+        assert_eq!(err.message, "join arm must end in yield");
+        assert_eq!(
+            inspect(arm(vec![Slot(3)])).message,
+            "slot is not defined on this path"
+        );
+        assert_eq!(
+            inspect(arm(vec![Slot(0)])).message,
+            "join yield types differ"
+        );
     }
 
     #[test]

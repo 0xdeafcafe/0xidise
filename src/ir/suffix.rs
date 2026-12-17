@@ -98,6 +98,29 @@ pub(super) fn join(condition: Value, yes: &Block, no: &Block, plan: &Plan) -> Op
     Some(joined)
 }
 
+// A while body can leave through the same cleanup as the header. Shift the
+// cleanup's own temporaries past the body's private slots, never the other
+// way around: a value produced in the body must not alias a loop parameter.
+pub(super) fn same_cleanup(after: &Block, start: usize, arm: &Block, scope: usize) -> bool {
+    if scope < start
+        || after.ops.len() != arm.ops.len()
+        || !matches!(
+            after.exit,
+            Exit::Return(_) | Exit::ReturnWithStack { .. } | Exit::ReturnMany { .. }
+        )
+        || std::mem::discriminant(&after.exit) != std::mem::discriminant(&arm.exit)
+    {
+        return false;
+    }
+    let mut shifted = after.clone();
+    remap(&mut shifted, &|v| match v {
+        Slot(i) if i >= start => Slot(i + (scope - start)),
+        _ => v,
+    })
+    .is_some()
+        && shifted == *arm
+}
+
 // The two arms have independent slots after the split. Renumber every
 // reference, including those in deeper scopes. Leave calls and nested
 // loops alone, as they introduce their own parameters and linking rules.

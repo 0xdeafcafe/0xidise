@@ -20,6 +20,8 @@ denormals_are_zero = false
 [analysis]
 bridge_calls = false
 branch_joins = true
+nested_joins = true
+shared_loop_exits = true
 jump_tables = true
 runtime_stack_checks = true
 xmm_inputs = true

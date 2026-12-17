@@ -1,5 +1,5 @@
 //! Lower 32-bit x86 functions to the portable IR.
-//! Straight-line arms can yield changed registers to a shared continuation.
+//! Conditional arms can yield changed registers to a shared continuation.
 //! Keep separate copies of the paths when their state cannot be reconciled.
 mod carry;
 mod compare;
@@ -42,6 +42,8 @@ pub(super) struct Context<'a> {
     pub loop_cleanup: Option<(u32, u16)>,
     in_case: bool,
     continuations: usize,
+    loop_exits: bool,
+    pub loop_members: Option<BTreeSet<u32>>,
     pub slots: Option<&'a super::externals::Slots>,
     profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
@@ -65,6 +67,8 @@ impl<'a> Context<'a> {
             loop_cleanup: None,
             in_case: false,
             continuations: 0,
+            loop_exits: false,
+            loop_members: None,
             slots: None,
             profile,
             callees,
@@ -140,6 +144,25 @@ pub(super) fn lift(
     code: &BTreeMap<u32, Instruction>,
     cx: &mut Context<'_>,
 ) -> Result<Function> {
+    let result = with_inputs(entry, code, cx);
+    // Resolve a known stack deficit first. Retrying with a fresh CFG here
+    // would discard the call site's cleanup before the linker can check it.
+    if matches!(result, Err("cycle"))
+        && cx.loop_cleanup.is_none()
+        && cx.profile.analysis.shared_loop_exits
+    {
+        cx.reset();
+        cx.loop_exits = true;
+        return with_inputs(entry, code, cx);
+    }
+    result
+}
+
+fn with_inputs(
+    entry: u32,
+    code: &BTreeMap<u32, Instruction>,
+    cx: &mut Context<'_>,
+) -> Result<Function> {
     // Keep the small signature on the fast path. Retry only when an
     // instruction or callee needs a lane or segment base. A call kills
     // all XMM lanes. Segment bases stay fixed for a translated call chain.
@@ -152,16 +175,23 @@ pub(super) fn lift(
         Err("unknown segment base") if cx.profile.analysis.segment_inputs => {}
         _ => return result,
     }
-    *cx = Context {
-        image: cx.image,
-        slots: cx.slots,
-        headers: cx.headers,
-        bridges: cx.bridges,
-        host_sites: cx.host_sites,
-        indirect: cx.indirect,
-        ..Context::new(cx.callees, cx.abi.outputs, cx.profile)
-    };
+    cx.reset();
     lower(entry, code, cx, true)
+}
+
+impl Context<'_> {
+    fn reset(&mut self) {
+        *self = Context {
+            image: self.image,
+            slots: self.slots,
+            headers: self.headers,
+            bridges: self.bridges,
+            host_sites: self.host_sites,
+            indirect: self.indirect,
+            loop_exits: self.loop_exits,
+            ..Context::new(self.callees, self.abi.outputs, self.profile)
+        };
+    }
 }
 
 impl Abi {
@@ -334,7 +364,7 @@ impl State {
                 if region.is_header(pc) && path.contains(&pc) {
                     break region.resume(b.state, pc)?;
                 }
-                if !(region.start..=region.end).contains(&pc) {
+                if !region.contains(pc, cx) {
                     b.state.region = None;
                 }
             }
@@ -619,7 +649,7 @@ impl State {
                 };
                 if cx.profile.analysis.branch_joins
                     && depth < cx.profile.analysis.max_branch_depth
-                    && let Some(join) = b.state.join(code, pc, i.next_ip32(), &path, cx)
+                    && let Some(join) = b.state.join(code, pc, i.next_ip32(), &path, depth, cx)
                 {
                     break join.lower(condition, code, path, depth, cx)?;
                 }
