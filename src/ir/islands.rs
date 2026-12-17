@@ -20,6 +20,12 @@ impl LinkedGraph {
     /// views. Earlier definitions are imports and host dispatch is external.
     /// Groups are sorted by lowest guest address, regardless of root order.
     pub fn islands(&self) -> Vec<Island<'_>> {
+        self.partition(None)
+    }
+
+    // Project crates share one namespace per inferred topic. Calls to
+    // independent shared leaves become imports instead of joining callers.
+    pub(super) fn partition(&self, shared: Option<&BTreeSet<u32>>) -> Vec<Island<'_>> {
         let mut neighbours: BTreeMap<u32, Vec<u32>> =
             self.functions.keys().map(|&id| (id, Vec::new())).collect();
         let mut connect = |a, b| {
@@ -28,9 +34,18 @@ impl LinkedGraph {
                 neighbours.get_mut(&b).unwrap().push(a);
             }
         };
+        let mut topics = BTreeMap::new();
         for (&id, function) in &self.functions {
+            if shared.is_some()
+                && let Some((topic, _)) = function.symbol.split_once("::")
+                && let Some(peer) = topics.insert(topic, id)
+            {
+                connect(id, peer);
+            }
             for &target in &function.linked_targets {
-                connect(id, target);
+                if !shared.is_some_and(|s| s.contains(&target)) {
+                    connect(id, target);
+                }
             }
         }
         // A chain connects all users of the view without building a clique.

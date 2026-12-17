@@ -14,6 +14,8 @@ mod link;
 pub use layouts::{LayoutIndex, LayoutInference};
 mod memory;
 mod naming;
+mod project;
+pub use project::Project;
 mod simplify;
 mod stack;
 mod symbols;

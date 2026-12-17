@@ -3,21 +3,24 @@
 ## From a binary
 
 ```sh
-cargo run --release -- binary app.exe --report entries.tsv > app.rs
+cargo run --release -- binary app.exe --out recovered
+cargo build --manifest-path recovered/Cargo.toml --workspace --offline
 ```
 
-The report is optional. Give it a new path. Diagnostics go to stderr. The [library](src/binary/mod.rs) exposes the same result.
+The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the current directory. Use a new directory each time. The export includes `entries.tsv`, `controls.tsv` and the effective settings in `profile.txt`. Diagnostics go to stderr.
+
+For a single Rust stream use `--stdout` instead of `--out`. Both modes accept `--report FILE` and `--controls FILE` for separate copies of the reports at new paths.
 
 ```rust
 let image = std::fs::read(path)?;
 let translation = oxidise::binary::translate(&image)?;
-println!("{}", translation.source());
+translation.write_project(std::path::Path::new("recovered"), false)?;
 ```
 
 ### Target profiles
 
 ```sh
-cargo run --release -- binary app.exe --profile examples/x86.toml --controls controls.tsv > app.rs
+cargo run --release -- binary app.exe --profile examples/x86.toml
 ```
 
 [The example](examples/x86.toml) lists the defaults. Omit any section or field to inherit it. Unknown keys fail. The [library](src/binary/profile.rs) accepts `Profile::from_toml(text)?` and `translate_with_profile(bytes, &profile)`.
@@ -77,7 +80,7 @@ result = "i32"
 | `--externals api.toml` | `Host::dispatch` with the slot address and argument words. Supply your own implementation. |
 | Add `--hooks` | A typed `Hooks` host with one replaceable handler per declaration when the graph uses external calls. |
 
-Use `Externals::from_toml` and `translate_with_externals(bytes, &profile, &externals)` from Rust. Pick `source()` or `source_with_hooks()`.
+Use `Externals::from_toml` and `translate_with_externals(bytes, &profile, &externals)` from Rust. Pass `true` to `translation.write_project(dir, true)?` for hooks. For a string, pick `source()` or `source_with_hooks()`.
 
 The [lifter](src/binary/lift.rs) recognises `call [slot]` and direct calls to `jmp [slot]` thunks. It assumes fixed bindings and forward string direction. It writes the return address, reads up to 32 stack words in argument order, then dispatches. The host preserves callee-saved registers and returns one word in EAX. ECX, EDX, flags and XMM values become unavailable. `stdcall` pops the declared arguments. With `cdecl` the caller cleans up. `u32`, `i32` and `ptr` occupy one word each. `GuestPtr(u32)` is a guest address. Register-based and variadic signatures need a different boundary.
 
@@ -129,14 +132,21 @@ Inputs get the first slots. Each operation adds one, except stores. Branches inh
 Return `Ok(None)` for a missing dependency. Scalar calls can use `Host::dispatch`. Missing roots and unresolved tuple calls fail the link. Inspect `graph.boundaries` and `calls_host`. Emit the views and functions together.
 
 ```rust
-println!("{}", graph.source());
+graph.write_project(std::path::Path::new("recovered"))?;
 ```
 
 Readers take a callback. Writers share [Memory](src/ir/memory.rs). [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
 
 ## Splitting the output
 
-[`graph.islands()`](src/ir/islands.rs) groups functions by direct calls and shared views. Each group is a candidate for a separate crate.
+The [exporter](src/ir/project.rs) writes a library called `oxidised`. Import it as a path dependency or use individual crates. No network access is needed to build them.
+
+* Each crate's README links functions to definitions and callees. Search `index.tsv` by address or symbol.
+* Callers share an `ox_shared` dependency for ungrouped leaves with multiple callers, no shared views and no host calls.
+* Direct calls elsewhere, shared views and common module names keep functions together. Named groups and groups with at least eight functions get their own crates. Smaller groups share crates by behaviour, up to 1,024 functions each.
+* `ox_runtime` supplies the common memory and host interfaces. Two independent crates can still touch the same guest memory.
+
+Use [`graph.islands()`](src/ir/islands.rs) to inspect raw groups by direct calls and shared views before packaging.
 
 ```rust
 for island in graph.islands() {
@@ -145,7 +155,7 @@ for island in graph.islands() {
 }
 ```
 
-Keep the group's views and functions in one module. Import earlier definitions from `imports` and supply the same memory and host traits across crates. Two groups can still touch the same guest memory. [Tests](tests/graph.rs).
+Include all directly linked definitions in one graph before exporting. Missing definitions fail the export. [Tests](tests/graph.rs).
 
 ## Control flow
 
@@ -190,7 +200,7 @@ println!("{}", graph.source());
 
 [Module scores](src/ir/topics.rs) rank terms shared by distinct strings. Split mixed-case words and acronyms before folding case, so `HTTPServer` gives `http_server`. A diagnostic shared by three or more independently named modules counts as shared noise. Functions with only those messages or no strings get a second pass over callers, callees, two-hop links and optionally the four functions on either side. Each source votes once. Predictions never feed back into the graph. `supported` needs two independent anchors and a lead of 0.20.
 
-When directly connected functions suggest competing modules, a [second classifier](examples/train_topics.rs) looks at who calls whom. A candidate needs at least two direct anchors for this boost. A reciprocal pair counts as one anchor.
+The [string classifier](examples/train_topics.rs) uses punctuation, spacing and formatting around each term to filter prose before ranking. It sees how the term appears here and across the image. When connected functions suggest competing modules, another classifier looks at who calls whom. A candidate needs at least two direct anchors for this boost. A reciprocal pair counts as one anchor.
 
 `calibrate()` hides each function's strings in one of five folds, then groups the top predictions by score decile. `rate(&ranked)` gives the number of trials and exact token matches. `preferred` needs at least ten trials and a smoothed hit rate of 75%. That's an estimate of recovering a word in a hidden string. The original source name is still unknown.
 

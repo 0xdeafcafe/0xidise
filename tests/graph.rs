@@ -367,3 +367,93 @@ fn each_closed_island_compiles_on_its_own_with_its_views() {
         common::compile_and_run(&format!("island-{id}"), &src);
     }
 }
+
+#[test]
+fn cargo_workspace_runs_shared_calls_and_indexes_every_definition() {
+    use std::{fs, process::Command};
+    let mut symbols = oxidise::ir::Symbols::default();
+    for (id, name) in [(2, "queue"), (3, "pool")] {
+        symbols.functions.insert(id, (name.into(), "next".into()));
+    }
+    let mut graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named([3, 2], |id| {
+            let f = if id == 1 {
+                node(
+                    vec![Op::Binary(Add, Slot(0), 1u32.into())],
+                    Exit::Return(Slot(1)),
+                )
+            } else {
+                edge(1)
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-project-{}", std::process::id()));
+    let stats = graph.write_project(&dir).unwrap();
+    assert_eq!(
+        (stats.functions, stats.crates, stats.cross_crate_calls),
+        (3, 3, 2)
+    );
+    assert_eq!(
+        graph.write_project(&dir).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    assert!(read("crates/topic_queue/Cargo.toml").contains("path = \"../shared\""));
+    assert!(read("crates/topic_queue/README.md").contains("../../crates/shared/src/"));
+    let index = read("index.tsv");
+    assert_eq!(index.lines().count(), 4);
+    for row in index.lines().skip(1) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let symbol = fields[1].rsplit("::").next().unwrap();
+        let line = fields[4].parse::<usize>().unwrap();
+        assert!(
+            read(fields[3])
+                .lines()
+                .nth(line - 1)
+                .unwrap()
+                .starts_with(&format!("pub fn {symbol}"))
+        );
+    }
+    fs::create_dir(dir.join("examples")).unwrap();
+    fs::write(
+        dir.join("examples/check.rs"),
+        r#"
+fn main() {
+    assert_eq!(oxidised::queue::next(41), 42);
+    assert_eq!(oxidised::pool::next(u32::MAX), 0);
+}"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new(env!("CARGO"))
+            .args(["run", "--quiet", "--offline", "--example", "check"])
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    graph.functions.remove(&1);
+    let broken = dir.join("incomplete");
+    assert!(graph.write_project(&broken).is_err());
+    assert!(!broken.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn large_sets_of_independent_functions_roll_over_between_crates() {
+    let graph = Linker::default()
+        .link_from(1..=1025, |_| {
+            Ok(Some((node(vec![], Exit::Return(Slot(0))), None)))
+        })
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-pages-{}", std::process::id()));
+    let project = graph.write_project(&dir).unwrap();
+    assert_eq!((project.crates, project.functions), (2, 1025));
+    let index = std::fs::read_to_string(dir.join("index.tsv")).unwrap();
+    assert_eq!(index.lines().count(), 1026);
+    assert!(index.lines().last().unwrap().contains("pure_00000401"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

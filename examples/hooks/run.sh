@@ -21,7 +21,7 @@ lld-link /dll /noentry /nodefaultlib /base:0x10000000 /out:client.dll client.obj
 if [ "$#" -eq 0 ]; then
     set -- cargo run --quiet --manifest-path "$here/../../Cargo.toml" --
 fi
-"$@" binary client.dll \
+"$@" binary client.dll --stdout \
     --externals "$here/externals.toml" --hooks > generated.rs
 cp "$here/host.rs" .
 rustc --edition 2024 host.rs -o host

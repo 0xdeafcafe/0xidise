@@ -12,8 +12,25 @@ You'll need Rust and [Git LFS](https://git-lfs.com/). The four model files get c
 
 ```sh
 git lfs pull
-cargo run --release -- binary app.exe --report entries.tsv > app.rs
+cargo run --release -- binary app.exe
+cargo check --manifest-path app-rust/Cargo.toml --workspace --offline
 ```
+
+Open `app-rust/README.md`. Pick a crate, then follow a function straight to its Rust or any of the functions it calls.
+
+```text
+app-rust/
+├── Cargo.toml
+├── src/lib.rs         re-exports the recovered functions
+├── crates/
+│   ├── runtime/       guest memory and optional hooks
+│   ├── shared/        helpers used across crates
+│   └── …              recovered modules and groups
+├── index.tsv          address → crate, file, line and calls
+└── entries.tsv        what got through and what didn't
+```
+
+Use `--out DIR` to pick a new directory. [Bring your own host](REFERENCE.md#external-calls) to run code that needs memory or external APIs.
 
 | Input | Support |
 |---|---|
@@ -21,8 +38,6 @@ cargo run --release -- binary app.exe --report entries.tsv > app.rs
 | Windows, x86-64 (PE32+) | No Win64 lifter yet |
 | Linux, x86 (ELF32) | Reads executables and shared objects |
 | Original Xbox (XBE) | Reads the extracted executable |
-
-If the binary calls something you don't have, [declare the signature](REFERENCE.md#external-calls). You can supply the implementation later.
 
 ## From this
 
@@ -83,6 +98,8 @@ flowchart TD
     F --> N[Bundled neural nets]
     E --> N
     E --> R[Rust modules]
+    R --> P[Cargo workspace]
+    P --> I[Linked crates and source index]
     R -. external calls .-> T[Your host or generated hooks]
     N -. suggest names .-> R
 ```
@@ -95,7 +112,8 @@ flowchart TD
 | 4. [Recover fields](src/ir/views.rs) | Follow pointers across calls. If a field consistently points at another record, give it a typed accessor. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
-| 7. [Emit Rust](src/ir/emit.rs) | Recover loops, early returns, short-circuit conditions and `match`. Split the graph into [islands](src/ir/islands.rs) for separate crates. |
+| 7. [Emit Rust](src/ir/emit.rs) | Recover loops, early returns, short-circuit conditions and `match`. |
+| 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together, pull out common helpers and link crates with Cargo path dependencies. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
 [Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.

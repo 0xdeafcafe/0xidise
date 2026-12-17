@@ -40,6 +40,25 @@ pub struct Translation {
 }
 
 impl Translation {
+    /// Write editable Rust crates, a source index and translation diagnostics.
+    pub fn write_project(
+        &self,
+        dir: &std::path::Path,
+        hooks: bool,
+    ) -> std::io::Result<crate::ir::Project> {
+        let runtime =
+            (hooks && !self.graph.boundaries.is_empty()).then(|| externals::runtime(&self.slots));
+        self.graph.write_workspace(
+            dir,
+            runtime.as_deref(),
+            &[
+                ("entries.tsv", self.report()),
+                ("controls.tsv", self.control_report()),
+                ("profile.txt", format!("{:#?}\n", self.profile)),
+            ],
+        )
+    }
+
     pub fn source(&self) -> String {
         self.render(false)
     }

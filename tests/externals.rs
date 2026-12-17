@@ -239,3 +239,62 @@ fn nested_imports_do_not_leak_a_volatile_result_to_the_caller() {
         "unavailable EDX result after external call"
     );
 }
+
+#[test]
+fn binary_defaults_to_a_project_and_keeps_stdout_explicit() {
+    use std::{fs, process::Command};
+    let dir = std::env::temp_dir().join(format!("oxidise-cli-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let code = [CALL, &[0x40, 0xc3]].concat();
+    fs::write(dir.join("client.dll"), pe(&code)).unwrap();
+    fs::write(dir.join("calls.toml"), CONFIG).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_oxidise"))
+            .current_dir(&dir)
+            .args([
+                "binary",
+                "client.dll",
+                "--externals",
+                "calls.toml",
+                "--hooks",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = run(&[]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stdout.is_empty());
+    let root = dir.join("client-rust");
+    for path in [
+        "Cargo.toml",
+        "src/lib.rs",
+        "entries.tsv",
+        "controls.tsv",
+        "profile.txt",
+        "index.tsv",
+    ] {
+        assert!(root.join(path).is_file(), "{path}");
+    }
+    let runtime = fs::read_to_string(root.join("crates/runtime/src/lib.rs")).unwrap();
+    assert!(runtime.contains("struct Hooks"));
+    assert!(!run(&[]).status.success());
+    assert!(!run(&["--stdout", "--out", "other"]).status.success());
+    assert!(!dir.join("other").exists());
+    let result = run(&["--stdout"]);
+    assert!(result.status.success());
+    assert_eq!(
+        result.stdout,
+        compile(&code, CONFIG)
+            .unwrap()
+            .source_with_hooks()
+            .as_bytes()
+    );
+    assert!(run(&["--out", "other"]).status.success());
+    assert!(dir.join("other/Cargo.toml").is_file());
+    fs::remove_dir_all(dir).unwrap();
+}

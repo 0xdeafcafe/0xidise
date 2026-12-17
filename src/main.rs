@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--profile FILE] [--externals FILE [--hooks]] [--report FILE] [--controls FILE] > output.rs\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE [--hooks]] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -56,12 +56,18 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--profile FILE] [--externals FILE [--hooks]] [--report FILE] [--controls FILE] > output.rs";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE [--hooks]] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
+    let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
     let (mut external, mut hooks) = (None, false);
     while let Some(flag) = args.next() {
-        let slot = if flag == "--hooks" && !hooks {
+        let slot = if flag == "--stdout" && !stdout {
+            stdout = true;
+            continue;
+        } else if flag == "--out" {
+            &mut output
+        } else if flag == "--hooks" && !hooks {
             hooks = true;
             continue;
         } else if flag == "--externals" {
@@ -78,6 +84,9 @@ fn binary() -> Result<(), String> {
         if slot.replace(args.next().ok_or(usage)?).is_some() {
             return Err(format!("duplicate option {}", flag.display()));
         }
+    }
+    if stdout && output.is_some() {
+        return Err("choose --out DIR or --stdout".into());
     }
     let profile = if let Some(file) = config {
         let text =
@@ -130,6 +139,26 @@ fn binary() -> Result<(), String> {
     }
     if count == 0 {
         return Err("no supported functions".into());
+    }
+    if !stdout {
+        let dir = output.map(std::path::PathBuf::from).unwrap_or_else(|| {
+            let mut stem = std::path::Path::new(&path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_owned();
+            stem.push("-rust");
+            stem.into()
+        });
+        let project = result
+            .write_project(&dir, hooks)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        eprintln!(
+            "{} implementation crates, {} cross-crate calls. Open {}",
+            project.crates,
+            project.cross_crate_calls,
+            dir.join("README.md").display()
+        );
+        return Ok(());
     }
     use std::io::Write;
     let source = if hooks {

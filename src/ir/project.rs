@@ -1,0 +1,446 @@
+//! Write a closed link graph as an offline Cargo workspace. Module names
+//! are hints. Only observed calls and shared layouts determine dependencies.
+use super::{HOST_SOURCE, LinkedGraph, MEMORY_SOURCE, RecoveredStruct, RustFunction, symbols};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+
+#[derive(Debug)]
+pub struct Project {
+    /// Implementation crates, excluding the root library and guest interface.
+    pub crates: usize,
+    pub functions: usize,
+    /// Number of direct call sites across implementation crates.
+    pub cross_crate_calls: usize,
+}
+
+#[derive(Default)]
+struct Unit<'a> {
+    functions: BTreeMap<u32, &'a RustFunction>,
+    views: Vec<&'a RecoveredStruct>,
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+impl LinkedGraph {
+    /// Every directly linked definition must be present. Unresolved host
+    /// boundaries use the shared guest interface and keep their error paths.
+    pub fn write_project(&self, dir: &Path) -> io::Result<Project> {
+        self.write_workspace(dir, None, &[])
+    }
+
+    fn packages(&self) -> io::Result<BTreeMap<String, Unit<'_>>> {
+        let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
+        for (&id, f) in &self.functions {
+            for &target in &f.linked_targets {
+                if !self.functions.contains_key(&target) {
+                    return Err(invalid(format!(
+                        "missing definition {target:#x} called by {id:#x}"
+                    )));
+                }
+                callers.entry(target).or_default().insert(id);
+            }
+        }
+        let owners: BTreeSet<_> = self
+            .structs
+            .iter()
+            .flat_map(|v| v.functions.iter().copied())
+            .collect();
+        // Hoist only leaf helpers with multiple independent callers. They
+        // cannot depend back on a caller or take a shared record with them.
+        let shared: BTreeSet<_> = callers
+            .iter()
+            .filter_map(|(&id, from)| {
+                let f = &self.functions[&id];
+                (from.len() > 1
+                    && f.linked_targets.is_empty()
+                    && !f.calls_host
+                    && !owners.contains(&id)
+                    && !f.symbol.contains("::"))
+                .then_some(id)
+            })
+            .collect();
+
+        // Bound each catch-all crate to 32 full pages. Roll over between
+        // islands so a call or shared record is never split by the limit.
+        let mut buckets = BTreeMap::new();
+        let mut bucket = |role: &'static str, size: usize, id: u32| {
+            let (name, count) = buckets.entry(role).or_insert_with(|| (role.to_owned(), 0));
+            if *count + size > 1024 {
+                *name = format!("{role}_{id:08x}");
+                *count = 0;
+            }
+            *count += size;
+            name.clone()
+        };
+        let mut units = BTreeMap::<String, Unit>::new();
+        for island in self.partition(Some(&shared)) {
+            let (&id, first) = island.functions.first_key_value().unwrap();
+            let topics: BTreeSet<_> = island
+                .functions
+                .values()
+                .filter_map(|f| f.symbol.split_once("::").map(|p| p.0))
+                .collect();
+            for name in &topics {
+                if name.len() > 96 || !symbols::module_name(name) {
+                    return Err(invalid("invalid project module name"));
+                }
+            }
+            let name = if shared.contains(&id) {
+                "shared".into()
+            } else if let Some(topic) = topics.first() {
+                if topics.len() == 1 {
+                    format!("topic_{topic}")
+                } else if topics.len() <= 3 && topics.iter().map(|s| s.len()).sum::<usize>() <= 60 {
+                    format!("group_{}", topics.into_iter().collect::<Vec<_>>().join("_"))
+                } else {
+                    format!("group_{id:08x}")
+                }
+            } else if island.functions.len() >= 8 {
+                format!("group_{id:08x}")
+            } else if island.functions.len() > 1 || !first.linked_targets.is_empty() {
+                bucket("linked", island.functions.len(), id)
+            } else if first.calls_host {
+                bucket("external", 1, id)
+            } else if first.writes_memory {
+                bucket("writers", 1, id)
+            } else if first.reads_memory {
+                bucket("readers", 1, id)
+            } else {
+                bucket("pure", 1, id)
+            };
+            let unit = units.entry(name).or_default();
+            unit.functions.extend(island.functions);
+            unit.views.extend(island.structs);
+        }
+        Ok(units)
+    }
+
+    pub(crate) fn write_workspace(
+        &self,
+        dir: &Path,
+        hooks: Option<&str>,
+        reports: &[(&str, String)],
+    ) -> io::Result<Project> {
+        if self.functions.is_empty() {
+            return Err(invalid("no supported functions"));
+        }
+        let units = self.packages()?;
+        let mut project = Project {
+            crates: units.len(),
+            functions: self.functions.len(),
+            cross_crate_calls: 0,
+        };
+        let mut files = Files::default();
+        let host = self.functions.values().any(|f| f.calls_host);
+        let mut runtime = MEMORY_SOURCE.to_string();
+        if host {
+            runtime.push_str(HOST_SOURCE);
+            runtime.push_str(hooks.unwrap_or_default());
+        }
+        files.add("crates/runtime/src/lib.rs", runtime);
+        files.add("crates/runtime/Cargo.toml", manifest("ox_runtime"));
+        let mut root = manifest("oxidised");
+        root.push_str("\n[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[dependencies]\nox_runtime = { path = \"crates/runtime\" }\n");
+        let mut exports = String::from("pub use ::ox_runtime::*;\n");
+        let mut readme = String::from(
+            "# Recovered Rust\n\nRun `cargo check --workspace --offline`. The root library re-exports every recovered function. [Index](index.tsv) maps guest addresses to source files and calls.\n\n[Guest interfaces](crates/runtime/src/lib.rs) define memory and external calls. Isolated crates can still access the same guest memory.\n\n| Crate | Functions | Views | Direct imports |\n|---|---:|---:|---:|\n",
+        );
+        for (name, unit) in &units {
+            writeln!(root, "ox_{name} = {{ path = \"crates/{name}\" }}").unwrap();
+            writeln!(exports, "pub use ::ox_{name}::*;").unwrap();
+            let mut imports = BTreeMap::new();
+            for f in unit.functions.values() {
+                for &target in &f.linked_targets {
+                    if !unit.functions.contains_key(&target) {
+                        if !units
+                            .get("shared")
+                            .is_some_and(|u| u.functions.contains_key(&target))
+                        {
+                            return Err(invalid(format!(
+                                "unresolved cross-crate call to {target:#x}"
+                            )));
+                        }
+                        imports.insert(target, self.functions[&target].symbol.as_str());
+                        project.cross_crate_calls += 1;
+                    }
+                }
+            }
+            writeln!(
+                readme,
+                "| [{name}](crates/{name}/README.md) | {} | {} | {} |",
+                unit.functions.len(),
+                unit.views.len(),
+                imports.len()
+            )
+            .unwrap();
+            unit.write(name, imports, &mut files);
+        }
+        files.add("Cargo.toml", root);
+        files.add("src/lib.rs", exports);
+        let mut index = String::from("entry\tsymbol\tcrate\tfile\tline\tcallees\n");
+        for (&id, (name, file, line)) in &files.index {
+            let f = &self.functions[&id];
+            let calls = f
+                .linked_targets
+                .iter()
+                .map(|t| format!("{t:08x}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(
+                index,
+                "{id:08x}\t{}\t{name}\t{file}\t{line}\t{calls}",
+                f.symbol
+            )
+            .unwrap();
+        }
+        files.add("index.tsv", index);
+        for (name, unit) in &units {
+            let mut list = format!(
+                "# ox_{name}\n\n[Workspace](../../README.md) · [Manifest](Cargo.toml) · [Library](src/lib.rs)\n\n| Entry | Function | Calls |\n|---|---|---|\n"
+            );
+            let link = |id: &u32| {
+                let (owner, file, line) = &files.index[id];
+                let symbol = &self.functions[id].symbol;
+                let prefix = if owner == name {
+                    String::new()
+                } else {
+                    format!("ox_{owner}::")
+                };
+                format!("[`{prefix}{symbol}`](../../{file}#L{line})")
+            };
+            for (id, f) in &unit.functions {
+                let mut counts = BTreeMap::new();
+                for target in &f.linked_targets {
+                    *counts.entry(target).or_insert(0) += 1;
+                }
+                let calls = counts
+                    .into_iter()
+                    .map(|(target, n)| {
+                        if n == 1 {
+                            link(target)
+                        } else {
+                            format!("{} ×{n}", link(target))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(list, "| `{id:08x}` | {} | {calls} |", link(id)).unwrap();
+            }
+            files.add(&format!("crates/{name}/README.md"), list);
+        }
+        for (file, text) in reports {
+            writeln!(readme, "\n[{file}]({file})").unwrap();
+            files.add(file, text.clone());
+        }
+        files.add("README.md", readme);
+        files.add(".gitignore", "/target/\n".into());
+        files.save(dir)?;
+        Ok(project)
+    }
+}
+
+fn manifest(name: &str) -> String {
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n"
+    )
+}
+
+#[derive(Default)]
+struct Files {
+    source: BTreeMap<String, String>,
+    index: BTreeMap<u32, (String, String, usize)>,
+}
+
+impl Files {
+    fn add(&mut self, path: &str, content: String) {
+        assert!(self.source.insert(path.to_owned(), content).is_none());
+    }
+    fn save(self, dir: &Path) -> io::Result<()> {
+        // Never merge with a user's edited export or follow a pre-existing
+        // destination. Write the root manifest last.
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::create_dir(dir)?;
+        let write = |path: &str, text: &str| -> io::Result<()> {
+            let file = dir.join(path);
+            fs::create_dir_all(file.parent().unwrap())?;
+            fs::File::create_new(&file)?.write_all(text.as_bytes())
+        };
+        for (path, text) in &self.source {
+            if path != "Cargo.toml" {
+                write(path, text)?;
+            }
+        }
+        write("Cargo.toml", &self.source["Cargo.toml"])
+    }
+}
+
+impl Unit<'_> {
+    fn write(&self, name: &str, imports: BTreeMap<u32, &str>, files: &mut Files) {
+        let dir = format!("crates/{name}");
+        let mut manifest = manifest(&format!("ox_{name}"));
+        let mut lib = String::new();
+        let runtime = self
+            .functions
+            .values()
+            .any(|f| f.writes_memory || f.calls_host);
+        if runtime || !imports.is_empty() {
+            manifest.push_str("\n[dependencies]\n");
+        }
+        if runtime {
+            manifest.push_str("ox_runtime = { path = \"../runtime\" }\n");
+        }
+        if !imports.is_empty() {
+            manifest.push_str("ox_shared = { path = \"../shared\" }\n");
+            for symbol in imports.values() {
+                writeln!(lib, "use ::ox_shared::{symbol};").unwrap();
+            }
+        }
+        files.add(&format!("{dir}/Cargo.toml"), manifest);
+        let mut owners = BTreeMap::<u32, Vec<&str>>::new();
+        if !self.views.is_empty() {
+            lib.push_str("#[path = \"views/mod.rs\"]\nmod __views;\n");
+            let mut views = String::new();
+            for (i, chunk) in self.views.chunks(32).enumerate() {
+                let page = format!("records_{i:03}");
+                writeln!(views, "mod {page};\npub(crate) use {page}::*;").unwrap();
+                let mut source = String::new();
+                if chunk.iter().any(|v| v.source.contains("impl Memory")) {
+                    source.push_str("use ::ox_runtime::Memory;\n");
+                }
+                let children = chunk
+                    .iter()
+                    .flat_map(|v| v.fields.iter().filter_map(|f| f.pointee.as_deref()))
+                    .collect::<BTreeSet<_>>();
+                for child in children {
+                    if !chunk.iter().any(|v| v.name == child) {
+                        writeln!(source, "use super::{child};").unwrap();
+                    }
+                }
+                for v in chunk {
+                    for &id in &v.functions {
+                        owners.entry(id).or_default().push(&v.name);
+                    }
+                    writeln!(
+                        source,
+                        "\n{}",
+                        v.source
+                            .replace(
+                                &format!("struct {}(u32);", v.name),
+                                &format!("pub(crate) struct {}(pub(crate) u32);", v.name)
+                            )
+                            .replace("\n    fn ", "\n    pub(crate) fn ")
+                    )
+                    .unwrap();
+                }
+                files.add(&format!("{dir}/src/views/{page}.rs"), source);
+            }
+            files.add(&format!("{dir}/src/views/mod.rs"), views);
+        }
+        let mut groups = BTreeMap::<Option<&str>, Vec<(u32, &RustFunction)>>::new();
+        for (&id, &f) in &self.functions {
+            let topic = f.symbol.split_once("::").map(|p| p.0);
+            groups.entry(topic).or_default().push((id, f));
+        }
+        for (topic, functions) in groups {
+            let mut start = 0;
+            let mut pages = Vec::new();
+            while start < functions.len() {
+                let mut end = start;
+                let mut size = 0;
+                while end < functions.len() && end - start < 32 && size < 48 * 1024 {
+                    size += functions[end].1.source.len();
+                    end += 1;
+                }
+                let part = &functions[start..end];
+                let page = format!("part_{:08x}", part[0].0);
+                let file = if let Some(topic) = topic {
+                    if start == 0 && end == functions.len() {
+                        let file = format!("modules/{topic}.rs");
+                        writeln!(lib, "#[path = {file:?}]\npub mod {topic};").unwrap();
+                        file
+                    } else {
+                        let file = format!("modules/{topic}/{page}.rs");
+                        writeln!(lib, "#[path = {file:?}]\nmod {page};").unwrap();
+                        pages.push(page);
+                        file
+                    }
+                } else {
+                    writeln!(lib, "mod {page};").unwrap();
+                    pages.push(page.clone());
+                    format!("{page}.rs")
+                };
+                let path = format!("{dir}/src/{file}");
+                let mut uses = BTreeSet::new();
+                for &(id, f) in part {
+                    if f.calls_host {
+                        uses.insert("::ox_runtime::Host".to_owned());
+                        if f.source.contains("Transfer::") {
+                            uses.insert("::ox_runtime::Transfer".to_owned());
+                        }
+                    } else if f.writes_memory {
+                        uses.insert("::ox_runtime::Memory".to_owned());
+                    }
+                    for v in owners.get(&id).into_iter().flatten() {
+                        if f.source.contains(&format!("{v}(")) {
+                            uses.insert(format!("crate::__views::{v}"));
+                        }
+                    }
+                    if topic.is_none() {
+                        for target in &f.linked_targets {
+                            if !part.iter().any(|(id, _)| id == target) {
+                                let callee = self.functions.get(target).map_or_else(
+                                    || imports[target].to_owned(),
+                                    |f| f.symbol.clone(),
+                                );
+                                uses.insert(format!(
+                                    "super::{}",
+                                    callee.split("::").next().unwrap()
+                                ));
+                            }
+                        }
+                    }
+                }
+                let mut text = String::new();
+                for import in uses {
+                    writeln!(text, "use {import};").unwrap();
+                }
+                let mut line = text.lines().count() + 1;
+                for &(id, f) in part {
+                    if !text.is_empty() {
+                        text.push('\n');
+                        line += 1;
+                    }
+                    files
+                        .index
+                        .insert(id, (name.to_owned(), path.clone(), line));
+                    writeln!(text, "{}", f.source.trim_end()).unwrap();
+                    line += f.source.trim_end().lines().count();
+                }
+                files.add(&path, text);
+                start = end;
+            }
+            if pages.is_empty() {
+                continue;
+            }
+            if let Some(topic) = topic {
+                writeln!(lib, "pub mod {topic} {{").unwrap();
+                for page in pages {
+                    writeln!(lib, "    pub use super::{page}::*;").unwrap();
+                }
+                lib.push_str("}\n");
+            } else {
+                for page in pages {
+                    writeln!(lib, "pub use {page}::*;").unwrap();
+                }
+            }
+        }
+        files.add(&format!("{dir}/src/lib.rs"), lib);
+    }
+}
