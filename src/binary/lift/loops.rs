@@ -119,10 +119,10 @@ pub(super) struct Region {
     inner: Option<u32>,
     carried: u8,
     live_in: u8,
-    // At discovery, XMM low lanes written on any path. On entry, narrow
+    // At discovery, all lanes of XMM registers written on any path. On entry, narrow
     // this to lanes with a known initial value. Others still require a
     // dominating definition in the body before every use.
-    xmm: u8,
+    xmm: u32,
     calls: bool,
     direction: Direction,
 }
@@ -145,7 +145,7 @@ impl Region {
             return Err("unavailable x87 status at loop boundary");
         }
         let mut values: Vec<_> = self.registers().iter().map(|&r| state.regs[r]).collect();
-        for (r, lane) in state.xmm.iter().enumerate() {
+        for (r, lane) in state.xmm.iter().flatten().enumerate() {
             if self.xmm & (1 << r) != 0 {
                 values.push(lane.ok_or("unknown XMM value at loop boundary")?);
             }
@@ -182,9 +182,9 @@ impl Region {
         state.fp.comparison = None;
         if self.calls {
             // A previous iteration could have clobbered every XMM lane.
-            state.xmm = [None; 8];
+            state.xmm = [[None; 4]; 8];
         }
-        for (r, lane) in state.xmm.iter_mut().enumerate() {
+        for (r, lane) in state.xmm.iter_mut().flatten().enumerate() {
             if self.xmm & (1 << r) == 0 {
                 continue;
             }
@@ -242,7 +242,7 @@ pub(super) fn discover(
     let mut info = InstructionInfoFactory::new();
     let mut pending = BTreeMap::from([(start, (0u8, 0i32))]);
     let mut written = 0u8;
-    let mut xmm = 0u8;
+    let mut xmm = 0u32;
     let mut live = 0u8;
     let mut end = None;
     let mut inner = None;
@@ -331,7 +331,7 @@ pub(super) fn discover(
                     reg.access(),
                     OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
                 ) {
-                    xmm |= 1 << r.number();
+                    xmm |= 0xf << (4 * r.number());
                 }
                 continue;
             }

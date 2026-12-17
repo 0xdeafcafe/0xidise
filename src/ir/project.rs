@@ -311,7 +311,7 @@ impl Unit<'_> {
         let runtime = self
             .functions
             .values()
-            .any(|f| f.writes_memory || f.calls_host || f.uses_float32());
+            .any(|f| f.writes_memory || f.uses_wide_memory || f.calls_host || f.uses_float32());
         if runtime || !imports.is_empty() {
             manifest.push_str("\n[dependencies]\n");
         }
@@ -401,6 +401,9 @@ impl Unit<'_> {
                 let path = format!("{dir}/src/{file}");
                 let mut uses = BTreeSet::new();
                 for &(id, f) in part {
+                    if f.uses_wide_memory {
+                        uses.insert("::ox_runtime::WideMemory".to_owned());
+                    }
                     if f.uses_float32() {
                         uses.insert("::ox_runtime::Float32".to_owned());
                     }
@@ -416,7 +419,7 @@ impl Unit<'_> {
                         if f.source.contains("Transfer::") {
                             uses.insert("::ox_runtime::Transfer".to_owned());
                         }
-                    } else if f.writes_memory {
+                    } else if f.writes_memory && !f.uses_wide_memory {
                         uses.insert("::ox_runtime::Memory".to_owned());
                     }
                     for v in owners.get(&id).into_iter().flatten() {

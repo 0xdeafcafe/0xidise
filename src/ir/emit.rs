@@ -92,7 +92,9 @@ impl Access {
 fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
     use Binary::*;
     let (text, atomic) = match op {
-        Op::Store { .. } | Op::StoreFence => unreachable!("memory effect has no result"),
+        Op::Wide { .. } | Op::Store { .. } | Op::StoreFence => {
+            unreachable!("memory effect has no result")
+        }
         Op::Load { address, .. } => {
             let addr = get(address).text;
             let load = format!("{}?", access.read(&addr, ty.bits() / 8));
@@ -453,6 +455,67 @@ fn block(
         if summary.as_ref().is_some_and(|s| index >= s.start) {
             break;
         }
+        if let Op::Wide {
+            address,
+            width,
+            lane,
+            store,
+        } = op
+        {
+            // Validation guarantees a complete consecutive group. Emit one
+            // operation even if the caller only consumes a single word.
+            if lane != 0 {
+                continue;
+            }
+            let Access::Memory(memory) = access else {
+                unreachable!()
+            };
+            let address = resolve(address, &scope).text;
+            let n = width.words();
+            let alignment = width.alignment();
+            if store.is_some() {
+                let words = body.ops[index..index + n]
+                    .iter()
+                    .map(|op| {
+                        let Op::Wide { store: Some(v), .. } = *op else {
+                            unreachable!()
+                        };
+                        resolve(v, &scope).text
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(
+                    out,
+                    "{indent}{memory}.write_words({address}, {alignment}, [{words}])?;"
+                )
+                .unwrap();
+            } else {
+                let mut pattern = Vec::new();
+                for _ in 0..n {
+                    if plan.uses[scope.len()] == 0 {
+                        pattern.push("_".to_string());
+                        scope.push(None);
+                    } else {
+                        let name = fresh_name("word", &scope);
+                        pattern.push(name.clone());
+                        scope.push(Some(Expr {
+                            text: name,
+                            ty: Type::U32,
+                            atomic: true,
+                            float: None,
+                            view: None,
+                        }));
+                    }
+                }
+                writeln!(
+                    out,
+                    "{indent}let [{}] = {memory}.read_words::<{n}>({address}, {alignment})?;",
+                    pattern.join(", ")
+                )
+                .unwrap();
+            }
+            continue;
+        }
         let label = plan.labels.get(&index);
         let field = plan.fields.get(&index).map(|site| {
             let name = views.entry(site.slot).or_insert_with(|| {
@@ -805,7 +868,7 @@ fn block(
                         }
                     })
                     .collect::<Vec<_>>();
-                if link.writes || link.calls {
+                if link.writes || link.calls || link.wide {
                     let Access::Memory(name) = access else {
                         unreachable!()
                     };
@@ -1080,19 +1143,25 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
                 .join(", ")
         ),
     };
-    let access = if plan.calls || plan.writes {
+    let access = if plan.calls || plan.writes || plan.wide {
         let (prefix, interface) = if plan.word_calls {
             ("host", "WordHost")
         } else if plan.calls {
             ("host", "Host")
         } else {
-            ("memory", "Memory")
+            ("memory", if plan.wide { "WideMemory" } else { "Memory" })
         };
         let mut name = prefix.to_owned();
         while f.inputs.iter().any(|(param, _)| param == &name) {
             name.push('_');
         }
-        args.push(format!("{name}: &mut impl {interface}<Error = E>"));
+        if plan.calls && plan.wide {
+            args.push(format!(
+                "{name}: &mut (impl {interface}<Error = E> + WideMemory)"
+            ));
+        } else {
+            args.push(format!("{name}: &mut impl {interface}<Error = E>"));
+        }
         Access::Memory(name)
     } else if plan.reads {
         args.push("mut read: impl FnMut(u32, u8) -> Result<u32, E>".into());
@@ -1178,6 +1247,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         additional_outputs: plan.outputs[1..].to_vec(),
         reads_memory: plan.reads,
         writes_memory: plan.writes,
+        uses_wide_memory: plan.wide,
         calls_host: plan.calls,
         calls_word_host: plan.word_calls,
         linked_targets,

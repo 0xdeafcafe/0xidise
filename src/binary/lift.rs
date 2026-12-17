@@ -3,6 +3,7 @@
 //! any shared suffix, so a join never silently picks one path's register state.
 mod carry;
 mod loops;
+mod packed;
 mod scalar;
 mod x87;
 use super::profile::{self, ControlChange, Direction, Profile, Target};
@@ -105,7 +106,7 @@ pub(super) fn lift(
         volatile: 0,
         regs: std::array::from_fn(Value::Slot),
         direction: cx.profile.target.direction,
-        xmm: [None; 8],
+        xmm: [[None; 4]; 8],
         fp: x87::Stack::default(),
         status_ax: None,
         region: None,
@@ -125,7 +126,7 @@ struct State {
     volatile: u8,
     regs: [Value; 8],
     direction: Direction,
-    xmm: [Option<Value>; 8],
+    xmm: [[Option<Value>; 4]; 8],
     fp: x87::Stack,
     // FNSTSW only exposes known condition bits. Other AX bits (e.g.
     // sticky exceptions) must not be read before AX is redefined.
@@ -301,7 +302,7 @@ impl State {
                         b.state.regs[4] = b.bin(B::Add, sp, sig.cleanup().into());
                     }
                     b.state.flags = None;
-                    b.state.xmm = [None; 8];
+                    b.state.xmm = [[None; 4]; 8];
                     b.state.fp.comparison = None;
                     b.state.volatile = 6;
                     b.state.regs[0] = Value::Slot(b.state.next);
@@ -336,7 +337,7 @@ impl State {
                         b.state.regs[4] = b.bin(B::Add, sp, u32::from(cleanup).into());
                     }
                     b.state.flags = None;
-                    b.state.xmm = [None; 8];
+                    b.state.xmm = [[None; 4]; 8];
                     b.state.fp.comparison = None;
                     for reg in RESULTS {
                         b.state.regs[reg] = Value::Slot(b.state.next);
@@ -378,7 +379,7 @@ impl State {
                     b.state.regs[4] = b.bin(B::Add, sp, u32::from(cleanup).into());
                 }
                 b.state.flags = None;
-                b.state.xmm = [None; 8];
+                b.state.xmm = [[None; 4]; 8];
                 b.state.fp.comparison = None;
                 let mut results = Vec::new();
                 for (n, reg) in RESULTS.into_iter().enumerate() {
@@ -808,6 +809,26 @@ impl Builder {
             M::Clc | M::Stc => self.state.flags = Some(Flags::Carry(m == M::Stc)),
             M::Cld => self.state.direction = Direction::Forward,
             M::Std => self.state.direction = Direction::Backward,
+            M::Movaps
+            | M::Movups
+            | M::Movhps
+            | M::Movlps
+            | M::Movhlps
+            | M::Movlhps
+            | M::Xorps
+            | M::Andps
+            | M::Andnps
+            | M::Orps
+            | M::Shufps
+            | M::Unpcklps
+            | M::Unpckhps
+            | M::Addps
+            | M::Subps
+            | M::Mulps
+            | M::Divps
+            | M::Sqrtps
+            | M::Minps
+            | M::Maxps => self.packed(i, target.sse)?,
             M::Movss
             | M::Cvtsi2ss
             | M::Cvttss2si
@@ -815,9 +836,6 @@ impl Builder {
             | M::Ucomiss
             | M::Minss
             | M::Maxss
-            | M::Movaps
-            | M::Movups
-            | M::Xorps
             | M::Addss
             | M::Subss
             | M::Mulss

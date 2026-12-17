@@ -55,6 +55,24 @@ impl Scope {
         for op in &mut block.ops {
             let i = self.aliases.len();
             let mapped = match *op {
+                Op::Wide {
+                    address,
+                    width,
+                    lane,
+                    store,
+                } => {
+                    *op = Op::Wide {
+                        address: self.resolve(address),
+                        width,
+                        lane,
+                        store: store.map(|v| self.resolve(v)),
+                    };
+                    if store.is_none() {
+                        self.aliases.push(Slot(i));
+                        self.definitions.push(None);
+                    }
+                    continue;
+                }
                 Op::StoreFence => continue,
                 Op::Store { address, value } => {
                     *op = Op::Store {

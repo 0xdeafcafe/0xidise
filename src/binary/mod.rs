@@ -161,7 +161,13 @@ impl Translation {
             writeln!(out, "// Entry assumptions: {:?}", self.profile.target).unwrap();
         }
         let host = self.graph.functions.values().any(|f| f.calls_host);
-        if host || self.graph.functions.values().any(|f| f.writes_memory) {
+        if host
+            || self
+                .graph
+                .functions
+                .values()
+                .any(|f| f.writes_memory || f.uses_wide_memory)
+        {
             out.push_str(MEMORY_SOURCE);
             out.push('\n');
         }

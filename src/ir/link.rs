@@ -29,6 +29,7 @@ pub(super) struct Signature {
     pub writes: bool,
     pub calls: bool,
     pub word_calls: bool,
+    pub wide: bool,
     arity: usize,
 }
 
@@ -372,6 +373,7 @@ impl Linker {
             writes: plan.writes,
             calls: plan.calls,
             word_calls: plan.word_calls,
+            wide: plan.wide,
             arity: body.inputs.len(),
         };
         self.definitions.insert(target, signature);

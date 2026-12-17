@@ -72,6 +72,29 @@ impl<M: Memory, L: std::io::Write> Memory for Hooks<M, L> {
     }
 }
 
+impl<M: WideMemory, L: std::io::Write> WideMemory for Hooks<M, L> {
+    fn read_words<const N: usize>(
+        &mut self,
+        address: u32,
+        alignment: u8,
+    ) -> Result<[u32; N], Self::Error> {
+        self.memory
+            .read_words(address, alignment)
+            .map_err(HookError::Host)
+    }
+
+    fn write_words<const N: usize>(
+        &mut self,
+        address: u32,
+        alignment: u8,
+        words: [u32; N],
+    ) -> Result<(), Self::Error> {
+        self.memory
+            .write_words(address, alignment, words)
+            .map_err(HookError::Host)
+    }
+}
+
 impl<M: Memory> Hooks<M, std::io::Stderr> {
     pub fn new(memory: M) -> Self {
         Self::with_log(memory, std::io::stderr())

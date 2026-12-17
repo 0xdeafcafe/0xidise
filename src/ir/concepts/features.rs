@@ -87,7 +87,7 @@ impl Graph {
         for &op in &b.ops {
             let get = |v| resolve(v, &scope);
             let n = match op {
-                Op::StoreFence => return None,
+                Op::Wide { .. } | Op::StoreFence => return None,
                 Op::Binary(c @ (Ult | Ule | Slt | Sle), a, b) => {
                     Node::Test(Test(get(a), get(b), matches!(c, Slt | Sle)))
                 }

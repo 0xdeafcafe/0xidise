@@ -1,8 +1,8 @@
-//! Scalar SSE with a known low lane. The ABI does not import XMM values
-//! or track FP exception state. Never narrow a packed memory access.
+//! Scalar SSE updates only the low lane except for memory loads, which
+//! also clear the upper 96 bits. Entry XMM values are unknown.
 use super::*;
 
-fn lane(reg: Register) -> Result<usize> {
+pub(super) fn lane(reg: Register) -> Result<usize> {
     if !reg.is_xmm() || reg.number() >= 8 {
         return Err("unsupported XMM register");
     }
@@ -39,7 +39,7 @@ impl Builder {
     }
 
     fn xmm(&self, reg: Register) -> Result<Value> {
-        self.state.xmm[lane(reg)?].ok_or("unknown XMM input")
+        self.state.xmm[lane(reg)?][0].ok_or("unknown XMM input")
     }
 
     pub(super) fn scalar(&mut self, i: &Instruction, mode: profile::Sse) -> Result<()> {
@@ -66,12 +66,7 @@ impl Builder {
                 return Err("unsupported SSE conversion mode");
             }
             let input = self.operand(i, 1)?;
-            self.state.xmm[dst] = Some(self.emit(Op::Unary(Unary::I32ToF32, input)));
-            return Ok(());
-        }
-        if m == M::Xorps && i.op0_register() == i.op1_register() {
-            let dst = lane(i.op0_register())?;
-            self.state.xmm[dst] = Some(0u32.into());
+            self.state.xmm[dst][0] = Some(self.emit(Op::Unary(Unary::I32ToF32, input)));
             return Ok(());
         }
         let right = if i.op1_kind() == OpKind::Register {
@@ -95,7 +90,7 @@ impl Builder {
         }
         let dst = lane(i.op0_register())?;
         let result = match m {
-            M::Movss | M::Movaps | M::Movups => right,
+            M::Movss => right,
             M::Comiss | M::Ucomiss | M::Minss | M::Maxss => {
                 if mode.exceptions != profile::Exceptions::Masked || mode.denormals_are_zero {
                     return Err("unsupported SSE comparison mode");
@@ -122,7 +117,6 @@ impl Builder {
             _ => {
                 let left = self.xmm(i.op0_register())?;
                 let op = match m {
-                    M::Xorps => B::Xor,
                     M::Addss => B::F32QuietAdd,
                     M::Subss => B::F32QuietSub,
                     M::Mulss => B::F32QuietMul,
@@ -132,7 +126,10 @@ impl Builder {
                 self.bin(op, left, right)
             }
         };
-        self.state.xmm[dst] = Some(result);
+        if m == M::Movss && i.op1_kind() == OpKind::Memory {
+            self.state.xmm[dst] = [Some(0u32.into()); 4];
+        }
+        self.state.xmm[dst][0] = Some(result);
         Ok(())
     }
 }

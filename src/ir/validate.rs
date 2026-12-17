@@ -17,6 +17,7 @@ pub(super) struct Plan {
     pub writes: bool,
     pub calls: bool,
     pub word_calls: bool,
+    pub wide: bool,
     pub link: Option<link::Signature>,
     pub children: Vec<Plan>,
 }
@@ -158,6 +159,12 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
     use Type::*;
     let get = |v| ty(v, scope);
     match op {
+        Op::Wide { address, store, .. } => {
+            if get(address)? != U32 || store.map(get).transpose()?.is_some_and(|t| t != U32) {
+                return Err("wide access requires a u32 address and u32 words");
+            }
+            Ok(store.is_none().then_some(U32))
+        }
         Op::StoreFence => Ok(None),
         Op::Store { address, value } => {
             let t = get(value)?;
@@ -273,8 +280,28 @@ fn block(
     if depth > 64 {
         return Err(error(None, "control flow nesting exceeds 64"));
     }
+    let mut wide = false;
+    let mut next_group = 0;
     let mut types = outer.to_vec();
     for (i, &op) in body.ops.iter().enumerate() {
+        if i >= next_group
+            && let Op::Wide {
+                address,
+                width,
+                store,
+                ..
+            } = op
+        {
+            wide = true;
+            next_group = i + width.words();
+            for lane in 0..width.words() {
+                if !matches!(body.ops.get(i+lane), Some(Op::Wide { address:a, width:w, lane:n, store:s })
+                    if *a==address && *w==width && usize::from(*n)==lane && s.is_some()==store.is_some())
+                {
+                    return Err(error(Some(i), "incomplete or inconsistent wide access"));
+                }
+            }
+        }
         if let Some(t) = infer(op, &types).map_err(|why| error(Some(i), why))? {
             types.push(t);
             if let Some(frame) = &mut frame {
@@ -325,6 +352,7 @@ fn block(
             writes = signature.writes;
             calls = signature.calls;
             word_calls = signature.word_calls;
+            wide |= signature.wide;
             link = Some(signature.clone());
         } else {
             calls = true;
@@ -462,6 +490,7 @@ fn block(
         writes |= child.writes;
         calls |= child.calls;
         word_calls |= child.word_calls;
+        wide |= child.wide;
     }
     let mut plan = Plan {
         restart: false,
@@ -478,6 +507,7 @@ fn block(
         writes,
         calls,
         word_calls,
+        wide,
         link,
         children,
     };
@@ -607,6 +637,15 @@ impl Plan {
                     .map_or(address, |s| Value::Slot(s.slot))
             };
             match op {
+                Op::Wide { address, store, .. } => {
+                    mark(address);
+                    if let Some(value) = store {
+                        self.writes = true;
+                        mark(value);
+                    } else {
+                        self.reads = true;
+                    }
+                }
                 Op::StoreFence => self.writes = true,
                 Op::Store { address, value } => {
                     self.writes = true;

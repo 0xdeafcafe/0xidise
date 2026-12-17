@@ -105,6 +105,12 @@ fn remap(block: &mut Block, map: &impl Fn(Value) -> Value) -> Option<()> {
     let replace = |v: &mut Value| *v = map(*v);
     for op in &mut block.ops {
         match op {
+            Op::Wide { address, store, .. } => {
+                replace(address);
+                if let Some(v) = store {
+                    replace(v);
+                }
+            }
             Op::StoreFence => {}
             Op::Unary(_, x) | Op::Cast(_, x, _) | Op::Load { address: x, .. } => replace(x),
             Op::Binary(_, x, y)

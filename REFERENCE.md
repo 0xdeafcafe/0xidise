@@ -64,13 +64,15 @@ If a caller consumes a changed register, the callee returns a tuple with EAX fir
 
 `movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order.
 
-[Scalar SSE](src/binary/lift/scalar.rs) tracks defined low lanes, including single-precision loads, stores, arithmetic, square root, signed integer conversion and comparisons. Arithmetic quiets the first NaN input or returns the negative indefinite NaN for invalid numeric operations. Scalar min and max keep the second operand on ties and unordered inputs. The return projection excludes XMM registers. An unknown lane read or a packed memory access skips the candidate. With exceptions masked, `cvttss2si` (`F32TruncToI32`) rounds toward zero and returns `i32::MIN` for NaN, infinity and out-of-range results.
+[Scalar SSE](src/binary/lift/scalar.rs) tracks single-precision loads, stores, arithmetic, square root, signed integer conversion and comparisons. Arithmetic quiets the first NaN input or returns the negative indefinite NaN for invalid numeric operations. Scalar min and max keep the second operand on ties and unordered inputs. The return projection excludes XMM registers. With exceptions masked, `cvttss2si` (`F32TruncToI32`) rounds toward zero and returns `i32::MIN` for NaN, infinity and out-of-range results.
+
+[Packed SSE](src/binary/lift/packed.rs) tracks four lanes per XMM register. Moves, shuffles, unpacking, bitwise operations, arithmetic, min, max and square root preserve lane order and rounding. A scalar memory load clears the high lanes. A scalar register move preserves them. Entry lanes and lanes after calls are unknown. A store needs every lane it writes. [Examples and fault tests](tests/binary/packed.rs).
 
 [x87](src/binary/lift/x87.rs) assumes an empty stack on entry. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Comparisons can set integer flags directly or feed `fnstsw ax` followed by `sahf` or a supported `test ah`. The full status word, other precision modes and x87 return values are outside the projection.
 
 Undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. By default, branches and call continuations can nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
-The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. The command doesn't execute the image or supply its external APIs.
+The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. Functions marked `uses_wide_memory` also need `WideMemory`, even for reads. The command doesn't execute the image or supply its external APIs.
 
 ### Guest calls
 
@@ -171,7 +173,16 @@ Return `Ok(None)` for a missing dependency. Scalar calls can use `Host::dispatch
 graph.write_project(std::path::Path::new("recovered"))?;
 ```
 
-Readers take a callback. Writes and fences use [Memory](src/ir/memory.rs). `sfence` calls `Memory::store_fence`. The default uses a sequentially consistent host fence for ordinary RAM. Override it for buffered writes or devices. [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
+Scalar readers take a callback. Writes and fences use [Memory](src/ir/memory.rs). `sfence` calls `Memory::store_fence`. The default uses a sequentially consistent host fence for ordinary RAM. Override it for buffered writes or devices. [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
+
+Use `Op::Wide` for one 8- or 16-byte access. Supply consecutive lanes starting at zero with the same address, width and direction. Each load lane defines a `u32` slot. Each store lane takes a `u32` and defines no slot. The validator rejects incomplete groups. Even a discarded load still performs the whole access.
+
+```rust
+let [_, y, z, _] = memory.read_words::<4>(source, 16)?;
+memory.write_words(destination, 1, [y, z])?;
+```
+
+[WideMemory](src/ir/memory.rs) receives one call per access. Words follow increasing guest addresses. Check alignment before touching memory. `Wide::AlignedQuad` requires 16-byte alignment, while `Wide::Quad` and `Wide::Pair` allow unaligned addresses. Return an error on a fault. A failed store should leave the block unchanged.
 
 ## Splitting the output
 

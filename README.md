@@ -142,9 +142,9 @@ I run the same build against the original Xbox executables.
 
 | Original XBE | Candidates | Standalone | Needs guest host | Acyclic replay | Loop replay | Multiple iterations |
 |---|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,241 | 1,430 | 704 | 282 / 408 | 103 |
-| Halo 2 | 15,354 | 3,656 | 2,801 | 2,500 | 661 / 857 | 225 |
-| Burnout 3 | 21,268 | 15,188 | 1,197 | 14,707 | 285 / 366 | 83 |
+| Halo 1 | 7,920 | 1,244 | 1,430 | 752 | 381 / 408 | 132 |
+| Halo 2 | 15,354 | 3,830 | 2,750 | 2,854 | 808 / 892 | 305 |
+| Burnout 3 | 21,268 | 15,364 | 1,202 | 14,917 | 378 / 415 | 151 |
 
 Standalone is the default. You still supply memory. Set `bridge_calls = true` under `[analysis]` to also export callers with missing guest functions. You implement those calls through [WordHost](REFERENCE.md#guest-calls). Replay covers the standalone column.
 
@@ -155,6 +155,7 @@ Replay compares EAX and memory accesses against a separate lift and interpreter,
 | Other checks | Result |
 |---|---|
 | [x87](src/binary/lift/x87.rs) | 26 of 29 selected functions matched, six also in the loop column |
+| Halo 2 transform at `0x00142a60` | [Packed SSE](src/binary/lift/packed.rs) gets this one and 41 callers through. All 13 output words matched a handwritten transform composition across 4,096 finite inputs with separate buffers. |
 | Halo 2 CRC table | All 256 entries and five output registers matched, plus 780 injected memory faults across three buffer layouts |
 | Handwritten Halo 2 code | Four node mask routines matched on EAX and the final eight words across 4,096 calls |
 | Handwritten Halo 1 code | Still blocked on extended precision and an unsupported callee |
@@ -162,7 +163,7 @@ Replay compares EAX and memory accesses against a separate lift and interpreter,
 | zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-All three workspaces build in both modes. In Halo 2, 466 callers hit the same first blocker. Fixing it could just reveal the next one. `bridge_targets.tsv` finds 1,378 Halo 2 callers with a single missing host target.
+All three workspaces build in both modes. In Halo 2, 466 callers hit the same first blocker. Fixing it could just reveal the next one. `bridge_targets.tsv` finds 1,348 Halo 2 callers with a single missing host target.
 
 A function can match every input we try and still have a terrible name.
 

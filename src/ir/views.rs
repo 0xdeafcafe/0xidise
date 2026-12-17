@@ -165,7 +165,7 @@ impl Evidence {
                 }
             }
             let value = match op {
-                Op::Store { .. } | Op::StoreFence => continue,
+                Op::Wide { store: Some(_), .. } | Op::Store { .. } | Op::StoreFence => continue,
                 Op::Load { ty: Type::U32, .. } => {
                     let s = Site {
                         typed_pointer: false,
@@ -438,7 +438,7 @@ pub(super) fn recover(
                 })
             })
             .collect();
-        let reader = !plan.writes && !plan.calls;
+        let reader = !plan.writes && !plan.calls && !plan.wide;
         evidence.scan(&f.body, plan, &inputs, &mut Base(*id, inputs.len()), reader);
     }
     let mut layouts = BTreeMap::<Base, Layout>::new();

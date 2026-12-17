@@ -33,7 +33,7 @@ pub(crate) fn check_stack(f: &Function, stack: StackLayout) -> Result<(), Error>
 }
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
-pub use memory::Memory;
+pub use memory::{Memory, WideMemory};
 pub use stack::StackLayout;
 pub use views::{RecoveredField, RecoveredStruct};
 include!("ir/host.rs");
@@ -149,6 +149,23 @@ pub enum Cast {
     SignExtend,
 }
 
+/// Width and alignment of a single multi-word guest access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Wide {
+    Pair,
+    Quad,
+    AlignedQuad,
+}
+
+impl Wide {
+    pub fn words(self) -> usize {
+        if self == Self::Pair { 2 } else { 4 }
+    }
+    pub fn alignment(self) -> u8 {
+        if self == Self::AlignedQuad { 16 } else { 1 }
+    }
+}
+
 /// Arithmetic wraps at the operand width. Logical overshifts yield zero,
 /// arithmetic overshifts replicate the sign and rotations reduce modulo width.
 /// A select chooses between already-computed values. Use a branch for lazy reads.
@@ -171,19 +188,31 @@ pub enum Op {
         address: Value,
         value: Value,
     },
+    /// One lane of an indivisible IR group. All lanes must be consecutive
+    /// in ascending order, with the same address, width and direction.
+    /// A read defines one u32 per lane. A write consumes one per lane.
+    Wide {
+        address: Value,
+        width: Wide,
+        lane: u8,
+        store: Option<Value>,
+    },
     /// Order prior guest stores before subsequent stores. Produces no slot.
     StoreFence,
 }
 
 impl Op {
     pub fn produces_value(self) -> bool {
-        !matches!(self, Self::Store { .. } | Self::StoreFence)
+        !matches!(
+            self,
+            Self::Store { .. } | Self::Wide { store: Some(_), .. } | Self::StoreFence
+        )
     }
 
     fn touches_memory(self) -> bool {
         matches!(
             self,
-            Self::Load { .. } | Self::Store { .. } | Self::StoreFence
+            Self::Load { .. } | Self::Wide { .. } | Self::Store { .. } | Self::StoreFence
         )
     }
 }
@@ -319,6 +348,8 @@ pub struct RustFunction {
     pub reads_memory: bool,
     /// Includes writes performed by linked callees.
     pub writes_memory: bool,
+    /// Includes wide accesses through linked functions.
+    pub uses_wide_memory: bool,
     /// If true the final argument is a mutable [Host], including for memory.
     pub calls_host: bool,
     /// This function or a transitive dependency uses [WordHost].

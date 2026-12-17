@@ -206,6 +206,9 @@ impl LinkedGraph {
             writeln!(out, "pub mod {module} {{").unwrap();
             let mut imports = std::collections::BTreeSet::new();
             for &(id, f) in &functions {
+                if f.uses_wide_memory {
+                    imports.insert("WideMemory");
+                }
                 if f.uses_float32() {
                     imports.insert("Float32");
                 }
@@ -218,7 +221,7 @@ impl LinkedGraph {
                     if f.source.contains("Transfer::") {
                         imports.insert("Transfer");
                     }
-                } else if f.writes_memory {
+                } else if f.writes_memory && !f.uses_wide_memory {
                     imports.insert("Memory");
                 }
                 for view in &self.structs {

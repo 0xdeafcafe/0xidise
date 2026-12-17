@@ -16,3 +16,20 @@ pub trait Memory {
         Ok(())
     }
 }
+
+/// A single guest access to two or four words in increasing address order.
+/// Enforce the requested byte alignment (1 or 16) before accessing memory.
+/// Report a fault as one failed operation. Avoid partially writing the block.
+pub trait WideMemory: Memory {
+    fn read_words<const N: usize>(
+        &mut self,
+        address: u32,
+        alignment: u8,
+    ) -> Result<[u32; N], Self::Error>;
+    fn write_words<const N: usize>(
+        &mut self,
+        address: u32,
+        alignment: u8,
+        words: [u32; N],
+    ) -> Result<(), Self::Error>;
+}

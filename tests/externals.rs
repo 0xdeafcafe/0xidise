@@ -104,8 +104,21 @@ impl Memory for Ram {
         Err(91)
     }
 }
+impl WideMemory for Ram {
+    fn read_words<const N: usize>(&mut self,a:u32,align:u8)->Result<[u32;N],u32>{
+        assert_eq!((a,align,N),(16,16,4));
+        Ok([33;N])
+    }
+    fn write_words<const N: usize>(&mut self,a:u32,align:u8,v:[u32;N])->Result<(),u32>{
+        assert_eq!((a,align,N),(9,1,2));
+        assert_eq!(v.as_slice(), &[4,5]);
+        Err(97)
+    }
+}
 fn main(){
     let mut h = Hooks::with_log(Ram::default(),Vec::new());
+    assert_eq!(h.read_words::<4>(16,16),Ok([33;4]));
+    assert_eq!(h.write_words(9,1,[4,5]),Err(HookError::Host(97)));
     assert_eq!(GUEST(100,&mut h),Err(HookError::Missing("test.dll!Query")));
     assert_eq!(h.memory.events,[('w',96),('w',92),('w',88),('r',92),('r',96)]);
     assert_eq!(h.memory.words[&88],0x40100a);

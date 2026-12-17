@@ -453,11 +453,7 @@ fn main(){
     assert_eq!(ram.0,3.25f32.to_bits());
 }"#,
     );
-    for code in [
-        &body[4..],
-        &[0x0f, 0x28, 0x00, 0xc3],
-        &[0x67, 0xf3, 0xa5, 0xc3],
-    ] {
+    for code in [&body[4..], &[0x67, 0xf3, 0xa5, 0xc3]] {
         let t = translate(&caller(code, &[])).unwrap();
         assert!(t.skipped.contains_key(&0x1000));
         assert!(t.blocked_at.contains_key(&0x1000));
@@ -1471,6 +1467,8 @@ fn main(){
 
 #[path = "binary/float_conversion.rs"]
 mod float_conversion;
+#[path = "binary/packed.rs"]
+mod packed;
 
 #[path = "binary/bridge.rs"]
 mod bridge;

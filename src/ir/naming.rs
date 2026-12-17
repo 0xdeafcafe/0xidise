@@ -228,6 +228,13 @@ fn collect(
             }
         };
         let result = match op {
+            Op::Wide { address, store, .. } => {
+                observe_address(loads, address);
+                if store.is_some() {
+                    continue;
+                }
+                Unknown
+            }
             Op::StoreFence => continue,
             Op::Load { address, ty } => {
                 observe_address(loads, address);
