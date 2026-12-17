@@ -58,8 +58,8 @@ impl Builder {
             self.write(dst, source);
             return Ok(());
         }
-        let dst = lane(i.op0_register())?;
         if m == M::Cvtsi2ss {
+            let dst = lane(i.op0_register())?;
             if mode.rounding != profile::Rounding::NearestEven
                 || mode.exceptions != profile::Exceptions::Masked
             {
@@ -70,6 +70,7 @@ impl Builder {
             return Ok(());
         }
         if m == M::Xorps && i.op0_register() == i.op1_register() {
+            let dst = lane(i.op0_register())?;
             self.state.xmm[dst] = Some(0u32.into());
             return Ok(());
         }
@@ -81,6 +82,18 @@ impl Builder {
             }
             self.operand(i, 1)?
         };
+        if m == M::Cvttss2si {
+            // This opcode truncates regardless of the rounding control.
+            // Subnormals and signed zero all truncate to zero, even with DAZ.
+            if mode.exceptions != profile::Exceptions::Masked {
+                return Err("unsupported SSE conversion mode");
+            }
+            let dst = self.place(i, 0)?;
+            let result = self.emit(Op::Unary(Unary::F32TruncToI32, right));
+            self.write(dst, result);
+            return Ok(());
+        }
+        let dst = lane(i.op0_register())?;
         let result = match m {
             M::Movss | M::Movaps | M::Movups => right,
             M::Comiss | M::Ucomiss | M::Minss | M::Maxss => {

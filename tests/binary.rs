@@ -1204,3 +1204,180 @@ fn main() {
 }"#,
     );
 }
+
+#[test]
+fn shift_carry_reaches_adc_and_sbb_with_all_result_conditions() {
+    for (name, opcode, subtract) in [("shift-adc", 0x10, false), ("shift-sbb", 0x18, true)] {
+        // shr edx,1; adc/sbb al,cl; setcc [ebx+n]
+        let mut code = vec![0xd1, 0xea, opcode, 0xc8];
+        for n in 0..16 {
+            code.extend([0x0f, 0x90 + n, 0x43, n]);
+        }
+        code.push(0xc3);
+        compiled_leaf(
+            name,
+            &code,
+            &r#"
+#[derive(Default)]
+struct Ram(Vec<u32>);
+impl Memory for Ram {
+    type Error=();
+    fn read(&mut self,_:u32,_:u8)->Result<u32,()>{panic!()}
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()>{
+        assert_eq!((a,w),(100+self.0.len() as u32,1));
+        self.0.push(x);
+        Ok(())
+    }
+}
+fn main(){
+    let mut ram=Ram::default();
+    for a in 0..=255i32 { for b in 0..=255i32 { for input in 0..=1 {
+        let eval=|x:i32,y:i32| if SUB {x-y-input} else {x+y+input};
+        let raw=eval(a,b);
+        let signed=eval(a as i8 as i32,b as i8 as i32);
+        let byte=raw as u8;
+        let (c,o)=(!(0..=255).contains(&raw),!(-128..=127).contains(&signed));
+        let (s,z,p)=(byte>=128,byte==0,byte.count_ones()%2==0);
+        let expected=[o,!o,c,!c,z,!z,c||z,!(c||z),s,!s,p,!p,s!=o,s==o,z||s!=o,!z&&s==o];
+        ram.0.clear();
+        assert_eq!(ROOT(a as u32,b as u32,input as u32,100,&mut ram),Ok(byte as u32));
+        assert_eq!(ram.0,expected.map(u32::from),"{a} {b} {input}");
+    }}}
+}"#
+            .replace("SUB", &subtract.to_string()),
+        );
+    }
+}
+
+#[test]
+fn register_pairs_shift_across_the_boundary_in_both_directions() {
+    for (name, code, left) in [
+        (
+            "double-left",
+            &[0x0f, 0xa5, 0xc2, 0xd3, 0xe0, 0xc3][..],
+            true,
+        ), // shld edx,eax,cl; shl eax,cl
+        ("double-right", &[0x0f, 0xad, 0xd0, 0xd3, 0xea, 0xc3], false), // shrd eax,edx,cl; shr edx,cl
+    ] {
+        let t = profiled("[target]\nresult='eax-edx'", code, &[]);
+        assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+        let root = &t.graph.functions[&0x1000].symbol;
+        common::compile_and_run(
+            name,
+            &(t.source()
+                + &r#"
+fn main(){
+    let x=0x8123abcd_ef014567u64;
+    for n in 0..=255 {
+        let y=if LEFT {x<<(n&31)} else {x>>(n&31)};
+        assert_eq!(ROOT(x as u32,n,(x>>32)as u32),(y as u32,(y>>32)as u32));
+    }
+}"#
+                .replace("ROOT", root)
+                .replace("LEFT", &left.to_string())),
+        );
+    }
+    // shr edx,1; rcr eax,1. The low bit of EDX enters the high bit of EAX.
+    compiled_leaf(
+        "through-carry",
+        &[0xd1, 0xea, 0xd1, 0xd8, 0xc3],
+        "fn main(){ assert_eq!(ROOT(7,3),0x80000003); assert_eq!(ROOT(7,2),3); }",
+    );
+    for code in [
+        &[0x66, 0x0f, 0xad, 0xd0, 0xc3][..], // SHRD AX,DX,CL might exceed 16
+        &[0xd3, 0xe8, 0x72, 0, 0xc3],        // CL may be zero, so CF could be inherited
+        &[0xd1, 0xd8, 0xc3],                 // RCR with no carry source
+    ] {
+        assert!(profiled("", code, &[]).skipped.contains_key(&0x1000));
+    }
+}
+
+#[test]
+fn xmm_loop_accumulator_keeps_each_read_and_stops_before_a_failed_store() {
+    // xorps xmm0,xmm0; addss xmm0,[eax]; add eax,4; dec ecx; jnz addss; movss [edx],xmm0
+    compiled_leaf(
+        "xmm-loop",
+        &[
+            0x0f, 0x57, 0xc0, 0xf3, 0x0f, 0x58, 0, 0x83, 0xc0, 4, 0x49, 0x75, 0xf6, 0xf3, 0x0f,
+            0x11, 2, 0xc3,
+        ],
+        r#"
+struct Bus { fail:usize, reads:Vec<u32>, out:Option<u32> }
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,usize>{
+        assert_eq!(w,4);
+        self.reads.push(a);
+        if self.reads.len()==self.fail{return Err(self.fail)}
+        Ok([1.25f32,4.0,-0.5][(a/4) as usize].to_bits())
+    }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),usize>{
+        assert_eq!((a,w),(20,4));
+        if self.fail==4 { return Err(4); }
+        assert!(self.out.replace(x).is_none());
+        Ok(())
+    }
+}
+fn main(){
+    for fail in 1..=5 {
+        let mut bus=Bus{fail,reads:vec![],out:None};
+        let got=ROOT(0,3,20,&mut bus);
+        assert_eq!(got,if fail<=4{Err(fail)}else{Ok(12)});
+        assert_eq!(bus.reads,[0,4,8][..fail.min(3)]);
+        assert_eq!(bus.out,(fail==5).then_some(4.75f32.to_bits()));
+    }
+}"#,
+    );
+}
+
+#[test]
+fn xmm_loop_lanes_update_together_and_require_known_initial_values() {
+    // Save XMM0 to a scratch lane, then exchange XMM0 and XMM1 on each pass.
+    compiled_leaf(
+        "xmm-exchange",
+        &[
+            0xf3, 0x0f, 0x10, 0, 0xf3, 0x0f, 0x10, 0x48, 4, 0x0f, 0x28, 0xd0, 0x0f, 0x28, 0xc1,
+            0x0f, 0x28, 0xca, 0x49, 0x75, 0xf4, 0xf3, 0x0f, 0x11, 2, 0xf3, 0x0f, 0x11, 0x4a, 4,
+            0xc3,
+        ],
+        r#"
+struct Bus(Vec<u32>);
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()>{
+        assert_eq!(w,4);Ok(a)
+    }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()>{
+        assert_eq!((a,w),(16+4*self.0.len() as u32,4));
+        self.0.push(x);
+        Ok(())
+    }
+}
+fn main(){
+    for n in 1..=8 {
+        let mut bus=Bus(vec![]);
+        assert_eq!(ROOT(4,n,16,&mut bus),Ok(4));
+        assert_eq!(bus.0,if n%2==1 {[8,4]}else{[4,8]});
+    }
+}"#,
+    );
+    // A previous iteration may have called a helper that clobbers XMM0.
+    let code = [
+        0xf3, 0x0f, 0x10, 0, // movss xmm0,[eax]
+        0xf3, 0x0f, 0x58, 2, // addss xmm0,[edx]
+        0xe8, 19, 0, 0, 0, // call 1020
+        0x49, 0x75, 0xf4, 0xc3,
+    ];
+    assert_eq!(
+        profiled("", &code, &[0xc3]).skipped[&0x1000],
+        "unknown XMM input"
+    );
+    let missing = [0xf3, 0x0f, 0x58, 2, 0x49, 0x75, 0xf9, 0xc3];
+    assert_eq!(
+        profiled("", &missing, &[]).skipped[&0x1000],
+        "unknown XMM input"
+    );
+}
+
+#[path = "binary/float_conversion.rs"]
+mod float_conversion;

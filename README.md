@@ -142,9 +142,9 @@ I run the same build against the original Xbox executables.
 
 | Original XBE | Candidates | Rust emitted | Acyclic replay | Loop replay | Multiple iterations |
 |---|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,124 | 624 | 236 / 329 | 95 |
-| Halo 2 | 15,354 | 3,465 | 1,838 | 582 / 744 | 208 |
-| Burnout 3 | 21,268 | 15,097 | — | — | — |
+| Halo 1 | 7,920 | 1,161 | 624 | 250 / 350 | 97 |
+| Halo 2 | 15,354 | 3,542 | 1,840 | 615 / 788 | 216 |
+| Burnout 3 | 21,268 | 15,153 | — | — | — |
 
 Replay checks the generated Rust against a separate lift and interpreter. We compare EAX and memory accesses, then fail each access in turn. The [x86 checks](REFERENCE.md#from-a-binary) cover a limited set of outputs. The last column counts functions we actually saw go round more than once.
 
@@ -154,10 +154,10 @@ Replay checks the generated Rust against a separate lift and interpreter. We com
 | Handwritten Halo 2 code | Four node mask routines matched on EAX and the final eight words across 4,096 calls |
 | Handwritten Halo 1 code | Still blocked on extended precision and an unsupported callee |
 | zlib, Linux ELF32 | 3 of 12 functions emitted. Both CRC routines matched across 2,048 calls |
-| zlib, Win32 DLL | 25 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
+| zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-All three workspaces build. In Halo 2, 6,208 candidates still depend on a function we can't lift. The first entry in `blockers.tsv` alone holds up 465 of them.
+All three workspaces build. In Halo 2, 6,169 candidates still depend on a function we can't lift. The first entry in `blockers.tsv` alone holds up 466 of them.
 
 A function can match every input we try and still have a terrible name.
 

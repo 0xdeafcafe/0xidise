@@ -99,6 +99,9 @@ pub enum Unary {
     F32QuietSqrt,
     /// Signed i32 to nearest-even binary32, with both passed as u32 bits.
     I32ToF32,
+    /// Truncate binary32 bits toward zero, returning i32 bits. Non-finite
+    /// and out-of-range values produce the integer indefinite (i32::MIN).
+    F32TruncToI32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

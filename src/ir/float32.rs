@@ -35,4 +35,14 @@ impl Float32 {
     pub fn sqrt(a: u32) -> u32 {
         Self::result(f32::from_bits(a).sqrt(), a, 0)
     }
+
+    pub fn trunc_i32(bits: u32) -> u32 {
+        let value = f32::from_bits(bits);
+        // i32::MAX rounds up to 2^31 in binary32. Exclude that endpoint.
+        if (-2_147_483_648.0..2_147_483_648.0).contains(&value) {
+            value as i32 as u32
+        } else {
+            i32::MIN as u32
+        }
+    }
 }

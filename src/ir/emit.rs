@@ -124,6 +124,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Unary::I32ToF32 => return Expr::from_float(format!("({x} as i32 as f32)")),
                 Unary::F32Sqrt => return Expr::from_float(format!("{}.sqrt()", v.as_float())),
                 Unary::F32QuietSqrt => (format!("Float32::sqrt({})", v.text), true),
+                Unary::F32TruncToI32 => (format!("Float32::trunc_i32({})", v.text), true),
             }
         }
         Op::Cast(kind, a, to) => {

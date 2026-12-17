@@ -1,6 +1,7 @@
 //! Lower flat-address x86 functions to the portable IR.
 //! A branch inherits SSA bindings. Its two arms lower independently, including
 //! any shared suffix, so a join never silently picks one path's register state.
+mod carry;
 mod loops;
 mod scalar;
 mod x87;
@@ -482,7 +483,7 @@ enum Flags {
     Integer(IntegerFlags),
     Float(Value, Value),
     X87Status(Value, Value),
-    Shift(Value, Type),
+    Computed(carry::Computed),
     Multiply(Value),
     Carry(bool),
 }
@@ -646,20 +647,7 @@ impl Builder {
         let f = match self.state.flags.ok_or("unknown condition flags")? {
             Flags::Integer(f) => f,
             Flags::Float(a, b) => return self.float_condition(cc, a, b),
-            Flags::Shift(result, ty) => {
-                let zero = Value::Literal(ty, 0);
-                let set = match cc {
-                    C::e | C::ne => self.bin(B::Eq, result, zero),
-                    C::s | C::ns => self.bin(B::Slt, result, zero),
-                    C::p | C::np => self.emit(Op::Unary(Unary::EvenParity8, result)),
-                    _ => return Err("unsupported shift flags"),
-                };
-                return Ok(if matches!(cc, C::ne | C::ns | C::np) {
-                    self.emit(Op::Unary(Unary::Not, set))
-                } else {
-                    set
-                });
-            }
+            Flags::Computed(f) => return f.condition(self, cc),
             Flags::X87Status(a, b) => {
                 // SAHF copies C0, C2 and C3 into CF, PF and ZF. SF and
                 // the previous OF are outside the status projection.
@@ -790,6 +778,7 @@ impl Builder {
             M::Std => self.state.direction = Direction::Backward,
             M::Movss
             | M::Cvtsi2ss
+            | M::Cvttss2si
             | M::Comiss
             | M::Ucomiss
             | M::Minss
@@ -917,50 +906,21 @@ impl Builder {
                 self.write(left, b);
                 self.write(right, a);
             }
-            M::Adc | M::Sbb => {
-                let dst = self.place(i, 0)?;
-                let a = self.read(dst);
-                let b = self.operand(i, 1)?;
-                let cf = self.condition(C::b)?;
-                let carry = self.emit(Op::Cast(Cast::ZeroExtend, cf, dst.ty()));
-                let op = if m == M::Adc { B::Add } else { B::Sub };
-                let pair = self.bin(op, a, b);
-                let value = self.bin(op, pair, carry);
-                self.write(dst, value);
-                // The two binary operations don't model the flags of the
-                // combined three-input operation.
-                self.state.flags = None;
-            }
+            M::Adc | M::Sbb => self.with_carry(i)?,
             M::Mul | M::Imul => self.multiply(i)?,
             M::Test if self.state.status_ax.is_some() && x87::status_mask(i).is_some() => {
                 self.test_status(i)?;
             }
-            M::Shl | M::Sal | M::Shr | M::Sar | M::Rol | M::Ror => {
-                let dst = self.place(i, 0)?;
-                // A zero-count shift on memory may still check write access.
-                if matches!(dst, Place::Mem { .. }) {
-                    return Err("memory shift");
-                }
-                let left = self.read(dst);
-                let raw = self.operand(i, 1)?;
-                let count = self.bin(B::And, raw, Value::Literal(Type::U8, 31));
-                let op = match m {
-                    M::Rol => B::RotateLeft,
-                    M::Ror => B::RotateRight,
-                    M::Shr => B::Shr,
-                    M::Sar => B::Sar,
-                    _ => B::Shl,
-                };
-                let result = self.bin(op, left, count);
-                self.write(dst, result);
-                self.state.flags = match raw {
-                    Value::Literal(_, n) if n & 31 == 0 => self.state.flags,
-                    Value::Literal(_, _) if matches!(op, B::Shl | B::Shr | B::Sar) => {
-                        Some(Flags::Shift(result, dst.ty()))
-                    }
-                    _ => None,
-                };
-            }
+            M::Shl
+            | M::Sal
+            | M::Shr
+            | M::Sar
+            | M::Rol
+            | M::Ror
+            | M::Shld
+            | M::Shrd
+            | M::Rcl
+            | M::Rcr => self.shift(i)?,
             M::Add
             | M::Sub
             | M::And

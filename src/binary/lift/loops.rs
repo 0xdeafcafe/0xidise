@@ -117,6 +117,10 @@ pub(super) struct Region {
     pub start: u32,
     pub end: u32,
     carried: u8,
+    // At discovery, XMM low lanes written on any path. On entry, narrow
+    // this to lanes with a known initial value. Others still require a
+    // dominating definition in the body before every use.
+    xmm: u8,
     calls: bool,
     direction: Direction,
 }
@@ -134,11 +138,17 @@ impl Region {
         if state.status_ax.is_some() {
             return Err("unavailable x87 status at loop boundary");
         }
-        Ok(again(state, &self.registers()))
+        let mut values: Vec<_> = self.registers().iter().map(|&r| state.regs[r]).collect();
+        for (r, lane) in state.xmm.iter().enumerate() {
+            if self.xmm & (1 << r) != 0 {
+                values.push(lane.ok_or("unknown XMM value at loop boundary")?);
+            }
+        }
+        Ok(Exit::Continue(values))
     }
 
     pub fn lower(
-        self,
+        mut self,
         mut state: State,
         code: &BTreeMap<u32, Instruction>,
         mut path: BTreeSet<u32>,
@@ -149,14 +159,26 @@ impl Region {
         if state.status_ax.is_some() {
             return Err("unavailable x87 status at loop boundary");
         }
-        let initial = state.parameters(&self.registers());
-        state.region = Some(self);
+        let mut initial = state.parameters(&self.registers());
         state.flags = None;
         state.fp.comparison = None;
         if self.calls {
             // A previous iteration could have clobbered every XMM lane.
             state.xmm = [None; 8];
         }
+        for (r, lane) in state.xmm.iter_mut().enumerate() {
+            if self.xmm & (1 << r) == 0 {
+                continue;
+            }
+            if let Some(value) = lane {
+                initial.push(*value);
+                *value = Value::Slot(state.next);
+                state.next += 1;
+            } else {
+                self.xmm &= !(1 << r);
+            }
+        }
+        state.region = Some(self);
         path.remove(&self.start);
         // The recursive block charges the header instruction.
         cx.budget += 1;
@@ -180,6 +202,7 @@ pub(super) fn discover(
     let mut info = InstructionInfoFactory::new();
     let mut pending = BTreeMap::from([(start, (0u8, 0i32))]);
     let mut written = 0u8;
+    let mut xmm = 0u8;
     let mut live = 0u8;
     let mut end = None;
     let mut calls = false;
@@ -247,7 +270,16 @@ pub(super) fn discover(
         for reg in regs {
             let r = reg.register();
             if r.is_xmm() {
-                return None;
+                if r.number() >= 8 {
+                    return None;
+                }
+                if !matches!(
+                    reg.access(),
+                    OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
+                ) {
+                    xmm |= 1 << r.number();
+                }
+                continue;
             }
             if !r.is_gpr() {
                 continue;
@@ -303,6 +335,7 @@ pub(super) fn discover(
         start,
         end: end?,
         carried: written & live,
+        xmm,
         calls,
         direction,
     })
