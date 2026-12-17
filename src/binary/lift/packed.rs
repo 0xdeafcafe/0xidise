@@ -4,6 +4,19 @@ use super::{scalar::lane, *};
 use crate::ir::Wide;
 
 impl Builder {
+    pub(super) fn movmskps(&mut self, i: &Instruction) -> Result<()> {
+        let dst = self.place(i, 0)?;
+        let words = self.state.xmm[lane(i.op1_register())?];
+        let mut mask = 0u32.into();
+        for (n, word) in words.into_iter().enumerate() {
+            let sign = self.bin(B::Shr, word.ok_or("unknown XMM input")?, 31u32.into());
+            let bit = self.bin(B::Shl, sign, (n as u32).into());
+            mask = self.bin(B::Or, mask, bit);
+        }
+        self.write(dst, mask);
+        Ok(())
+    }
+
     pub(super) fn packed(&mut self, i: &Instruction, mode: profile::Sse) -> Result<()> {
         use M::*;
         let m = i.mnemonic();
@@ -61,7 +74,7 @@ impl Builder {
                 {
                     return Err("unsupported SSE arithmetic mode");
                 }
-                if matches!(m, Minps | Maxps)
+                if matches!(m, Cmpps | Minps | Maxps)
                     && (mode.exceptions != profile::Exceptions::Masked || mode.denormals_are_zero)
                 {
                     return Err("unsupported SSE comparison mode");
@@ -75,6 +88,7 @@ impl Builder {
                     }
                     let Some(a) = left[n] else { continue };
                     out[n] = Some(match m {
+                        Cmpps => self.comparison_mask(a, b, i.immediate8()),
                         Minps | Maxps => {
                             let condition = if m == Minps {
                                 self.bin(B::F32Lt, a, b)

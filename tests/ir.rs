@@ -100,6 +100,37 @@ fn removes_only_dead_pure_operations() {
 }
 
 #[test]
+fn folds_shifted_literals_in_the_width_of_the_selected_word() {
+    let mut src = String::new();
+    for (name, op, n) in [("left", Shl, 3), ("right", Shr, 4), ("lost", Shl, 7)] {
+        let f = function(
+            vec![
+                Op::Select {
+                    condition: Slot(1),
+                    yes: Literal(U8, 0x81),
+                    no: Literal(U8, 0x53),
+                },
+                Op::Binary(op, Slot(2), Literal(U64, n)),
+            ],
+            Slot(3),
+        );
+        let code = f.compile().unwrap();
+        assert!(!code.source.contains("<<") && !code.source.contains(">>"));
+        src.push_str(&code.source.replace("candidate", name));
+    }
+    src.push_str(
+        r#"
+fn main() {
+    assert_eq!((left(true), left(false)), (8, 0x98));
+    assert_eq!((right(true), right(false)), (8, 5));
+    assert_eq!(lost(), 128);
+}
+"#,
+    );
+    common::compile_and_run("shifted-literals", &src);
+}
+
+#[test]
 fn simplifies_only_after_checking_both_arms() {
     let mut f = function(vec![Op::Binary(Xor, Slot(1), Slot(1))], 0u32.into());
     f.body.exit = Exit::Branch {

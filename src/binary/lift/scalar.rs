@@ -38,6 +38,27 @@ impl Builder {
         })
     }
 
+    // Legacy CMPSS and CMPPS share four predicates. Bit 2 inverts the
+    // entire result, including the unordered case. Neither writes EFLAGS.
+    pub(super) fn comparison_mask(&mut self, a: Value, b: Value, imm: u8) -> Value {
+        let condition = match imm & 3 {
+            0 => self.bin(B::F32Eq, a, b),
+            1 => self.bin(B::F32Lt, a, b),
+            2 => {
+                let less = self.bin(B::F32Lt, a, b);
+                let equal = self.bin(B::F32Eq, a, b);
+                self.bin(B::Or, less, equal)
+            }
+            _ => self.bin(B::F32Unordered, a, b),
+        };
+        let mask = if imm & 4 == 0 { u32::MAX } else { 0 };
+        self.emit(Op::Select {
+            condition,
+            yes: mask.into(),
+            no: (!mask).into(),
+        })
+    }
+
     fn xmm(&self, reg: Register) -> Result<Value> {
         self.state.xmm[lane(reg)?][0].ok_or("unknown XMM input")
     }
@@ -91,11 +112,16 @@ impl Builder {
         let dst = lane(i.op0_register())?;
         let result = match m {
             M::Movss => right,
-            M::Comiss | M::Ucomiss | M::Minss | M::Maxss => {
+            M::Comiss | M::Ucomiss | M::Cmpss | M::Minss | M::Maxss => {
                 if mode.exceptions != profile::Exceptions::Masked || mode.denormals_are_zero {
                     return Err("unsupported SSE comparison mode");
                 }
                 let left = self.xmm(i.op0_register())?;
+                if m == M::Cmpss {
+                    self.state.xmm[dst][0] =
+                        Some(self.comparison_mask(left, right, i.immediate8()));
+                    return Ok(());
+                }
                 if matches!(m, M::Comiss | M::Ucomiss) {
                     self.state.flags = Some(Flags::Float(left, right));
                     return Ok(());

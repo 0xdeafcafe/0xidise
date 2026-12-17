@@ -326,3 +326,113 @@ fn main() {
     assert_eq!(t.skipped[&0x1000], "unknown XMM input");
     assert_eq!(t.blocked_at[&0x1000].0, 0x1005);
 }
+
+#[test]
+fn legacy_compare_masks_cover_all_predicates_and_preserve_scalar_high_words() {
+    for imm in 0..8 {
+        packed(
+            &format!("sse-comparison-{imm}"),
+            &[
+                0x0f,
+                0x10,
+                0x00, // movups xmm0,[eax]
+                0x0f,
+                0x28,
+                0xc8, // movaps xmm1,xmm0
+                0x0f,
+                0xc2,
+                0x01,
+                imm, // cmpps xmm0,[ecx],imm
+                0xf3,
+                0x0f,
+                0xc2,
+                0x09,
+                imm | 0xf8, // cmpss xmm1,[ecx],imm
+                0x0f,
+                0x11,
+                0x40,
+                32, // movups [eax+32],xmm0
+                0x0f,
+                0x11,
+                0x48,
+                48, // movups [eax+48],xmm1
+                0x0f,
+                0x50,
+                0xc0, // movmskps eax,xmm0
+                0xc3,
+            ],
+            &r#"
+fn main() {
+    // Truth tables for less, equal, greater and unordered, predicate 0 in bit 0.
+    let cases = [
+        (0x80000001, 0, 0x96u8),
+        (0x80000000, 0, 0xa5),
+        (0x7f800000, 0xff800000, 0xf0),
+        (0x7f800001, 0, 0x78),
+        (0, 0xffc00001, 0x78),
+    ];
+    let events = [(false,0,16,1),(false,16,16,16),(false,16,4,1),(true,32,16,1),(true,48,16,1)];
+    for start in 0..cases.len() {
+        for fail_at in 1..=6 {
+            let mut ram = Ram { fail_at, ..Ram::default() };
+            let mut masks = [0; 4];
+            let mut bits = 0;
+            for n in 0..4 {
+                let (a,b,truth) = cases[(start+n)%cases.len()];
+                ram.words[n] = a;
+                ram.words[n+4] = b;
+                if truth & (1 << PRED) != 0 {
+                    masks[n] = u32::MAX;
+                    bits |= 1 << n;
+                }
+            }
+            let mut expected = ram.words;
+            if fail_at > 4 { expected[8..12].copy_from_slice(&masks); }
+            if fail_at > 5 {
+                expected[12] = masks[0];
+                expected.copy_within(1..4,13);
+            }
+            assert_eq!(ROOT(0,16,&mut ram), if fail_at <= 5 { Err(fail_at) } else { Ok(bits) });
+            assert_eq!(ram.events, &events[..fail_at.min(5)]);
+            assert_eq!(ram.words, expected);
+        }
+    }
+}"#
+            .replace("PRED", &imm.to_string()),
+        );
+    }
+}
+
+#[test]
+fn mask_extraction_uses_raw_sign_bits_and_preserves_flags() {
+    packed(
+        "sse-signs",
+        &[
+            0x0f, 0x10, 0x00, // movups xmm0,[eax]
+            0xf9, // stc
+            0xf3, 0x0f, 0xc2, 0xc0, 0, // cmpeqss xmm0,xmm0
+            0x0f, 0x50, 0xc0, // movmskps eax,xmm0
+            0x0f, 0x92, 0xc4, // setc ah
+            0xc3,
+        ],
+        r#"
+fn main() {
+    let mut ram = Ram::default();
+    ram.words[..4].copy_from_slice(&[0x7fc00000,0x80000000,1,0xff800001]);
+    assert_eq!(ROOT(0,&mut ram), Ok(0x10a));
+}"#,
+    );
+}
+
+#[test]
+fn legacy_compare_rejects_unmodelled_exception_and_denormal_modes() {
+    for code in [
+        &[0x0f, 0xc2, 0xc1, 0, 0xc3][..],
+        &[0xf3, 0x0f, 0xc2, 0xc1, 0, 0xc3],
+    ] {
+        for setting in ["exceptions='unmasked'", "denormals_are_zero=true"] {
+            let t = profiled(&format!("[target.sse]\n{setting}"), code, &[]);
+            assert_eq!(t.skipped[&0x1000], "unsupported SSE comparison mode");
+        }
+    }
+}

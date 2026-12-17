@@ -430,6 +430,34 @@ impl Scope {
                 Alias(a)
             }
             Op::Binary(Shl | Shr | Sar | RotateLeft | RotateRight, a, Literal(_, 0)) => Alias(a),
+            // A comparison mask often feeds a sign-bit extraction and
+            // then a lane shift. Move constant shifts into the two literals.
+            Op::Binary(k @ (Shr | Shl), a, Literal(_, n))
+                if n < u64::from(ty.bits())
+                    && let Some(Op::Select {
+                        condition,
+                        yes: Literal(_, yes),
+                        no: Literal(_, no),
+                    }) = self.def(a) =>
+            {
+                let shift = |v: u64| {
+                    let bits = if k == Shr {
+                        v >> n
+                    } else {
+                        (v << n) & ty.mask()
+                    };
+                    Literal(ty, bits)
+                };
+                if shift(yes) == shift(no) {
+                    Alias(shift(yes))
+                } else {
+                    Keep(Op::Select {
+                        condition,
+                        yes: shift(yes),
+                        no: shift(no),
+                    })
+                }
+            }
             Op::Binary(k @ (Eq | Ne), a, Literal(_, 0))
             | Op::Binary(k @ (Eq | Ne), Literal(_, 0), a) => match self.def(a) {
                 Some(Op::Cast(ZeroExtend | SignExtend, x, _)) if kind(x) == Type::Bool => {

@@ -59,7 +59,7 @@ The [recogniser](src/ir/transforms.rs) found one such routine across the three g
 
 ## Where does it go?
 
-The Halo 2 export has 4,619 functions in 36 implementation crates, with 904 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 4,628 functions in 36 implementation crates, with 904 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -183,9 +183,9 @@ I run the same build against all three original Xbox executables. Each address c
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Halo 1 | 7,920 | 1,499 | 2,239 | 4,182 | 1,494 | 61,425 | 955,009 |
-| Halo 2 | 15,354 | 4,619 | 5,019 | 5,716 | 4,596 | 190,357 | 3,116,696 |
-| Burnout 3 | 21,268 | 15,859 | 2,573 | 2,836 | 15,842 | 739,363 | 3,192,817 |
-| **Total** | **44,542** | **21,977** | **9,831** | **12,734** | **21,932** | **991,145** | **7,264,522** |
+| Halo 2 | 15,354 | 4,628 | 5,022 | 5,704 | 4,605 | 190,567 | 3,119,958 |
+| Burnout 3 | 21,268 | 15,861 | 2,572 | 2,835 | 15,844 | 739,397 | 3,194,131 |
+| **Total** | **44,542** | **21,988** | **9,833** | **12,721** | **21,943** | **991,389** | **7,269,098** |
 
 Standalone is the default. You supply memory. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
@@ -195,12 +195,13 @@ Some compilers call a helper to build a stack frame, move the return address and
 
 I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
 
-21,932 entries matched on every call I could compare. The other 45 had no complete return within the [main replay limits](REFERENCE.md#replay-limits). Twelve finished on longer runs and four more with specific inputs. That leaves 29 unchecked.
+21,943 entries matched on every call I could compare. The other 45 had no complete return within the [main replay limits](REFERENCE.md#replay-limits). Twelve finished on longer runs and four more with specific inputs. That leaves 29 unchecked.
 
 Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 118 start inside another decoded instruction. **116 still passed replay.** Matching the bytes from an address doesn't prove a function starts there. [boundaries.tsv](REFERENCE.md#candidates) shows what else reaches it.
 
 | Other checks | Result |
 |---|---|
+| [SSE comparisons and sign masks](tests/binary/packed.rs) | 11 standalone entries matched on 244 calls and 4,576 injected faults. Another 48 calls exercised a linked Burnout 3 routine across all 17 pointer slots |
 | [Stack helpers](tests/binary/stack_helpers.rs) | 16 standalone entries in the table above matched on 507 calls and 26,113 injected faults |
 | [Long loops](tests/binary/loop_flow.rs) | Twelve more returns matched with higher limits, including a trace of 101,709 memory accesses. Faults sampled at 200 points. |
 | [Jump tables](tests/binary/jump_table.rs) | 4,404 calls matched across 661 distinct jumps from table to case, plus 85,814 injected faults |

@@ -1098,6 +1098,7 @@ impl Builder {
             M::Clc | M::Stc => self.state.flags = Some(Flags::Carry(m == M::Stc)),
             M::Cld => self.state.direction = Direction::Forward,
             M::Std => self.state.direction = Direction::Backward,
+            M::Movmskps => self.movmskps(i)?,
             M::Movaps
             | M::Movups
             | M::Movhps
@@ -1116,6 +1117,7 @@ impl Builder {
             | M::Mulps
             | M::Divps
             | M::Sqrtps
+            | M::Cmpps
             | M::Minps
             | M::Maxps => self.packed(i, target.sse)?,
             M::Movss
@@ -1123,6 +1125,7 @@ impl Builder {
             | M::Cvttss2si
             | M::Comiss
             | M::Ucomiss
+            | M::Cmpss
             | M::Minss
             | M::Maxss
             | M::Addss
