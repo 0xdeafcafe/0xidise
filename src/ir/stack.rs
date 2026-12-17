@@ -133,6 +133,118 @@ impl Frame {
     }
 }
 
+// A second, speculative frame only decides where to try a runtime check.
+// Never use its offsets for code generation or for the stack validator.
+pub(crate) fn guard_returns(
+    f: &mut super::Function,
+    layout: StackLayout,
+    preserved: impl Fn(Value, &[Value]) -> Option<(usize, Value)>,
+) -> bool {
+    use super::{Block, Exit};
+    // A loop may pass a saved frame through several calls. Accept only the
+    // same input or its corresponding call result on every back edge.
+    fn carried(
+        block: &Block,
+        mut next: usize,
+        index: usize,
+        value: Value,
+        preserved: &impl Fn(Value, &[Value]) -> Option<(usize, Value)>,
+    ) -> bool {
+        next += block.ops.iter().filter(|op| op.produces_value()).count();
+        match &block.exit {
+            Exit::Branch { yes, no, .. } => {
+                carried(yes, next, index, value, preserved)
+                    && carried(no, next, index, value, preserved)
+            }
+            Exit::Call { next: child, .. } => carried(child, next + 1, index, value, preserved),
+            Exit::CallMany {
+                target,
+                arguments,
+                next: child,
+                results,
+            } => {
+                let after = match preserved(*target, arguments) {
+                    Some((reg, before)) if before == value && reg < results.len() => {
+                        Slot(next + reg)
+                    }
+                    _ => value,
+                };
+                carried(child, next + results.len(), index, after, preserved)
+            }
+            Exit::Continue(args) => args.get(index) == Some(&value),
+            _ => true,
+        }
+    }
+
+    fn walk(
+        block: &mut Block,
+        mut exact: Frame,
+        mut trial: Frame,
+        preserved: &impl Fn(Value, &[Value]) -> Option<(usize, Value)>,
+    ) -> bool {
+        for &op in &block.ops {
+            if op.produces_value() {
+                exact.push(op);
+                trial.push(op);
+            }
+        }
+        let start = exact.offsets.len();
+        for _ in 0..block.exit.child_slots() {
+            exact.push_unknown();
+            trial.push_unknown();
+        }
+        match &mut block.exit {
+            Exit::Branch { yes, no, .. } => {
+                let left = walk(yes, exact.clone(), trial.clone(), preserved);
+                let right = walk(no, exact, trial, preserved);
+                left || right
+            }
+            Exit::Loop { body, initial } => {
+                for (i, &before) in initial.iter().enumerate() {
+                    if let Some(offset) = trial.offset(before)
+                        && carried(body, start + initial.len(), i, Slot(start + i), preserved)
+                    {
+                        trial.offsets[start + i] = Offset::Fixed(offset);
+                    }
+                }
+                walk(body, exact, trial, preserved)
+            }
+            Exit::Call { next, .. } => walk(next, exact, trial, preserved),
+            Exit::CallMany {
+                target,
+                arguments,
+                next,
+                results,
+            } => {
+                if let Some((index, before)) = preserved(*target, arguments)
+                    && index < results.len()
+                    && let Some(offset) = trial.offset(before)
+                {
+                    trial.offsets[start + index] = Offset::Fixed(offset);
+                }
+                walk(next, exact, trial, preserved)
+            }
+            Exit::ReturnWithStack { pointer, .. }
+            | Exit::ReturnMany {
+                pointer: Some(pointer),
+                ..
+            } if exact.offset(*pointer).is_none() && trial.offset(*pointer) == Some(0) => {
+                block.ops.push(Op::CheckFrame {
+                    actual: *pointer,
+                    expected: Slot(exact.layout.pointer),
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+    let inputs = f.inputs.iter().map(|(_, ty)| *ty).collect::<Vec<_>>();
+    let Ok(frame) = Frame::new(layout, &inputs) else {
+        return false;
+    };
+    walk(&mut f.body, frame.clone(), frame, &preserved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +288,38 @@ mod tests {
             Op::Binary(Add, Slot(1), Slot(2)), // wrong displacement
         ] {
             f.body.ops[3] = bad;
+            assert!(f.compile_with_stack(LAYOUT).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_final_check_of_the_return_pointer_against_entry_can_authorize_it() {
+        let mut f = Function {
+            inputs: vec![("sp".into(), Type::U32), ("restored".into(), Type::U32)],
+            body: Block {
+                ops: vec![Op::CheckFrame {
+                    actual: Slot(1),
+                    expected: Slot(0),
+                }],
+                exit: Exit::ReturnWithStack {
+                    value: 0u32.into(),
+                    pointer: Slot(1),
+                },
+            },
+        };
+        let code = f.compile_with_stack(LAYOUT).unwrap();
+        assert!(code.checks_frame);
+        assert_eq!(code.used_inputs, [0, 1]);
+        assert!(code.source.contains("FrameError"));
+        f.body.ops.push(Op::StoreFence);
+        assert!(f.compile_with_stack(LAYOUT).is_err());
+        f.body.ops.pop();
+        for (actual, expected) in [
+            (Slot(0), Slot(0)),
+            (Slot(1), Slot(1)),
+            (Slot(1), 4u32.into()),
+        ] {
+            f.body.ops[0] = Op::CheckFrame { actual, expected };
             assert!(f.compile_with_stack(LAYOUT).is_err());
         }
     }

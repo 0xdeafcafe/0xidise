@@ -58,6 +58,7 @@ pub(super) fn lower(
     let mut checked = BTreeSet::new();
     let mut sites = BTreeMap::<u32, BTreeMap<u32, u16>>::new();
     let mut retry_sites = BTreeSet::new();
+    let mut guarded = BTreeSet::new();
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();
     // Freeze the complete graph first. Exploring a previously blocked path
@@ -95,8 +96,19 @@ pub(super) fn lower(
                 cx.bridges = Some(&bridges);
                 cx.headers = Some(&headers);
                 let mut retry = None;
-                let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
-                    match ir::checked_inputs(&f, STACK) {
+                let result = lift::lift(id, &d.code, &mut cx).and_then(|mut f| {
+                    let mut checked = ir::checked_inputs(&f, STACK);
+                    if profile.analysis.runtime_stack_checks
+                        && let Err(e) = &checked
+                        && e.message == "cannot establish entry stack pointer at return"
+                        && guard_frame(&mut f, &abis)
+                    {
+                        checked = ir::checked_inputs(&f, STACK);
+                        if checked.is_ok() {
+                            guarded.insert(id);
+                        }
+                    }
+                    match checked {
                         Ok(uses) => {
                             cx.abi.record_inputs(&uses);
                             Ok(f)
@@ -249,12 +261,40 @@ pub(super) fn lower(
         cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
+        if guarded.contains(id) && !guard_frame(f, &abis) {
+            return Err(format!("lost stack check at {id:#x}"));
+        }
         for (site, cleanup) in cx.indirect_sites {
             batch.indirect_sites.insert((*id, site), cleanup);
         }
     }
     batch.bridges.extend(bridges);
     Ok(batch)
+}
+
+// In the full register tuple EBP follows EBX. After liveness analysis,
+// count only results that the linked callee actually returns.
+fn guard_frame(f: &mut Function, abis: &BTreeMap<u32, Abi>) -> bool {
+    ir::guard_returns(f, STACK, |target, args| {
+        let before = *args.get(5)?;
+        let index = match args.len() {
+            // The checked host contract keeps the incoming binding. Its
+            // unused EBP result must not replace a loop-carried value.
+            10..=12 if args.get(10).is_none_or(|mask| *mask == 0u32.into()) => 4,
+            8 | 42 => {
+                let ir::Value::Literal(ir::Type::U32, id) = target else {
+                    return None;
+                };
+                let abi = abis.get(&(id as u32))?;
+                if !abi.outputs[4] || !abi.changed[4] {
+                    return None;
+                }
+                abi.outputs[..4].iter().filter(|&&live| live).count()
+            }
+            _ => return None,
+        };
+        Some((index, before))
+    })
 }
 
 // Different arms can each have a single unresolved call. Only count

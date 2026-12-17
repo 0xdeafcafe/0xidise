@@ -29,7 +29,7 @@ pub(super) struct Abi {
     // demanded words in XMM0..7 (low word first), then FS and GS bases.
     extra_inputs: Option<u64>,
     pub outputs: [bool; 7],
-    changed: [bool; 7],
+    pub(super) changed: [bool; 7],
     cleanup: Option<u16>,
     direction: Direction,
     depth: usize,

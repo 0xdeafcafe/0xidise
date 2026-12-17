@@ -118,6 +118,17 @@ fn binary() -> Result<(), String> {
         result.graph.structs.len(),
         result.skipped.len()
     );
+    let checks = result
+        .graph
+        .functions
+        .values()
+        .filter(|f| f.checks_frame)
+        .count();
+    if checks != 0 {
+        eprintln!(
+            "{checks} entries check the return stack at runtime, including checks in callees"
+        );
+    }
     if profile.analysis.bridge_calls {
         let bridged = result
             .graph

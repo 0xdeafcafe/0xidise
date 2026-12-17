@@ -121,6 +121,10 @@ fn remap(block: &mut Block, map: &impl Fn(Value) -> Value) -> Option<()> {
             Op::StoreFence => {}
             Op::Unary(_, x) | Op::Cast(_, x, _) | Op::Load { address: x, .. } => replace(x),
             Op::Binary(_, x, y)
+            | Op::CheckFrame {
+                actual: x,
+                expected: y,
+            }
             | Op::Store {
                 address: x,
                 value: y,

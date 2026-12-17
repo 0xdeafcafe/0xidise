@@ -93,7 +93,7 @@ impl Access {
 fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
     use Binary::*;
     let (text, atomic) = match op {
-        Op::Wide { .. } | Op::Store { .. } | Op::StoreFence => {
+        Op::CheckFrame { .. } | Op::Wide { .. } | Op::Store { .. } | Op::StoreFence => {
             unreachable!("memory effect has no result")
         }
         Op::Divide {
@@ -558,6 +558,14 @@ fn block(
                     .unwrap_or_else(|| site.field_name()),
             )
         });
+        if let Op::CheckFrame { actual, expected } = op {
+            let actual = resolve(actual, &scope).text;
+            let expected = resolve(expected, &scope).text;
+            writeln!(out, "{indent}if {actual} != {expected} {{").unwrap();
+            writeln!(out,"{indent}    return Err(FrameError {{ expected: {expected}, actual: {actual} }}.into());").unwrap();
+            writeln!(out, "{indent}}}").unwrap();
+            continue;
+        }
         if op == Op::StoreFence {
             let Access::Memory(name) = access else {
                 unreachable!()
@@ -1211,10 +1219,11 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             args.join(", ")
         )
     } else if !matches!(access, Access::Pure) {
-        let error = if plan.divides {
-            "E: From<DivideError>"
-        } else {
-            "E"
+        let error = match (plan.divides, plan.checks_frame) {
+            (true, true) => "E: From<DivideError> + From<FrameError>",
+            (true, false) => "E: From<DivideError>",
+            (false, true) => "E: From<FrameError>",
+            (false, false) => "E",
         };
         format!(
             "pub fn {local}<{error}>(\n    {},\n) -> Result<{ret}, E> {{\n",
@@ -1296,6 +1305,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         writes_memory: plan.writes,
         uses_wide_memory: plan.wide,
         divides: plan.divides,
+        checks_frame: plan.checks_frame,
         calls_host: plan.calls,
         calls_word_host: plan.word_calls,
         linked_targets,

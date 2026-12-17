@@ -134,7 +134,11 @@ fn inline_test(header: &Block, plan: &Plan, condition: Value) -> Option<()> {
     let mut read = false;
     for (&op, i) in header.ops.iter().zip(start..) {
         match op {
-            Op::Divide { .. } | Op::Wide { .. } | Op::Store { .. } | Op::StoreFence => return None,
+            Op::Divide { .. }
+            | Op::Wide { .. }
+            | Op::Store { .. }
+            | Op::CheckFrame { .. }
+            | Op::StoreFence => return None,
             Op::Load { .. } if read || plan.uses[i] != 1 => return None,
             Op::Load { .. } => {
                 // Inlining is safe for a direct operand of a comparison.

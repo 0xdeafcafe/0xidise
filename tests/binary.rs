@@ -1089,11 +1089,11 @@ fn blocked_calls_retain_the_first_dependency_and_terminal_cause() {
             .contains("00001040\t2\t1\t2\tunsupported instruction\t00001040\tInt3")
     );
     let report = t.report();
-    assert!(report.lines().all(|line| line.split('\t').count() == 13));
+    assert!(report.lines().all(|line| line.split('\t').count() == 14));
     assert!(
         report
             .lines()
-            .any(|line| line.ends_with("\t00001020\t00001040\t2"))
+            .any(|line| line.ends_with("\t00001020\t00001040\t2\t"))
     );
     let cycle = translate(&caller(&first, &[0xe8, 0xdb, 0xff, 0xff, 0xff])).unwrap();
     assert_eq!(cycle.blocked_by[&0x1000].root, 0x1020);

@@ -4,6 +4,7 @@ bits = 32
 abi = "auto"
 result = "eax"
 direction = "forward"
+preserve_host_ebp = false
 
 [target.x87]
 precision = "extended"
@@ -18,6 +19,7 @@ denormals_are_zero = false
 
 [analysis]
 bridge_calls = false
+runtime_stack_checks = true
 xmm_inputs = true
 segment_inputs = true
 max_call_depth = 24

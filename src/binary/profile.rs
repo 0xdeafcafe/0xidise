@@ -39,6 +39,8 @@ impl Profile {
 pub struct Analysis {
     /// Allow checked host calls to rejected callees and indirect targets.
     pub bridge_calls: bool,
+    /// Allow a checked return when calls obscure an established frame.
+    pub runtime_stack_checks: bool,
     /// Expose live incoming XMM lanes as explicit binary32 word arguments.
     pub xmm_inputs: bool,
     /// Accept FS and GS bases as explicit arguments for segmented memory operands.
@@ -52,6 +54,7 @@ impl Default for Analysis {
     fn default() -> Self {
         Self {
             bridge_calls: false,
+            runtime_stack_checks: true,
             xmm_inputs: true,
             segment_inputs: true,
             max_call_depth: 24,

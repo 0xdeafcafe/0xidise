@@ -7,6 +7,13 @@ pub enum HookError<E> {
     Host(E),
     Missing(&'static str),
     InvalidCall(u32),
+    Frame(FrameError),
+}
+
+impl<E> From<FrameError> for HookError<E> {
+    fn from(error: FrameError) -> Self {
+        Self::Frame(error)
+    }
 }
 
 type Handler<M, A, R> = dyn FnMut(&mut M, A) -> Result<R, <M as Memory>::Error>;

@@ -20,6 +20,7 @@ pub(super) struct Plan {
     pub word_calls: bool,
     pub wide: bool,
     pub divides: bool,
+    pub checks_frame: bool,
     pub link: Option<link::Signature>,
     pub children: Vec<Plan>,
 }
@@ -175,6 +176,12 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
             }
             Ok(Some(U64))
         }
+        Op::CheckFrame { actual, expected } => {
+            if get(actual)? != U32 || get(expected)? != U32 {
+                return Err("frame check requires two u32 operands");
+            }
+            Ok(None)
+        }
         Op::StoreFence => Ok(None),
         Op::Store { address, value } => {
             let t = get(value)?;
@@ -292,6 +299,10 @@ fn block(
         return Err(error(None, "control flow nesting exceeds 64"));
     }
     let mut wide = false;
+    let mut checks_frame = body
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::CheckFrame { .. }));
     let mut divides = body.ops.iter().any(|op| matches!(op, Op::Divide { .. }));
     let mut next_group = 0;
     let mut types = outer.to_vec();
@@ -366,6 +377,7 @@ fn block(
             word_calls = signature.word_calls;
             wide |= signature.wide;
             divides |= signature.divides;
+            checks_frame |= signature.checks_frame;
             link = Some(signature.clone());
         } else {
             calls = true;
@@ -443,7 +455,9 @@ fn block(
             match (&frame, pointer) {
                 (Some(frame), Some(pointer)) => {
                     ty(pointer, &types).map_err(|why| error(None, why))?;
-                    if frame.offset(pointer) != Some(0) {
+                    let checked = matches!(body.ops.last(), Some(Op::CheckFrame {actual,expected})
+                        if *actual==pointer && frame.offset(*expected)==Some(0));
+                    if frame.offset(pointer) != Some(0) && !checked {
                         return Err(error(
                             None,
                             "cannot establish entry stack pointer at return",
@@ -505,6 +519,7 @@ fn block(
         word_calls |= child.word_calls;
         wide |= child.wide;
         divides |= child.divides;
+        checks_frame |= child.checks_frame;
     }
     let mut plan = Plan {
         restart: false,
@@ -524,6 +539,7 @@ fn block(
         word_calls,
         wide,
         divides,
+        checks_frame,
         link,
         children,
     };
@@ -668,6 +684,12 @@ impl Plan {
                     mark(high);
                     mark(low);
                     mark(divisor);
+                }
+                Op::CheckFrame { actual, expected } => {
+                    // The ordered check reports failure via the memory error channel.
+                    self.writes = true;
+                    mark(actual);
+                    mark(expected);
                 }
                 Op::StoreFence => self.writes = true,
                 Op::Store { address, value } => {

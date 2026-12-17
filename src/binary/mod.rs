@@ -241,7 +241,7 @@ impl Translation {
     /// Keep diagnostic detail separate from the Rust.
     pub fn report(&self) -> String {
         let mut out = String::from(
-            "entry\tstatus\tname_or_reason\tviews\tevidence\tdepth\tcallees\textra_registers\taddress\tinstruction\tblocked_by\troot_blocker\tblocked_depth\n",
+            "entry\tstatus\tname_or_reason\tviews\tevidence\tdepth\tcallees\textra_registers\taddress\tinstruction\tblocked_by\troot_blocker\tblocked_depth\tchecks_frame\n",
         );
         let mut views = BTreeMap::<u32, Vec<_>>::new();
         for v in &self.graph.structs {
@@ -289,14 +289,15 @@ impl Translation {
                     .unwrap_or_default();
                 writeln!(
                     out,
-                    "{id:08x}\t{}\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t\t\t\t",
+                    "{id:08x}\t{}\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t\t\t\t\t{}",
                     if f.calls_word_host {
                         "bridged"
                     } else {
                         "emitted"
                     },
                     f.symbol,
-                    f.link_depth
+                    f.link_depth,
+                    f.checks_frame
                 )
                 .unwrap();
             } else {
@@ -311,7 +312,7 @@ impl Translation {
                 );
                 writeln!(
                     out,
-                    "{id:08x}\tskipped\t{}\t\t\t\t\t\t{address}\t{instruction}\t{chain}",
+                    "{id:08x}\tskipped\t{}\t\t\t\t\t\t{address}\t{instruction}\t{chain}\t",
                     self.skipped[id]
                 )
                 .unwrap();

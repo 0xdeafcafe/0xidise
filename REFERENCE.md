@@ -12,7 +12,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | File | What to look for |
 |---|---|
 | `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
-| `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. |
+| `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. `checks_frame` includes checks in linked callees. |
 | `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
 | `bridges.tsv` | With [guest calls](#guest-calls) enabled, linked direct host edges and lifted indirect sites with the expected stack cleanup. Indirect sites are listed before branch folding. |
 | `bridge_targets.tsv` | In the same mode, rank targets by entries with no other host dependency. |
@@ -55,6 +55,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.xmm_inputs` | Allow incoming XMM lanes as Rust arguments. On by default. Disable for callers that supply only integer registers. |
 | `analysis.segment_inputs` | Allow FS and GS bases as Rust arguments. On by default. Disable if the caller can't supply them. |
 | `target.preserve_host_ebp` | Require the guest host to verify EBP is unchanged on return. Off by default. Applies only to guest bridges. |
+| `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
 
@@ -69,6 +70,10 @@ In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot
 ### Image and calling constraints
 
 The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance before each `ret`. The [stack checker](src/ir/stack.rs) can cancel a variable adjustment when the same value is added back. Loading it twice from the same address doesn't establish equality. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
+
+A call can spill and reload EBP from guest memory. When treating its returned EBP as the original frame pointer would balance the stack, 0xidise can emit a [runtime check](tests/binary/bridge.rs). It uses the actual register result for every instruction. At the return it compares the computed ESP with the entry ESP. A mismatch stops the caller with `FrameError { expected, actual }`. Earlier accesses can fault and earlier writes remain visible. A known imbalance or a missing original frame still blocks translation.
+
+With `checks_frame = true` in `entries.tsv`, the memory error type must implement `From<FrameError>`. The generated hooks preserve the error as `HookError::Frame`. The unit error type discards the details. Set `analysis.runtime_stack_checks` to false for static checks only.
 
 An explicit FS or GS memory operand takes `fs_base` or `gs_base` as a byte address. These occupy input slots 40 and 41 after the XMM lanes. Only live arguments appear in Rust. Supply the guest thread's bases and keep them stable across calls. They wrap with the offset at 32 bits. `lea` uses only the offset. Segment limits, selector changes, segmented import slots and string overrides are unsupported.
 
@@ -100,11 +105,9 @@ The emitted Rust compiles as a library. To run it, pass the registers it uses an
 
 The [XBE results](README.md#how-much-gets-through) use a separate reference interpreter and synthetic memory. Each of the first 48 inputs per entry gets up to 1,024 instructions, 256 data accesses, 32 stack frames and 64 iterations per repeated string instruction. The interpreter checks each return address and stack pointer. The return instruction's own stack read is outside the data trace.
 
-When none of the inputs complete, the harness retries with direct instruction decoding at addresses missing from the reference lifter's function map. For entries still unchecked, it raises the limits to 8,192 instructions, 1,024 data accesses and 1,024 repetitions and stops at the first complete input. The extended pass accounts for 125 functions with one checked input each.
+If no input completes, the harness retries with direct decoding where the reference lifter has no instruction. It then tries up to 8,192 instructions, 1,024 accesses and 1,024 repetitions. It repeats these passes with small integer arguments and memory contents if needed.
 
-For the 72 entries still unchecked, a second set of 48 inputs uses small integer arguments and memory contents. It completes 16 more entries. Three longer traces get up to seven original inputs at 65,536 instructions and 8,192 accesses, then up to 16,384 accesses. Two complete.
-
-For the remaining 54 entries the harness tries the original inputs with file-backed words from the local executable outside the synthetic stack area. It stops at the first completed input within 65,536 instructions and 16,384 accesses. This covers 24 entries. One more routine completes with a calendar record for 19 January 2038 at 03:14:07 UTC as its first argument. These extra inputs belong to the benchmark.
+Longer traces get up to 65,536 instructions and 16,384 accesses. The harness tries seven of the original inputs, then file-backed memory outside the synthetic stack, then a calendar record for 19 January 2038 at 03:14:07 UTC as the first argument. The extended and long passes stop at the first complete input. These inputs are specific to the benchmark.
 
 Explicit reads of the saved return address count as data accesses. Writes to that slot remain excluded. FS inputs use four synthetic bases, including zero and one near the end of the address space.
 
@@ -218,6 +221,8 @@ graph.write_project(std::path::Path::new("recovered"))?;
 ```
 
 Scalar readers take a callback. Writes and fences use [Memory](src/ir/memory.rs). `sfence` calls `Memory::store_fence`. The default uses a sequentially consistent host fence for ordinary RAM. Override it for buffered writes or devices. [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
+
+In typed IR, `Op::CheckFrame` has no result slot. To validate a dynamic stack return, put it last in the block with `actual` equal to the return pointer and `expected` equal to the entry stack pointer. `RustFunction::checks_frame` includes transitive checks.
 
 Use `Op::Wide` for one 8- or 16-byte access. Supply consecutive lanes starting at zero with the same address, width and direction. Each load lane defines a `u32` slot. Each store lane takes a `u32` and defines no slot. The validator rejects incomplete groups. Even a discarded load still performs the whole access.
 

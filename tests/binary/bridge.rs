@@ -333,3 +333,90 @@ fn separate_paths_can_require_different_indirect_cleanup() {
     assert_eq!(t.indirect_sites.get(&(0x1000, 0x1006)), Some(&4));
     assert_eq!(t.indirect_sites.get(&(0x1000, 0x100d)), Some(&8));
 }
+
+#[test]
+fn restored_frame_is_checked_after_the_real_memory_accesses() {
+    // save EBP and establish a frame; call a function which spills EBP;
+    // leave; ret. A memory adapter can return a different saved value.
+    let caller = [0x55, 0x89, 0xe5, 0xe8, 24, 0, 0, 0, 0xc9, 0xc3];
+    let callee = [0x55, 0x31, 0xed, 0x5d, 0xc3];
+    let strict = profiled("[analysis]\nruntime_stack_checks=false", &caller, &callee);
+    assert!(strict.skipped.contains_key(&0x1000));
+    let t = profiled("", &caller, &callee);
+    assert!(
+        t.report()
+            .lines()
+            .any(|row| row.starts_with("00001000\t") && row.ends_with("\ttrue"))
+    );
+    let root = &t.graph.functions[&0x1000];
+    assert!(root.checks_frame);
+    assert!(!root.calls_host);
+    assert_eq!(t.extra_registers[&0x1020], ["ebp"]);
+    let test = r#"
+#[derive(Debug,PartialEq)]
+enum Fault { Access, Frame(FrameError) }
+impl From<FrameError> for Fault {
+    fn from(e: FrameError)->Self { Self::Frame(e) }
+}
+struct Bus { step:usize, corrupt:bool, fault:bool }
+impl Memory for Bus {
+    type Error=Fault;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,Fault>{
+        self.step+=1;
+        match self.step {
+            4=>{assert_eq!((a,w),(0xff4,4));Ok(if self.corrupt {0xff8}else{0xffc})}
+            5=>{assert_eq!((a,w),(if self.corrupt {0xff8}else{0xffc},4));if self.fault {Err(Fault::Access)}else{Ok(6)}}
+            _=>panic!()
+        }
+    }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),Fault>{
+        assert_eq!((a,w,x),[(0xffc,4,6),(0xff8,4,0x1008),(0xff4,4,0xffc)][self.step]);
+        self.step+=1;
+        Ok(())
+    }
+}
+fn main(){
+    for (corrupt,fault,expected) in [
+        (false,false,Ok(1)),
+        (true,false,Err(Fault::Frame(FrameError{expected:0x1000,actual:0xffc}))),
+        (true,true,Err(Fault::Access)),
+    ] {
+        let mut bus=Bus{step:0,corrupt,fault};
+        assert_eq!(ROOT(1,0x1000,6,&mut bus),expected);
+        assert_eq!(bus.step,5);
+    }
+}"#;
+    common::compile_and_run(
+        "checked_frame",
+        &(t.source() + &test.replace("ROOT", &root.symbol)),
+    );
+}
+
+#[test]
+fn frame_check_needs_a_balanced_path_with_a_saved_frame() {
+    let save = [0x55, 0x31, 0xed, 0x5d, 0xc3];
+    // No original frame, or an extra word popped before returning.
+    for caller in [
+        &[0xe8, 27, 0, 0, 0, 0xc9, 0xc3][..],
+        &[0x55, 0x89, 0xe5, 0xe8, 24, 0, 0, 0, 0xc9, 0x59, 0xc3],
+    ] {
+        let t = profiled("", caller, &save);
+        assert_eq!(
+            t.skipped[&0x1000],
+            "cannot establish entry stack pointer at return"
+        );
+    }
+}
+
+#[test]
+fn loop_carried_frame_must_survive_every_back_edge() {
+    // push ebp; mov ebp,esp; call ecx; nop; test eax,eax; jne call; leave; ret
+    let mut code = [
+        0x55, 0x89, 0xe5, 0xff, 0xd1, 0x90, 0x85, 0xc0, 0x75, 0xf9, 0xc9, 0xc3,
+    ];
+    let t = profiled(OPT_IN, &code, &[]);
+    assert!(t.graph.functions[&0x1000].checks_frame);
+    assert!(t.graph.functions[&0x1000].calls_word_host);
+    code[5] = 0x45; // inc ebp
+    assert!(profiled(OPT_IN, &code, &[]).skipped.contains_key(&0x1000));
+}

@@ -84,6 +84,13 @@ impl Scope {
                     divisor: self.resolve(divisor),
                     signed,
                 },
+                Op::CheckFrame { actual, expected } => {
+                    *op = Op::CheckFrame {
+                        actual: self.resolve(actual),
+                        expected: self.resolve(expected),
+                    };
+                    continue;
+                }
                 Op::StoreFence => continue,
                 Op::Store { address, value } => {
                     *op = Op::Store {

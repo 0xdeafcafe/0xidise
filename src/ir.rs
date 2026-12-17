@@ -42,8 +42,9 @@ pub(crate) fn checked_inputs(f: &Function, stack: StackLayout) -> Result<Vec<usi
 }
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
-pub use memory::{Memory, WideMemory};
+pub use memory::{FrameError, Memory, WideMemory};
 pub use stack::StackLayout;
+pub(crate) use stack::guard_returns;
 
 /// Follow a failed validation path to recover its concrete frame imbalance.
 /// A frontend may propose a different call contract, then validate again.
@@ -270,6 +271,12 @@ pub enum Op {
         divisor: Value,
         signed: bool,
     },
+    /// Fail if the computed return stack pointer differs from the entry
+    /// pointer. A frame check is ordered with all guest memory effects.
+    CheckFrame {
+        actual: Value,
+        expected: Value,
+    },
     /// Order prior guest stores before subsequent stores. Produces no slot.
     StoreFence,
 }
@@ -278,7 +285,10 @@ impl Op {
     pub fn produces_value(self) -> bool {
         !matches!(
             self,
-            Self::Store { .. } | Self::Wide { store: Some(_), .. } | Self::StoreFence
+            Self::Store { .. }
+                | Self::Wide { store: Some(_), .. }
+                | Self::CheckFrame { .. }
+                | Self::StoreFence
         )
     }
 
@@ -286,6 +296,7 @@ impl Op {
         matches!(
             self,
             Self::Divide { .. }
+                | Self::CheckFrame { .. }
                 | Self::Load { .. }
                 | Self::Wide { .. }
                 | Self::Store { .. }
@@ -429,6 +440,8 @@ pub struct RustFunction {
     pub uses_wide_memory: bool,
     /// A division in this function or a callee can raise [DivideError].
     pub divides: bool,
+    /// A return in the call tree can raise [FrameError].
+    pub checks_frame: bool,
     /// If true the final argument is a mutable [Host], including for memory.
     pub calls_host: bool,
     /// This function or a transitive dependency uses [WordHost].

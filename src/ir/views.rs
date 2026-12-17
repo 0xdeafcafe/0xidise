@@ -165,7 +165,10 @@ impl Evidence {
                 }
             }
             let value = match op {
-                Op::Wide { store: Some(_), .. } | Op::Store { .. } | Op::StoreFence => continue,
+                Op::Wide { store: Some(_), .. }
+                | Op::Store { .. }
+                | Op::CheckFrame { .. }
+                | Op::StoreFence => continue,
                 Op::Load { ty: Type::U32, .. } => {
                     let s = Site {
                         typed_pointer: false,

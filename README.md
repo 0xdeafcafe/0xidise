@@ -55,11 +55,11 @@ write_vec3(memory, output.wrapping_add(28), axis_z)?;
 
 Why the `u32`s? They're the bits of each float. [Float32](src/ir/float32.rs) keeps the NaN payloads. Even the order of the adds matters.
 
-The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Seven functions call it directly at 73 sites. Another 40 reach it through those callers.
+The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Nine functions call it directly at 87 sites. Another 44 reach it through those callers.
 
 ## Where does it go?
 
-The Halo 2 export has 4,205 functions in 38 implementation crates, with 662 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 4,248 functions in 38 implementation crates, with 705 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -68,7 +68,7 @@ halo2-rust/
 ├── crates/
 │   ├── runtime/                       memory and host interfaces
 │   ├── shared/src/
-│   │   └── part_000bfe60.rs           compose_transform_00142a60
+│   │   └── part_000bb760.rs           compose_transform_00142a60
 │   ├── group_000ba160/                one of three crates that call it
 │   └── group_player_unit_weapon/src/modules/
 │       ├── player/
@@ -173,22 +173,24 @@ I run the same build against all three original Xbox executables. Each address c
 
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,338 | 1,822 | 4,760 | 1,333 | 56,029 | 771,368 |
-| Halo 2 | 15,354 | 4,205 | 3,876 | 7,273 | 4,188 | 176,188 | 2,554,505 |
-| Burnout 3 | 21,268 | 15,575 | 1,718 | 3,975 | 15,568 | 732,498 | 2,827,442 |
-| **Total** | **44,542** | **21,118** | **7,416** | **16,008** | **21,089** | **964,715** | **6,153,315** |
+| Halo 1 | 7,920 | 1,342 | 2,022 | 4,556 | 1,337 | 56,187 | 786,436 |
+| Halo 2 | 15,354 | 4,248 | 4,595 | 6,511 | 4,231 | 177,573 | 2,654,296 |
+| Burnout 3 | 21,268 | 15,655 | 2,240 | 3,373 | 15,648 | 734,014 | 2,959,721 |
+| **Total** | **44,542** | **21,245** | **8,857** | **14,440** | **21,216** | **967,774** | **6,400,453** |
 
 Standalone is the default. You supply memory. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
+127 standalone functions [check the stack at runtime](REFERENCE.md#image-and-calling-constraints). If a call leaves the stack in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof.
+
 I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
 
-21,089 entries matched on every call I could compare. The other 29 had no complete [reference run](REFERENCE.md#replay-limits).
+21,216 entries matched on every call I could compare. The other 29 had no complete [reference run](REFERENCE.md#replay-limits).
 
 Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 112 start inside another decoded instruction. **110 still passed replay.** Matching the bytes from an address doesn't prove a function starts there.
 
 | Other checks | Result |
 |---|---|
-| [Integer division](tests/binary/divide.rs) | 466 divide faults across 65 entries matched through the last memory access, plus 8,470 injected faults |
+| [Integer division](tests/binary/divide.rs) | 474 divide faults across 66 entries matched through the last memory access, plus 8,598 injected faults |
 | [x87](src/binary/lift/x87.rs) | 26 of 29 selected functions matched |
 | Halo 2 transform at `0x00142a60` | All 13 words matched a handwritten reference on 4,096 finite inputs. The rewrite matched the previous export on 2,560 calls and 81,920 injected faults across 64 buffer layouts. |
 | Halo 2 CRC table | All 256 entries and five output registers matched, plus 780 injected memory faults across three buffer layouts |
@@ -198,7 +200,7 @@ Did we pick the right start address? Of the standalone entries [found only throu
 | zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-All three workspaces build in both modes. In Halo 2, 521 callers hit the same first blocker. The callee moves the stack pointer by a runtime amount. `bridge_targets.tsv` finds 1,190 callers with a single missing host target.
+All three workspaces build in both modes. In Halo 2, 523 callers hit the same first blocker. The callee moves the stack pointer by a runtime amount. `bridge_targets.tsv` finds 1,176 callers with a single missing host target.
 
 [Compare two exports](REFERENCE.md#compare-exports) of the same binary by address.
 
