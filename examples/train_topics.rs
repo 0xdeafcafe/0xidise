@@ -93,15 +93,84 @@ fn main() -> io::Result<()> {
         }
     }
     let mut direction = train_direction(&mut random, &topics);
+    let mut evidence = train_evidence(&mut random, &topics);
     let mut out = io::BufWriter::new(io::stdout().lock());
     for w in model
         .parameters()
         .chain(context.parameters())
         .chain(direction.parameters())
+        .chain(evidence.parameters())
     {
         out.write_all(&w.to_le_bytes())?;
     }
     out.flush()
+}
+
+// The evidence head learns whether the local reference looks like a
+// name. Use the same arbitrary nouns in both classes, including negative
+// references to words used as names elsewhere. No vocabulary reaches the net.
+fn train_evidence(random: &mut impl FnMut() -> u32, topics: &[&str]) -> features::EvidenceModel {
+    let mut net = features::EvidenceModel::new(random);
+    let actions = [
+        "load", "create", "delete", "update", "pause", "flush", "open", "query",
+    ];
+    for _ in 0..1800 {
+        let mut graph = StringIndex::default();
+        let width = 2 + random() % 7;
+        let mut labels = std::collections::BTreeSet::new();
+        for (g, &topic) in topics.iter().enumerate() {
+            let style = random() % 13;
+            let share = random() % 5;
+            for n in 0..width {
+                let id = g as u32 * width + n;
+                let action = actions[n as usize];
+                let named = random() % 4 < share;
+                if named {
+                    let text = match style {
+                        0 => format!("{topic}_{action}"),
+                        1 => format!("src/{topic}/{action}.rs"),
+                        2 => format!("[{topic}] {action} failed"),
+                        3 => format!("{action}-{topic}-state"),
+                        4 => format!("{topic}::{action}"),
+                        5 => format!("{topic}/{action}.bin"),
+                        6 => format!("{action}_{topic}"),
+                        7 => format!("{action} {topic}_state %s"),
+                        8 => topic.to_string(),
+                        9 => format!("<{topic}> failed to {action}"),
+                        10 | 11 if n == 0 => format!("{topic}-{action}"),
+                        10 | 11 => format!("{topic} {action}: elapsed=%d"),
+                        _ => format!("{topic}: failed to {action} %d"),
+                    };
+                    graph.reference(id, &text);
+                    labels.insert(id);
+                }
+                // Vary the ratio of structured uses to free text. A single
+                // path can be surrounded by many diagnostics about it.
+                let extra = if random().is_multiple_of(3) {
+                    random() % 9
+                } else {
+                    0
+                };
+                for j in 0..extra + u32::from(!named) {
+                    let message = match random() % 6 {
+                        0 => format!("{topic}'t {action} resource {j}"),
+                        1 => format!("{topic} {action} resource {j}"),
+                        2 => format!("cannot {action} {topic}. retry {j}"),
+                        3 => format!("{topic} {action} in src/other/file.cpp ({j})"),
+                        4 => format!("unable to {action} {topic} {j}"),
+                        _ => format!("{action} {j} {topic}."),
+                    };
+                    graph.reference(id, &message);
+                }
+            }
+        }
+        for c in graph.candidates() {
+            if c.token == topics[(c.id / width) as usize] {
+                net.update(&c.evidence(), usize::from(labels.contains(&c.id)));
+            }
+        }
+    }
+    net
 }
 
 // Give the same undirected star several meanings. A function inside a

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Model = crate::mlp::Mlp<8, 2, 12>;
+pub type EvidenceModel = crate::mlp::Mlp<16, 2, 12>;
 
 /// Keep identifier boundaries before folding case. In `HTTPServer` the
 /// last capital starts a new word. Preserve punctuation for path features.
@@ -39,6 +40,47 @@ struct Term<'a> {
     sites: usize,
     leading: usize,
     path: usize,
+    structure: Structure,
+}
+
+// Describe how a term is used. The network never sees the word itself.
+#[derive(Default)]
+struct Structure {
+    counts: [usize; 8],
+    observations: usize,
+}
+
+impl Structure {
+    fn observe(&mut self, message: &str, token: &str) {
+        // token is a subslice from split(), so positions are byte boundaries.
+        let at = token.as_ptr() as usize - message.as_ptr() as usize;
+        let before = &message[..at];
+        let after = &message[at + token.len()..];
+        let path = ['/', '\\'];
+        let separator = ['_', '-', '.', ':'];
+        let cues = [
+            before.ends_with(separator),
+            after.starts_with(separator) && !after.starts_with(". ") && after != ".",
+            before.ends_with(path) || after.starts_with(path),
+            (before.ends_with('[') && after.starts_with(']'))
+                || (before.ends_with('<') && after.starts_with('>')),
+            before.trim().is_empty() && after.trim().is_empty(),
+            message.contains(char::is_whitespace),
+            before.ends_with('\'') || after.starts_with('\''),
+            before.is_empty()
+                && after
+                    .split_once(':')
+                    .is_some_and(|(_, fields)| fields.contains('%')),
+        ];
+        self.observations += 1;
+        for (sum, cue) in self.counts.iter_mut().zip(cues) {
+            *sum += usize::from(cue);
+        }
+    }
+
+    fn rates(&self) -> [f32; 8] {
+        self.counts.map(|n| n as f32 / self.observations as f32)
+    }
 }
 
 pub struct Candidate<'a> {
@@ -48,6 +90,17 @@ pub struct Candidate<'a> {
     pub messages: usize,
     pub linked: bool,
     pub input: [f32; 8],
+    local: [f32; 8],
+    corpus: [f32; 8],
+}
+
+impl Candidate<'_> {
+    pub fn evidence(&self) -> [f32; 16] {
+        let mut features = [0.; 16];
+        features[..8].copy_from_slice(&self.local);
+        features[8..].copy_from_slice(&self.corpus);
+        features
+    }
 }
 
 impl StringIndex {
@@ -70,7 +123,7 @@ impl StringIndex {
 
     pub(crate) fn candidates(&self) -> Vec<Candidate<'_>> {
         let mut terms = BTreeMap::<&str, Term>::new();
-        let mut local = BTreeMap::<(u32, &str), usize>::new();
+        let mut local = BTreeMap::<(u32, &str), Structure>::new();
         for (&id, messages) in &self.strings {
             for message in messages {
                 let mut seen = BTreeSet::new();
@@ -93,12 +146,13 @@ impl StringIndex {
                     term.messages.insert(message);
                     term.leading += usize::from(i == 0);
                     term.path += usize::from(path);
-                    *local.entry((id, t)).or_default() += 1;
+                    term.structure.observe(message, t);
+                    local.entry((id, t)).or_default().observe(message, t);
                 }
             }
         }
         let mut out = Vec::new();
-        for ((id, token), count) in local {
+        for ((id, token), usage) in local {
             let term = &terms[token];
             let users = term.users.len();
             let messages = term.messages.len();
@@ -114,7 +168,7 @@ impl StringIndex {
                 users.min(5) as f32 / 5.,
                 users as f32 / self.strings.len() as f32,
                 messages.min(5) as f32 / 5.,
-                count as f32 / self.strings[&id].len() as f32,
+                usage.observations as f32 / self.strings[&id].len() as f32,
                 term.leading as f32 / sites as f32,
                 term.path as f32 / sites as f32,
                 f32::from(linked),
@@ -127,6 +181,8 @@ impl StringIndex {
                 messages,
                 linked,
                 input,
+                local: usage.rates(),
+                corpus: term.structure.rates(),
             });
         }
         out

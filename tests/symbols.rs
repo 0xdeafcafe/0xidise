@@ -487,3 +487,78 @@ fn reciprocal_calls_to_a_single_anchor_cannot_break_a_tie() {
     assert!(scores[&100].iter().all(|s| s.direct == 1));
     assert!(oxidise::ir::ModuleScore::supported(&scores[&100]).is_none());
 }
+
+#[test]
+fn identical_terms_can_be_labels_in_one_function_and_prose_in_another() {
+    let mut index = StringIndex::default();
+    // Same words, number of references, degree, leading position and corpus.
+    // A word filter would lose the four identifiers along with the prose.
+    for (group, (term, prefix)) in [
+        ("couldn", "couldn't find"),
+        ("incorrect", "incorrect index"),
+        ("this", "this entry has no record"),
+        ("deferred", "deferred until frame"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = group as u32 * 8;
+        for i in 0..4 {
+            index.reference(base + i, &format!("{term}_{i}"));
+            index.reference(base + i + 4, &format!("{prefix} {i}"));
+            index.call(base + i, base + (i + 1) % 4);
+            index.call(base + i + 4, base + (i + 1) % 4 + 4);
+        }
+    }
+    let hints = index.suggest_modules();
+    assert_eq!(hints.len(), 16, "{hints:?}");
+    for (id, hint) in hints {
+        assert!(id % 8 < 4);
+        assert_eq!(
+            hint.module,
+            ["couldn", "incorrect", "this", "deferred"][id as usize / 8]
+        );
+    }
+}
+
+#[test]
+fn a_single_structured_reference_survives_surrounding_prose() {
+    let mut index = StringIndex::default();
+    for (group, term) in DOMAINS.iter().enumerate() {
+        let base = group as u32 * 4;
+        for n in 0..4 {
+            let id = base + n;
+            index.reference(id, &format!("dir/{term}/{n}.bin"));
+            index.reference(id, &format!("{term} has no row {n}"));
+            index.reference(id, &format!("{term} is out of sync at {n}"));
+            index.call(id, base + (n + 1) % 4);
+        }
+    }
+    let hints = index.suggest_modules();
+    assert_eq!(hints.len(), 32, "{hints:?}");
+    for (id, hint) in hints {
+        assert_eq!(hint.module, DOMAINS[id as usize / 4].to_ascii_lowercase());
+    }
+}
+
+#[test]
+fn formatted_fields_can_corroborate_a_related_identifier() {
+    let mut index = StringIndex::default();
+    // A word shared by every function is deliberately weak evidence.
+    // Hold the diagnostic format constant across unrelated groups.
+    for (group, term) in DOMAINS.iter().enumerate() {
+        let base = group as u32 * 3;
+        for (i, suffix) in ["-cache", " insert: count=%d", " evict: size=%d"]
+            .iter()
+            .enumerate()
+        {
+            index.reference(base + i as u32, &format!("{term}{suffix}"));
+            index.call(base + i as u32, base + (i as u32 + 1) % 3);
+        }
+    }
+    let hints = index.suggest_modules();
+    assert_eq!(hints.len(), 3 * DOMAINS.len(), "{hints:?}");
+    for (id, hint) in hints {
+        assert_eq!(hint.module, DOMAINS[id as usize / 3].to_ascii_lowercase());
+    }
+}

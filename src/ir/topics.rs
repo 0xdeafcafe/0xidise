@@ -22,7 +22,14 @@ impl StringIndex {
     pub fn suggest_modules(&self) -> BTreeMap<u32, ModuleHint> {
         let bytes = include_bytes!("../../models/topics.bin");
         let mut model = Model::default();
-        let bytes = &bytes[..model.parameters().count() * 4];
+        let mut evidence = features::EvidenceModel::default();
+        let offset = bytes.len() - evidence.parameters().count() * 4;
+        for (weight, bits) in evidence
+            .parameters()
+            .zip(bytes[offset..].as_chunks::<4>().0)
+        {
+            *weight = f32::from_le_bytes(*bits);
+        }
         for (weight, bits) in model.parameters().zip(bytes.as_chunks::<4>().0) {
             *weight = f32::from_le_bytes(*bits);
         }
@@ -60,6 +67,12 @@ impl StringIndex {
                         | "false"
                 )
             {
+                continue;
+            }
+            // Structure filters prose. Only the topic model ranks words
+            // within a path or identifier, preserving its ambiguity margin.
+            let (_, [prose, structured]) = evidence.forward(&c.evidence());
+            if prose > structured {
                 continue;
             }
             let (_, [no, yes]) = model.forward(&c.input);
@@ -116,7 +129,8 @@ impl StringIndex {
         let mut model = features::ContextModel::default();
         let mut direction = features::DirectionModel::default();
         let bytes = include_bytes!("../../models/topics.bin");
-        let bytes = &bytes[Model::default().parameters().count() * 4..];
+        let bytes = &bytes[Model::default().parameters().count() * 4
+            ..bytes.len() - features::EvidenceModel::default().parameters().count() * 4];
         assert_eq!(
             (model.parameters().count() + direction.parameters().count()) * 4,
             bytes.len()
