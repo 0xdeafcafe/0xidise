@@ -10,7 +10,7 @@ pub mod profile;
 use profile::ControlChange;
 pub use profile::Profile;
 
-use crate::ir::{LinkedGraph, Linker, MEMORY_SOURCE, StackLayout, Symbols};
+use crate::ir::{LinkedGraph, MEMORY_SOURCE, StackLayout, Symbols};
 use image::Image;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -36,6 +36,7 @@ pub struct Translation {
     pub profile: Profile,
     /// Guest implementations required by surviving word calls and their RET cleanup in bytes.
     pub bridges: BTreeMap<u32, u16>,
+    host_reasons: BTreeMap<(u32, u32), &'static str>,
     /// Address, instruction and effect of decoded execution-mode writes.
     pub controls: BTreeMap<u32, (String, ControlChange)>,
     pub format: &'static str,
@@ -79,13 +80,19 @@ impl Translation {
     pub fn bridge_report(&self) -> String {
         let mut report = String::from("caller\ttarget\tcleanup_bytes\treason\n");
         for edge in &self.graph.boundaries {
-            if let crate::ir::HostTarget::Missing(id) = edge.target
+            if let crate::ir::HostTarget::Missing(id) | crate::ir::HostTarget::Explicit(id) =
+                edge.target
                 && let Some(n) = self.bridges.get(&id)
             {
                 writeln!(
                     report,
                     "{:08x}\t{id:08x}\t{n}\t{}",
-                    edge.caller, self.skipped[&id]
+                    edge.caller,
+                    self.host_reasons
+                        .get(&(edge.caller, id))
+                        .or_else(|| self.skipped.get(&id))
+                        .copied()
+                        .unwrap_or("host call")
                 )
                 .unwrap();
             }
@@ -103,7 +110,9 @@ impl Translation {
         let mut counts = BTreeMap::<u32, usize>::new();
         for edge in &self.graph.boundaries {
             let target = match edge.target {
-                crate::ir::HostTarget::Missing(id) if self.bridges.contains_key(&id) => {
+                crate::ir::HostTarget::Missing(id) | crate::ir::HostTarget::Explicit(id)
+                    if self.bridges.contains_key(&id) =>
+                {
                     direct.entry(id).or_default().insert(edge.caller);
                     counts.entry(id).or_default();
                     Some(id)
@@ -138,7 +147,7 @@ impl Translation {
                 out,
                 "{id:08x}\t{count}\t{}\t{}",
                 direct[&id].len(),
-                self.skipped[&id]
+                self.skipped.get(&id).copied().unwrap_or("see call sites")
             )
             .unwrap();
         }
@@ -331,6 +340,7 @@ pub fn translate_with_externals(
     let calls::Batch {
         mut functions,
         mut bridges,
+        host_reasons,
         blocked_at,
         blocked_by,
         skipped,
@@ -363,10 +373,7 @@ pub fn translate_with_externals(
             .scan(base, &words, &discovery.entries, &symbols.strings);
     }
     let roots = functions.keys().copied().collect::<Vec<_>>();
-    let mut linker = Linker::default();
-    if profile.analysis.bridge_calls {
-        linker = linker.with_word_calls();
-    }
+    let linker = calls::linker(profile, &host_reasons);
     let graph = linker
         .with_symbols(symbols)
         .link_named(roots, |id| {
@@ -377,13 +384,14 @@ pub fn translate_with_externals(
         .boundaries
         .iter()
         .filter_map(|b| match b.target {
-            crate::ir::HostTarget::Missing(id) => Some(id),
+            crate::ir::HostTarget::Missing(id) | crate::ir::HostTarget::Explicit(id) => Some(id),
             _ => None,
         })
         .collect();
     bridges.retain(|id, _| reached.contains(id));
     Ok(Translation {
         bridges,
+        host_reasons,
         slots,
         profile: *profile,
         controls,

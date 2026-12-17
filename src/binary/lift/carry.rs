@@ -99,10 +99,6 @@ impl Builder {
 
     pub(super) fn shift(&mut self, i: &Instruction) -> Result<()> {
         let dst = self.place(i, 0)?;
-        // Even a zero-count shift on memory may check write access.
-        if matches!(dst, Place::Mem { .. }) {
-            return Err("memory shift");
-        }
         let ty = dst.ty();
         let width = ty.bits();
         let left = self.read(dst);
@@ -113,6 +109,11 @@ impl Builder {
             _ => None,
         };
         if amount == Some(0) {
+            // A masked zero leaves flags and registers untouched but memory
+            // still undergoes a read and a faultable write of the old value.
+            if matches!(dst, Place::Mem { .. }) {
+                self.write(dst, left);
+            }
             return Ok(());
         }
         let count = self.bin(B::And, raw, Value::Literal(Type::U8, 31));
@@ -180,5 +181,98 @@ impl Builder {
             overflow,
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{MEMORY_SOURCE, StackLayout};
+    use iced_x86::{Decoder, DecoderOptions};
+
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/mod.rs"));
+
+    fn lower(bytes: &[u8]) -> Result<Function> {
+        let code = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .map(|i| (i.ip32(), i))
+            .collect();
+        lift(
+            0x1000,
+            &code,
+            &mut Context::new(&BTreeMap::new(), PRIMARY, &Profile::default()),
+        )
+    }
+
+    #[test]
+    fn memory_shifts_preserve_width_carry_and_each_fault_boundary() {
+        let f = lower(&[
+            0xf9, // stc
+            0xc0, 0x6a, 4, 32, // shr byte [edx+4],32
+            0x83, 0xd0, 0, // adc eax,0
+            0x66, 0xc1, 0x7a, 4, 33, // sar word [edx+4],33
+            0x83, 0xd0, 0, // adc eax,0
+            0xd3, 0x02, // rol dword [edx],cl
+            0xc3,
+        ])
+        .unwrap()
+        .compile_with_stack(StackLayout {
+            pointer: 4,
+            first_argument: 4,
+            argument_stride: 4,
+        })
+        .unwrap();
+        assert_eq!(f.used_inputs, [0, 1, 2]);
+        let test = r#"
+struct Bus { step: usize, fault: usize, count: u32 }
+impl Bus {
+    fn access(&mut self, a: u32, w: u8, value: Option<u32>) -> Result<(), usize> {
+        let expected = [
+            (1, 1, None), (1, 1, Some(1)),
+            (1, 2, None), (1, 2, Some(0xc000)),
+            (u32::MAX-2, 4, None), (u32::MAX-2, 4, Some(0x81234567u32.rotate_left(self.count))),
+        ];
+        let i = self.step;
+        assert_eq!((a, w, value), expected[i]);
+        self.step += 1;
+        if i == self.fault { Err(i) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, usize> {
+        self.access(a, w, None)?;
+        Ok(match w { 1 => 1, 2 => 0x8001, _ => 0x81234567 })
+    }
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), usize> {
+        self.access(a, w, Some(v))
+    }
+}
+fn main() {
+    for count in [0, 1, 31, 32, 33, 255, 256, u32::MAX] {
+        for fault in 0..=6 {
+            let mut bus = Bus { step: 0, fault, count };
+            let result = candidate(7, count, u32::MAX-2, &mut bus);
+            assert_eq!(result, if fault == 6 { Ok(9) } else { Err(fault) });
+            assert_eq!(bus.step, (fault + 1).min(6));
+        }
+    }
+}"#;
+        compile_and_run(
+            "memory-shifts",
+            &(MEMORY_SOURCE.to_owned() + &f.source + test),
+        );
+    }
+
+    #[test]
+    fn rejects_unproven_memory_shift_results_and_flags() {
+        for bytes in [
+            &[0xd3, 0x20, 0x72, 0, 0xc3][..], // shl [eax],cl; jc
+            &[0xc1, 0x28, 2, 0x70, 0, 0xc3],  // shr [eax],2; jo
+            &[0x66, 0x0f, 0xac, 8, 17, 0xc3], // shrd [eax],cx,17
+            &[0xd1, 0x18, 0xc3],              // rcr [eax],1 without incoming carry
+        ] {
+            assert!(lower(bytes).is_err(), "{bytes:x?}");
+        }
     }
 }

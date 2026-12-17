@@ -18,6 +18,7 @@ denormals_are_zero = false
 
 [analysis]
 bridge_calls = false
+xmm_inputs = true
 max_call_depth = 24
 max_branch_depth = 24
 max_expanded_instructions = 2048

@@ -453,8 +453,10 @@ fn main(){
     assert_eq!(ram.0,3.25f32.to_bits());
 }"#,
     );
+    let scalar = translate(&caller(&body[4..], &[])).unwrap();
+    assert_eq!(scalar.graph.functions[&0x1000].used_inputs, [0, 1, 8]);
     for code in [&body[4..], &[0x67, 0xf3, 0xa5, 0xc3]] {
-        let t = translate(&caller(code, &[])).unwrap();
+        let t = profiled("[analysis]\nxmm_inputs=false", code, &[]);
         assert!(t.skipped.contains_key(&0x1000));
         assert!(t.blocked_at.contains_key(&0x1000));
     }
@@ -1460,7 +1462,7 @@ fn main(){
     );
     let missing = [0xf3, 0x0f, 0x58, 2, 0x49, 0x75, 0xf9, 0xc3];
     assert_eq!(
-        profiled("", &missing, &[]).skipped[&0x1000],
+        profiled("[analysis]\nxmm_inputs=false", &missing, &[]).skipped[&0x1000],
         "unknown XMM input"
     );
 }
@@ -1472,3 +1474,69 @@ mod packed;
 
 #[path = "binary/bridge.rs"]
 mod bridge;
+
+#[test]
+fn loop_finds_the_call_even_when_the_first_arm_skips_it() {
+    // The taken edge goes straight to the latch. Only odd counts call the leaf.
+    let code = [
+        0x31, 0xc0, // xor eax,eax
+        0xf6, 0xc1, 1, 0x74, 5, // test cl,1; jz latch
+        0xe8, 0x14, 0, 0, 0, // call 1020
+        0x49, 0x75, 0xf3, 0xc3, // latch: dec ecx; jnz test; ret
+    ];
+    let t = translate(&caller(&code, &[0x40, 0xc3])).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let entry = &t.graph.functions[&0x1000];
+    assert_eq!(entry.linked_targets, [0x1020]);
+    assert_eq!(entry.used_inputs, [1, 4]);
+    let test = r#"
+struct Bus(usize, usize);
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, _: u32, _: u8) -> Result<u32, usize> { unreachable!() }
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), usize> {
+        assert_eq!((a,w,v), (96,4,0x100c));
+        self.0 += 1;
+        if self.0 == self.1 { Err(self.0) } else { Ok(()) }
+    }
+}
+fn main() {
+    for n in 1u32..=20 {
+        let calls = n.div_ceil(2) as usize;
+        for stop in 1..=calls+1 {
+            let mut bus = Bus(0,stop);
+            let result = ROOT(n,100,&mut bus);
+            assert_eq!(bus.0, calls.min(stop));
+            assert_eq!(result, if stop > calls {Ok(calls as u32)} else {Err(stop)});
+        }
+    }
+}"#;
+    common::compile_and_run(
+        "loop-skip-call",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+
+    // The two arms must agree on ESP at the latch.
+    let drift = translate(&caller(&code, &[0x40, 0xc2, 4, 0])).unwrap();
+    assert!(drift.skipped.contains_key(&0x1000));
+    let blocked = translate(&caller(&code, &[0xcc, 0xc3])).unwrap();
+    assert_eq!(blocked.blocked_by[&0x1000].target, 0x1020);
+    assert_eq!(blocked.blocked_at[&0x1000].0, 0x1007);
+}
+
+#[test]
+fn loop_can_restore_the_stack_with_a_constant_lea() {
+    let mut code = [
+        0x50, 0x8d, 0x64, 0x24, 4, // push eax; lea esp,[esp+4]
+        0x49, 0x75, 0xf8, 0xc3, // dec ecx; jnz start; ret
+    ];
+    let t = translate(&caller(&code, &[])).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    code[4] = 8;
+    assert!(
+        translate(&caller(&code, &[]))
+            .unwrap()
+            .skipped
+            .contains_key(&0x1000)
+    );
+}

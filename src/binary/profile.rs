@@ -39,6 +39,8 @@ impl Profile {
 pub struct Analysis {
     /// Allow host execution of rejected direct callees with known cleanup.
     pub bridge_calls: bool,
+    /// Expose live incoming XMM lanes as explicit binary32 word arguments.
+    pub xmm_inputs: bool,
     pub max_call_depth: usize,
     pub max_branch_depth: usize,
     pub max_expanded_instructions: usize,
@@ -48,6 +50,7 @@ impl Default for Analysis {
     fn default() -> Self {
         Self {
             bridge_calls: false,
+            xmm_inputs: true,
             max_call_depth: 24,
             max_branch_depth: 24,
             max_expanded_instructions: 2048,

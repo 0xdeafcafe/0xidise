@@ -43,6 +43,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `target.x87.precision` | `"extended"`, `"double"`, `"single"` or `"unknown"`. |
 | `target.x87` and `target.sse` | `rounding` accepts `"nearest-even"`, `"up"`, `"down"`, `"toward-zero"` or `"unknown"`. `exceptions` accepts `"masked"`, `"unmasked"` or `"unknown"`. |
 | `target.sse` | `flush_to_zero` and `denormals_are_zero` are booleans. |
+| `analysis.xmm_inputs` | Allow incoming XMM lanes as Rust arguments. On by default. Disable for callers that supply only integer registers. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
 
@@ -58,21 +59,29 @@ The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and
 
 If a caller consumes a changed register, the callee returns a tuple with EAX first. This propagates through nested calls. The report lists the maximum call depth, direct targets in source order and extra registers in tuple order. The library exposes the latter as `Translation::extra_registers`.
 
-[Carry and shifts](src/binary/lift/carry.rs) covers `adc`, `sbb`, single-step `rcl` and `rcr`, and paired register shifts (`shld` and `shrd`). Reading a flag with no known definition blocks translation.
+[Carry and shifts](src/binary/lift/carry.rs) covers `adc`, `sbb`, single-step `rcl` and `rcr`, and double shifts (`shld` and `shrd`). Memory destinations preserve the read and write as separate fault points, even when the effective count is zero. Reading a flag with no known definition blocks translation.
 
-[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. Direct calls with known cleanup can appear in the body. Stack offsets must agree at joins and balance on every back edge. Defined scalar XMM lanes can pass between iterations. Two nested loop headers can share one Rust loop when both have balanced stacks. A Boolean picks which header to resume. Deeper cycles and jumps back from outside the region can still block translation.
+[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. Loop discovery resolves a direct call's stack cleanup even if another branch skips the call and reaches the next iteration first. Constant `lea esp, [esp + offset]` adjustments count towards the stack balance. Stack offsets must agree at joins and balance on every back edge. Defined scalar XMM lanes can pass between iterations. Two nested loop headers can share one Rust loop when both have balanced stacks. A Boolean picks which header to resume. Deeper cycles and jumps back from outside the region can still block translation.
 
-`movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order.
+`movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order. [Comparisons and scans](src/binary/lift/compare.rs) handle `cmps` and `scas` for bytes, words and dwords. With `repe` or `repne`, a zero count leaves the flags untouched. Otherwise the final comparison supplies them.
 
 [Scalar SSE](src/binary/lift/scalar.rs) tracks single-precision loads, stores, arithmetic, square root, signed integer conversion and comparisons. Arithmetic quiets the first NaN input or returns the negative indefinite NaN for invalid numeric operations. Scalar min and max keep the second operand on ties and unordered inputs. The return projection excludes XMM registers. With exceptions masked, `cvttss2si` (`F32TruncToI32`) rounds toward zero and returns `i32::MIN` for NaN, infinity and out-of-range results.
 
-[Packed SSE](src/binary/lift/packed.rs) tracks four lanes per XMM register. Moves, shuffles, unpacking, bitwise operations, arithmetic, min, max and square root preserve lane order and rounding. A scalar memory load clears the high lanes. A scalar register move preserves them. Entry lanes and lanes after calls are unknown. A store needs every lane it writes. [Examples and fault tests](tests/binary/packed.rs).
+[Packed SSE](src/binary/lift/packed.rs) tracks four lanes per XMM register. Moves, shuffles, unpacking, bitwise operations, arithmetic, min, max and square root preserve lane order and rounding. A scalar memory load clears the high lanes. A scalar register move preserves them. Each incoming lane used by the function becomes a `u32` argument carrying the original float bits. In `used_inputs`, slots 0–7 are the integer registers and `8 + 4 * register + lane` identifies an XMM word, low word first. For example, `xmm7_0` is slot 36. Linked callers forward only the required lanes. A call invalidates every XMM lane, including the ones supplied on entry. A store needs every lane it writes. [Examples and fault tests](tests/binary/packed.rs).
 
 [x87](src/binary/lift/x87.rs) assumes an empty stack on entry. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Comparisons can set integer flags directly or feed `fnstsw ax` followed by `sahf` or a supported `test ah`. The full status word, other precision modes and x87 return values are outside the projection.
 
-Undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. By default, branches and call continuations can nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
+By default, undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can normally nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. Functions marked `uses_wide_memory` also need `WideMemory`, even for reads. The command doesn't execute the image or supply its external APIs.
+
+### Replay limits
+
+The [XBE results](README.md#how-much-gets-through) use a separate reference interpreter and synthetic memory. Each of the 48 inputs per entry gets up to 1,024 instructions, 256 data accesses, 32 stack frames and 64 iterations per repeated string instruction. The interpreter checks each return address and stack pointer. The return instruction's own stack read is outside the data trace.
+
+When none of the inputs complete, the harness retries with direct instruction decoding at addresses missing from the reference lifter's function map. For entries still unchecked, it raises the limits to 8,192 instructions, 1,024 data accesses and 1,024 repetitions and stops at the first complete input. That last pass accounts for 114 functions with one checked input each.
+
+Only completed reference runs count. Unsupported instructions, indirect transfers, accesses to the entry return slot and exceeded limits can leave an input unchecked. For each completed run, the generated Rust must match EAX, ordered accesses and final bytes. Failing each access in turn must produce the same trace up to the fault and preserve only earlier writes. This checks standalone functions on those inputs. It doesn't test host implementations or boot a game.
 
 ### Guest calls
 
@@ -81,7 +90,9 @@ The emitted Rust compiles as a library. To run it, pass the registers it uses an
 bridge_calls = true
 ```
 
-[Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A skipped direct target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. That gives the host a contract to check. It doesn't prove the stack balances.
+[Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A host target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. That gives the host a contract to check. It doesn't prove the stack balances.
+
+A recursive call or a call with an unavailable XMM argument can go to the host even when other calls to the same address link to Rust. Check `bridges.tsv` for the reason. The word interface carries no SIMD state. The host must supply any required XMM values from its own guest state or return an error.
 
 `entries.tsv` marks callers that need a guest implementation as `bridged`, including indirect dependencies through other Rust functions. A new caller can require more register results from an existing function. Check `extra_registers` when switching profiles.
 

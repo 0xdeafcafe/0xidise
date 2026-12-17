@@ -13,10 +13,24 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Batch {
     pub functions: BTreeMap<u32, Function>,
     pub bridges: BTreeMap<u32, u16>,
+    pub host_reasons: BTreeMap<(u32, u32), &'static str>,
     pub skipped: BTreeMap<u32, &'static str>,
     pub blocked_by: BTreeMap<u32, super::BlockedCall>,
     pub blocked_at: BTreeMap<u32, (u32, String)>,
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
+}
+
+// Full register file, continuation and cleanup. Distinct from the
+// eight- or forty-word signatures of direct x86 calls.
+pub(super) fn linker(profile: &Profile, reasons: &BTreeMap<(u32, u32), &'static str>) -> Linker {
+    let mut links = Linker::default();
+    if profile.analysis.bridge_calls {
+        links = links.with_word_calls();
+        for &(_, target) in reasons.keys() {
+            links.host_signature(target, lift::INPUTS.len() + 2);
+        }
+    }
+    links
 }
 
 pub(super) fn lower(
@@ -34,6 +48,8 @@ pub(super) fn lower(
     let mut batch = Batch::default();
     let mut bridges = BTreeMap::new();
     let mut checked = BTreeSet::new();
+    let mut sites = BTreeMap::<u32, BTreeMap<u32, u16>>::new();
+    let mut retry_sites = BTreeSet::new();
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();
     // Freeze the complete graph first. Exploring a previously blocked path
@@ -44,6 +60,9 @@ pub(super) fn lower(
                 break;
             }
             for id in batch.blocked_by.keys() {
+                batch.skipped.remove(id);
+            }
+            for id in &retry_sites {
                 batch.skipped.remove(id);
             }
             batch.blocked_by.clear();
@@ -62,11 +81,13 @@ pub(super) fn lower(
                 }
                 active.insert(id);
                 let mut cx = Context::new(&abis, [true; 7], profile);
+                cx.host_sites = sites.get(&id);
                 cx.slots = Some(slots);
                 cx.bridges = Some(&bridges);
                 cx.headers = Some(&headers);
                 let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
-                    ir::check_stack(&f, STACK).map_err(|e| e.message)?;
+                    let uses = ir::checked_inputs(&f, STACK).map_err(|e| e.message)?;
+                    cx.abi.record_inputs(&uses);
                     Ok(f)
                 });
                 if result.is_err()
@@ -75,6 +96,25 @@ pub(super) fn lower(
                     batch
                         .blocked_at
                         .insert(id, (cx.pc, format!("{:?}", i.code())));
+                }
+                // A back edge or missing SIMD argument can make just this
+                // call impossible to link. Never demote all callers of the
+                // same function. The host must provide any missing state.
+                let boundary = cx
+                    .missing
+                    .filter(|t| active.contains(t))
+                    .map(|t| (t, "recursive call"))
+                    .or_else(|| cx.missing_lanes.map(|t| (t, "unavailable XMM argument")));
+                if let Some((target, reason)) = boundary {
+                    if !bridge {
+                        retry_sites.insert(id);
+                    } else if let Some(n) = return_cleanup(d, target, profile) {
+                        let pc = cx.pc;
+                        sites.entry(id).or_default().insert(pc, n);
+                        batch.host_reasons.insert((id, target), reason);
+                        batch.bridges.insert(target, n);
+                        continue;
+                    }
                 }
                 if let Some(target) = cx.missing {
                     if active.contains(&target) {
@@ -130,10 +170,7 @@ pub(super) fn lower(
     entry_outputs[2] = profile.target.result == ResultRegisters::EaxEdx;
     let mut needed: BTreeMap<_, _> = order.iter().map(|&id| (id, entry_outputs)).collect();
     loop {
-        let mut links = Linker::default();
-        if profile.analysis.bridge_calls {
-            links = links.with_word_calls();
-        }
+        let mut links = linker(profile, &batch.host_reasons);
         let mut changed = false;
         for &id in &order {
             let outputs = needed[&id];
@@ -173,13 +210,14 @@ pub(super) fn lower(
     }
     for (id, f) in &mut batch.functions {
         let mut cx = Context::new(&abis, needed[id], profile);
+        cx.host_sites = sites.get(id);
         cx.slots = Some(slots);
         cx.bridges = Some(&bridges);
         cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
     }
-    batch.bridges = bridges;
+    batch.bridges.extend(bridges);
     Ok(batch)
 }
 

@@ -103,3 +103,77 @@ fn shared_and_repeated_dependencies_count_once_but_mixed_callers_do_not() {
     assert!(rows.next().unwrap().starts_with("00001060\t0\t1\t"));
     assert!(rows.next().is_none());
 }
+
+#[test]
+fn the_host_can_supply_one_call_without_replacing_the_rust_callee() {
+    // The first call can forward XMM7. After it returns the second needs
+    // guest state outside the word result contract.
+    let twice = [0xe8, 27, 0, 0, 0, 0xe8, 22, 0, 0, 0, 0xc3];
+    let leaf = [0xf3, 0x0f, 0x2c, 0xc7, 0xc3]; // cvttss2si eax,xmm7
+    let t = profiled(OPT_IN, &twice, &leaf);
+    let root = &t.graph.functions[&0x1000];
+    assert_eq!(root.linked_targets, [0x1020]);
+    assert!(root.calls_word_host);
+    assert!(!t.graph.functions[&0x1020].calls_host);
+    assert_eq!(root.used_inputs, [1, 2, 3, 4, 5, 6, 7, 36]);
+    assert!(
+        t.bridge_report()
+            .contains("00001000\t00001020\t0\tunavailable XMM argument")
+    );
+    assert!(t.bridge_target_report().contains("00001020\t1\t1\t"));
+    let test = r#"
+struct Bus(usize,bool);
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,_:u32,_:u8)->Result<u32,()>{unreachable!()}
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()>{
+        assert_eq!((a,w,x),(60,4,[0x1005,0x100a][self.0]));
+        self.0+=1;
+        Ok(())
+    }
+}
+impl Host for Bus {
+    fn dispatch(&mut self,_:Transfer,_:u32,_:&[u32])->Result<u32,()>{unreachable!()}
+}
+impl WordHost for Bus {
+    fn dispatch_words<const N:usize>(&mut self,target:u32,args:&[u32])->Result<[u32;N],()>{
+        assert_eq!(target,0x1020);
+        assert_eq!(args,[23,1,2,3,60,5,6,7,0x100a,0]);
+        assert_eq!(self.0,2);
+        self.0+=1;
+        if self.1 { Err(()) } else { Ok([77;N]) }
+    }
+}
+fn main(){
+    for stop in [false,true] {
+        let mut bus=Bus(0,stop);
+        let got=ROOT(1,2,3,64,5,6,7,23.5f32.to_bits(),&mut bus);
+        assert_eq!(got,if stop { Err(()) } else { Ok(77) });
+        assert_eq!(bus.0,3);
+    }
+}"#;
+    common::compile_and_run(
+        "bridge-lane",
+        &(t.source() + &test.replace("ROOT", &root.symbol)),
+    );
+}
+
+#[test]
+fn recursive_edges_require_a_checked_host_contract() {
+    // A calls B, B calls A. The generated definitions remain acyclic.
+    let a = [0xe8, 27, 0, 0, 0, 0xc3];
+    let b = [0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3];
+    let strict = profiled("", &a, &b);
+    assert!(strict.graph.functions.is_empty());
+    let t = profiled(OPT_IN, &a, &b);
+    assert_eq!(t.graph.functions[&0x1000].linked_targets, [0x1020]);
+    assert!(t.graph.functions[&0x1020].linked_targets.is_empty());
+    assert!(
+        t.bridge_report()
+            .contains("00001020\t00001000\t0\trecursive call")
+    );
+    assert!(t.graph.functions.values().all(|f| f.calls_word_host));
+    // A has no statically known continuation after B returns.
+    let bad = profiled(OPT_IN, &[0xe8, 27, 0, 0, 0, 0xff, 0xe0], &b);
+    assert!(!bad.bridges.contains_key(&0x1000));
+}

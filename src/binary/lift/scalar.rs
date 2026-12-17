@@ -1,5 +1,5 @@
 //! Scalar SSE updates only the low lane except for memory loads, which
-//! also clear the upper 96 bits. Entry XMM values are unknown.
+//! also clear the upper 96 bits. Entry lanes can be supplied by the caller.
 use super::*;
 
 pub(super) fn lane(reg: Register) -> Result<usize> {

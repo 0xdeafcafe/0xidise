@@ -2,6 +2,7 @@
 //! A branch inherits SSA bindings. Its two arms lower independently, including
 //! any shared suffix, so a join never silently picks one path's register state.
 mod carry;
+mod compare;
 mod loops;
 mod packed;
 mod scalar;
@@ -22,6 +23,9 @@ pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, 
 #[derive(Default)]
 pub(super) struct Abi {
     volatile: u8,
+    // None uses the original eight-word signature. Otherwise bits select
+    // demanded lanes in XMM0..7, least significant word first.
+    xmm_inputs: Option<u32>,
     pub outputs: [bool; 7],
     changed: [bool; 7],
     cleanup: Option<u16>,
@@ -34,6 +38,8 @@ pub(super) struct Context<'a> {
     profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
+    pub missing_lanes: Option<u32>,
+    pub host_sites: Option<&'a BTreeMap<u32, u16>>,
     pub bridges: Option<&'a BTreeMap<u32, u16>>,
     pub pc: u32,
     pub headers: Option<&'a BTreeMap<u32, u32>>,
@@ -49,6 +55,8 @@ impl<'a> Context<'a> {
             profile,
             callees,
             missing: None,
+            missing_lanes: None,
+            host_sites: None,
             bridges: None,
             pc: 0,
             headers: None,
@@ -59,6 +67,13 @@ impl<'a> Context<'a> {
             saw_return: false,
             budget: profile.analysis.max_expanded_instructions,
         }
+    }
+
+    fn bridge(&self, pc: u32, target: u32) -> Option<u16> {
+        self.host_sites
+            .and_then(|m| m.get(&pc))
+            .or_else(|| self.bridges.and_then(|m| m.get(&target)))
+            .copied()
     }
 
     fn finish(&mut self, state: State, cleanup: u16) -> Exit {
@@ -102,22 +117,83 @@ pub(super) fn lift(
     code: &BTreeMap<u32, Instruction>,
     cx: &mut Context<'_>,
 ) -> Result<Function> {
+    // Keep the small signature on the fast path. Retry only when an
+    // instruction actually consumes an undefined lane. A call still kills
+    // every lane, so a post-call use cannot borrow the entry value.
+    if let Some(known) = cx.callees.get(&entry) {
+        return lower(entry, code, cx, known.xmm_inputs.is_some());
+    }
+    let result = lower(entry, code, cx, false);
+    if !cx.profile.analysis.xmm_inputs || !matches!(result, Err("unknown XMM input")) {
+        return result;
+    }
+    *cx = Context {
+        slots: cx.slots,
+        headers: cx.headers,
+        bridges: cx.bridges,
+        host_sites: cx.host_sites,
+        ..Context::new(cx.callees, cx.abi.outputs, cx.profile)
+    };
+    lower(entry, code, cx, true)
+}
+
+impl Abi {
+    pub(super) fn record_inputs(&mut self, uses: &[usize]) {
+        if let Some(mask) = &mut self.xmm_inputs {
+            for (lane, &n) in uses[INPUTS.len()..].iter().enumerate() {
+                if n != 0 {
+                    *mask |= 1 << lane;
+                }
+            }
+        }
+    }
+
+    fn append_lanes(&self, state: &State, arguments: &mut Vec<Value>) -> Result<()> {
+        if let Some(mask) = self.xmm_inputs {
+            for (i, lane) in state.xmm.iter().flatten().enumerate() {
+                // Preserve IR slot positions. Dead operands are discarded by
+                // the linker. Never invent a value for a consumed lane.
+                arguments.push(if mask & (1 << i) == 0 {
+                    0u32.into()
+                } else {
+                    lane.ok_or("unknown XMM input")?
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn lower(
+    entry: u32,
+    code: &BTreeMap<u32, Instruction>,
+    cx: &mut Context<'_>,
+    xmm_inputs: bool,
+) -> Result<Function> {
+    let mut inputs: Vec<_> = INPUTS.map(|name| (name.into(), Type::U32)).into();
+    let mut xmm = [[None; 4]; 8];
+    if xmm_inputs {
+        cx.abi.xmm_inputs = Some(0);
+        for (reg, lanes) in xmm.iter_mut().enumerate() {
+            for (lane, value) in lanes.iter_mut().enumerate() {
+                *value = Some(Value::Slot(inputs.len()));
+                inputs.push((format!("xmm{reg}_{lane}"), Type::U32));
+            }
+        }
+    }
     let state = State {
         volatile: 0,
         regs: std::array::from_fn(Value::Slot),
         direction: cx.profile.target.direction,
-        xmm: [[None; 4]; 8],
+        xmm,
         fp: x87::Stack::default(),
         status_ax: None,
         region: None,
-        next: INPUTS.len(),
+        next: inputs.len(),
         flags: None,
     };
     let body = state.block(code, entry, BTreeSet::new(), 0, cx)?;
-    Ok(Function {
-        inputs: INPUTS.map(|name| (name.into(), Type::U32)).into(),
-        body,
-    })
+    Ok(Function { inputs, body })
 }
 
 #[derive(Clone, Copy)]
@@ -226,20 +302,39 @@ impl State {
             if i.ip32() != pc || i.code_size() != CodeSize::Code32 || i.is_invalid() {
                 return Err("invalid 32-bit instruction");
             }
-            if i.has_lock_prefix() || i.has_repne_prefix() || i.has_segment_prefix() {
+            let comparison = compare::decode(i);
+            if i.has_lock_prefix()
+                || (i.has_repne_prefix() && comparison.is_none())
+                || i.has_segment_prefix()
+            {
                 return Err("unsupported prefix");
             }
             b.state.check_volatile(i)?;
             if b.state.region.is_none()
                 && let Some(&limit) = cx.headers.and_then(|h| h.get(&pc))
-                && let Some(region) = loops::discover(code, pc, limit, cx, b.state.direction)
             {
-                break region.lower(b.state, code, path, depth, cx)?;
+                if let Some(region) = loops::discover(code, pc, limit, cx, b.state.direction) {
+                    break region.lower(b.state, code, path, depth, cx)?;
+                }
+                if cx.missing.is_some() {
+                    return Err("unavailable callee");
+                }
             }
             if let Some(reason) =
                 ControlChange::detect(i.mnemonic()).and_then(ControlChange::blocker)
             {
                 return Err(reason);
+            }
+            if let Some(op) = comparison {
+                if b.state.direction == Direction::Unknown {
+                    return Err("unknown string direction");
+                }
+                if i.has_rep_prefix() || i.has_repne_prefix() {
+                    break b.compare_repeat(op, i, code, path, depth, cx)?;
+                }
+                b.compare_step(op);
+                pc = i.next_ip32();
+                continue;
             }
             if let Some((copy, ty)) = loops::string_op(i) {
                 if b.state.direction == Direction::Unknown {
@@ -321,7 +416,7 @@ impl State {
                     return Err("unavailable register input after external call");
                 }
                 let target = i.near_branch32();
-                if let Some(&cleanup) = cx.bridges.and_then(|m| m.get(&target)) {
+                if let Some(cleanup) = cx.bridge(pc, target) {
                     // The host gets the actual register file at callee entry,
                     // the continuation and the checked stack delta. It must
                     // reject a different return address, stack or control mode.
@@ -373,6 +468,11 @@ impl State {
                 let (sp, address) = b.push_continuation(i);
                 let mut arguments = b.state.regs.to_vec();
                 arguments[4] = address;
+                callee
+                    .append_lanes(&b.state, &mut arguments)
+                    .inspect_err(|_| {
+                        cx.missing_lanes = Some(target);
+                    })?;
                 // The callee balances its own frame. RET consumes the saved
                 // address, then optionally discards arguments on the stack.
                 if cleanup != 0 {

@@ -59,7 +59,7 @@ The [recogniser](src/ir/transforms.rs) found one such routine across the three g
 
 ## Where does it go?
 
-The Halo 2 export has 3,830 functions in 33 implementation crates, with 540 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 3,932 functions in 35 implementation crates, with 584 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -68,7 +68,7 @@ halo2-rust/
 ├── crates/
 │   ├── runtime/                       memory and host interfaces
 │   ├── shared/src/
-│   │   └── part_000a5930.rs           compose_transform_00142a60
+│   │   └── part_000bfe60.rs           compose_transform_00142a60
 │   ├── group_000ba160/                one of three crates that call it
 │   └── group_player_unit_weapon/src/modules/
 │       ├── player/
@@ -168,23 +168,23 @@ The [demo](examples/hooks/run.sh) lets you try both without a rebuild. A fallbac
 
 ## How much gets through?
 
-I run the same build against the original Xbox executables.
+I run the same build against all three original Xbox executables. Each address counts once. Burnout 3 alone has 8,352 functions that copy one word between fixed addresses and return the incoming EAX.
 
-| Original XBE | Candidates | Standalone | Needs guest host | Acyclic replay | Loop replay | Multiple iterations |
+| Original XBE | Candidates | Standalone | Needs guest host | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,244 | 1,430 | 752 | 381 / 408 | 132 |
-| Halo 2 | 15,354 | 3,830 | 2,750 | 2,854 | 808 / 892 | 305 |
-| Burnout 3 | 21,268 | 15,364 | 1,202 | 14,917 | 378 / 415 | 151 |
+| Halo 1 | 7,920 | 1,274 | 1,518 | 1,259 | 53,463 | 700,345 |
+| Halo 2 | 15,354 | 3,932 | 2,927 | 3,903 | 166,040 | 2,289,934 |
+| Burnout 3 | 21,268 | 15,453 | 1,246 | 15,436 | 728,367 | 2,668,665 |
 
-Standalone is the default. You still supply memory. Set `bridge_calls = true` under `[analysis]` to also export callers with missing guest functions. You implement those calls through [WordHost](REFERENCE.md#guest-calls). Replay covers the standalone column.
+Standalone is the default. You supply memory. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls).
 
-Burnout 3 has 8,352 functions that copy a single word between fixed addresses and return the incoming EAX. Each address counts once, even when the code is nearly identical.
+I try 48 inputs per standalone function against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
 
-Replay compares EAX and memory accesses against a separate lift and interpreter, then fails each access in turn. A function counts once if at least one input completes and every compared input matches. The last column counts functions we saw go round more than once. [What we check](REFERENCE.md#from-a-binary).
+20,598 functions matched on every call I could compare. The other 61 had no complete [reference run](REFERENCE.md#replay-limits).
 
 | Other checks | Result |
 |---|---|
-| [x87](src/binary/lift/x87.rs) | 26 of 29 selected functions matched, six also in the loop column |
+| [x87](src/binary/lift/x87.rs) | 26 of 29 selected functions matched |
 | Halo 2 transform at `0x00142a60` | All 13 words matched a handwritten reference on 4,096 finite inputs. The rewrite matched the previous export on 2,560 calls and 81,920 injected faults across 64 buffer layouts. |
 | Halo 2 CRC table | All 256 entries and five output registers matched, plus 780 injected memory faults across three buffer layouts |
 | Handwritten Halo 2 code | Four node mask routines matched on EAX and the final eight words across 4,096 calls |
@@ -193,7 +193,7 @@ Replay compares EAX and memory accesses against a separate lift and interpreter,
 | zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-All three workspaces build in both modes. In Halo 2, 466 callers hit the same first blocker. Fixing it could just reveal the next one. `bridge_targets.tsv` finds 1,348 Halo 2 callers with a single missing host target.
+All three workspaces build in both modes. In Halo 2, 487 callers hit the same first blocker. Fixing it could just reveal the next one. `bridge_targets.tsv` finds 1,396 Halo 2 callers with a single missing host target.
 
 A function can match every input we try and still have a terrible name.
 

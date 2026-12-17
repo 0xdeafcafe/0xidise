@@ -29,8 +29,12 @@ pub use topics::{Calibration, HitRate, ModuleHint, ModuleScore, StringIndex};
 mod validate;
 mod views;
 pub use concepts::Concept;
-pub(crate) fn check_stack(f: &Function, stack: StackLayout) -> Result<(), Error> {
-    validate::analyse(f, Some(stack), &Linker::default(), false).map(|_| ())
+/// Validate the frame and report which incoming slots can affect any
+/// projected result or effect, before link-time argument elimination.
+pub(crate) fn checked_inputs(f: &Function, stack: StackLayout) -> Result<Vec<usize>, Error> {
+    let mut uses = validate::analyse(f, Some(stack), &Linker::default(), false)?.uses;
+    uses.truncate(f.inputs.len());
+    Ok(uses)
 }
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};

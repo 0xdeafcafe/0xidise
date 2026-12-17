@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
 pub struct Linker {
     tail_loops: bool,
+    host_signatures: BTreeSet<(u32, usize)>,
     pub(super) word_calls: bool,
     symbols: Symbols,
     definitions: BTreeMap<u32, Signature>,
@@ -60,21 +61,35 @@ pub enum HostTarget {
     Indirect,
     Missing(u32),
     Recursive(u32),
+    /// A host ABI selected explicitly even if a Rust definition exists.
+    Explicit(u32),
 }
 
 // The block tree has already passed the control-flow nesting limit.
-fn transfers(block: &Block, out: &mut Vec<(Transfer, Value)>) {
+fn transfers(block: &Block, out: &mut Vec<(Transfer, Value, usize)>) {
     match &block.exit {
         Exit::Loop { body, .. } => transfers(body, out),
         Exit::Branch { yes, no, .. } => {
             transfers(yes, out);
             transfers(no, out);
         }
-        Exit::Call { target, next, .. } | Exit::CallMany { target, next, .. } => {
-            out.push((Transfer::Call, *target));
+        Exit::Call {
+            target,
+            arguments,
+            next,
+        }
+        | Exit::CallMany {
+            target,
+            arguments,
+            next,
+            ..
+        } => {
+            out.push((Transfer::Call, *target, arguments.len()));
             transfers(next, out);
         }
-        Exit::TailCall { target, .. } => out.push((Transfer::Tail, *target)),
+        Exit::TailCall {
+            target, arguments, ..
+        } => out.push((Transfer::Tail, *target, arguments.len())),
         _ => {}
     }
 }
@@ -89,6 +104,12 @@ enum Style {
 }
 
 impl Linker {
+    /// A frontend can use a separate host ABI for individual calls to a
+    /// translated target. Ordinary calls to that address still link.
+    pub(crate) fn host_signature(&mut self, target: u32, arity: usize) {
+        self.host_signatures.insert((target, arity));
+    }
+
     /// Allow unresolved calls with u32 tuple results through [WordHost].
     pub fn with_word_calls(mut self) -> Self {
         self.word_calls = true;
@@ -177,7 +198,12 @@ impl Linker {
     ) -> Result<LinkedGraph, (u32, Error)> {
         enum Work {
             Visit(u32),
-            Emit(u32, Function, Option<StackLayout>, Vec<(Transfer, Value)>),
+            Emit(
+                u32,
+                Function,
+                Option<StackLayout>,
+                Vec<(Transfer, Value, usize)>,
+            ),
         }
         let roots: BTreeSet<_> = roots.into_iter().collect();
         let error = |id, message| {
@@ -224,8 +250,12 @@ impl Linker {
                     let targets: Vec<_> = edges
                         .iter()
                         .rev()
-                        .filter_map(|&(_, v)| match v {
-                            Value::Literal(Type::U32, n) => Some(Work::Visit(n as u32)),
+                        .filter_map(|&(_, v, arity)| match v {
+                            Value::Literal(Type::U32, n)
+                                if !pending.host_signatures.contains(&(n as u32, arity)) =>
+                            {
+                                Some(Work::Visit(n as u32))
+                            }
                             _ => None,
                         })
                         .collect();
@@ -235,9 +265,14 @@ impl Linker {
                 Work::Emit(id, body, layout, edges) => {
                     // At postorder emission every direct target has been visited.
                     // An available but unfinished definition is an ancestor.
-                    for (kind, v) in edges {
+                    for (kind, v, arity) in edges {
                         let target = match v {
                             Value::Slot(_) => HostTarget::Indirect,
+                            Value::Literal(_, n)
+                                if pending.host_signatures.contains(&(n as u32, arity)) =>
+                            {
+                                HostTarget::Explicit(n as u32)
+                            }
                             Value::Literal(_, n) => {
                                 let t = n as u32;
                                 if t == id
@@ -439,6 +474,9 @@ impl Linker {
         let Value::Literal(Type::U32, n) = target else {
             return Ok(None);
         };
+        if self.host_signatures.contains(&(n as u32, arity)) {
+            return Ok(None);
+        }
         let signature = self.definitions.get(&(n as u32));
         if signature.is_some_and(|s| s.arity != arity) {
             return Err("linked call argument count differs from callee inputs");

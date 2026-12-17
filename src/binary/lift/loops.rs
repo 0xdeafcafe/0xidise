@@ -55,7 +55,7 @@ fn again(state: State, regs: &[usize]) -> Exit {
 }
 
 impl State {
-    fn parameters(&mut self, regs: &[usize]) -> Vec<Value> {
+    pub(super) fn parameters(&mut self, regs: &[usize]) -> Vec<Value> {
         regs.iter()
             .map(|&r| {
                 let old = self.regs[r];
@@ -236,7 +236,7 @@ pub(super) fn discover(
     code: &BTreeMap<u32, Instruction>,
     start: u32,
     limit: u32,
-    cx: &Context<'_>,
+    cx: &mut Context<'_>,
     direction: Direction,
 ) -> Option<Region> {
     let mut info = InstructionInfoFactory::new();
@@ -286,25 +286,37 @@ pub(super) fn discover(
                     n.wrapping_neg()
                 })
             }
+            Code::Lea_r32_m
+                if i.op0_register() == Register::ESP
+                    && i.memory_base() == Register::ESP
+                    && i.memory_index() == Register::None =>
+            {
+                Some(i.memory_displacement32() as i32)
+            }
             Code::Call_rel32_32 => {
                 if import_slot(i, code)
                     .is_some_and(|s| cx.slots.is_some_and(|slots| slots.contains_key(&s)))
                 {
                     return None;
                 }
-                // An unresolved call falls back to the ordinary walk, which
-                // requests the callee and retries discovery with its ABI.
                 let target = i.near_branch32();
                 calls = true;
                 live |= !defined;
-                if let Some(&cleanup) = cx.bridges.and_then(|m| m.get(&target)) {
+                if let Some(cleanup) = cx.bridge(pc, target) {
                     // A host call replaces every register except the checked ESP.
                     for reg in RESULTS {
                         written |= 1 << reg;
                     }
                     Some(i32::from(cleanup))
                 } else {
-                    let abi = cx.callees.get(&target)?;
+                    // An earlier arm may reach the latch before the normal
+                    // walk visits this call. Ask the linker for its cleanup
+                    // here and retry the entire loop with a known ABI.
+                    let Some(abi) = cx.callees.get(&target) else {
+                        cx.missing = Some(target);
+                        cx.pc = pc;
+                        return None;
+                    };
                     if abi.volatile != 0 {
                         return None;
                     }

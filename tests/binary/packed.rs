@@ -171,7 +171,7 @@ fn partial_or_clobbered_registers_cannot_supply_a_full_vector() {
         // Even a linked call does not promise to preserve XMM0.
         &[0x0f, 0x10, 0, 0xe8, 24, 0, 0, 0, 0x0f, 0x11, 1, 0xc3],
     ] {
-        let t = profiled("", code, &[0xc3]);
+        let t = profiled("[analysis]\nxmm_inputs=false", code, &[0xc3]);
         assert!(t.skipped.contains_key(&0x1000), "{code:x?}");
     }
 }
@@ -262,4 +262,67 @@ fn non_default_modes_allow_moves_but_reject_packed_math() {
     assert!(t.graph.functions.contains_key(&0x1000));
     let t = profiled(config, &[0x0f, 0x10, 0, 0x0f, 0x59, 0xc0, 0xc3], &[]);
     assert_eq!(t.skipped[&0x1000], "unsupported SSE arithmetic mode");
+}
+
+#[test]
+fn scalar_register_move_inherits_only_the_missing_high_words() {
+    // movss xmm1,[eax]; movss xmm0,xmm1; movups [ecx],xmm0
+    let code = [
+        0xf3, 0x0f, 0x10, 8, 0xf3, 0x0f, 0x10, 0xc1, 0x0f, 0x11, 1, 0xc3,
+    ];
+    let t = profiled("", &code, &[]);
+    let root = &t.graph.functions[&0x1000];
+    assert_eq!(root.used_inputs, [0, 1, 9, 10, 11]);
+    packed(
+        "entry-lanes",
+        &code,
+        r#"
+fn main() {
+    let mut ram = Ram::default();
+    ram.words[0] = 123;
+    assert_eq!(ROOT(0, 16, 0x80000000, 0x7f801234, 17, &mut ram), Ok(0));
+    assert_eq!(&ram.words[4..8], &[123,0x80000000,0x7f801234,17]);
+}
+"#,
+    );
+}
+
+#[test]
+fn direct_calls_forward_the_required_lane_or_use_a_local_definition() {
+    // cvttss2si eax,xmm7; ret
+    let leaf = [0xf3, 0x0f, 0x2c, 0xc7, 0xc3];
+    for load in [false, true] {
+        let mut code = vec![];
+        if load {
+            code.extend([0xf3, 0x0f, 0x10, 0x39]); // movss xmm7,[ecx]
+        }
+        // Keep the call at the same address for both continuations.
+        code.resize(4, 0x90);
+        code.extend([0xe8, 23, 0, 0, 0, 0xc3]);
+        let t = profiled("", &code, &leaf);
+        let root = &t.graph.functions[&0x1000];
+        assert_eq!(t.graph.functions[&0x1020].used_inputs, [36]);
+        assert_eq!(root.used_inputs, if load { [1, 4] } else { [4, 36] });
+        let call = if load {
+            "ROOT(0,64,&mut ram)"
+        } else {
+            "ROOT(64,(-23.5f32).to_bits(),&mut ram)"
+        };
+        let test = r#"
+fn main() {
+    let mut ram = Ram::default();
+    ram.words[0] = (-23.5f32).to_bits();
+    assert_eq!(CALL, Ok((-23i32) as u32));
+}
+"#
+        .replace("CALL", call)
+        .replace("ROOT", &root.symbol);
+        let bus = BUS.replace("0x1005", "0x1009");
+        common::compile_and_run("xmm-forward", &(t.source() + &bus + &test));
+    }
+    // A second call needs a fresh value, even if the guest callee is the same.
+    let twice = [0xe8, 27, 0, 0, 0, 0xe8, 22, 0, 0, 0, 0xc3];
+    let t = profiled("", &twice, &leaf);
+    assert_eq!(t.skipped[&0x1000], "unknown XMM input");
+    assert_eq!(t.blocked_at[&0x1000].0, 0x1005);
 }

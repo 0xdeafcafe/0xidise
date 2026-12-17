@@ -44,7 +44,12 @@ fn main(){
 #[test]
 fn truncation_requires_a_defined_binary32_lane() {
     assert_eq!(
-        profiled("", &[0xf3, 0x0f, 0x2c, 0xc1, 0xc3], &[]).skipped[&0x1000],
+        profiled(
+            "[analysis]\nxmm_inputs=false",
+            &[0xf3, 0x0f, 0x2c, 0xc1, 0xc3],
+            &[]
+        )
+        .skipped[&0x1000],
         "unknown XMM input"
     );
     let f = Function {
