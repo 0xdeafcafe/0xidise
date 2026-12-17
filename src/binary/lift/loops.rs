@@ -116,7 +116,9 @@ impl State {
 pub(super) struct Region {
     pub start: u32,
     pub end: u32,
+    inner: Option<u32>,
     carried: u8,
+    live_in: u8,
     // At discovery, XMM low lanes written on any path. On entry, narrow
     // this to lanes with a known initial value. Others still require a
     // dominating definition in the body before every use.
@@ -130,7 +132,11 @@ impl Region {
         (0..8).filter(|r| self.carried & (1 << r) != 0).collect()
     }
 
-    pub fn resume(self, state: State) -> Result<Exit> {
+    pub fn is_header(self, pc: u32) -> bool {
+        pc == self.start || self.inner == Some(pc)
+    }
+
+    pub fn resume(self, state: State, pc: u32) -> Result<Exit> {
         state.fp.balanced()?;
         if state.direction != self.direction {
             return Err("loop changes string direction");
@@ -143,6 +149,9 @@ impl Region {
             if self.xmm & (1 << r) != 0 {
                 values.push(lane.ok_or("unknown XMM value at loop boundary")?);
             }
+        }
+        if self.inner.is_some() {
+            values.push(Value::Literal(Type::Bool, u64::from(pc == self.start)));
         }
         Ok(Exit::Continue(values))
     }
@@ -159,7 +168,16 @@ impl Region {
         if state.status_ax.is_some() {
             return Err("unavailable x87 status at loop boundary");
         }
-        let mut initial = state.parameters(&self.registers());
+        let regs = self.registers();
+        let mut initial = state.parameters(&regs);
+        // A counter set by the outer body is live on inner iterations but
+        // cannot be read before its first definition. Don't turn its dead
+        // initial slot into an extra function argument.
+        for (&reg, value) in regs.iter().zip(&mut initial) {
+            if self.live_in & (1 << reg) == 0 {
+                *value = 0u32.into();
+            }
+        }
         state.flags = None;
         state.fp.comparison = None;
         if self.calls {
@@ -179,10 +197,32 @@ impl Region {
             }
         }
         state.region = Some(self);
-        path.remove(&self.start);
         // The recursive block charges the header instruction.
         cx.budget += 1;
-        let body = state.block(code, self.start, path, depth + 1, cx)?;
+        let body = if let Some(inner) = self.inner {
+            // Continue targets the nearest IR loop. Put both headers in
+            // that loop and carry one bit selecting the next block. Even
+            // the first fallthrough into the inner header is a transition,
+            // so neither the outer setup nor the inner body is duplicated.
+            initial.push(Value::Literal(Type::Bool, 1));
+            let condition = Value::Slot(state.next);
+            state.next += 1;
+            let mut outer_path = path.clone();
+            outer_path.remove(&self.start);
+            outer_path.insert(inner);
+            path.remove(&inner);
+            Block {
+                ops: vec![],
+                exit: Exit::Branch {
+                    condition,
+                    yes: Box::new(state.block(code, self.start, outer_path, depth + 2, cx)?),
+                    no: Box::new(state.block(code, inner, path, depth + 2, cx)?),
+                },
+            }
+        } else {
+            path.remove(&self.start);
+            state.block(code, self.start, path, depth + 1, cx)?
+        };
         Ok(Exit::Loop {
             initial,
             body: Box::new(body),
@@ -205,11 +245,16 @@ pub(super) fn discover(
     let mut xmm = 0u8;
     let mut live = 0u8;
     let mut end = None;
+    let mut inner = None;
+    let mut balanced_headers = BTreeSet::new();
     let mut calls = false;
     let mut remaining = cx.budget + 1;
     while let Some((pc, (mut defined, mut stack))) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
         let i = code.get(&pc)?;
+        if pc != start && stack == 0 && cx.headers?.contains_key(&pc) {
+            balanced_headers.insert(pc);
+        }
         // DF isn't a loop parameter. A direction write could change the
         // next iteration even if the first iteration was well defined.
         if i.has_rep_prefix() || i.has_repne_prefix() || matches!(i.mnemonic(), M::Cld | M::Std) {
@@ -310,7 +355,14 @@ pub(super) fn discover(
             } else if target < start || target > limit {
                 live |= !defined;
             } else if target <= pc {
-                return None;
+                // Only resume a second, already scanned header. Both its
+                // forward predecessors and its latches must agree on ESP.
+                if stack != 0
+                    || !balanced_headers.contains(&target)
+                    || *inner.get_or_insert(target) != target
+                {
+                    return None;
+                }
             } else {
                 let (mask, offset) = pending.entry(target).or_insert((defined, stack));
                 if *offset != stack {
@@ -331,10 +383,22 @@ pub(super) fn discover(
             return None;
         }
     }
+    let end = end?;
+    if inner.is_some() && end != limit {
+        return None;
+    }
     Some(Region {
         start,
-        end: end?,
-        carried: written & live,
+        end,
+        inner,
+        // A write in the outer body can kill a register on entry while
+        // the inner backedge still needs to carry it between iterations.
+        carried: if inner.is_some() {
+            written
+        } else {
+            written & live
+        },
+        live_in: live,
         xmm,
         calls,
         direction,

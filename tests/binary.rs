@@ -341,6 +341,96 @@ fn main(){ for n in [1u32,2,100,100000]{
 }
 
 #[test]
+fn nested_loops_reset_the_inner_counter_and_keep_the_accumulator() {
+    // Fold each descending word into a running checksum, four bits at a time.
+    compiled_leaf(
+        "nested-checksum",
+        &[
+            0x31, 0xc0, // xor eax,eax
+            0x31, 0xc8, // outer: xor eax,ecx
+            0xba, 4, 0, 0, 0, // mov edx,4
+            0xa8, 1, 0x74, 9, // inner: test al,1; jz even
+            0xd1, 0xe8, 0x35, 0x78, 0x3b, 0xf6, 0x82, // shr eax,1; xor eax,poly
+            0xeb, 2, 0xd1, 0xe8, // jmp next; even: shr eax,1
+            0x4a, 0x75, 0xee, // next: dec edx; jnz inner
+            0x49, 0x75, 0xe4, 0xc3, // dec ecx; jnz outer; ret
+        ],
+        r#"
+fn main(){
+    for n in [1u32,2,5,17,256,10001] {
+        let mut sum = 0u32;
+        for word in (1..=n).rev() {
+            sum ^= word;
+            for _ in 0..4 {
+                sum = (sum >> 1) ^ (0u32.wrapping_sub(sum & 1) & 0x82f63b78);
+            }
+        }
+        assert_eq!(ROOT(n),sum);
+    }
+}"#,
+    );
+}
+
+#[test]
+fn nested_loops_preserve_zero_trips_and_every_store_fault() {
+    compiled_leaf(
+        "nested-stores",
+        &[
+            0x89, 0xcb, // outer: mov ebx,ecx
+            0x85, 0xc9, 0x74, 13, // test ecx,ecx; jz exit
+            0x01, 0xd8, 0x89, 0x02, // inner: add eax,ebx; mov [edx],eax
+            0x83, 0xc2, 4, // add edx,4
+            0x4b, 0x75, 0xf6, // dec ebx; jnz inner
+            0x49, 0xeb, 0xed, 0xc3, // dec ecx; jmp outer; exit: ret
+        ],
+        r#"
+struct Bus { fail:usize, attempts:Vec<(u32,u32)> }
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self,_:u32,_:u8)->Result<u32,usize>{ unreachable!() }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),usize>{
+        assert_eq!(w,4);
+        self.attempts.push((a,x));
+        if self.attempts.len()==self.fail { Err(self.fail) } else { Ok(()) }
+    }
+}
+fn main(){
+    let start=u32::MAX-3;
+    let expected=[(start,2),(0,4),(4,5),(8,7),(12,8),(16,9)];
+    for fail in 1..=7 {
+        let mut bus=Bus{fail,attempts:vec![]};
+        assert_eq!(ROOT(u32::MAX,0,start,&mut bus),Ok(u32::MAX));
+        assert!(bus.attempts.is_empty());
+        let got=ROOT(u32::MAX,3,start,&mut bus);
+        assert_eq!(got,if fail<=6 { Err(fail) } else { Ok(9) });
+        assert_eq!(bus.attempts,expected[..fail.min(6)]);
+    }
+}"#,
+    );
+}
+
+#[test]
+fn nested_loops_reject_stack_drift_and_unknown_flags_at_the_inner_header() {
+    for code in [
+        // The outer iteration balances ESP, but each inner pass pushes.
+        &[
+            0xba, 3, 0, 0, 0, 0x50, 0x4a, 0x75, 0xfc, 0x5b, 0x49, 0x75, 0xf3, 0xc3,
+        ][..],
+        // The initial edge arrives with ESP-4 and the inner latch with ESP.
+        &[
+            0xba, 3, 0, 0, 0, 0x50, 0x5b, 0x4a, 0x75, 0xfc, 0x49, 0x75, 0xf3, 0xc3,
+        ],
+        // STC defines carry once. ADC cannot reuse it on subsequent passes.
+        &[
+            0xba, 3, 0, 0, 0, 0xf9, 0x11, 0xc8, 0x4a, 0x75, 0xfb, 0x49, 0x75, 0xf2, 0xc3,
+        ],
+    ] {
+        let t = translate(&caller(code, &[])).unwrap();
+        assert!(t.skipped.contains_key(&0x1000), "{code:x?}");
+    }
+}
+
+#[test]
 fn scalar_math_needs_defined_lanes_and_keeps_word_widths() {
     // movss xmm0,[eax]; mulss xmm0,xmm0; sqrtss xmm1,xmm0; movss [ecx],xmm1
     let body = [

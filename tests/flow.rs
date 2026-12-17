@@ -414,6 +414,164 @@ fn main() {{
 }
 
 #[test]
+fn loop_guards_drop_impossible_arms_and_preserve_every_read() {
+    let read = |address: u32| Op::Load {
+        address: address.into(),
+        ty: U32,
+    };
+    // The first comparison is always false. The repeated comparison in
+    // each arm is fixed for this iteration, but the next load may differ.
+    let nonzero = Op::Binary(Ne, Slot(1), 0u32.into());
+    let arm = |address, yes, no| {
+        Box::new(Block {
+            ops: vec![read(address), nonzero],
+            exit: Exit::Branch {
+                condition: Slot(5),
+                yes: Box::new(Block {
+                    ops: vec![],
+                    exit: yes,
+                }),
+                no: Box::new(Block {
+                    ops: vec![],
+                    exit: no,
+                }),
+            },
+        })
+    };
+    let f = function(Block {
+        ops: vec![],
+        exit: Exit::Loop {
+            initial: vec![],
+            body: Box::new(Block {
+                ops: vec![
+                    Op::Load {
+                        address: Slot(0),
+                        ty: U32,
+                    },
+                    Op::Binary(Ult, Slot(1), 0u32.into()),
+                ],
+                exit: Exit::Branch {
+                    condition: Slot(2),
+                    yes: Box::new(Block {
+                        ops: vec![Op::StoreFence],
+                        exit: Exit::Return(99u32.into()),
+                    }),
+                    no: Box::new(Block {
+                        ops: vec![nonzero],
+                        exit: Exit::Branch {
+                            condition: Slot(3),
+                            yes: arm(16, Exit::Continue(vec![]), Exit::Return(111u32.into())),
+                            no: arm(32, Exit::Return(222u32.into()), Exit::Return(Slot(4))),
+                        },
+                    }),
+                },
+            }),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert!(!f.writes_memory, "{}", f.source);
+    for dead in ["< 0u32", "111u32", "222u32"] {
+        assert!(!f.source.contains(dead), "{}", f.source);
+    }
+    common::compile_and_run(
+        "loop-guards",
+        &(f.source
+            + r#"
+fn main(){
+    let reads=[(8,2),(16,7),(8,1),(16,8),(8,0),(32,9)];
+    for fail in 0..=reads.len() {
+        let mut i=0;
+        let result=candidate(8,|a,w|{
+            let (expected,value)=reads[i];
+            assert_eq!((a,w),(expected,4));
+            i+=1;
+            if i==fail+1 { Err(fail) } else { Ok(value) }
+        });
+        assert_eq!(i,(fail+1).min(reads.len()));
+        assert_eq!(result,if fail==reads.len() { Ok(9) } else { Err(fail) });
+    }
+}"#),
+    );
+}
+
+#[test]
+fn retaining_the_only_loop_exit_keeps_the_enclosing_guard_fact() {
+    // A nonzero key means the inner loop can only leave via a fault.
+    // Its untaken return still establishes the loop's result type. The
+    // same flag remains true in the sibling after simplifying the loop.
+    let spin = Block {
+        ops: vec![],
+        exit: Exit::Loop {
+            initial: vec![],
+            body: Box::new(Block {
+                ops: vec![],
+                exit: Exit::Branch {
+                    condition: Slot(1),
+                    yes: Box::new(Block {
+                        ops: vec![Op::Load {
+                            address: 16u32.into(),
+                            ty: U32,
+                        }],
+                        exit: Exit::Continue(vec![]),
+                    }),
+                    no: Box::new(Block::returning(91u32.into())),
+                },
+            }),
+        },
+    };
+    let f = function(Block {
+        ops: vec![Op::Binary(Ne, Slot(0), 0u32.into())],
+        exit: Exit::Branch {
+            condition: Slot(1),
+            yes: Box::new(Block {
+                ops: vec![
+                    Op::Load {
+                        address: 8u32.into(),
+                        ty: U32,
+                    },
+                    Op::Binary(Ne, Slot(2), 0u32.into()),
+                ],
+                exit: Exit::Branch {
+                    condition: Slot(3),
+                    yes: Box::new(spin),
+                    no: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::Branch {
+                            condition: Slot(1),
+                            yes: Box::new(Block::returning(7u32.into())),
+                            no: Box::new(Block {
+                                ops: vec![Op::StoreFence],
+                                exit: Exit::Return(88u32.into()),
+                            }),
+                        },
+                    }),
+                },
+            }),
+            no: Box::new(Block::returning(0u32.into())),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert!(!f.writes_memory, "{}", f.source);
+    common::compile_and_run(
+        "loop-only-exit",
+        &(f.source
+            + r#"
+fn main(){
+    assert_eq!(candidate(0,|_,_| Err(42)),Ok(0));
+    assert_eq!(candidate(1,|a,_| { assert_eq!(a,8); Ok::<_,()>(0) }),Ok(7));
+    let mut trace=vec![];
+    assert_eq!(candidate(1,|a,_|{
+        trace.push(a);
+        if trace.len()==3 { Err(a) } else { Ok(1) }
+    }),Err(16));
+    assert_eq!(trace,[8,16,16]);
+}"#),
+    );
+}
+
+#[test]
 fn dead_loop_updates_drop_their_inputs_but_keep_faulting_loads() {
     // The accumulator and its seed are unobservable. The load feeding its
     // update must still execute once for every successful iteration.

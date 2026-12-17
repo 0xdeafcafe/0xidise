@@ -205,8 +205,8 @@ impl State {
         let exit = loop {
             cx.pc = pc;
             if let Some(region) = b.state.region {
-                if pc == region.start && path.contains(&pc) {
-                    break region.resume(b.state)?;
+                if region.is_header(pc) && path.contains(&pc) {
+                    break region.resume(b.state, pc)?;
                 }
                 if !(region.start..=region.end).contains(&pc) {
                     b.state.region = None;

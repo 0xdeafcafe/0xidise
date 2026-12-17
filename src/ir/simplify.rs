@@ -13,7 +13,7 @@ pub(super) fn run(input: &Function, plan: &Plan) -> Function {
         guards: HashMap::new(),
     };
     let mut output = input.clone();
-    scope.block(&mut output.body, plan);
+    scope.block(&mut output.body, plan, true);
     output
 }
 
@@ -46,7 +46,11 @@ impl Scope {
         }
     }
 
-    fn block(&mut self, block: &mut Block, plan: &Plan) {
+    // Every loop needs a syntactic return path to establish its output
+    // types. Report whether one survived, so a sibling can freely reduce
+    // to a continue once another arm supplies the return.
+    fn block(&mut self, block: &mut Block, plan: &Plan, need_return: bool) -> bool {
+        let mut returns = !plan.outputs.is_empty();
         let start = self.aliases.len();
         for op in &mut block.ops {
             let i = self.aliases.len();
@@ -104,7 +108,7 @@ impl Scope {
                     self.aliases.push(Slot(self.aliases.len()));
                     self.definitions.push(None);
                 }
-                self.block(body, &plan.children[0]);
+                self.block(body, &plan.children[0], true);
             }
             Exit::Continue(values) => {
                 for v in values {
@@ -130,7 +134,7 @@ impl Scope {
                     self.aliases.push(Slot(self.aliases.len()));
                     self.definitions.push(None);
                 }
-                self.block(next, &plan.children[0]);
+                returns = self.block(next, &plan.children[0], need_return);
             }
             Exit::TailCall {
                 target,
@@ -168,22 +172,37 @@ impl Scope {
                     Slot(i) => self.guards.get(&i).copied(),
                     _ => unreachable!("validated branch condition"),
                 };
-                if let Some(flag) = known
-                    && plan.loop_slots.is_none()
-                {
+                let prune = known.filter(|&flag| {
+                    let selected = if flag { a } else { b };
+                    !need_return || !selected.outputs.is_empty()
+                });
+                if let Some(flag) = prune {
                     // A child starts at the same slot as the next parent op.
                     let (child, path) = if flag { (yes, a) } else { (no, b) };
-                    self.block(child, path);
+                    returns = self.block(child, path, need_return);
                     block.ops.append(&mut child.ops);
                     block.exit = std::mem::replace(&mut child.exit, Exit::Return(*condition));
-                } else if let Slot(i) = *condition {
+                } else {
                     // A slot is immutable on this path. A fresh read, even
                     // from the same address, always gets a different slot.
-                    self.guards.insert(i, true);
-                    self.block(yes, a);
-                    self.guards.insert(i, false);
-                    self.block(no, b);
-                    self.guards.remove(&i);
+                    // A known guard retained for its exit already has a
+                    // fact in an enclosing scope. Leave that fact intact.
+                    let guard = match *condition {
+                        Slot(i) if known.is_none() => Some(i),
+                        _ => None,
+                    };
+                    if let Some(i) = guard {
+                        self.guards.insert(i, true);
+                    }
+                    let left = self.block(yes, a, need_return && b.outputs.is_empty());
+                    if let Some(i) = guard {
+                        self.guards.insert(i, false);
+                    }
+                    let right = self.block(no, b, need_return && !left);
+                    if let Some(i) = guard {
+                        self.guards.remove(&i);
+                    }
+                    returns = left || right;
                 }
             }
         }
@@ -191,6 +210,8 @@ impl Scope {
         for op in self.definitions.drain(start..).flatten() {
             self.available.remove(&op);
         }
+        debug_assert!(!need_return || returns);
+        returns
     }
 
     // For d = x - y, signed overflow is the sign bit of (x ^ y) & (x ^ d).
