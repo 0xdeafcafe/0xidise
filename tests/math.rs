@@ -203,3 +203,50 @@ fn main(){
 }"#),
     );
 }
+
+#[test]
+fn float_predicates_use_ordered_equality_and_preserve_unordered_inputs() {
+    let mut src = String::new();
+    for (op, name) in [
+        (F32Eq, "equal"),
+        (F32Lt, "less"),
+        (F32Unordered, "unordered"),
+    ] {
+        let f = word(vec![Op::Binary(op, Slot(0), Slot(1))], ret(2));
+        let code = f.compile().unwrap();
+        assert_eq!(code.output, oxidise::ir::Type::Bool);
+        src.push_str(&code.source.replace("candidate", name));
+        for n in 0..2 {
+            let mut invalid = f.clone();
+            invalid.inputs[n].1 = U8;
+            assert!(invalid.compile().is_err());
+        }
+    }
+    let same = word(vec![Op::Binary(F32Eq, Slot(0), Slot(0))], ret(2));
+    src.push_str(
+        &same
+            .compile()
+            .unwrap()
+            .source
+            .replace("candidate", "self_eq"),
+    );
+    src.push_str(
+        r#"
+fn main() {
+    use std::cmp::Ordering::*;
+    let bits = [0u32, 0x80000000, 1, 0x80000001, 0x7f800000, 0xff800000,
+                0x3f800000, 0xbf800000, 0x7fc00000, 0x7f800001, 0xff800001];
+    for x in bits {
+        let a = f32::from_bits(x);
+        assert_eq!(self_eq(x), !a.is_nan());
+        for y in bits {
+            let order = a.partial_cmp(&f32::from_bits(y));
+            assert_eq!(equal(x,y), order == Some(Equal));
+            assert_eq!(less(x,y), order == Some(Less));
+            assert_eq!(unordered(x,y), order.is_none());
+        }
+    }
+}"#,
+    );
+    common::compile_and_run("f32-predicates", &src);
+}

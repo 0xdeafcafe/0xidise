@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Batch {
     pub functions: BTreeMap<u32, Function>,
     pub skipped: BTreeMap<u32, &'static str>,
+    pub blocked_by: BTreeMap<u32, super::BlockedCall>,
     pub blocked_at: BTreeMap<u32, (u32, String)>,
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
 }
@@ -66,6 +67,20 @@ pub(super) fn lower(
                     batch.skipped.insert(id, "missing call target");
                 } else if batch.skipped.contains_key(&target) {
                     batch.skipped.insert(id, "unsupported callee");
+                    // The target has already failed. Reuse its first blocker
+                    // in constant space even for a very deep dependency chain.
+                    let (root, depth) = batch
+                        .blocked_by
+                        .get(&target)
+                        .map_or((target, 1), |cause| (cause.root, cause.depth + 1));
+                    batch.blocked_by.insert(
+                        id,
+                        super::BlockedCall {
+                            target,
+                            root,
+                            depth,
+                        },
+                    );
                 } else {
                     work.push(target);
                 }

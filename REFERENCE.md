@@ -7,7 +7,14 @@ cargo run --release -- binary app.exe --out recovered
 cargo build --manifest-path recovered/Cargo.toml --workspace --offline
 ```
 
-The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the current directory. Use a new directory each time. The export includes `entries.tsv`, `controls.tsv` and the effective settings in `profile.txt`. Diagnostics go to stderr.
+The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the current directory. Use a new directory each time. Diagnostics go to stderr.
+
+| File | What to look for |
+|---|---|
+| `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. |
+| `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
+| `controls.tsv` | Decoded instructions that change the execution mode. |
+| `profile.txt` | Effective target settings and analysis limits. |
 
 For a single Rust stream use `--stdout` instead of `--out`. Both modes accept `--report FILE` and `--controls FILE` for separate copies of the reports at new paths.
 
@@ -48,13 +55,13 @@ The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and
 
 If a caller consumes a changed register, the callee returns a tuple with EAX first. This propagates through nested calls. The report lists the maximum call depth, direct targets in source order and extra registers in tuple order. The library exposes the latter as `Translation::extra_registers`.
 
-[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. The body needs a fixed stack pointer and no calls or XMM operations. Nested cycles and jumps back from outside the region can still block translation.
+[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. Direct calls with known cleanup can appear in the body. Stack offsets must agree at joins and balance on every back edge. XMM operations in the loop still block translation. Nested cycles and jumps back from outside the region can still block translation.
 
 `movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order.
 
-[Scalar SSE](src/binary/lift/scalar.rs) tracks defined low lanes, including single-precision loads, stores, arithmetic and square root. It uses the [scalar float contract](#operations). The return projection excludes XMM registers. An unknown lane read, a packed memory access or a loop requiring XMM state skips the candidate.
+[Scalar SSE](src/binary/lift/scalar.rs) tracks defined low lanes, including single-precision loads, stores, arithmetic, square root, signed integer conversion and comparisons. Arithmetic quiets the first NaN input or returns the negative indefinite NaN for invalid numeric operations. Scalar min and max keep the second operand on ties and unordered inputs. The return projection excludes XMM registers. An unknown lane read, a packed memory access or a loop requiring XMM state skips the candidate.
 
-[x87](src/binary/lift/x87.rs) assumes an empty stack on entry. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Status flags, other precision modes and x87 return values are outside the projection.
+[x87](src/binary/lift/x87.rs) assumes an empty stack on entry. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Comparisons can set integer flags directly or feed `fnstsw ax` followed by `sahf` or a supported `test ah`. The full status word, other precision modes and x87 return values are outside the projection.
 
 Undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. By default, branches and call continuations can nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
@@ -118,7 +125,7 @@ let f = Function {
 let rust = f.compile()?;
 ```
 
-Inputs get the first slots. Each operation adds one, except stores. Branches inherit the parent slots. `used_inputs` gives the original indices in emitted argument order.
+Inputs get the first slots. Each operation adds one, except stores and fences. Branches inherit the parent slots. `used_inputs` gives the original indices in emitted argument order.
 
 | You have | Use | Example |
 |---|---|---|
@@ -135,7 +142,7 @@ Return `Ok(None)` for a missing dependency. Scalar calls can use `Host::dispatch
 graph.write_project(std::path::Path::new("recovered"))?;
 ```
 
-Readers take a callback. Writers share [Memory](src/ir/memory.rs). [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
+Readers take a callback. Writes and fences use [Memory](src/ir/memory.rs). `sfence` calls `Memory::store_fence`. The default uses a sequentially consistent host fence for ordinary RAM. Override it for buffered writes or devices. [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
 
 ## Splitting the output
 
@@ -180,6 +187,7 @@ use oxidise::ir::{Linker, StringIndex, Symbols};
 let mut index = StringIndex::default();
 let mut symbols = Symbols::default();
 index.function_order(entries.iter().copied());
+for table in callback_tables { index.callback_table(table); }
 for (caller, callee) in calls { index.call(caller, callee); }
 for (entry, address, text) in references {
     index.reference(entry, text);
@@ -202,7 +210,9 @@ println!("{}", graph.source());
 
 The [string classifier](examples/train_topics.rs) uses punctuation, spacing and formatting around each term to filter prose before ranking. It sees how the term appears here and across the image. When connected functions suggest competing modules, another classifier looks at who calls whom. A candidate needs at least two direct anchors for this boost. A reciprocal pair counts as one anchor.
 
-`calibrate()` hides each function's strings in one of five folds, then groups the top predictions by score decile. `rate(&ranked)` gives the number of trials and exact token matches. `preferred` needs at least ten trials and a smoothed hit rate of 75%. That's an estimate of recovering a word in a hidden string. The original source name is still unknown.
+For each contiguous table of 3–128 function pointers, `callback_table` records the distinct callbacks. Supply `function_order` too. A table suggestion needs two independently named callbacks that agree, no conflicting direct evidence and a model score of at least 0.90. Shared callbacks are excluded.
+
+`calibrate()` hides each function's strings in one of five folds. For call graph suggestions, `rate(&ranked)` measures exact token matches by score decile. For tables it measures agreement with the module inferred from the hidden strings. `preferred` requires at least ten trials and a smoothed hit rate of 75%. Tables also need a 50% token match estimate across all masked predictions. The original source names are still unknown.
 
 [Known names](src/ir/symbols.rs) take priority. Supply `symbols.functions` by address, `globals` by address and width, or a `Record` at a function and input index. A layout must agree with the accessed offsets and widths. [Executable examples](tests/symbols.rs).
 
@@ -224,7 +234,7 @@ The [model](examples/train_layouts.rs) scores the table and access pattern. A sc
 
 `Function::suggest_concept()` ranks range checks, min/max, clamps and counters. The [interval pass](src/ir/interval.rs) checks integer results independently. [Counter updates](src/ir/counter.rs) require matching loads and stores in the right order.
 
-`Unary::I32ToF32` converts a signed 32-bit integer to binary32. `Unary::F32Sqrt` and `Binary::F32Add`, `F32Sub`, `F32Mul`, `F32Div` use `u32` bits at the boundary. The adapter must allow Rust's scalar rounding and NaN behaviour. Floating-point status flags, extended precision and approximate reciprocal roots are outside that contract. [Tests](tests/math.rs).
+`Unary::I32ToF32` converts a signed 32-bit integer to binary32. `Unary::F32Sqrt` and `Binary::F32Add`, `F32Sub`, `F32Mul`, `F32Div` use `u32` bits at the boundary. The adapter must allow Rust's scalar rounding and NaN behaviour or explicitly handle differences. `F32Eq`, `F32Lt` and `F32Unordered` compare two binary32 bit patterns and return a boolean. Unordered is true if either input is NaN. [Tests](tests/math.rs).
 
 ## Rebuilding the models
 

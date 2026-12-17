@@ -66,6 +66,10 @@ impl<M: Memory, L: std::io::Write> Memory for Hooks<M, L> {
             .write(address, width, value)
             .map_err(HookError::Host)
     }
+
+    fn store_fence(&mut self) -> Result<(), Self::Error> {
+        self.memory.store_fence().map_err(HookError::Host)
+    }
 }
 
 impl<M: Memory> Hooks<M, std::io::Stderr> {

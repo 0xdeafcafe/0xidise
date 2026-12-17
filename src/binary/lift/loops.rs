@@ -117,6 +117,8 @@ pub(super) struct Region {
     pub start: u32,
     pub end: u32,
     carried: u8,
+    calls: bool,
+    direction: Direction,
 }
 
 impl Region {
@@ -126,6 +128,12 @@ impl Region {
 
     pub fn resume(self, state: State) -> Result<Exit> {
         state.fp.balanced()?;
+        if state.direction != self.direction {
+            return Err("loop changes string direction");
+        }
+        if state.status_ax.is_some() {
+            return Err("unavailable x87 status at loop boundary");
+        }
         Ok(again(state, &self.registers()))
     }
 
@@ -138,9 +146,17 @@ impl Region {
         cx: &mut Context<'_>,
     ) -> Result<Exit> {
         state.fp.balanced()?;
+        if state.status_ax.is_some() {
+            return Err("unavailable x87 status at loop boundary");
+        }
         let initial = state.parameters(&self.registers());
         state.region = Some(self);
         state.flags = None;
+        state.fp.comparison = None;
+        if self.calls {
+            // A previous iteration could have clobbered every XMM lane.
+            state.xmm = [None; 8];
+        }
         path.remove(&self.start);
         // The recursive block charges the header instruction.
         cx.budget += 1;
@@ -158,15 +174,17 @@ pub(super) fn discover(
     code: &BTreeMap<u32, Instruction>,
     start: u32,
     limit: u32,
-    budget: usize,
+    cx: &Context<'_>,
+    direction: Direction,
 ) -> Option<Region> {
     let mut info = InstructionInfoFactory::new();
-    let mut pending = BTreeMap::from([(start, 0u8)]);
+    let mut pending = BTreeMap::from([(start, (0u8, 0i32))]);
     let mut written = 0u8;
     let mut live = 0u8;
     let mut end = None;
-    let mut remaining = budget + 1;
-    while let Some((pc, mut defined)) = pending.pop_first() {
+    let mut calls = false;
+    let mut remaining = cx.budget + 1;
+    while let Some((pc, (mut defined, mut stack))) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
         let i = code.get(&pc)?;
         // DF isn't a loop parameter. A direction write could change the
@@ -180,6 +198,50 @@ pub(super) fn discover(
             live |= !defined;
             continue;
         }
+        // The loop does not carry ESP. Track exact displacements and
+        // require the original value at every back edge. The regular lift
+        // still emits all stack accesses, including continuation writes.
+        let call = i.code() == Code::Call_rel32_32;
+        let delta = match i.code() {
+            Code::Push_r32 | Code::Push_rm32 | Code::Pushd_imm32 | Code::Pushd_imm8 => Some(-4),
+            Code::Pop_r32 if i.op0_register() != Register::ESP => Some(4),
+            Code::Add_rm32_imm8
+            | Code::Add_rm32_imm32
+            | Code::Sub_rm32_imm8
+            | Code::Sub_rm32_imm32
+                if i.op0_register() == Register::ESP =>
+            {
+                let n = i.immediate(1) as i32;
+                Some(if i.mnemonic() == M::Add {
+                    n
+                } else {
+                    n.wrapping_neg()
+                })
+            }
+            Code::Call_rel32_32 => {
+                if import_slot(i, code)
+                    .is_some_and(|s| cx.slots.is_some_and(|slots| slots.contains_key(&s)))
+                {
+                    return None;
+                }
+                // An unresolved call falls back to the ordinary walk, which
+                // requests the callee and retries discovery with its ABI.
+                let abi = cx.callees.get(&i.near_branch32())?;
+                if abi.volatile != 0 {
+                    return None;
+                }
+                calls = true;
+                live |= !defined;
+                for (n, reg) in RESULTS.into_iter().enumerate() {
+                    if abi.changed[n] {
+                        written |= 1 << reg;
+                    }
+                }
+                Some(i32::from(abi.cleanup?))
+            }
+            _ => None,
+        };
+        stack = stack.wrapping_add(delta.unwrap_or(0));
         let regs = info.info(i).used_registers();
         let mut writes = 0u8;
         for reg in regs {
@@ -199,7 +261,8 @@ pub(super) fn discover(
                 OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
             ) {
                 if r.full_register32() == Register::ESP {
-                    return None;
+                    delta?;
+                    continue;
                 }
                 writes |= bit;
             }
@@ -208,16 +271,20 @@ pub(super) fn discover(
         written |= writes;
         let mut edge = |target: u32| -> Option<()> {
             if target == start {
+                if stack != 0 {
+                    return None;
+                }
                 end = Some(pc);
             } else if target < start || target > limit {
                 live |= !defined;
             } else if target <= pc {
                 return None;
             } else {
-                pending
-                    .entry(target)
-                    .and_modify(|mask| *mask &= defined)
-                    .or_insert(defined);
+                let (mask, offset) = pending.entry(target).or_insert((defined, stack));
+                if *offset != stack {
+                    return None;
+                }
+                *mask &= defined;
             }
             Some(())
         };
@@ -226,7 +293,7 @@ pub(super) fn discover(
             if !i.is_jmp_short_or_near() {
                 edge(i.next_ip32())?;
             }
-        } else if i.flow_control() == FlowControl::Next {
+        } else if i.flow_control() == FlowControl::Next || call {
             edge(i.next_ip32())?;
         } else {
             return None;
@@ -236,5 +303,7 @@ pub(super) fn discover(
         start,
         end: end?,
         carried: written & live,
+        calls,
+        direction,
     })
 }

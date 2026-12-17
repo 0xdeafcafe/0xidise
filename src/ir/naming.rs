@@ -228,6 +228,7 @@ fn collect(
             }
         };
         let result = match op {
+            Op::StoreFence => continue,
             Op::Load { address, ty } => {
                 observe_address(loads, address);
                 let mut uses = Uses::default();

@@ -21,6 +21,16 @@ const STACK: StackLayout = StackLayout {
     argument_stride: 4,
 };
 
+/// First failed dependency encountered while lifting a direct caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockedCall {
+    pub target: u32,
+    /// First entry that failed for a reason other than a failed callee.
+    pub root: u32,
+    /// Direct call edges from the caller to that entry.
+    pub depth: usize,
+}
+
 pub struct Translation {
     slots: externals::Slots,
     pub profile: Profile,
@@ -32,6 +42,7 @@ pub struct Translation {
     pub graph: LinkedGraph,
     /// Address and decoded instruction where lifting stopped.
     pub blocked_at: BTreeMap<u32, (u32, String)>,
+    pub blocked_by: BTreeMap<u32, BlockedCall>,
     /// When a caller consumes a changed register, its callee returns a
     /// tuple. The first field is EAX, followed by these registers in order.
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
@@ -53,6 +64,7 @@ impl Translation {
             runtime.as_deref(),
             &[
                 ("entries.tsv", self.report()),
+                ("blockers.tsv", self.blocker_report()),
                 ("controls.tsv", self.control_report()),
                 ("profile.txt", format!("{:#?}\n", self.profile)),
             ],
@@ -104,7 +116,7 @@ impl Translation {
     /// Keep diagnostic detail separate from the Rust.
     pub fn report(&self) -> String {
         let mut out = String::from(
-            "entry\tstatus\tname_or_reason\tviews\tevidence\tdepth\tcallees\textra_registers\taddress\tinstruction\n",
+            "entry\tstatus\tname_or_reason\tviews\tevidence\tdepth\tcallees\textra_registers\taddress\tinstruction\tblocked_by\troot_blocker\tblocked_depth\n",
         );
         let mut views = BTreeMap::<u32, Vec<_>>::new();
         for v in &self.graph.structs {
@@ -152,7 +164,7 @@ impl Translation {
                     .unwrap_or_default();
                 writeln!(
                     out,
-                    "{id:08x}\temitted\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t",
+                    "{id:08x}\temitted\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t\t\t\t",
                     f.symbol, f.link_depth
                 )
                 .unwrap();
@@ -162,13 +174,47 @@ impl Translation {
                     .get(id)
                     .map(|(pc, i)| (format!("{pc:08x}"), i.as_str()))
                     .unwrap_or_default();
+                let chain = self.blocked_by.get(id).map_or_else(
+                    || "\t\t".to_owned(),
+                    |c| format!("{:08x}\t{:08x}\t{}", c.target, c.root, c.depth),
+                );
                 writeln!(
                     out,
-                    "{id:08x}\tskipped\t{}\t\t\t\t\t\t{address}\t{instruction}",
+                    "{id:08x}\tskipped\t{}\t\t\t\t\t\t{address}\t{instruction}\t{chain}",
                     self.skipped[id]
                 )
                 .unwrap();
             }
+        }
+        out
+    }
+
+    /// Rank first blockers by affected callers, excluding the root itself.
+    /// Resolving one blocker may expose another in the same function.
+    pub fn blocker_report(&self) -> String {
+        let mut totals = BTreeMap::<u32, (usize, usize, usize)>::new();
+        for cause in self.blocked_by.values() {
+            let (total, direct, longest) = totals.entry(cause.root).or_default();
+            *total += 1;
+            *direct += usize::from(cause.depth == 1);
+            *longest = (*longest).max(cause.depth);
+        }
+        let mut ranked: Vec<_> = totals.into_iter().collect();
+        ranked.sort_unstable_by_key(|&(id, (n, _, _))| (std::cmp::Reverse(n), id));
+        let mut out =
+            String::from("root\tcallers\tdirect\tmax_depth\treason\taddress\tinstruction\n");
+        for (root, (n, direct, depth)) in ranked {
+            let (pc, instruction) = self
+                .blocked_at
+                .get(&root)
+                .map(|(pc, i)| (format!("{pc:08x}"), i.as_str()))
+                .unwrap_or_default();
+            let reason = self.skipped[&root];
+            writeln!(
+                out,
+                "{root:08x}\t{n}\t{direct}\t{depth}\t{reason}\t{pc}\t{instruction}"
+            )
+            .unwrap();
         }
         out
     }
@@ -198,6 +244,7 @@ pub fn translate_with_externals(
     let calls::Batch {
         mut functions,
         blocked_at,
+        blocked_by,
         skipped,
         extra_registers,
     } = calls::lower(&discovery, profile, &slots)?;
@@ -243,6 +290,7 @@ pub fn translate_with_externals(
         instructions: discovery.code.len(),
         graph,
         blocked_at,
+        blocked_by,
         extra_registers,
         skipped,
     })

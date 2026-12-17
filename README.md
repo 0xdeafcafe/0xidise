@@ -27,7 +27,8 @@ app-rust/
 │   ├── shared/        helpers used across crates
 │   └── …              recovered modules and groups
 ├── index.tsv          address → crate, file, line and calls
-└── entries.tsv        what got through and what didn't
+├── entries.tsv        what got through and what didn't
+└── blockers.tsv       which callees held up the most callers
 ```
 
 Use `--out DIR` to pick a new directory. [Bring your own host](REFERENCE.md#external-calls) to run code that needs memory or external APIs.
@@ -111,7 +112,7 @@ flowchart TD
 | 3. [Link](src/ir/link.rs) | Turn [direct calls](src/binary/calls.rs) into Rust calls. Drop unused arguments and return extra registers only when a caller uses them. |
 | 4. [Recover fields](src/ir/views.rs) | Follow pointers across calls. If a field consistently points at another record, give it a typed accessor. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
-| 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings and calls. |
+| 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings, calls and neighbouring callbacks. |
 | 7. [Emit Rust](src/ir/emit.rs) | Recover loops, early returns, short-circuit conditions and `match`. |
 | 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together, pull out common helpers and link crates with Cargo path dependencies. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
@@ -137,12 +138,13 @@ The [demo](examples/hooks/run.sh) lets you try both without a rebuild. A fallbac
 
 ## How much gets through?
 
-I run the same build against both original Xbox executables.
+I run the same build against the original Xbox executables.
 
 | Original XBE | Candidates | Rust emitted | Acyclic replay | Loop replay | Multiple iterations |
 |---|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,024 | 617 | 210 / 256 | 93 |
-| Halo 2 | 15,354 | 3,176 | 1,823 | 511 / 627 | 192 |
+| Halo 1 | 7,920 | 1,124 | 624 | 236 / 329 | 95 |
+| Halo 2 | 15,354 | 3,465 | 1,838 | 582 / 744 | 208 |
+| Burnout 3 | 21,268 | 15,097 | — | — | — |
 
 Replay checks the generated Rust against a separate lift and interpreter. We compare EAX and memory accesses, then fail each access in turn. The [x86 checks](REFERENCE.md#from-a-binary) cover a limited set of outputs. The last column counts functions we actually saw go round more than once.
 
@@ -154,6 +156,8 @@ Replay checks the generated Rust against a separate lift and interpreter. We com
 | zlib, Linux ELF32 | 3 of 12 functions emitted. Both CRC routines matched across 2,048 calls |
 | zlib, Win32 DLL | 25 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
+
+All three workspaces build. In Halo 2, 6,208 candidates still depend on a function we can't lift. The first entry in `blockers.tsv` alone holds up 465 of them.
 
 A function can match every input we try and still have a terrible name.
 

@@ -51,6 +51,7 @@ impl Scope {
         for op in &mut block.ops {
             let i = self.aliases.len();
             let mapped = match *op {
+                Op::StoreFence => continue,
                 Op::Store { address, value } => {
                     *op = Op::Store {
                         address: self.resolve(address),
@@ -224,6 +225,21 @@ impl Scope {
         let zero = Literal(ty, 0);
         let one = Literal(ty, 1);
         let all = Literal(ty, ty.mask());
+        // An upper bound on the bits that can be set. Inspect only the
+        // immediate definition so the cost stays linear on long chains.
+        let possible = |v| match (v, self.def(v)) {
+            (Literal(_, n), _) => n,
+            (_, Some(Op::Cast(ZeroExtend, x, _))) => kind(x).mask(),
+            (
+                _,
+                Some(Op::Binary(And, _, Literal(_, mask)) | Op::Binary(And, Literal(_, mask), _)),
+            ) => mask,
+            (_, Some(Op::Binary(Shr, _, Literal(_, n)))) if n < 64 => kind(v).mask() >> n,
+            (_, Some(Op::Binary(Shl, _, Literal(_, n)))) if n < 64 => {
+                kind(v).mask() & (u64::MAX << n)
+            }
+            _ => kind(v).mask(),
+        };
         match op {
             Op::Unary(Unary::Not, Literal(_, n)) => Alias(Literal(ty, !n & ty.mask())),
             Op::Unary(Unary::Not, x) => match self.def(x) {
@@ -252,10 +268,33 @@ impl Scope {
                 And | Or => Alias(a),
                 _ => Keep(op),
             },
-            Op::Binary(And, a, b) if a == zero || b == zero => Alias(zero),
+            // Unsigned operands lie in [0, possible]. This includes the
+            // carry tests against zero emitted by common flag lowerings.
+            Op::Binary(Ult, _, Literal(_, 0)) => Alias(zero),
+            Op::Binary(Ule, Literal(_, 0), _) => Alias(one),
+            Op::Binary(Ult, Literal(_, n), x) if n >= possible(x) => Alias(zero),
+            Op::Binary(Ule, x, Literal(_, n)) if n >= possible(x) => Alias(one),
+            Op::Binary(Ult, x, Literal(_, n)) if possible(x) < n => Alias(one),
+            Op::Binary(Ule, Literal(_, n), x) if possible(x) < n => Alias(zero),
+            Op::Binary(And, x, Literal(_, mask)) | Op::Binary(And, Literal(_, mask), x) => {
+                if possible(x) & mask == 0 {
+                    return Alias(zero);
+                }
+                if possible(x) & !mask == 0 {
+                    return Alias(x);
+                }
+                // Discard a previous partial-register write only if the
+                // requested mask excludes all bits it could have changed.
+                if let Some(Op::Binary(Or | Xor, a, b)) = self.def(x) {
+                    for (keep, discard) in [(a, b), (b, a)] {
+                        if possible(discard) & mask == 0 && possible(keep) & !mask == 0 {
+                            return Alias(keep);
+                        }
+                    }
+                }
+                Keep(op)
+            }
             Op::Binary(Or, a, b) if a == all || b == all => Alias(all),
-            Op::Binary(And, a, b) if b == all => Alias(a),
-            Op::Binary(And, a, b) if a == all => Alias(b),
             Op::Binary(Add | Or | Xor | Sub, a, b) if b == zero => Alias(a),
             Op::Binary(Add | Or | Xor, a, b) if a == zero => Alias(b),
             Op::Binary(Xor, a, b)
@@ -279,6 +318,13 @@ impl Scope {
             Op::Binary(Shl | Shr | Sar | RotateLeft | RotateRight, a, Literal(_, 0)) => Alias(a),
             Op::Binary(k @ (Eq | Ne), a, Literal(_, 0))
             | Op::Binary(k @ (Eq | Ne), Literal(_, 0), a) => match self.def(a) {
+                Some(Op::Cast(ZeroExtend | SignExtend, x, _)) if kind(x) == Type::Bool => {
+                    if k == Ne {
+                        Alias(x)
+                    } else {
+                        self.fold(Op::Unary(Unary::Not, x), ty, types)
+                    }
+                }
                 Some(Op::Binary(Sub | Xor, x, y)) => Keep(Op::Binary(k, x, y)),
                 Some(Op::Binary(Or, _, Literal(_, n))) if n != 0 => {
                     Alias(if k == Ne { one } else { zero })
@@ -303,20 +349,33 @@ impl Scope {
                 _ => Keep(op),
             },
             Op::Cast(Truncate, a, _) => {
+                // Reading the low lane of a merged value cannot observe
+                // the other lane. Keep any reads that produced either.
+                let a = match self.def(a) {
+                    Some(Op::Binary(Or | Xor, x, y)) if possible(x) & ty.mask() == 0 => y,
+                    Some(Op::Binary(Or | Xor, x, y)) if possible(y) & ty.mask() == 0 => x,
+                    _ => a,
+                };
                 // Truncation commutes with modular arithmetic and bitwise
                 // operations when both narrower operands are already available.
                 let narrow = |v| match (v, self.def(v)) {
                     (Literal(_, n), _) => Some(Literal(ty, n & ty.mask())),
                     (_, Some(Op::Cast(ZeroExtend | SignExtend, x, _))) if kind(x) == ty => Some(x),
-                    (_, Some(Op::Binary(And, _, Literal(_, mask)))) if mask & ty.mask() == 0 => {
-                        Some(zero)
-                    }
+                    _ if possible(v) & ty.mask() == 0 => Some(zero),
                     _ => None,
                 };
                 if let Some(x) = narrow(a) {
                     return Alias(x);
                 }
                 match self.def(a) {
+                    Some(Op::Cast(k @ (ZeroExtend | SignExtend), x, _)) => {
+                        let cast = if kind(x).bits() < ty.bits() {
+                            k
+                        } else {
+                            Truncate
+                        };
+                        Keep(Op::Cast(cast, x, ty))
+                    }
                     Some(Op::Binary(Shr | Sar, x, Literal(_, n)))
                         if ty == Type::Bool && n == u64::from(kind(x).bits() - 1) =>
                     {
@@ -328,11 +387,11 @@ impl Scope {
                         if let (Some(x), Some(y)) = (narrow(x), narrow(y)) {
                             self.fold(Op::Binary(k, x, y), ty, types)
                         } else {
-                            Keep(op)
+                            Keep(Op::Cast(Truncate, a, ty))
                         }
                     }
                     Some(Op::Cast(Truncate, x, _)) => Keep(Op::Cast(Truncate, x, ty)),
-                    _ => Keep(op),
+                    _ => Keep(Op::Cast(Truncate, a, ty)),
                 }
             }
             _ => Keep(op),

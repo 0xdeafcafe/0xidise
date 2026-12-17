@@ -152,23 +152,24 @@ fn ty(v: Value, scope: &[Type]) -> Check {
     }
 }
 
-fn infer(op: Op, scope: &[Type]) -> Check {
+fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
     use Binary::*;
     use Type::*;
     let get = |v| ty(v, scope);
     match op {
+        Op::StoreFence => Ok(None),
         Op::Store { address, value } => {
             let t = get(value)?;
             if get(address)? != U32 || !matches!(t, U8 | U16 | U32) {
                 return Err("store requires a u32 address and a u8, u16 or u32 value");
             }
-            Ok(t)
+            Ok(None)
         }
         Op::Load { address, ty } => {
             if get(address)? != U32 || !matches!(ty, U8 | U16 | U32) {
                 return Err("load requires a u32 address and a u8, u16 or u32 result");
             }
-            Ok(ty)
+            Ok(Some(ty))
         }
         Op::Cast(kind, a, to) => {
             let from = get(a)?;
@@ -178,7 +179,7 @@ fn infer(op: Op, scope: &[Type]) -> Check {
             } {
                 return Err("cast goes in the wrong direction");
             }
-            Ok(to)
+            Ok(Some(to))
         }
         Op::Unary(op, a) => {
             let t = get(a)?;
@@ -191,10 +192,16 @@ fn infer(op: Op, scope: &[Type]) -> Check {
             if t == Bool && op != Unary::Not {
                 return Err("invalid boolean unary operation");
             }
-            Ok(if op == Unary::EvenParity8 { Bool } else { t })
+            Ok(Some(if op == Unary::EvenParity8 { Bool } else { t }))
         }
         Op::Binary(op, a, b) => {
             let (x, y) = (get(a)?, get(b)?);
+            if matches!(op, F32Eq | F32Lt | F32Unordered) {
+                if x != U32 || y != U32 {
+                    return Err("f32 comparison expects u32 bits");
+                }
+                return Ok(Some(Bool));
+            }
             if matches!(op, F32Add | F32Sub | F32Mul | F32Div) && (x != U32 || y != U32) {
                 return Err("f32 arithmetic expects u32 bits");
             }
@@ -202,7 +209,7 @@ fn infer(op: Op, scope: &[Type]) -> Check {
                 if x == Bool || y == Bool {
                     return Err("shift operands must be integers");
                 }
-                return Ok(x);
+                return Ok(Some(x));
             }
             if x != y {
                 return Err("binary operands have different types");
@@ -210,11 +217,11 @@ fn infer(op: Op, scope: &[Type]) -> Check {
             if x == Bool && !matches!(op, And | Or | Xor | Eq | Ne) {
                 return Err("invalid boolean binary operation");
             }
-            Ok(if matches!(op, Eq | Ne | Ult | Ule | Slt | Sle) {
+            Ok(Some(if matches!(op, Eq | Ne | Ult | Ule | Slt | Sle) {
                 Bool
             } else {
                 x
-            })
+            }))
         }
         Op::Select { condition, yes, no } => {
             if get(condition)? != Bool {
@@ -224,7 +231,7 @@ fn infer(op: Op, scope: &[Type]) -> Check {
             if t != get(no)? {
                 return Err("select alternatives have different types");
             }
-            Ok(t)
+            Ok(Some(t))
         }
     }
 }
@@ -253,8 +260,7 @@ fn block(
     }
     let mut types = outer.to_vec();
     for (i, &op) in body.ops.iter().enumerate() {
-        let t = infer(op, &types).map_err(|why| error(Some(i), why))?;
-        if op.produces_value() {
+        if let Some(t) = infer(op, &types).map_err(|why| error(Some(i), why))? {
             types.push(t);
             if let Some(frame) = &mut frame {
                 frame.push(op)
@@ -564,7 +570,7 @@ impl Plan {
                 *n += 1;
             }
         }
-        // Both kinds of access remain live. A store has no result slot.
+        // All memory effects remain live. Stores and fences have no result slot.
         let mut slot = self.types.len();
         for (index, &op) in body.ops.iter().enumerate().rev() {
             if op.produces_value() {
@@ -580,6 +586,7 @@ impl Plan {
                     .map_or(address, |s| Value::Slot(s.slot))
             };
             match op {
+                Op::StoreFence => self.writes = true,
                 Op::Store { address, value } => {
                     self.writes = true;
                     mark(base(address));

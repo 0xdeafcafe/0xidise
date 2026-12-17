@@ -165,7 +165,7 @@ impl Evidence {
                 }
             }
             let value = match op {
-                Op::Store { .. } => continue,
+                Op::Store { .. } | Op::StoreFence => continue,
                 Op::Load { ty: Type::U32, .. } => {
                     let s = Site {
                         typed_pointer: false,

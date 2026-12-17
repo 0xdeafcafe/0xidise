@@ -99,6 +99,10 @@ impl Memory for Ram {
         self.words.insert(a,x);
         Ok(())
     }
+    fn store_fence(&mut self)->Result<(),u32>{
+        self.events.push(('f',0));
+        Err(91)
+    }
 }
 fn main(){
     let mut h = Hooks::with_log(Ram::default(),Vec::new());
@@ -138,6 +142,8 @@ fn main(){
     h.memory.fail=None;
     h.on_query.fallback=None;
     assert_eq!(GUEST(100,&mut h),Err(HookError::Missing("test.dll!Query")));
+    assert_eq!(h.store_fence(), Err(HookError::Host(91)));
+    assert_eq!(h.memory.events.last(),Some(&('f',0)));
 }
 "#
     .replace("GUEST", symbol);

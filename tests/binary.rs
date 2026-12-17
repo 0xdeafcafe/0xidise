@@ -755,3 +755,452 @@ fn main(){{
         );
     }
 }
+
+#[test]
+fn float_comparisons_materialise_all_conditions_and_preserve_operands() {
+    // All four forms compare [eax] to [ecx]. Clear XMM0 after COMISS
+    // and pop the x87 operands before any consumer reads the flags.
+    for (name, prefix) in [
+        (
+            "comiss",
+            &[0xf3, 0x0f, 0x10, 0, 0x0f, 0x2f, 1, 0x0f, 0x57, 0xc0][..],
+        ),
+        (
+            "ucomiss",
+            &[0xf3, 0x0f, 0x10, 0, 0xf3, 0x0f, 0x10, 9, 0x0f, 0x2e, 0xc1],
+        ),
+        ("fcomip", &[0xd9, 1, 0xd9, 0, 0xdf, 0xf1, 0xdd, 0xd8]),
+        (
+            "fucomi",
+            &[0xd9, 1, 0xd9, 0, 0xdb, 0xe9, 0xdd, 0xd8, 0xdd, 0xd8],
+        ),
+    ] {
+        let mut code = prefix.to_vec();
+        for n in 0..16 {
+            code.extend([0x0f, 0x90 + n, 0x42, n]); // SETcc byte [edx+n]
+        }
+        code.push(0xc3);
+        compiled_leaf(
+            name,
+            &code,
+            r#"
+struct Bus { a: u32, b: u32, writes: Vec<u32> }
+impl Memory for Bus {
+    type Error = ();
+    fn read(&mut self, a:u32,w:u8)->Result<u32,()>{
+        assert_eq!(w,4);
+        match a { 4=>Ok(self.a), 8=>Ok(self.b), _=>panic!() }
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),()>{
+        assert_eq!((a,w),(16+self.writes.len() as u32,1));
+        self.writes.push(v);
+        Ok(())
+    }
+}
+fn main(){
+    let bits = [0,0x80000000,1,0x80000001,0x7f800000,0xff800000,0x7fc00123,0xff800123,1f32.to_bits()];
+    for a in bits { for b in bits {
+        let mut bus=Bus{a,b,writes:vec![]};
+        assert_eq!(ROOT(4,8,16,&mut bus),Ok(4));
+        let (x,y)=(f32::from_bits(a),f32::from_bits(b));
+        let p=x.is_nan()||y.is_nan();
+        let z=p||x==y;
+        let c=p||x<y;
+        let cc=[false,true,c,!c,z,!z,c||z,!(c||z),false,true,p,!p,false,true,z,!z];
+        assert_eq!(bus.writes,cc.map(u32::from),"{a:x} {b:x}");
+    }}
+}"#,
+        );
+    }
+}
+
+#[test]
+fn signed_sse_conversion_unlocks_a_linked_callee_and_respects_the_profile() {
+    // Call a helper which converts EAX and compares it with [ecx].
+    let code = [0xe8, 27, 0, 0, 0, 0xc3];
+    let helper = [
+        0xf3, 0x0f, 0x2a, 0xc0, // cvtsi2ss xmm0,eax
+        0x0f, 0x2f, 1, // comiss xmm0,[ecx]
+        0x0f, 0x97, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // seta al; movzx eax,al; ret
+    ];
+    let t = profiled("", &code, &helper);
+    assert_eq!(t.graph.functions[&0x1000].linked_targets, [0x1020]);
+    let root = &t.graph.functions[&0x1000].symbol;
+    common::compile_and_run(
+        "sse-convert-call",
+        &(t.source()
+            + &r#"
+struct Bus(Option<u32>);
+impl Memory for Bus {
+    type Error = u32;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,u32>{
+        assert_eq!((a,w),(12,4)); self.0.ok_or(a)
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),u32>{
+        assert_eq!((a,w,v),(96,4,0x1005)); Ok(())
+    }
+}
+fn main(){
+    assert_eq!(ROOT(0,12,100,&mut Bus(None)),Err(12));
+    for n in [i32::MIN,-1,0,1,16777217,16777219,i32::MAX] {
+        for x in [-2.0,0.,16777216.,f32::NAN] {
+            assert_eq!(ROOT(n as u32,12,100,&mut Bus(Some(x.to_bits()))),Ok(u32::from(n as f32>x)));
+        }
+    }
+}"#
+            .replace("ROOT", root)),
+    );
+    for setting in [
+        "rounding='down'",
+        "exceptions='unmasked'",
+        "denormals_are_zero=true",
+    ] {
+        let t = profiled(&format!("[target.sse]\n{setting}"), &code, &helper);
+        assert!(t.skipped[&0x1020].contains("unsupported SSE"));
+        assert_eq!(t.skipped[&0x1000], "unsupported callee");
+    }
+    // A prior arithmetic result may be rounded in binary32 but still
+    // have extra precision on the x87 stack. Refuse that comparison.
+    let x87 = [0xd9, 1, 0xd9, 0, 0xd9, 0xfa, 0xdf, 0xf1, 0xdd, 0xd8, 0xc3];
+    assert_eq!(
+        profiled("", &x87, &[]).skipped[&0x1000],
+        "needs extended precision"
+    );
+}
+
+#[test]
+fn scalar_min_max_forward_the_second_operand_on_ties_and_nan() {
+    // movss xmm0,[eax]; minss/maxss xmm0,[ecx]; movss [edx],xmm0
+    for (op, min) in [(0x5d, true), (0x5f, false)] {
+        let code = [
+            0xf3, 0x0f, 0x10, 0, 0xf3, 0x0f, op, 1, 0xf3, 0x0f, 0x11, 2, 0xc3,
+        ];
+        compiled_leaf(
+            "sse-extreme",
+            &code,
+            &r#"
+struct Bus(u32,u32,Option<u32>);
+impl Memory for Bus {
+    type Error = ();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()>{
+        assert_eq!(w,4);
+        match a { 4=>Ok(self.0), 8=>Ok(self.1), _=>panic!() }
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),()>{
+        assert_eq!((a,w),(12,4));self.2=Some(v);Ok(())
+    }
+}
+fn main(){
+    let bits=[0,0x80000000,0x7f800123,0xffc00123,1f32.to_bits(),(-1f32).to_bits()];
+    for a in bits { for b in bits {
+        let mut bus=Bus(a,b,None);
+        assert_eq!(ROOT(4,8,12,&mut bus),Ok(4));
+        let (x,y)=(f32::from_bits(a),f32::from_bits(b));
+        let first = if MIN {x<y} else {x>y};
+        assert_eq!(bus.2,Some(if first {a} else {b}));
+    }}
+}"#
+            .replace("MIN", &min.to_string()),
+        );
+    }
+}
+
+#[test]
+fn direct_calls_inside_loops_preserve_each_stack_access() {
+    // xor eax,eax; again: push ecx; call increment; pop edx; dec ecx; jnz again; ret
+    let code = [
+        0x31, 0xc0, 0x51, 0xe8, 0x18, 0, 0, 0, 0x5a, 0x49, 0x75, 0xf6, 0xc3,
+    ];
+    for (pop, leaf) in [(0x5a, &[0x40, 0xc3][..]), (0x90, &[0x40, 0xc2, 4, 0][..])] {
+        let mut bytes = code;
+        bytes[8] = pop;
+        let t = translate(&caller(&bytes, leaf)).unwrap();
+        assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+        let f = &t.graph.functions[&0x1000];
+        assert_eq!(f.linked_targets, [0x1020]);
+        assert_eq!(f.used_inputs, [1, 4], "{}", f.source);
+        let test = r#"
+struct Bus(Vec<(u32,u32)>, usize);
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,usize>{
+        assert_eq!((a,w),(96,4)); self.write(a,w,0)?; Ok(0)
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),usize>{
+        assert_eq!(w,4);
+        self.0.push((a,v));
+        if self.0.len()==self.1 { Err(self.1) } else { Ok(()) }
+    }
+}
+fn main(){
+    let mut trace=vec![];
+    for i in (1..=3).rev() {
+        trace.extend([(96,i),(92,0x1008)]);
+        if POP {trace.push((96,0));}
+    }
+    for stop in 1..=trace.len()+1 {
+        let mut bus=Bus(vec![],stop);
+        let result=ROOT(3,100,&mut bus);
+        assert_eq!(result,if stop<=trace.len(){Err(stop)}else{Ok(3)});
+        assert_eq!(bus.0,trace[..stop.min(trace.len())]);
+    }
+}"#
+        .replace("ROOT", &f.symbol)
+        .replace("POP", if pop == 0x5a { "true" } else { "false" });
+        common::compile_and_run("loop-call", &(t.source() + &test));
+    }
+    let mut unbalanced = code;
+    unbalanced[8] = 0x90;
+    let t = translate(&caller(&unbalanced, &[0x40, 0xc3])).unwrap();
+    assert!(t.skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn blocked_calls_retain_the_first_dependency_and_terminal_cause() {
+    let first = [0xe8, 27, 0, 0, 0, 0xc3];
+    let mut image = caller(&first, &first);
+    image[0x140] = 0xcc;
+    let t = translate(&image).unwrap();
+    assert_eq!(
+        t.blocked_by[&0x1000],
+        oxidise::binary::BlockedCall {
+            target: 0x1020,
+            root: 0x1040,
+            depth: 2
+        }
+    );
+    assert_eq!(t.blocked_by[&0x1020].depth, 1);
+    assert_eq!(t.blocked_by.len(), 2);
+    assert!(
+        t.blocker_report()
+            .contains("00001040\t2\t1\t2\tunsupported instruction\t00001040\tInt3")
+    );
+    let report = t.report();
+    assert!(report.lines().all(|line| line.split('\t').count() == 13));
+    assert!(
+        report
+            .lines()
+            .any(|line| line.ends_with("\t00001020\t00001040\t2"))
+    );
+    let cycle = translate(&caller(&first, &[0xe8, 0xdb, 0xff, 0xff, 0xff])).unwrap();
+    assert_eq!(cycle.blocked_by[&0x1000].root, 0x1020);
+    assert_eq!(cycle.skipped[&0x1020], "recursive call");
+}
+
+#[test]
+fn widening_multiply_preserves_partial_registers_and_defines_only_carry_and_overflow() {
+    for bits in [8, 16, 32] {
+        for signed in [false, true] {
+            let mut code = vec![0xba, 0, 0, 0x21, 0x43]; // mov edx,43210000h
+            if bits == 16 {
+                code.push(0x66);
+            }
+            code.extend([
+                if bits == 8 { 0xf6 } else { 0xf7 },
+                if signed { 0xe9 } else { 0xe1 },
+            ]); // [i]mul cl/cx/ecx
+            code.extend([
+                0x0f, 0x92, 0x03, // setb [ebx]
+                0x0f, 0x90, 0x43, 1, // seto [ebx+1]
+                0x89, 0x53, 4, 0xc3, // mov [ebx+4],edx; ret
+            ]);
+            compiled_leaf(
+                "widening-mul",
+                &code,
+                &r#"
+#[derive(Default)]
+struct Ram(Vec<(u32,u8,u32)>);
+impl Memory for Ram {
+    type Error=();
+    fn read(&mut self,_:u32,_:u8)->Result<u32,()>{panic!()}
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()>{self.0.push((a,w,x));Ok(())}
+}
+fn main(){
+    let bits=BITS;
+    let mask=(1i128<<bits)-1;
+    let extend=|x:u32|{
+        let n=i128::from(x)&mask;
+        if SIGNED && n>(mask>>1){n-mask-1}else{n}
+    };
+    let values=[0,1,2,127,128,255,0x8000,0x8000_0000,0xffff_7fff,u32::MAX];
+    for a in values { for b in values {
+        let product=extend(a)*extend(b);
+        let flag=u32::from(product!=extend(product as u32));
+        let high=(product>>bits) as u32 & mask as u32;
+        let edx=if bits==8{0x43210000}else{(0x43210000&!(mask as u32))|high};
+        let m=if bits==8{0xffff}else{mask as u32};
+        let mut ram=Ram::default();
+        assert_eq!(ROOT(a,b,100,&mut ram),Ok((a&!m)|(product as u32&m)));
+        assert_eq!(ram.0,[(100,1,flag),(101,1,flag),(104,4,edx)]);
+    }}
+}"#
+                .replace("BITS", &bits.to_string())
+                .replace("SIGNED", &signed.to_string()),
+            );
+        }
+    }
+    assert_eq!(
+        profiled("", &[0xf7, 0xe1, 0x74, 0, 0xc3], &[]).skipped[&0x1000],
+        "undefined multiply flags"
+    );
+    compiled_leaf(
+        "mul-overflow",
+        &[0x6b, 0xc1, 2, 0x0f, 0x90, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3],
+        "fn main(){assert_eq!(ROOT(17),0);assert_eq!(ROOT(0x40000000),1);assert_eq!(ROOT(u32::MAX),0);}",
+    );
+}
+
+#[test]
+fn x87_status_masks_preserve_parity_and_reject_unobserved_status_bits() {
+    let compare = [0xd9, 0, 0xd8, 0x19, 0xdf, 0xe0]; // fld [eax]; fcomp [ecx]; fnstsw ax
+    for mask in [1, 5, 0x41, 0x44] {
+        let code = [
+            &compare[..],
+            &[0xf6, 0xc4, mask, 0xb8, 0, 0, 0, 0, 0x0f, 0x9a, 0xc0, 0xc3],
+        ]
+        .concat();
+        compiled_leaf(
+            "x87-status-mask",
+            &code,
+            &r#"
+fn main(){
+    for (x,status) in [(-1f32,1u8),(-0.,64),(0.,64),(1.,0),(f32::NAN,0x45)] {
+        let mut reads=vec![];
+        let got=ROOT(4,8,|a,w|{reads.push((a,w));Ok::<_,()>(if a==4{x.to_bits()}else{0})});
+        assert_eq!(got, Ok(u32::from((status&MASK).count_ones()%2==0)));
+        assert_eq!(reads,[(4,4),(8,4)]);
+    }
+}"#
+            .replace("MASK", &mask.to_string()),
+        );
+    }
+    let sahf = [
+        &compare[..],
+        &[0x9e, 0xb8, 0, 0, 0, 0, 0x0f, 0x92, 0xc0, 0xc3],
+    ]
+    .concat();
+    compiled_leaf(
+        "x87-sahf",
+        &sahf,
+        r#"
+fn main(){
+    for x in [-1f32,0.,1.,f32::NAN] {
+        let got=ROOT(4,8,|a,_|Ok::<_,()>(if a==4{x.to_bits()}else{0}));
+        assert_eq!(got,Ok(u32::from(x<0. || x.is_nan())));
+    }
+}"#,
+    );
+    for tail in [
+        &[0xc3][..],                           // return with unknown status
+        &[0x89, 0x02, 0xc3],                   // store EAX
+        &[0xf6, 0xc4, 0x80, 0x31, 0xc0, 0xc3], // test AH busy bit
+        &[0x9e, 0x78, 0, 0x31, 0xc0, 0xc3],    // SAHF; JS consumes SF
+        &[0xe8, 21, 0, 0, 0, 0xc3],            // call before redefining AX
+    ] {
+        let code = [&compare[..], tail].concat();
+        assert!(
+            profiled("", &code, &[0xc3]).skipped[&0x1000].contains("x87 status"),
+            "{tail:x?}"
+        );
+    }
+}
+
+#[test]
+fn float_lahf_replaces_only_ah_and_includes_the_fixed_bit() {
+    // movss xmm0,[eax]; ucomiss xmm0,[ecx]; lahf; ret
+    compiled_leaf(
+        "float-lahf",
+        &[0xf3, 0x0f, 0x10, 0, 0x0f, 0x2e, 1, 0x9f, 0xc3],
+        r#"
+fn main(){
+    for (x,ah) in [(-1f32,3u32),(-0.,66),(0.,66),(1.,2),(f32::NAN,71)] {
+        let got=ROOT(0x1234ff56,8,|a,_|Ok::<_,()>(if a==8{0}else{x.to_bits()}));
+        assert_eq!(got,Ok(0x12340056|(ah<<8)));
+    }
+}"#,
+    );
+    assert_eq!(
+        profiled("", &[0x9f, 0xc3], &[]).skipped[&0x1000],
+        "unknown LAHF flags"
+    );
+}
+
+#[test]
+fn immediate_shifts_define_result_flags_and_zero_count_preserves_carry() {
+    // sar ecx,2; setne al; sets ah; setp dl; movzx eax,ax; movzx edx,dl; shl edx,16; or eax,edx
+    compiled_leaf(
+        "shift-conditions",
+        &[
+            0xb8, 0, 0, 0, 0, // mov eax,0
+            0xc1, 0xf9, 2, 0x0f, 0x95, 0xc0, 0x0f, 0x98, 0xc4, 0x0f, 0x9a, 0xc2, 0x0f, 0xb7, 0xc0,
+            0x0f, 0xb6, 0xd2, 0xc1, 0xe2, 16, 0x09, 0xd0, 0xc3,
+        ],
+        r#"
+fn main(){
+    for n in [0u32,1,3,4,0x80000000,u32::MAX] {
+        let x=(n as i32)>>2;
+        let expected=u32::from(x!=0)|(u32::from(x<0)<<8)|(u32::from((x as u8).count_ones()%2==0)<<16);
+        assert_eq!(ROOT(n),expected);
+    }
+}"#,
+    );
+    for (instruction, expected) in [(0xf8, 7), (0xf9, 8)] {
+        // clc/stc; shr ecx,32; adc eax,0
+        compiled_leaf(
+            "zero-shift",
+            &[instruction, 0xc1, 0xe9, 32, 0x83, 0xd0, 0, 0xc3],
+            &format!("fn main(){{assert_eq!(ROOT(7),{expected}u32);}}"),
+        );
+    }
+    assert!(
+        profiled("", &[0xc1, 0xe9, 2, 0x70, 0, 0xc3], &[])
+            .skipped
+            .contains_key(&0x1000)
+    );
+}
+
+#[test]
+fn scalar_sse_nan_bits_survive_the_host_float_boundary() {
+    // movss xmm0,[eax]; divss xmm0,[edx]; movss [ecx],xmm0; ret
+    compiled_leaf(
+        "sse-div-nan",
+        &[
+            0xf3, 0x0f, 0x10, 0x00, 0xf3, 0x0f, 0x5e, 0x02, 0xf3, 0x0f, 0x11, 0x01, 0xc3,
+        ],
+        r#"
+struct Bus([u32;3]);
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()>{
+        assert_eq!(w,4);Ok(self.0[a as usize / 4])
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),()>{
+        assert_eq!((a,w),(8,4));self.0[2]=v;Ok(())
+    }
+}
+fn main(){
+    for (x,y,expected) in [
+        (0,0,0xffc00000),
+        (0x7f800000,0x7f800000,0xffc00000),
+        (0xff800123,0x7fc00456,0xffc00123),
+        (0x7fc00456,0xff800123,0x7fc00456),
+        (0,0xff800123,0xffc00123),
+        (0x3f800000,0x80000000,0xff800000),
+    ] {
+        let mut bus=Bus([x,y,0]);
+        assert_eq!(ROOT(0,8,4,&mut bus), Ok(0));
+        assert_eq!(bus.0[2], expected);
+    }
+}"#,
+    );
+    float_leaf(
+        "sse-sqrt-nan",
+        &[0xf3, 0x0f, 0x51, 0, 0xf3, 0x0f, 0x11, 1, 0xc3],
+        r#"
+fn main() {
+    assert_eq!(run((-1.0f32).to_bits()),[0xffc00000]);
+    assert_eq!(run(0x7f800123),[0x7fc00123]);
+    assert_eq!(run(0x80000000),[0x80000000]);
+}"#,
+    );
+}

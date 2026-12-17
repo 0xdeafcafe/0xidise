@@ -104,6 +104,7 @@ pub(super) fn lift(
         direction: cx.profile.target.direction,
         xmm: [None; 8],
         fp: x87::Stack::default(),
+        status_ax: None,
         region: None,
         next: INPUTS.len(),
         flags: None,
@@ -123,6 +124,9 @@ struct State {
     direction: Direction,
     xmm: [Option<Value>; 8],
     fp: x87::Stack,
+    // FNSTSW only exposes known condition bits. Other AX bits (e.g.
+    // sticky exceptions) must not be read before AX is redefined.
+    status_ax: Option<(Value, Value)>,
     region: Option<loops::Region>,
     next: usize,
     flags: Option<Flags>,
@@ -143,13 +147,25 @@ pub(super) fn direct_branch(i: &Instruction) -> bool {
 
 impl State {
     fn check_volatile(&mut self, i: &Instruction) -> Result<()> {
-        if self.volatile == 0 {
+        if self.volatile == 0 && self.status_ax.is_none() {
             return Ok(());
         }
         let mut defined = 0;
         let mut info = iced_x86::InstructionInfoFactory::new();
         for used in info.info(i).used_registers() {
             let bit = match used.register().full_register32() {
+                Register::EAX if self.status_ax.is_some() => {
+                    if x87::status_mask(i).is_some() || i.mnemonic() == M::Sahf {
+                        continue;
+                    }
+                    if matches!(used.register(), Register::AX | Register::EAX)
+                        && used.access() == iced_x86::OpAccess::Write
+                    {
+                        defined |= 1;
+                        continue;
+                    }
+                    return Err("unavailable x87 status bits");
+                }
                 Register::ECX => 2,
                 Register::EDX => 4,
                 _ => continue,
@@ -162,6 +178,9 @@ impl State {
             } else {
                 return Err("unavailable volatile register after external call");
             }
+        }
+        if defined & 1 != 0 {
+            self.status_ax = None;
         }
         self.volatile &= !defined;
         Ok(())
@@ -209,7 +228,7 @@ impl State {
             b.state.check_volatile(i)?;
             if b.state.region.is_none()
                 && let Some(&limit) = cx.headers.and_then(|h| h.get(&pc))
-                && let Some(region) = loops::discover(code, pc, limit, cx.budget)
+                && let Some(region) = loops::discover(code, pc, limit, cx, b.state.direction)
             {
                 break region.lower(b.state, code, path, depth, cx)?;
             }
@@ -236,6 +255,9 @@ impl State {
             }
             // ReturnWithStack observes ESP immediately before the return.
             if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
+                if b.state.status_ax.is_some() {
+                    return Err("unavailable x87 status at return");
+                }
                 let cleanup = if i.code() == Code::Retnd {
                     0
                 } else {
@@ -253,6 +275,9 @@ impl State {
                 break cx.finish(b.state, cleanup);
             }
             if i.mnemonic() == M::Call {
+                if b.state.status_ax.is_some() {
+                    return Err("unavailable x87 status at call");
+                }
                 b.state.fp.balanced()?;
                 if let Some(slot) = import_slot(i, code)
                     && let Some(sig) = cx.slots.and_then(|slots| slots.get(&slot))
@@ -274,6 +299,7 @@ impl State {
                     }
                     b.state.flags = None;
                     b.state.xmm = [None; 8];
+                    b.state.fp.comparison = None;
                     b.state.volatile = 6;
                     b.state.regs[0] = Value::Slot(b.state.next);
                     b.state.next += 1;
@@ -320,6 +346,7 @@ impl State {
                 }
                 b.state.flags = None;
                 b.state.xmm = [None; 8];
+                b.state.fp.comparison = None;
                 let mut results = Vec::new();
                 for (n, reg) in RESULTS.into_iter().enumerate() {
                     if callee.outputs[n] {
@@ -451,7 +478,17 @@ fn index(r: Register) -> Result<usize> {
 // Save the operands, not the register names. A later MOV or SETcc can
 // overwrite a source without invalidating the comparison.
 #[derive(Clone, Copy)]
-struct Flags {
+enum Flags {
+    Integer(IntegerFlags),
+    Float(Value, Value),
+    X87Status(Value, Value),
+    Shift(Value, Type),
+    Multiply(Value),
+    Carry(bool),
+}
+
+#[derive(Clone, Copy)]
+struct IntegerFlags {
     op: B,
     left: Value,
     right: Value,
@@ -592,7 +629,7 @@ impl Builder {
         }
     }
 
-    fn overflow(&mut self, f: Flags) -> Value {
+    fn overflow(&mut self, f: IntegerFlags) -> Value {
         // Overflow flips the sign of the left operand, with equal operand
         // signs for ADD or different operand signs for SUB.
         if !matches!(f.op, B::Add | B::Sub) {
@@ -606,7 +643,49 @@ impl Builder {
     }
 
     fn condition(&mut self, cc: C) -> Result<Value> {
-        let f = self.state.flags.ok_or("unknown condition flags")?;
+        let f = match self.state.flags.ok_or("unknown condition flags")? {
+            Flags::Integer(f) => f,
+            Flags::Float(a, b) => return self.float_condition(cc, a, b),
+            Flags::Shift(result, ty) => {
+                let zero = Value::Literal(ty, 0);
+                let set = match cc {
+                    C::e | C::ne => self.bin(B::Eq, result, zero),
+                    C::s | C::ns => self.bin(B::Slt, result, zero),
+                    C::p | C::np => self.emit(Op::Unary(Unary::EvenParity8, result)),
+                    _ => return Err("unsupported shift flags"),
+                };
+                return Ok(if matches!(cc, C::ne | C::ns | C::np) {
+                    self.emit(Op::Unary(Unary::Not, set))
+                } else {
+                    set
+                });
+            }
+            Flags::X87Status(a, b) => {
+                // SAHF copies C0, C2 and C3 into CF, PF and ZF. SF and
+                // the previous OF are outside the status projection.
+                return match cc {
+                    C::a | C::ae | C::b | C::be | C::e | C::ne | C::p | C::np => {
+                        self.float_condition(cc, a, b)
+                    }
+                    _ => Err("unknown x87 status flags"),
+                };
+            }
+            Flags::Multiply(overflow) => {
+                return match cc {
+                    C::o | C::b => Ok(overflow),
+                    C::no | C::ae => Ok(self.emit(Op::Unary(Unary::Not, overflow))),
+                    _ => Err("undefined multiply flags"),
+                };
+            }
+            Flags::Carry(carry) => {
+                return match cc {
+                    C::b | C::ae => {
+                        Ok(Value::Literal(Type::Bool, u64::from(carry == (cc == C::b))))
+                    }
+                    _ => Err("unknown condition flags"),
+                };
+            }
+        };
         let (a, b, result) = (f.left, f.right, f.result);
         let zero = Value::Literal(f.ty, 0);
         // SUB/CMP compare the original operands. Logical ops clear CF and OF
@@ -685,9 +764,36 @@ impl Builder {
         let m = i.mnemonic();
         match m {
             M::Nop => {}
+            M::Sfence => self.ops.push(Op::StoreFence),
+            M::Lahf => {
+                // Floating comparisons clear SF and AF. Bit one is fixed.
+                let Some(Flags::Float(a, b)) = self.state.flags else {
+                    return Err("unknown LAHF flags");
+                };
+                let flags = self.comparison_bits(a, b);
+                let ah = self.bin(B::Or, flags, Value::Literal(Type::U8, 2));
+                self.write(
+                    Place::Reg {
+                        index: 0,
+                        ty: Type::U8,
+                        shift: 8,
+                    },
+                    ah,
+                );
+            }
+            M::Sahf => {
+                let (a, b) = self.state.status_ax.ok_or("unknown x87 comparison")?;
+                self.state.flags = Some(Flags::X87Status(a, b));
+            }
+            M::Clc | M::Stc => self.state.flags = Some(Flags::Carry(m == M::Stc)),
             M::Cld => self.state.direction = Direction::Forward,
             M::Std => self.state.direction = Direction::Backward,
             M::Movss
+            | M::Cvtsi2ss
+            | M::Comiss
+            | M::Ucomiss
+            | M::Minss
+            | M::Maxss
             | M::Movaps
             | M::Movups
             | M::Xorps
@@ -825,13 +931,9 @@ impl Builder {
                 // combined three-input operation.
                 self.state.flags = None;
             }
-            M::Imul if matches!(i.op_count(), 2 | 3) => {
-                let dst = self.place(i, 0)?;
-                let left = self.operand(i, i.op_count() - 2)?;
-                let right = self.operand(i, i.op_count() - 1)?;
-                let result = self.bin(B::Mul, left, right);
-                self.write(dst, result);
-                self.state.flags = None;
+            M::Mul | M::Imul => self.multiply(i)?,
+            M::Test if self.state.status_ax.is_some() && x87::status_mask(i).is_some() => {
+                self.test_status(i)?;
             }
             M::Shl | M::Sal | M::Shr | M::Sar | M::Rol | M::Ror => {
                 let dst = self.place(i, 0)?;
@@ -840,8 +942,8 @@ impl Builder {
                     return Err("memory shift");
                 }
                 let left = self.read(dst);
-                let count = self.operand(i, 1)?;
-                let count = self.bin(B::And, count, Value::Literal(Type::U8, 31));
+                let raw = self.operand(i, 1)?;
+                let count = self.bin(B::And, raw, Value::Literal(Type::U8, 31));
                 let op = match m {
                     M::Rol => B::RotateLeft,
                     M::Ror => B::RotateRight,
@@ -851,7 +953,13 @@ impl Builder {
                 };
                 let result = self.bin(op, left, count);
                 self.write(dst, result);
-                self.state.flags = None;
+                self.state.flags = match raw {
+                    Value::Literal(_, n) if n & 31 == 0 => self.state.flags,
+                    Value::Literal(_, _) if matches!(op, B::Shl | B::Shr | B::Sar) => {
+                        Some(Flags::Shift(result, dst.ty()))
+                    }
+                    _ => None,
+                };
             }
             M::Add
             | M::Sub
@@ -879,19 +987,82 @@ impl Builder {
                     _ => B::Sub,
                 };
                 let result = self.bin(op, left, right);
-                self.state.flags = Some(Flags {
+                self.state.flags = Some(Flags::Integer(IntegerFlags {
                     op,
                     left,
                     right,
                     result,
                     ty,
                     preserves_carry: matches!(m, M::Inc | M::Dec),
-                });
+                }));
                 if !matches!(m, M::Cmp | M::Test) {
                     self.write(dst, result);
                 }
             }
             _ => self.x87(i, target.x87)?,
+        }
+        Ok(())
+    }
+
+    fn multiply(&mut self, i: &Instruction) -> Result<()> {
+        let pair = i.op_count() == 1;
+        let operand = self.place(i, 0)?;
+        let ty = operand.ty();
+        let wide = match ty {
+            Type::U8 => Type::U16,
+            Type::U16 => Type::U32,
+            Type::U32 => Type::U64,
+            _ => return Err("unsupported multiply width"),
+        };
+        let reg = |index| Place::Reg {
+            index,
+            ty,
+            shift: 0,
+        };
+        let dst = if pair { reg(0) } else { operand };
+        let left = if pair {
+            self.read(dst)
+        } else {
+            self.operand(i, i.op_count() - 2)?
+        };
+        let right = if pair {
+            self.read(operand)
+        } else {
+            self.operand(i, i.op_count() - 1)?
+        };
+        let extend = if i.mnemonic() == M::Imul {
+            Cast::SignExtend
+        } else {
+            Cast::ZeroExtend
+        };
+        let a = self.emit(Op::Cast(extend, left, wide));
+        let b = self.emit(Op::Cast(extend, right, wide));
+        let product = self.bin(B::Mul, a, b);
+        let low = if pair {
+            self.emit(Op::Cast(Cast::Truncate, product, ty))
+        } else {
+            // Keep the compact multiply when the caller ignores CF and OF.
+            self.bin(B::Mul, left, right)
+        };
+        // CF and OF are both clear iff the low half extends to the full product.
+        let restored = self.emit(Op::Cast(extend, low, wide));
+        self.state.flags = Some(Flags::Multiply(self.bin(B::Ne, product, restored)));
+        if pair && ty == Type::U8 {
+            self.write(
+                Place::Reg {
+                    index: 0,
+                    ty: Type::U16,
+                    shift: 0,
+                },
+                product,
+            );
+        } else {
+            self.write(dst, low);
+            if pair {
+                let shifted = self.bin(B::Shr, product, ty.bits().into());
+                let high = self.emit(Op::Cast(Cast::Truncate, shifted, ty));
+                self.write(reg(2), high);
+            }
         }
         Ok(())
     }

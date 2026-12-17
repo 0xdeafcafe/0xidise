@@ -22,6 +22,17 @@ impl Float {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Stack {
     slots: [Option<Float>; 8],
+    pub(super) comparison: Option<(Value, Value)>,
+}
+
+// C0, C2 and C3 appear in AH bits 0, 2 and 6. TOP, exception flags and
+// the remaining status bits are not represented in the projected ABI.
+pub(super) fn status_mask(i: &Instruction) -> Option<u8> {
+    (i.mnemonic() == M::Test
+        && i.op0_register() == Register::AH
+        && i.op1_kind() == OpKind::Immediate8
+        && i.immediate8() & !0x45 == 0)
+        .then(|| i.immediate8())
 }
 
 impl Stack {
@@ -53,6 +64,47 @@ impl Stack {
 }
 
 impl Builder {
+    // C0/C2/C3 and CF/PF/ZF occupy the same positions in the high byte
+    // of the x87 status word and the low byte of EFLAGS respectively.
+    pub(super) fn comparison_bits(&mut self, a: Value, b: Value) -> Value {
+        let byte = |v| Value::Literal(Type::U8, v);
+        let less = self.bin(B::F32Lt, a, b);
+        let equal = self.bin(B::F32Eq, a, b);
+        let unordered = self.bin(B::F32Unordered, a, b);
+        let ordered = self.emit(Op::Select {
+            condition: less,
+            yes: byte(1),
+            no: byte(0),
+        });
+        let ordered = self.emit(Op::Select {
+            condition: equal,
+            yes: byte(0x40),
+            no: ordered,
+        });
+        self.emit(Op::Select {
+            condition: unordered,
+            yes: byte(0x45),
+            no: ordered,
+        })
+    }
+
+    pub(super) fn test_status(&mut self, i: &Instruction) -> Result<()> {
+        let (a, b) = self.state.status_ax.ok_or("unknown x87 comparison")?;
+        let mask = status_mask(i).ok_or("unavailable x87 status bits")?;
+        let left = self.comparison_bits(a, b);
+        let right = Value::Literal(Type::U8, u64::from(mask));
+        let result = self.bin(B::And, left, right);
+        self.state.flags = Some(Flags::Integer(IntegerFlags {
+            op: B::And,
+            left,
+            right,
+            result,
+            ty: Type::U8,
+            preserves_carry: false,
+        }));
+        Ok(())
+    }
+
     // The host can choose its own NaN sign and payload. x87 instead
     // returns the negative indefinite for invalid arithmetic on numbers.
     // With NaN operands, unsigned magnitudes rank NaNs above infinity,
@@ -100,7 +152,33 @@ impl Builder {
             Ok(())
         };
         let mut stack = self.state.fp;
+        // Never reuse condition codes across an unmodelled status update.
+        if i.code() != Fnstsw_AX {
+            stack.comparison = None;
+        }
         match i.code() {
+            Fnstsw_AX => {
+                self.state.status_ax = Some(stack.comparison.ok_or("unknown x87 comparison")?);
+            }
+            Fcom_m32fp | Fcomp_m32fp | Fcom_st0_sti | Fcomp_st0_sti | Fucom_st0_sti
+            | Fucomp_st0_sti | Fcompp | Fucompp => {
+                if mode.exceptions != profile::Exceptions::Masked {
+                    return Err("unsupported x87 exception mode");
+                }
+                let a = stack.get(0)?.operand()?;
+                let b = match i.code() {
+                    Fcom_m32fp | Fcomp_m32fp => self.operand(i, 0)?,
+                    Fcompp | Fucompp => stack.get(1)?.operand()?,
+                    _ => stack.get(i.op1_register().number())?.operand()?,
+                };
+                stack.comparison = Some((a, b));
+                if matches!(i.mnemonic(), M::Fcomp | M::Fucomp | M::Fcompp | M::Fucompp) {
+                    stack.pop();
+                }
+                if matches!(i.code(), Fcompp | Fucompp) {
+                    stack.pop();
+                }
+            }
             Fld_m32fp | Fld1 | Fldz | Fild_m16int | Fild_m32int => {
                 if mode.exceptions != profile::Exceptions::Masked {
                     return Err("unsupported x87 exception mode");
@@ -137,6 +215,19 @@ impl Builder {
                 })?;
             }
             Fld_sti => stack.push(stack.get(i.op0_register().number())?)?,
+            Fcomi_st0_sti | Fucomi_st0_sti | Fcomip_st0_sti | Fucomip_st0_sti => {
+                if mode.exceptions != profile::Exceptions::Masked {
+                    return Err("unsupported x87 exception mode");
+                }
+                // The comparison happens at x87 precision. Only exact
+                // binary32 operands have the same ordering after projection.
+                let a = stack.get(0)?.operand()?;
+                let b = stack.get(i.op1_register().number())?.operand()?;
+                self.state.flags = Some(Flags::Float(a, b));
+                if matches!(i.code(), Fcomip_st0_sti | Fucomip_st0_sti) {
+                    stack.pop();
+                }
+            }
             Fxch_st0_sti => {
                 let n = i.op1_register().number();
                 stack.get(n)?;

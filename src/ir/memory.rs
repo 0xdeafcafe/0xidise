@@ -8,4 +8,11 @@ pub trait Memory {
     type Error;
     fn read(&mut self, address: u32, width: u8) -> Result<u32, Self::Error>;
     fn write(&mut self, address: u32, width: u8, value: u32) -> Result<(), Self::Error>;
+
+    /// Order guest stores. Ordinary RAM uses a conservative host fence.
+    /// Adapters with buffered or device writes must implement their own ordering.
+    fn store_fence(&mut self) -> Result<(), Self::Error> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
 }

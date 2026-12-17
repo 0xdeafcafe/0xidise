@@ -1,8 +1,8 @@
 //! Portable input for adapters that can supply operations directly.
 //!
-//! Slots start with function parameters. Each operation except a store appends one slot.
+//! Slots start with function parameters. Stores and fences produce no slot.
 //! Branches inherit the enclosing slots and have separate local scopes.
-//! Loads, stores and calls execute in order, even when their results are dead.
+//! Loads, stores, fences and calls execute in order, even when their results are dead.
 mod concepts;
 mod counter;
 mod emit;
@@ -118,6 +118,11 @@ pub enum Binary {
     F32Sub,
     F32Mul,
     F32Div,
+    /// Ordered comparisons on binary32 bits. Either NaN makes both false.
+    F32Eq,
+    F32Lt,
+    /// True if either binary32 operand is NaN, including signalling NaNs.
+    F32Unordered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -149,15 +154,20 @@ pub enum Op {
         address: Value,
         value: Value,
     },
+    /// Order prior guest stores before subsequent stores. Produces no slot.
+    StoreFence,
 }
 
 impl Op {
     pub fn produces_value(self) -> bool {
-        !matches!(self, Self::Store { .. })
+        !matches!(self, Self::Store { .. } | Self::StoreFence)
     }
 
     fn touches_memory(self) -> bool {
-        matches!(self, Self::Load { .. } | Self::Store { .. })
+        matches!(
+            self,
+            Self::Load { .. } | Self::Store { .. } | Self::StoreFence
+        )
     }
 }
 

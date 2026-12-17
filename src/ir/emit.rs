@@ -92,7 +92,7 @@ impl Access {
 fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
     use Binary::*;
     let (text, atomic) = match op {
-        Op::Store { .. } => unreachable!("a store has no result"),
+        Op::Store { .. } | Op::StoreFence => unreachable!("memory effect has no result"),
         Op::Load { address, .. } => {
             let addr = get(address).text;
             let load = format!("{}?", access.read(&addr, ty.bits() / 8));
@@ -165,6 +165,23 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Add => method("wrapping_add"),
                 Sub => method("wrapping_sub"),
                 Mul => method("wrapping_mul"),
+                F32Eq | F32Lt => {
+                    let cmp = if op == F32Eq { "==" } else { "<" };
+                    (
+                        format!("{} {cmp} {}", left.as_float(), right.as_float()),
+                        false,
+                    )
+                }
+                // Evaluate both operands even for NaNs. A short-circuit OR
+                // could skip a fallible load in a loop condition.
+                F32Unordered => (
+                    format!(
+                        "{}.partial_cmp(&{}).is_none()",
+                        left.as_float(),
+                        right.as_float()
+                    ),
+                    true,
+                ),
                 F32Add | F32Sub | F32Mul | F32Div => {
                     let symbol = match op {
                         F32Add => "+",
@@ -421,6 +438,13 @@ fn block(
                     .unwrap_or_else(|| site.field_name()),
             )
         });
+        if op == Op::StoreFence {
+            let Access::Memory(name) = access else {
+                unreachable!()
+            };
+            writeln!(out, "{indent}{name}.store_fence()?;").unwrap();
+            continue;
+        }
         if let Op::Store { address, value } = op {
             if plan
                 .steps
@@ -1036,9 +1060,15 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         && f.body.ops.iter().all(|op| {
             matches!(
                 op,
-                Op::Unary(Unary::F32Sqrt | Unary::I32ToF32, _)
+                Op::Unary(Unary::F32Sqrt, _)
                     | Op::Binary(
-                        Binary::F32Add | Binary::F32Sub | Binary::F32Mul | Binary::F32Div,
+                        Binary::F32Add
+                            | Binary::F32Sub
+                            | Binary::F32Mul
+                            | Binary::F32Div
+                            | Binary::F32Eq
+                            | Binary::F32Lt
+                            | Binary::F32Unordered,
                         ..
                     )
             )
