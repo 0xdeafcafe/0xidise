@@ -59,9 +59,17 @@ impl Image<'_> {
     pub(super) fn discover(&self) -> Result<Discovery, String> {
         let mut entries = self.seeds.clone();
         let mut strings = BTreeMap::new();
+        let mut index = StringIndex::default();
         // An isolated small integer is poor evidence of a function pointer.
         // Look for runs in data. Do not decode every byte as an entry.
         for (_, words) in self.data() {
+            // A run describes possible peers, never calls. Do not join
+            // neighbouring tables across a non-code word or a section.
+            for run in words.split(|&w| self.bytes_at(w, true).is_none()) {
+                if run.len() >= 3 {
+                    index.callback_table(run);
+                }
+            }
             for (i, &word) in words.iter().enumerate() {
                 if self.bytes_at(word, true).is_some() {
                     if [i.wrapping_sub(1), i + 1].into_iter().any(|j| {
@@ -120,7 +128,6 @@ impl Image<'_> {
         if entries.is_empty() {
             return Err("no executable entry points found".into());
         }
-        let mut index = StringIndex::default();
         index.function_order(entries.iter().copied());
         // Attribute references along each entry's own control flow. A shared
         // tail may belong to several callers. Bound overlap on hostile input.

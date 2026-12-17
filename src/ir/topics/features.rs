@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type Model = crate::mlp::Mlp<8, 2, 12>;
 pub type EvidenceModel = crate::mlp::Mlp<16, 2, 12>;
+pub type TableModel = crate::mlp::Mlp<5, 2, 8>;
 
 /// Keep identifier boundaries before folding case. In `HTTPServer` the
 /// last capital starts a new word. Preserve punctuation for path features.
@@ -31,6 +32,7 @@ pub struct StringIndex {
     pub(super) strings: BTreeMap<u32, BTreeSet<String>>,
     neighbours: BTreeMap<u32, BTreeSet<u32>>,
     calls: BTreeSet<(u32, u32)>,
+    tables: Vec<Vec<u32>>,
 }
 
 #[derive(Default)]
@@ -192,6 +194,25 @@ impl StringIndex {
 pub type ContextModel = crate::mlp::Mlp<9, 2, 12>;
 pub type DirectionModel = crate::mlp::Mlp<6, 2, 8>;
 
+/// Relative positions in the function order. Addresses, pointer values
+/// and the spelling of the candidate never reach the network.
+pub(crate) fn table_input(rank: usize, members: &[usize], anchors: &[usize]) -> [f32; 5] {
+    let nearest = anchors.iter().map(|a| rank.abs_diff(*a)).min().unwrap();
+    let neighbours = |radius| {
+        members
+            .iter()
+            .filter(|&&m| m != rank && rank.abs_diff(m) <= radius)
+            .count()
+    };
+    [
+        nearest.min(32) as f32 / 32.,
+        neighbours(4) as f32 / 8.,
+        neighbours(16) as f32 / 32.,
+        f32::from(anchors.iter().any(|a| *a < rank) && anchors.iter().any(|a| *a > rank)),
+        anchors.len().min(8) as f32 / 8.,
+    ]
+}
+
 pub struct Neighbour<'a> {
     pub id: u32,
     pub token: &'a str,
@@ -207,6 +228,82 @@ impl StringIndex {
     /// Optional physical order of *all* functions, including unlabelled ones.
     pub fn function_order(&mut self, order: impl IntoIterator<Item = u32>) {
         self.order = order.into_iter().collect();
+    }
+
+    /// Record one contiguous function-pointer table. Repeated slots
+    /// represent one callback. The physical order of entries is supplied
+    /// separately via `function_order`.
+    pub fn callback_table(&mut self, entries: &[u32]) {
+        if (3..=128).contains(&entries.len()) {
+            let mut ids = entries.to_vec();
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() >= 3 {
+                self.tables.push(ids);
+            }
+        }
+    }
+
+    pub(super) fn table_candidates(
+        &self,
+        seeds: &BTreeMap<u32, (&str, f32)>,
+        mut visit: impl FnMut(u32, &[u32], [f32; 5]),
+    ) {
+        if self.tables.is_empty() || self.order.is_empty() {
+            return;
+        }
+        let ranks: BTreeMap<_, _> = self
+            .order
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
+        let mut seen = BTreeSet::new();
+        let shared: BTreeSet<_> = self
+            .tables
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|id| !seen.insert(*id))
+            .collect();
+        for table in &self.tables {
+            let mut anchors: Vec<_> = table
+                .iter()
+                .copied()
+                .filter(|id| seeds.contains_key(id))
+                .collect();
+            if anchors.len() < 2 || anchors.iter().any(|id| seeds[id].0 != seeds[&anchors[0]].0) {
+                continue;
+            }
+            // Copied slots across tables are often defaults. Neither
+            // propagate from them nor rely on two identical messages.
+            anchors.retain(|id| !shared.contains(id));
+            if anchors.len() < 2
+                || anchors
+                    .iter()
+                    .all(|id| self.strings[id] == self.strings[&anchors[0]])
+            {
+                continue;
+            }
+            let Some(members) = table
+                .iter()
+                .map(|id| ranks.get(id).copied())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let labelled: Vec<_> = anchors.iter().map(|id| ranks[id]).collect();
+            for &id in table {
+                if self.strings.contains_key(&id)
+                    || shared.contains(&id)
+                    || !labelled.iter().any(|&a| ranks[&id].abs_diff(a) <= 16)
+                    || self.neighbours.get(&id).is_some_and(|n| n.len() > 32)
+                {
+                    continue;
+                }
+                visit(id, &anchors, table_input(ranks[&id], &members, &labelled));
+            }
+        }
     }
 
     /// Mask all references on an entry for held-out evaluation.

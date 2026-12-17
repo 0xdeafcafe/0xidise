@@ -115,11 +115,14 @@ pub struct ModuleScore {
     pub direct: usize,
     pub two_hop: usize,
     pub bracketed: bool,
+    /// Independent anchors in the same function-pointer table.
+    pub callback_table: bool,
 }
 
 impl StringIndex {
     /// Rank neighbouring topics separately from direct string evidence.
-    /// Hubs never relay a vote. Callers can inspect even the rejected scores.
+    /// Hubs never relay a vote. Unambiguous table evidence can fill
+    /// a gap only where the call graph and physical order abstain.
     pub fn neighbour_scores(&self) -> BTreeMap<u32, Vec<ModuleScore>> {
         let anchors = self.suggest_modules();
         let seeds = anchors
@@ -128,14 +131,21 @@ impl StringIndex {
             .collect();
         let mut model = features::ContextModel::default();
         let mut direction = features::DirectionModel::default();
+        let mut table = features::TableModel::default();
         let bytes = include_bytes!("../../models/topics.bin");
         let bytes = &bytes[Model::default().parameters().count() * 4
             ..bytes.len() - features::EvidenceModel::default().parameters().count() * 4];
         assert_eq!(
-            (model.parameters().count() + direction.parameters().count()) * 4,
+            (model.parameters().count()
+                + direction.parameters().count()
+                + table.parameters().count())
+                * 4,
             bytes.len()
         );
-        let weights = model.parameters().chain(direction.parameters());
+        let weights = model
+            .parameters()
+            .chain(direction.parameters())
+            .chain(table.parameters());
         for (weight, bits) in weights.zip(bytes.as_chunks::<4>().0) {
             *weight = f32::from_le_bytes(*bits);
         }
@@ -157,11 +167,39 @@ impl StringIndex {
                 direct: c.direct,
                 two_hop: c.indirect,
                 bracketed: c.bracketed,
+                callback_table: false,
             });
         }
         for scores in out.values_mut() {
             scores.sort_by(|a, b| b.score.total_cmp(&a.score));
         }
+        self.table_candidates(&seeds, |id, anchors, input| {
+            let (_, [no, yes]) = table.forward(&input);
+            let score = 1. / (1. + (no - yes).exp());
+            let token = seeds[&anchors[0]].0;
+            if score < 0.9
+                || out.get(&id).is_some_and(|ranked| {
+                    ModuleScore::supported(ranked).is_some()
+                        || ranked
+                            .iter()
+                            .any(|r| r.module != token && (r.direct > 0 || r.bracketed))
+                })
+            {
+                return;
+            }
+            out.insert(
+                id,
+                vec![ModuleScore {
+                    module: token.into(),
+                    score,
+                    anchors: anchors.to_vec(),
+                    direct: 0,
+                    two_hop: 0,
+                    bracketed: false,
+                    callback_table: true,
+                }],
+            );
+        });
         out
     }
 }
@@ -172,7 +210,7 @@ impl ModuleScore {
     pub fn supported(ranked: &[Self]) -> Option<&Self> {
         let best = ranked.first()?;
         (best.anchors.len() >= 2
-            && (best.direct + best.two_hop >= 2 || best.bracketed)
+            && (best.direct + best.two_hop >= 2 || best.bracketed || best.callback_table)
             && ranked
                 .get(1)
                 .is_none_or(|other| best.score - other.score >= 0.2))
@@ -195,10 +233,15 @@ impl HitRate {
     }
 }
 
-/// Reliability of supported top-ranked terms in each score decile.
+/// Graph predictions are binned by score. Table votes are checked
+/// separately against masked module labels and all masked string tokens.
 #[derive(Default, Debug)]
 pub struct Calibration {
     bins: [HitRate; 10],
+    table_labels: HitRate,
+    /// Raw token matches across every masked callback, including those
+    /// with diagnostics that never provided an independent module label.
+    pub table_tokens: HitRate,
 }
 
 fn decile(score: f32) -> usize {
@@ -206,13 +249,22 @@ fn decile(score: f32) -> usize {
 }
 
 impl Calibration {
+    /// For tables the target is the withheld direct module suggestion.
+    /// For the call graph it is a token in the withheld strings.
     pub fn rate(&self, ranked: &[ModuleScore]) -> Option<HitRate> {
         let best = ModuleScore::supported(ranked)?;
-        Some(self.bins[decile(best.score)])
+        Some(if best.callback_table {
+            self.table_labels
+        } else {
+            self.bins[decile(best.score)]
+        })
     }
 
     pub fn preferred<'a>(&self, ranked: &'a [ModuleScore]) -> Option<&'a ModuleScore> {
         let rate = self.rate(ranked)?;
+        if ranked[0].callback_table && self.table_tokens.estimate()? < 0.5 {
+            return None;
+        }
         (rate.trials >= 10 && rate.estimate()? >= 0.75).then(|| &ranked[0])
     }
 }
@@ -222,6 +274,9 @@ impl StringIndex {
     /// inside every fold so the hidden strings cannot become their own anchors.
     pub fn calibrate(&self) -> Calibration {
         let mut result = Calibration::default();
+        // These are evaluation targets only. Each fold recomputes its
+        // own seeds with all held-out references removed.
+        let labels = self.suggest_modules();
         for fold in 0..5 {
             let mut masked = self.clone();
             let held: Vec<_> = self.strings.keys().copied().skip(fold).step_by(5).collect();
@@ -237,7 +292,15 @@ impl StringIndex {
                     text.split(|c: char| !c.is_ascii_alphanumeric())
                         .any(|s| s == best.module)
                 });
-                let rate = &mut result.bins[decile(best.score)];
+                let rate = if best.callback_table {
+                    if let Some(label) = labels.get(&id) {
+                        result.table_labels.trials += 1;
+                        result.table_labels.hits += usize::from(label.module == best.module);
+                    }
+                    &mut result.table_tokens
+                } else {
+                    &mut result.bins[decile(best.score)]
+                };
                 rate.trials += 1;
                 rate.hits += usize::from(matched);
             }

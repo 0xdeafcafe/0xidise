@@ -94,16 +94,50 @@ fn main() -> io::Result<()> {
     }
     let mut direction = train_direction(&mut random, &topics);
     let mut evidence = train_evidence(&mut random, &topics);
+    let mut table = train_table(&mut random);
     let mut out = io::BufWriter::new(io::stdout().lock());
     for w in model
         .parameters()
         .chain(context.parameters())
         .chain(direction.parameters())
+        .chain(table.parameters())
         .chain(evidence.parameters())
     {
         out.write_all(&w.to_le_bytes())?;
     }
     out.flush()
+}
+
+// A callback table may include distant default implementations and
+// unrelated helpers. Simulate clustered owners with varying amounts
+// of unrelated code interleaved. Hold back the labels on some members.
+fn train_table(random: &mut impl FnMut() -> u32) -> features::TableModel {
+    let mut net = features::TableModel::new(random);
+    for _ in 0..2000 {
+        let start = 64 + random() as usize % 64;
+        let width = 8 + random() as usize % 80;
+        let stride = 2 + random() as usize % 5;
+        let mut members = vec![];
+        let mut labels = vec![];
+        for rank in 0..256 {
+            let local = (start..start + width).contains(&rank);
+            if (random() as usize).is_multiple_of(if local { stride } else { 22 }) {
+                members.push(rank);
+                if local && random().is_multiple_of(3) {
+                    labels.push(rank);
+                }
+            }
+        }
+        if labels.len() >= 2 {
+            for &rank in &members {
+                if !labels.contains(&rank) {
+                    let input = features::table_input(rank, &members, &labels);
+                    net.update(&input, usize::from((start..start + width).contains(&rank)));
+                }
+            }
+        }
+    }
+    net
 }
 
 // The evidence head learns whether the local reference looks like a

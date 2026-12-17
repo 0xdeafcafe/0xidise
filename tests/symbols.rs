@@ -562,3 +562,60 @@ fn formatted_fields_can_corroborate_a_related_identifier() {
         assert_eq!(hint.module, DOMAINS[id as usize / 3].to_ascii_lowercase());
     }
 }
+
+fn callback_groups() -> StringIndex {
+    let mut index = StringIndex::default();
+    for (group, term) in DOMAINS.iter().enumerate() {
+        let start = group as u32 * 32;
+        // The labels are spaced far enough apart for the original
+        // four-function proximity pass to abstain on every held-out label.
+        for n in 0..5 {
+            index.reference(start + n * 5, &format!("{term}_state_{n}"));
+        }
+        let slots = (start..start + 24).collect::<Vec<_>>();
+        index.callback_table(&slots);
+    }
+    index.function_order(0..(DOMAINS.len() as u32 * 32));
+    index
+}
+
+#[test]
+fn learns_from_unlabelled_table_peers_without_inventing_call_edges() {
+    let index = callback_groups();
+    let scores = index.neighbour_scores();
+    let cal = index.calibrate();
+    for (group, term) in DOMAINS.iter().enumerate() {
+        let id = group as u32 * 32 + 21;
+        let ranked = &scores[&id];
+        let winner = cal
+            .preferred(ranked)
+            .unwrap_or_else(|| panic!("{cal:?} {ranked:?}"));
+        assert!(winner.callback_table);
+        assert_eq!(winner.module, term.to_ascii_lowercase());
+        assert_eq!(winner.direct + winner.two_hop, 0);
+        assert_eq!(winner.anchors.len(), 5);
+        assert_eq!(cal.rate(ranked).unwrap().hits, 40);
+    }
+}
+
+#[test]
+fn table_evidence_abstains_on_conflicts_shared_slots_and_distant_helpers() {
+    let mut index = topics();
+    index.function_order([1, 2, 10, 11, 12].into_iter().chain(13..100));
+    index.callback_table(&[1, 2, 10, 11, 12, 99]);
+    index.callback_table(&[11, 50, 51]);
+    index.reference(12, "unrelated message");
+    let scores = index.neighbour_scores();
+    let voted = |id| scores.get(&id).is_some_and(|s| s[0].callback_table);
+    assert!(voted(10));
+    assert!(!voted(11)); // multiple tables
+    assert!(!voted(12)); // local string veto
+    assert!(!voted(99)); // too far from the anchors
+
+    for slots in [[1, 1, 10, 11], [1, 2, 4, 10]] {
+        let mut index = topics();
+        index.function_order([1, 2, 4, 10, 11]);
+        index.callback_table(&slots);
+        assert!(!index.neighbour_scores()[&10][0].callback_table);
+    }
+}
