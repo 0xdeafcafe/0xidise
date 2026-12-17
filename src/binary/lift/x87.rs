@@ -3,7 +3,7 @@
 //! more arithmetic could introduce an intermediate rounding that x87 never did.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Float {
     bits: Value,
     source: Source,
@@ -12,7 +12,7 @@ struct Float {
 // Keep the exact source of an integer conversion separate from the
 // binary32 projection used by FST. In particular FST without a pop must
 // not round ST(0) for a subsequent FISTP.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Binary32,
     Integer(Value),
@@ -30,7 +30,7 @@ impl Float {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Stack {
     slots: [Option<Float>; 8],
     pub(super) comparison: Option<(Value, Value)>,

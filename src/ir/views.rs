@@ -223,8 +223,9 @@ impl Evidence {
                 }
             }
         }
-        scope.extend(std::iter::repeat_n(None, body.exit.child_slots()));
-        children(body, plan, |child, p| {
+        let outer = scope.len();
+        children_with_slots(body, plan, |child, p, slots| {
+            scope.resize(outer + slots, None);
             self.scan(child, p, &scope, next, reader)
         });
     }
@@ -259,13 +260,26 @@ impl Evidence {
 }
 
 pub(super) fn children(body: &Block, plan: &mut Plan, mut visit: impl FnMut(&Block, &mut Plan)) {
+    children_with_slots(body, plan, |b, p, _| visit(b, p));
+}
+
+// Only the continuation inherits the new slots of a join. Visiting the arms
+// with those slots would shift the indices of every load local to an arm.
+pub(super) fn children_with_slots(
+    body: &Block,
+    plan: &mut Plan,
+    mut visit: impl FnMut(&Block, &mut Plan, usize),
+) {
     match &body.exit {
-        Exit::Branch { yes, no, .. } => {
-            visit(yes, &mut plan.children[0]);
-            visit(no, &mut plan.children[1]);
+        Exit::Branch { yes, no, .. } | Exit::Join { yes, no, .. } => {
+            visit(yes, &mut plan.children[0], 0);
+            visit(no, &mut plan.children[1], 0);
+            if let Exit::Join { next, .. } = &body.exit {
+                visit(next, &mut plan.children[2], body.exit.child_slots());
+            }
         }
         Exit::Loop { body: next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
-            visit(next, &mut plan.children[0])
+            visit(next, &mut plan.children[0], body.exit.child_slots())
         }
         _ => {}
     }

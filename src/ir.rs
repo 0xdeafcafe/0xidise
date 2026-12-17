@@ -78,7 +78,7 @@ pub(crate) fn return_displacement(
                     no
                 }
             }
-            Exit::Call { next, .. } => next,
+            Exit::Call { next, .. } | Exit::Join { next, .. } => next,
             Exit::CallMany {
                 arguments, next, ..
             } => {
@@ -315,6 +315,17 @@ impl Op {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exit {
+    /// Evaluate just the selected arm. Both arms must end directly in Yield,
+    /// with the same result types. The continuation sees the enclosing slots
+    /// followed by those results, never either arm's private temporaries.
+    Join {
+        condition: Value,
+        yes: Box<Block>,
+        no: Box<Block>,
+        next: Box<Block>,
+    },
+    /// Values passed from a straight-line Join arm to its continuation.
+    Yield(Vec<Value>),
     /// Enter a loop. The body inherits the outer slots followed by one
     /// mutable slot per initial value. Returns leave the function.
     Loop {
@@ -369,6 +380,10 @@ impl Exit {
     fn child_slots(&self) -> usize {
         match self {
             Self::Loop { initial, .. } => initial.len(),
+            Self::Join { yes, .. } => match &yes.exit {
+                Self::Yield(values) => values.len(),
+                _ => 0,
+            },
             _ => self.call_results().len(),
         }
     }

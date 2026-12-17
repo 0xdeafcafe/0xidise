@@ -71,7 +71,9 @@ fn repeats(block: &Block) -> bool {
     match &block.exit {
         Exit::Continue(_) => true,
         Exit::Branch { yes, no, .. } => repeats(yes) || repeats(no),
-        Exit::Call { next, .. } | Exit::CallMany { next, .. } => repeats(next),
+        Exit::Call { next, .. } | Exit::CallMany { next, .. } | Exit::Join { next, .. } => {
+            repeats(next)
+        }
         _ => false,
     }
 }
@@ -245,7 +247,7 @@ pub(super) fn guards<'a>(block: &'a Block, plan: &'a Plan) -> Option<Guards<'a>>
 }
 
 pub(super) fn has_branch(plan: &Plan) -> bool {
-    plan.children.len() == 2 || plan.children.iter().any(has_branch)
+    plan.children.len() >= 2 || plan.children.iter().any(has_branch)
 }
 
 pub(super) fn loops(plan: &Plan) -> bool {

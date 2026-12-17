@@ -379,6 +379,11 @@ fn loop_bindings(body: &Block, start: usize, bindings: &mut [LoopBinding]) {
             loop_bindings(yes, start, bindings);
             loop_bindings(no, start, bindings);
         }
+        Exit::Join { yes, no, next, .. } => {
+            loop_bindings(yes, start, bindings);
+            loop_bindings(no, start, bindings);
+            loop_bindings(next, start, bindings);
+        }
         Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
             loop_bindings(next, start, bindings)
         }
@@ -389,10 +394,11 @@ fn loop_bindings(body: &Block, start: usize, bindings: &mut [LoopBinding]) {
 // A guard must leave the current path explicitly. At the end of a loop
 // body a back edge can instead fall through, after its parallel updates.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum End {
+enum End<'a> {
     Value,
     Guard,
     Iteration,
+    Yield(&'a [usize]),
 }
 
 fn resolve(v: Value, scope: &[Option<Expr>]) -> Expr {
@@ -446,6 +452,73 @@ fn inline_condition(
     }
 }
 
+// Each arm inherits the same outer slots. Only the yielded values used by
+// the continuation escape. Even an arm with no live results can fault.
+fn join(
+    exit: &Exit,
+    plan: &Plan,
+    scope: &mut Vec<Option<Expr>>,
+    access: &Access,
+    indent: &str,
+    out: &mut String,
+) {
+    let Exit::Join {
+        condition, yes, no, ..
+    } = exit
+    else {
+        unreachable!()
+    };
+    let [a, b, next] = plan.children.as_slice() else {
+        unreachable!()
+    };
+    let start = scope.len();
+    let uses = &next.uses[start..start + a.outputs.len()];
+    let inner = format!("{indent}    ");
+    let mut left = String::new();
+    let mut right = String::new();
+    block(yes, a, scope, access, &inner, &mut left, End::Yield(uses));
+    block(no, b, scope, access, &inner, &mut right, End::Yield(uses));
+    if left.is_empty() && right.is_empty() {
+        scope.resize(start + uses.len(), None);
+        return;
+    }
+    let test = resolve(*condition, scope);
+    let mut names = Vec::new();
+    for (&ty, &count) in a.outputs.iter().zip(uses) {
+        if count == 0 {
+            scope.push(None);
+            continue;
+        }
+        let name = fresh_name(if ty == Type::Bool { "flag" } else { "selected" }, scope);
+        names.push(name.clone());
+        scope.push(Some(Expr {
+            text: name,
+            ty,
+            atomic: true,
+            float: None,
+            view: None,
+        }));
+    }
+    if left.is_empty() {
+        writeln!(out, "{indent}if !{} {{\n{right}{indent}}}", test.atom()).unwrap();
+    } else if right.is_empty() {
+        writeln!(out, "{indent}if {} {{\n{left}{indent}}}", test.text).unwrap();
+    } else {
+        let binding = match names.as_slice() {
+            [] => String::new(),
+            [name] => format!("let {name} = "),
+            _ => format!("let ({}) = ", names.join(", ")),
+        };
+        let terminator = if names.is_empty() { "" } else { ";" };
+        writeln!(
+            out,
+            "{indent}{binding}if {} {{\n{left}{indent}}} else {{\n{right}{indent}}}{terminator}",
+            test.text
+        )
+        .unwrap();
+    }
+}
+
 fn block(
     body: &Block,
     plan: &Plan,
@@ -453,7 +526,7 @@ fn block(
     access: &Access,
     indent: &str,
     out: &mut String,
-    end: End,
+    end: End<'_>,
 ) {
     let finish = |out: &mut String, text: &str| {
         if end != End::Value {
@@ -780,6 +853,26 @@ fn block(
         return;
     }
     match &body.exit {
+        Exit::Join { next, .. } => {
+            join(&body.exit, plan, &mut scope, access, indent, out);
+            block(next, &plan.children[2], &scope, access, indent, out, end);
+        }
+        Exit::Yield(values) => {
+            let End::Yield(uses) = end else {
+                unreachable!()
+            };
+            let fields: Vec<_> = values
+                .iter()
+                .zip(uses)
+                .filter(|&(_, &count)| count != 0)
+                .map(|(&v, _)| resolve(v, &scope).text)
+                .collect();
+            match fields.as_slice() {
+                [] => {}
+                [field] => writeln!(out, "{indent}{field}").unwrap(),
+                _ => writeln!(out, "{indent}({})", fields.join(", ")).unwrap(),
+            }
+        }
         Exit::Loop {
             initial,
             body: inner,

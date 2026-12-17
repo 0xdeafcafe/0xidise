@@ -39,6 +39,8 @@ impl Profile {
 pub struct Analysis {
     /// Allow checked host calls to rejected callees and indirect targets.
     pub bridge_calls: bool,
+    /// Pass changed values to a shared continuation after straight-line branches.
+    pub branch_joins: bool,
     /// Recover bounded indirect branches with a runtime destination check.
     pub jump_tables: bool,
     /// Allow a checked return when calls obscure an established frame.
@@ -56,6 +58,7 @@ impl Default for Analysis {
     fn default() -> Self {
         Self {
             bridge_calls: false,
+            branch_joins: true,
             jump_tables: true,
             runtime_stack_checks: true,
             xmm_inputs: true,

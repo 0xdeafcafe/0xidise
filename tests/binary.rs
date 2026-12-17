@@ -1503,6 +1503,8 @@ mod segments;
 
 #[path = "binary/bridge.rs"]
 mod bridge;
+#[path = "binary/joins.rs"]
+mod joins;
 #[path = "binary/jump_table.rs"]
 mod jump_table;
 #[path = "binary/loop_flow.rs"]

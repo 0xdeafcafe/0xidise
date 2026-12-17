@@ -156,7 +156,13 @@ pub(crate) fn guard_returns(
                 carried(yes, next, index, value, preserved)
                     && carried(no, next, index, value, preserved)
             }
-            Exit::Call { next: child, .. } => carried(child, next + 1, index, value, preserved),
+            Exit::Join { next: child, .. } | Exit::Call { next: child, .. } => carried(
+                child,
+                next + block.exit.child_slots(),
+                index,
+                value,
+                preserved,
+            ),
             Exit::CallMany {
                 target,
                 arguments,
@@ -209,7 +215,9 @@ pub(crate) fn guard_returns(
                 }
                 walk(body, exact, trial, preserved)
             }
-            Exit::Call { next, .. } => walk(next, exact, trial, preserved),
+            Exit::Join { next, .. } | Exit::Call { next, .. } => {
+                walk(next, exact, trial, preserved)
+            }
             Exit::CallMany {
                 target,
                 arguments,

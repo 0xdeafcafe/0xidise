@@ -55,6 +55,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.xmm_inputs` | Allow incoming XMM lanes as Rust arguments. On by default. Disable for callers that supply only integer registers. |
 | `analysis.segment_inputs` | Allow FS and GS bases as Rust arguments. On by default. Disable if the caller can't supply them. |
 | `target.preserve_host_ebp` | Require the guest host to verify EBP is unchanged on return. Off by default. Applies only to guest bridges. |
+| `analysis.branch_joins` | [Share code after branches](#control-flow) and count flat continuations separately from nesting. On by default. |
 | `analysis.jump_tables` | Lift [bounded jump tables](#jump-tables) into Rust. On by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
@@ -126,7 +127,9 @@ If no input completes, the harness retries with direct decoding where the refere
 
 Longer traces get up to 65,536 instructions and 16,384 accesses. The harness tries seven of the original inputs, then file-backed memory outside the synthetic stack, then a calendar record for 19 January 2038 at 03:14:07 UTC as the first argument. The extended and long passes stop at the first complete input. These inputs are specific to the benchmark.
 
-Five long loops complete with up to 2 million instructions, 500,000 data accesses and file-backed memory outside the synthetic stack and input buffers. These runs check the complete trace and inject faults at powers of two and at the final access. One additional Burnout 3 routine reaches a divide fault with an empty list. A single populated record gives it a normal return and 587 fault prefixes to check. All six extra returns are separate from the main counts.
+Five long loops complete with up to 2 million instructions, 500,000 data accesses and file-backed memory outside the synthetic stack and input buffers. Four more complete with the repeated string limit raised to 65,536. These runs check the complete trace and inject faults at powers of two and at the final access.
+
+Two Burnout 3 routines need populated inputs. A one-item list avoids division by zero in one. Aligned buffers and a populated record let the other finish its vector copies. They match 587 and 453 fault prefixes respectively. All eleven extra returns are separate from the main counts.
 
 A separate pass tries 112 inputs per standalone entry marked `checks_target`, using file-backed table data and small integer indices. It counts only completed calls that take an indirect jump or switch, with at most 1,024 data accesses. It checks every fault prefix again. A default branch alone cannot pass this check.
 
@@ -279,11 +282,18 @@ Include all directly linked definitions in one graph before exporting. Missing d
 ## Control flow
 
 ```text
+two paths meet              → one if expression and one shared tail
 same condition on this path → reuse the known outcome
 one arm finishes            → early return
 3+ tests on the same slot   → match, if nothing observable intervenes
 direct self tail call       → loop, if the adapter opts in
 ```
+
+For a conditional with a shared tail, use `Exit::Join { condition, yes, no, next }`. Both arms end in `Exit::Yield(values)` with matching counts and types. Only the chosen arm runs. The shared block sees the outer slots followed by the yielded values. Private slots stay in their own arm. Unused values disappear, but reads and writes keep their order and can still fail. [IR examples](tests/join.rs).
+
+The [x86 lifter](src/binary/lift/join.rs) looks up to 32 instructions down each path, following direct jumps. It stops at another branch, call or loop header. It can merge registers and defined XMM lanes. If the stack, x87 state or live flags prevent a join, it lifts the paths separately. [Tests](tests/binary/joins.rs) cover fault order, flags and a chain of 12 branches at depth one.
+
+With `branch_joins` on, the first 24 continuations along a path after calls, joins or straight-line early returns don't consume `max_branch_depth`. Further continuations count towards that limit. The instruction budget counts a shared tail once. With the option off, each branch gets its own tail and each continuation consumes a level.
 
 For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. Each loop needs a return path. A pre-test with one repeating arm can become `while` when the condition preserves all header effects, including a single comparison read. Escaping temporaries and more complex effects keep the explicit `loop`. The emitter follows dependencies across iterations to drop unused parameters and updates. Reads and writes stay in order even when their results go unused. [Example and validation tests](tests/flow.rs).
 

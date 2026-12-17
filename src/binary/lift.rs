@@ -1,11 +1,12 @@
 //! Lower 32-bit x86 functions to the portable IR.
-//! A branch inherits SSA bindings. Its two arms lower independently, including
-//! any shared suffix, so a join never silently picks one path's register state.
+//! Straight-line arms can yield changed registers to a shared continuation.
+//! Keep separate copies of the paths when their state cannot be reconciled.
 mod carry;
 mod compare;
 mod dispatch;
 mod divide;
 mod frame;
+mod join;
 mod loops;
 mod packed;
 mod scalar;
@@ -40,6 +41,7 @@ pub(super) struct Context<'a> {
     pub image: Option<&'a super::image::Image<'a>>,
     pub loop_cleanup: Option<(u32, u16)>,
     in_case: bool,
+    continuations: usize,
     pub slots: Option<&'a super::externals::Slots>,
     profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
@@ -62,6 +64,7 @@ impl<'a> Context<'a> {
             image: None,
             loop_cleanup: None,
             in_case: false,
+            continuations: 0,
             slots: None,
             profile,
             callees,
@@ -463,7 +466,7 @@ impl State {
                     b.state.volatile = 6;
                     b.state.regs[0] = Value::Slot(b.state.next);
                     b.state.next += 1;
-                    let next = b.state.block(code, i.next_ip32(), path, depth + 1, cx)?;
+                    let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
                     break Exit::Call {
                         target: slot.into(),
                         arguments,
@@ -518,7 +521,7 @@ impl State {
                         arguments.resize(11, 0u32.into());
                         arguments.push(pc.into());
                     }
-                    let next = b.state.block(code, i.next_ip32(), path, depth + 1, cx)?;
+                    let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
                     break Exit::CallMany {
                         target: destination,
                         arguments,
@@ -573,7 +576,7 @@ impl State {
                         results.push(Type::U32);
                     }
                 }
-                let next = Box::new(b.state.block(code, i.next_ip32(), path, depth + 1, cx)?);
+                let next = Box::new(b.state.continuation(code, i.next_ip32(), path, depth, cx)?);
                 let target = target.into();
                 break if results.len() == 1 {
                     Exit::Call {
@@ -614,8 +617,29 @@ impl State {
                     }
                     _ => b.condition(i.condition_code())?,
                 };
-                let yes = b.state.block(code, pc, path.clone(), depth + 1, cx)?;
-                let no = b.state.block(code, i.next_ip32(), path, depth + 1, cx)?;
+                if cx.profile.analysis.branch_joins
+                    && depth < cx.profile.analysis.max_branch_depth
+                    && let Some(join) = b.state.join(code, pc, i.next_ip32(), &path, cx)
+                {
+                    break join.lower(condition, code, path, depth, cx)?;
+                }
+                let fallthrough = i.next_ip32();
+                let (yes, no) = if cx.profile.analysis.branch_joins && join::returns(code, pc) {
+                    (
+                        b.state.block(code, pc, path.clone(), depth + 1, cx)?,
+                        b.state.continuation(code, fallthrough, path, depth, cx)?,
+                    )
+                } else if cx.profile.analysis.branch_joins && join::returns(code, fallthrough) {
+                    (
+                        b.state.continuation(code, pc, path.clone(), depth, cx)?,
+                        b.state.block(code, fallthrough, path, depth + 1, cx)?,
+                    )
+                } else {
+                    (
+                        b.state.block(code, pc, path.clone(), depth + 1, cx)?,
+                        b.state.block(code, fallthrough, path, depth + 1, cx)?,
+                    )
+                };
                 break Exit::Branch {
                     condition,
                     yes: Box::new(yes),

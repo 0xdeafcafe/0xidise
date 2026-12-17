@@ -80,7 +80,8 @@ struct Edge {
 // The block tree has already passed the control-flow nesting limit.
 fn transfers(block: &Block, out: &mut Vec<Edge>) {
     match &block.exit {
-        Exit::Loop { body, .. } => transfers(body, out),
+        // Join arms terminate directly in Yield. Only the continuation can call.
+        Exit::Loop { body, .. } | Exit::Join { next: body, .. } => transfers(body, out),
         Exit::Branch { yes, no, .. } => {
             transfers(yes, out);
             transfers(no, out);
@@ -521,5 +522,64 @@ impl Linker {
             return Err("linked call argument count differs from callee inputs");
         }
         Ok(signature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Value::Slot;
+
+    #[test]
+    fn named_link_recovers_both_arms_and_one_call_after_the_join() {
+        // Slot 3 names a private address in each arm. The continuation
+        // reuses the number for the selected word, not either address.
+        let arm = |offset: u32| {
+            Box::new(Block {
+                ops: vec![
+                    Op::Binary(Binary::Add, Slot(0), offset.into()),
+                    Op::Load {
+                        address: Slot(3),
+                        ty: Type::U32,
+                    },
+                ],
+                exit: Exit::Yield(vec![Slot(4)]),
+            })
+        };
+        let root = Function {
+            inputs: vec![("base".into(), Type::U32), ("key".into(), Type::U32)],
+            body: Block {
+                ops: vec![Op::Binary(Binary::Eq, Slot(1), 0u32.into())],
+                exit: Exit::Join {
+                    condition: Slot(2),
+                    yes: arm(4),
+                    no: arm(8),
+                    next: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::Call {
+                            target: 2u32.into(),
+                            arguments: vec![Slot(3)],
+                            next: Box::new(Block::returning(Slot(4))),
+                        },
+                    }),
+                },
+            },
+        };
+        let leaf = Function {
+            inputs: vec![("value".into(), Type::U32)],
+            body: Block::returning(Slot(0)),
+        };
+        let mut batch = BTreeMap::from([(1, root), (2, leaf)]);
+        let graph = Linker::default()
+            .link_named([1], |id| Ok(batch.remove(&id).map(|f| (f, None))))
+            .unwrap();
+        let caller = &graph.functions[&1];
+        assert_eq!(caller.linked_targets, [2]);
+        assert_eq!(caller.used_inputs, [0, 1]);
+        assert!(!caller.calls_host);
+        assert!(caller.reads_memory);
+        assert_eq!(graph.structs.len(), 1);
+        let offsets: Vec<_> = graph.structs[0].fields.iter().map(|f| f.offset).collect();
+        assert_eq!(offsets, [4, 8]);
     }
 }

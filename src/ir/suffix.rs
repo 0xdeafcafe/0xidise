@@ -154,7 +154,18 @@ fn remap(block: &mut Block, map: &impl Fn(Value) -> Value) -> Option<()> {
                 replace(v);
             }
         }
-        Exit::Continue(values) => values.iter_mut().for_each(replace),
+        Exit::Continue(values) | Exit::Yield(values) => values.iter_mut().for_each(replace),
+        Exit::Join {
+            condition,
+            yes,
+            no,
+            next,
+        } => {
+            replace(condition);
+            remap(yes, map)?;
+            remap(no, map)?;
+            remap(next, map)?;
+        }
         Exit::Branch { condition, yes, no } => {
             replace(condition);
             remap(yes, map)?;

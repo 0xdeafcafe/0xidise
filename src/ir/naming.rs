@@ -301,8 +301,11 @@ fn collect(
             }
         }
     }
-    scope.extend(std::iter::repeat_n(Unknown, body.exit.child_slots()));
-    views::children(body, plan, |b, p| collect(b, p, &scope, loads, summaries));
+    let outer = scope.len();
+    views::children_with_slots(body, plan, |b, p, slots| {
+        scope.resize(outer + slots, Unknown);
+        collect(b, p, &scope, loads, summaries)
+    });
 }
 
 fn key(site: Site) -> Key {

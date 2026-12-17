@@ -103,6 +103,7 @@ struct Links<'a> {
     linker: &'a Linker,
     require_tuple_target: bool,
     loop_slots: Option<(usize, usize)>,
+    join_arm: bool,
 }
 
 pub(super) fn analyse(
@@ -142,6 +143,7 @@ pub(super) fn analyse(
             linker,
             require_tuple_target,
             loop_slots: None,
+            join_arm: false,
         },
     )
 }
@@ -304,6 +306,11 @@ fn block(
     };
     if depth > 64 {
         return Err(error(None, "control flow nesting exceeds 64"));
+    }
+    match (&body.exit, links.join_arm) {
+        (Exit::Yield(_), false) => return Err(error(None, "yield outside join arm")),
+        (Exit::Yield(_), true) | (_, false) => {}
+        (_, true) => return Err(error(None, "join arm must end in yield")),
     }
     let mut wide = false;
     let mut checks_frame = body
@@ -495,33 +502,70 @@ fn block(
             };
             (outputs, vec![])
         }
-        Exit::Branch { condition, yes, no } => {
+        Exit::Yield(values) => {
+            let outputs = values
+                .iter()
+                .map(|&v| ty(v, &types).map_err(|why| error(None, why)))
+                .collect::<Result<_, _>>()?;
+            (outputs, vec![])
+        }
+        Exit::Branch { condition, yes, no }
+        | Exit::Join {
+            condition, yes, no, ..
+        } => {
             if ty(*condition, &types).map_err(|why| error(None, why))? != Type::Bool {
                 return Err(error(None, "branch needs a boolean"));
             }
+            let join_arm = matches!(body.exit, Exit::Join { .. });
             let mut visit = |side, child: &Block| {
                 path.push(side);
-                let result = block(child, &types, path, frame.clone(), depth + 1, links);
+                let result = block(
+                    child,
+                    &types,
+                    path,
+                    frame.clone(),
+                    depth + 1,
+                    Links { join_arm, ..links },
+                );
                 path.pop();
                 result
             };
-            let children = vec![visit(true, yes)?, visit(false, no)?];
-            if !children[0].outputs.is_empty()
-                && !children[1].outputs.is_empty()
-                && children[0].outputs != children[1].outputs
+            let left = visit(true, yes)?;
+            let right = visit(false, no)?;
+            if left.outputs != right.outputs
+                && (join_arm || (!left.outputs.is_empty() && !right.outputs.is_empty()))
             {
                 return Err(Error {
                     path: path.clone(),
                     operation: None,
-                    message: "branch return types differ",
+                    message: if join_arm {
+                        "join yield types differ"
+                    } else {
+                        "branch return types differ"
+                    },
                 });
             }
-            let outputs = if children[0].outputs.is_empty() {
-                &children[1].outputs
+            if let Exit::Join { next, .. } = &body.exit {
+                // A branch-local slot cannot escape except through an explicit
+                // yield. Equal slot numbers need not mean equal addresses.
+                let mut scope = types.clone();
+                scope.extend_from_slice(&left.outputs);
+                let mut after = frame.clone();
+                if let Some(frame) = &mut after {
+                    for _ in &left.outputs {
+                        frame.push_unknown();
+                    }
+                }
+                let child = block(next, &scope, path, after, depth + 1, links)?;
+                (child.outputs.clone(), vec![left, right, child])
             } else {
-                &children[0].outputs
-            };
-            (outputs.clone(), children)
+                let outputs = if left.outputs.is_empty() {
+                    &right.outputs
+                } else {
+                    &left.outputs
+                };
+                (outputs.clone(), vec![left, right])
+            }
         }
     };
     for child in &children {
@@ -608,6 +652,22 @@ impl Plan {
     }
 
     fn count_block(&mut self, body: &Block, outputs: &[bool], live: &[bool]) {
+        let mut test_needed = true;
+        if let Exit::Join { yes, no, .. } = &body.exit {
+            // Work backwards from the shared continuation. Its uses can
+            // change on every iteration of the loop liveness calculation.
+            let [left, right, next] = self.children.as_mut_slice() else {
+                unreachable!()
+            };
+            let values: Vec<_> = next.uses[self.types.len()..][..left.outputs.len()]
+                .iter()
+                .map(|&count| count != 0)
+                .collect();
+            left.count_block(yes, &values, &[]);
+            right.count_block(no, &values, &[]);
+            test_needed =
+                values.contains(&true) || yes.ops.iter().chain(&no.ops).any(|op| op.has_effect());
+        }
         let uses = &mut self.uses;
         uses.fill(0);
         let mut mark = |v| used(uses, v);
@@ -627,14 +687,15 @@ impl Plan {
                 }
             }
             Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => mark(*v),
-            Exit::ReturnMany { values, .. } => {
+            Exit::ReturnMany { values, .. } | Exit::Yield(values) => {
                 for (i, &v) in values.iter().enumerate() {
                     if outputs.get(i).copied().unwrap_or(true) {
                         mark(v);
                     }
                 }
             }
-            Exit::Branch { condition, .. } => mark(*condition),
+            Exit::Join { .. } if !test_needed => {}
+            Exit::Branch { condition, .. } | Exit::Join { condition, .. } => mark(*condition),
             Exit::Call {
                 target, arguments, ..
             }
@@ -739,6 +800,118 @@ impl Plan {
 mod tests {
     use super::*;
     use Value::Slot;
+
+    fn arm(values: Vec<Value>) -> Block {
+        Block {
+            ops: vec![],
+            exit: Exit::Yield(values),
+        }
+    }
+
+    fn joined(yes: Block, no: Block, next: Block) -> Function {
+        Function {
+            inputs: vec![("flag".into(), Type::Bool), ("word".into(), Type::U32)],
+            body: Block {
+                ops: vec![],
+                exit: Exit::Join {
+                    condition: Slot(0),
+                    yes: Box::new(yes),
+                    no: Box::new(no),
+                    next: Box::new(next),
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn yield_is_only_legal_at_the_end_of_each_join_arm() {
+        let next = Block::returning(Slot(1));
+        let mut f = joined(next.clone(), arm(vec![]), next.clone());
+        let err = f.compile().unwrap_err();
+        assert_eq!(err.path, [true]);
+        assert_eq!(err.message, "join arm must end in yield");
+        f.body = arm(vec![Slot(1)]);
+        assert_eq!(f.compile().unwrap_err().message, "yield outside join arm");
+        let mut f = joined(arm(vec![]), arm(vec![]), next);
+        let Exit::Join { condition, .. } = &mut f.body.exit else {
+            unreachable!()
+        };
+        *condition = Slot(1);
+        assert_eq!(f.compile().unwrap_err().message, "branch needs a boolean");
+    }
+
+    #[test]
+    fn joins_check_shape_and_hide_private_slots_even_on_dead_paths() {
+        for values in [vec![], vec![Slot(0)], vec![Slot(1), Slot(1)]] {
+            let f = joined(arm(vec![Slot(1)]), arm(values), Block::returning(Slot(1)));
+            assert_eq!(f.compile().unwrap_err().message, "join yield types differ");
+        }
+        let mut left = arm(vec![Slot(2)]);
+        left.ops.push(Op::Binary(Binary::Add, Slot(1), 1u32.into()));
+        let mut f = joined(left.clone(), arm(vec![Slot(2)]), Block::returning(Slot(1)));
+        let Exit::Join { condition, .. } = &mut f.body.exit else {
+            unreachable!()
+        };
+        *condition = Value::Literal(Type::Bool, 1);
+        let err = f.compile().unwrap_err();
+        assert_eq!(err.path, [false]);
+        assert_eq!(err.message, "slot is not defined on this path");
+
+        left.exit = Exit::Yield(vec![]);
+        let f = joined(left, arm(vec![]), Block::returning(Slot(2)));
+        assert_eq!(
+            f.compile().unwrap_err().message,
+            "slot is not defined on this path"
+        );
+    }
+
+    #[test]
+    fn joined_liveness_follows_the_continuation_and_keeps_faults() {
+        let mut left = arm(vec![Slot(2), Slot(3)]);
+        left.ops = vec![
+            Op::Binary(Binary::Add, Slot(1), 1u32.into()),
+            Op::Load {
+                address: 16u32.into(),
+                ty: Type::U32,
+            },
+        ];
+        let right = arm(vec![Slot(1), 0u32.into()]);
+        let mut f = joined(left, right, Block::returning(3u32.into()));
+        let plan = analyse(&f, None, &Linker::default(), false).unwrap();
+        assert_eq!(plan.uses, [1, 0]);
+        assert!(plan.reads);
+        assert_eq!(plan.children[0].uses, [0, 0, 0, 0]);
+        let Exit::Join { next, .. } = &mut f.body.exit else {
+            unreachable!()
+        };
+        next.exit = Exit::Return(Slot(2));
+        let plan = analyse(&f, None, &Linker::default(), false).unwrap();
+        assert_eq!(plan.uses, [1, 2]);
+        assert_eq!(plan.children[0].uses, [0, 1, 1, 0]);
+        assert_eq!(plan.children[1].uses, [0, 1]);
+        assert!(plan.reads);
+    }
+
+    #[test]
+    fn join_results_do_not_inherit_the_stack_offset_of_an_arm() {
+        let next = Block {
+            ops: vec![],
+            exit: Exit::ReturnWithStack {
+                value: 0u32.into(),
+                pointer: Slot(2),
+            },
+        };
+        let f = joined(arm(vec![Slot(1)]), arm(vec![0u32.into()]), next);
+        let layout = StackLayout {
+            pointer: 1,
+            first_argument: 4,
+            argument_stride: 4,
+        };
+        assert_eq!(
+            f.compile_with_stack(layout).unwrap_err().message,
+            "cannot establish entry stack pointer at return"
+        );
+    }
 
     #[test]
     fn target_checks_validate_before_simplification_and_produce_no_slot() {

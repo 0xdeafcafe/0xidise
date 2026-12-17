@@ -143,7 +143,7 @@ impl Scope {
             self.aliases.push(value);
             self.definitions.push(def);
         }
-        let result_count = block.exit.call_results().len();
+        let result_count = block.exit.child_slots();
         match &mut block.exit {
             Exit::Loop { initial, body } => {
                 for v in initial {
@@ -153,7 +153,24 @@ impl Scope {
                 }
                 self.block(body, &plan.children[0], true);
             }
-            Exit::Continue(values) => {
+            Exit::Join {
+                condition,
+                yes,
+                no,
+                next,
+            } => {
+                *condition = self.resolve(*condition);
+                // Each arm owns its temporary slots. Only yielded values
+                // become visible after the join, in fresh slots.
+                self.block(yes, &plan.children[0], false);
+                self.block(no, &plan.children[1], false);
+                for _ in 0..result_count {
+                    self.aliases.push(Slot(self.aliases.len()));
+                    self.definitions.push(None);
+                }
+                returns = self.block(next, &plan.children[2], need_return);
+            }
+            Exit::Continue(values) | Exit::Yield(values) => {
                 for v in values {
                     *v = self.resolve(*v);
                 }
