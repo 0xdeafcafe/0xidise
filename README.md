@@ -1,12 +1,11 @@
 # 0xidise
 
 <p>
-  <img align="middle" width="54%" src="assets/warning.png" alt="Warning. Binaries may oxidise into suspiciously well-structured Rust.">
-  &emsp;&emsp;
-  <img align="middle" width="19%" src="assets/lifted-ir.png" alt="Oxidising agent, C air and lifted IR">
+  <img align="right" width="24%" src="assets/lifted-ir.png" alt="Oxidising agent, C air and lifted IR">
+  <img width="58%" src="assets/warning.png" alt="Warning. Binaries may oxidise into suspiciously well-structured Rust.">
 </p>
 
-Give it a binary or [bring your own IR](REFERENCE.md#from-a-lift). 0xidise turns the bits it can make sense of into a Rust workspace and tells you where it got stuck.
+Give it a binary or [your own IR](REFERENCE.md#from-a-lift). You get a Rust workspace and a report on what got skipped.
 
 Wish I'd thought of this before rewriting Halo 2 the hard way.
 
