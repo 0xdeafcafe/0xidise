@@ -8,7 +8,7 @@ Wish I'd thought of this before rewriting Halo 2 the hard way.
 
 ## Give it a go
 
-You'll need Rust and [Git LFS](https://git-lfs.com/). The four model files get compiled into the binary.
+You'll need Rust and [Git LFS](https://git-lfs.com/). The four model files get compiled into the binary. [How to train them](TRAINING.md).
 
 ```sh
 git lfs pull

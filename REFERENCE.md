@@ -238,12 +238,15 @@ The [model](examples/train_layouts.rs) scores the table and access pattern. A sc
 
 ## Rebuilding the models
 
-The four weight files under `models/` live in Git LFS. Run `git lfs pull` before building if your clone only contains pointers. Rust embeds the weights at compile time. The trainers use synthetic examples. [Role benchmark](tests/role_benchmark.rs) · [Concept tests](tests/concepts.rs) · [Topic trainer](examples/train_topics.rs)
+[Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)
+
+Run `git lfs pull` first. Compare all four bundled files with clean training runs.
 
 ```sh
+out=$(mktemp -d) || exit 1
 for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts; do
-    cargo run --release --offline --example "train_${pair%:*}" > "${TMPDIR:?}/weights.bin"
-    cmp "models/${pair#*:}.bin" "$TMPDIR/weights.bin" || exit 1
+    cargo run --release --offline --example "train_${pair%:*}" > "$out/weights.bin" || exit 1
+    cmp "models/${pair#*:}.bin" "$out/weights.bin" || exit 1
 done
 ```
 
