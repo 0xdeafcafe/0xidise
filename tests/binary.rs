@@ -1471,3 +1471,6 @@ fn main(){
 
 #[path = "binary/float_conversion.rs"]
 mod float_conversion;
+
+#[path = "binary/bridge.rs"]
+mod bridge;

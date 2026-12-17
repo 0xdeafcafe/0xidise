@@ -16,6 +16,7 @@ pub(super) struct Plan {
     pub reads: bool,
     pub writes: bool,
     pub calls: bool,
+    pub word_calls: bool,
     pub link: Option<link::Signature>,
     pub children: Vec<Plan>,
 }
@@ -284,6 +285,7 @@ fn block(
     let mut reads = false;
     let mut writes = false;
     let mut calls = false;
+    let mut word_calls = false;
     let mut link = None;
     if let Exit::Call {
         target, arguments, ..
@@ -312,6 +314,8 @@ fn block(
                 if sig.outputs != *results {
                     return Err(error(None, "linked result types differ from call"));
                 }
+            } else if links.linker.word_calls && results.iter().all(|&t| t == Type::U32) {
+                word_calls = true;
             } else if links.require_tuple_target {
                 return Err(error(None, "tuple call requires a linked target"));
             }
@@ -320,6 +324,7 @@ fn block(
             reads = signature.reads;
             writes = signature.writes;
             calls = signature.calls;
+            word_calls = signature.word_calls;
             link = Some(signature.clone());
         } else {
             calls = true;
@@ -456,6 +461,7 @@ fn block(
         reads |= child.reads;
         writes |= child.writes;
         calls |= child.calls;
+        word_calls |= child.word_calls;
     }
     let mut plan = Plan {
         restart: false,
@@ -471,6 +477,7 @@ fn block(
         reads,
         writes,
         calls,
+        word_calls,
         link,
         children,
     };

@@ -20,6 +20,7 @@ mod project;
 pub use project::Project;
 mod simplify;
 mod stack;
+mod suffix;
 mod symbols;
 mod topics;
 pub use symbols::{Record, Symbols};
@@ -187,7 +188,7 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exit {
     /// Enter a loop. The body inherits the outer slots followed by one
     /// mutable slot per initial value. Returns leave the function.
@@ -212,7 +213,7 @@ pub enum Exit {
         next: Box<Block>,
     },
     /// A linked tuple call appends one slot per result, in declaration order.
-    /// The entire signature must match a definition in the linker.
+    /// Match a definition, or opt into [Linker::with_word_calls] for missing word tuples.
     CallMany {
         target: Value,
         arguments: Vec<Value>,
@@ -257,7 +258,7 @@ impl Exit {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub ops: Vec<Op>,
     pub exit: Exit,
@@ -320,6 +321,8 @@ pub struct RustFunction {
     pub writes_memory: bool,
     /// If true the final argument is a mutable [Host], including for memory.
     pub calls_host: bool,
+    /// This function or a transitive dependency uses [WordHost].
+    pub calls_word_host: bool,
     /// Directly linked targets, in source order, including repeated calls.
     pub linked_targets: Vec<u32>,
     /// Longest chain of direct Rust calls below this function, in edges.

@@ -151,8 +151,27 @@ impl LinkedGraph {
         root.push_str("\n[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[dependencies]\nox_runtime = { path = \"crates/runtime\" }\n");
         let mut exports = String::from("pub use ::ox_runtime::*;\n");
         let mut readme = String::from(
-            "# Recovered Rust\n\nRun `cargo check --workspace --offline`. The root library re-exports every recovered function. [Index](index.tsv) maps guest addresses to source files and calls.\n\n[Guest interfaces](crates/runtime/src/lib.rs) define memory and external calls. Isolated crates can still access the same guest memory.\n\n| Crate | Functions | Views | Direct imports |\n|---|---:|---:|---:|\n",
+            "# Recovered Rust\n\nRun `cargo check --workspace --offline`. The root library re-exports every recovered function. [Index](index.tsv) maps guest addresses to source files and calls.\n\n[Guest interfaces](crates/runtime/src/lib.rs) define memory and external calls. Isolated crates can still access the same guest memory.\n\n",
         );
+        let bridged = self
+            .functions
+            .values()
+            .filter(|f| f.calls_word_host)
+            .count();
+        if bridged != 0 {
+            writeln!(
+                readme,
+                "**{bridged} functions need a `WordHost`**, directly or through another function. The workspace builds without a host. To call these functions, supply the missing implementations or return an error."
+            ).unwrap();
+            if reports
+                .iter()
+                .any(|(file, _)| *file == "bridge_targets.tsv")
+            {
+                writeln!(readme, "\n[Guest targets](bridge_targets.tsv) ranks missing functions by how many entries have no other host dependency. [Call sites](bridges.tsv) lists callers and return cleanup.").unwrap();
+            }
+            readme.push('\n');
+        }
+        readme.push_str("| Crate | Functions | Views | Direct imports |\n|---|---:|---:|---:|\n");
         for (name, unit) in &units {
             writeln!(root, "ox_{name} = {{ path = \"crates/{name}\" }}").unwrap();
             writeln!(exports, "pub use ::ox_{name}::*;").unwrap();
@@ -386,7 +405,14 @@ impl Unit<'_> {
                         uses.insert("::ox_runtime::Float32".to_owned());
                     }
                     if f.calls_host {
-                        uses.insert("::ox_runtime::Host".to_owned());
+                        uses.insert(
+                            if f.calls_word_host {
+                                "::ox_runtime::WordHost"
+                            } else {
+                                "::ox_runtime::Host"
+                            }
+                            .to_owned(),
+                        );
                         if f.source.contains("Transfer::") {
                             uses.insert("::ox_runtime::Transfer".to_owned());
                         }

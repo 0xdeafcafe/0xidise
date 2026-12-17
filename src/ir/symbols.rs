@@ -210,7 +210,14 @@ impl LinkedGraph {
                     imports.insert("Float32");
                 }
                 if f.calls_host {
-                    imports.extend(["Host", "Transfer"]);
+                    imports.insert(if f.calls_word_host {
+                        "WordHost"
+                    } else {
+                        "Host"
+                    });
+                    if f.source.contains("Transfer::") {
+                        imports.insert("Transfer");
+                    }
                 } else if f.writes_memory {
                     imports.insert("Memory");
                 }

@@ -118,6 +118,19 @@ fn binary() -> Result<(), String> {
         result.graph.structs.len(),
         result.skipped.len()
     );
+    if profile.analysis.bridge_calls {
+        let bridged = result
+            .graph
+            .functions
+            .values()
+            .filter(|f| f.calls_word_host)
+            .count();
+        eprintln!(
+            "{} emitted without guest bridges, {bridged} require a WordHost for {} guest targets",
+            count - bridged,
+            result.bridges.len()
+        );
+    }
     if !result.controls.is_empty() {
         eprintln!(
             "{} control writes discovered (--controls FILE for details)",

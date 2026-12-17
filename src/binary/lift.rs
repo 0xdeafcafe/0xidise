@@ -33,6 +33,7 @@ pub(super) struct Context<'a> {
     profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
+    pub bridges: Option<&'a BTreeMap<u32, u16>>,
     pub pc: u32,
     pub headers: Option<&'a BTreeMap<u32, u32>>,
     pub abi: Abi,
@@ -47,6 +48,7 @@ impl<'a> Context<'a> {
             profile,
             callees,
             missing: None,
+            bridges: None,
             pc: 0,
             headers: None,
             abi: Abi {
@@ -318,6 +320,36 @@ impl State {
                     return Err("unavailable register input after external call");
                 }
                 let target = i.near_branch32();
+                if let Some(&cleanup) = cx.bridges.and_then(|m| m.get(&target)) {
+                    // The host gets the actual register file at callee entry,
+                    // the continuation and the checked stack delta. It must
+                    // reject a different return address, stack or control mode.
+                    if b.state.direction != Direction::Forward {
+                        return Err("guest bridge requires forward direction");
+                    }
+                    let (sp, address) = b.push_continuation(i);
+                    let mut arguments = b.state.regs.to_vec();
+                    arguments[4] = address;
+                    arguments.push(i.next_ip32().into());
+                    arguments.push(u32::from(cleanup).into());
+                    if cleanup != 0 {
+                        b.state.regs[4] = b.bin(B::Add, sp, u32::from(cleanup).into());
+                    }
+                    b.state.flags = None;
+                    b.state.xmm = [None; 8];
+                    b.state.fp.comparison = None;
+                    for reg in RESULTS {
+                        b.state.regs[reg] = Value::Slot(b.state.next);
+                        b.state.next += 1;
+                    }
+                    let next = b.state.block(code, i.next_ip32(), path, depth + 1, cx)?;
+                    break Exit::CallMany {
+                        target: target.into(),
+                        arguments,
+                        results: vec![Type::U32; RESULTS.len()],
+                        next: Box::new(next),
+                    };
+                }
                 let Some(callee) = cx.callees.get(&target) else {
                     cx.missing = Some(target);
                     return Err("unavailable callee");

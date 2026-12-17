@@ -203,6 +203,10 @@ impl Scope {
                         self.guards.remove(&i);
                     }
                     returns = left || right;
+                    if let Some(mut joined) = suffix::join(*condition, yes, no, plan) {
+                        block.ops.append(&mut joined.ops);
+                        block.exit = joined.exit;
+                    }
                 }
             }
         }

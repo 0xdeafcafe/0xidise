@@ -140,15 +140,17 @@ The [demo](examples/hooks/run.sh) lets you try both without a rebuild. A fallbac
 
 I run the same build against the original Xbox executables.
 
-| Original XBE | Candidates | Rust emitted | Acyclic replay | Loop replay | Multiple iterations |
-|---|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,241 | 624 | 282 / 408 | 103 |
-| Halo 2 | 15,354 | 3,656 | 1,840 | 661 / 857 | 225 |
-| Burnout 3 | 21,268 | 15,188 | 14,707 | 285 / 366 | 83 |
+| Original XBE | Candidates | Standalone | Needs guest host | Acyclic replay | Loop replay | Multiple iterations |
+|---|---:|---:|---:|---:|---:|---:|
+| Halo 1 | 7,920 | 1,241 | 1,430 | 704 | 282 / 408 | 103 |
+| Halo 2 | 15,354 | 3,656 | 2,801 | 2,500 | 661 / 857 | 225 |
+| Burnout 3 | 21,268 | 15,188 | 1,197 | 14,707 | 285 / 366 | 83 |
+
+Standalone is the default. You still supply memory. Set `bridge_calls = true` under `[analysis]` to also export callers with missing guest functions. You implement those calls through [WordHost](REFERENCE.md#guest-calls). Replay covers the standalone column.
 
 Burnout 3 has 8,352 functions that copy a single word between fixed addresses and return the incoming EAX. Each address counts once, even when the code is nearly identical.
 
-Replay checks the generated Rust against a separate lift and interpreter. We compare EAX and memory accesses, then fail each access in turn. The [x86 checks](REFERENCE.md#from-a-binary) cover a limited set of outputs. The last column counts functions we actually saw go round more than once.
+Replay compares EAX and memory accesses against a separate lift and interpreter, then fails each access in turn. A function counts once if at least one input completes and every compared input matches. The last column counts functions we saw go round more than once. [What we check](REFERENCE.md#from-a-binary).
 
 | Other checks | Result |
 |---|---|
@@ -160,7 +162,7 @@ Replay checks the generated Rust against a separate lift and interpreter. We com
 | zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-All three workspaces build. In Halo 2, 6,096 candidates still depend on a function we can't lift. The first entry in `blockers.tsv` alone holds up 466 of them.
+All three workspaces build in both modes. In Halo 2, 466 callers hit the same first blocker. Fixing it could just reveal the next one. `bridge_targets.tsv` finds 1,378 Halo 2 callers with a single missing host target.
 
 A function can match every input we try and still have a terrible name.
 

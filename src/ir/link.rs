@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// [Linker::define_all] to link a complete batch, or register
 /// individual definitions with [Linker::define]. Resolved literal targets
 /// become Rust calls. Unresolved scalar transfers retain host dispatch.
-/// Unresolved calls requiring multiple results fail validation.
+/// Missing tuple calls require explicit [Linker::with_word_calls] support.
 /// Place the definitions and callers in the same Rust module.
 #[derive(Clone, Default)]
 pub struct Linker {
     tail_loops: bool,
+    pub(super) word_calls: bool,
     symbols: Symbols,
     definitions: BTreeMap<u32, Signature>,
 }
@@ -27,6 +28,7 @@ pub(super) struct Signature {
     pub reads: bool,
     pub writes: bool,
     pub calls: bool,
+    pub word_calls: bool,
     arity: usize,
 }
 
@@ -86,6 +88,12 @@ enum Style {
 }
 
 impl Linker {
+    /// Allow unresolved calls with u32 tuple results through [WordHost].
+    pub fn with_word_calls(mut self) -> Self {
+        self.word_calls = true;
+        self
+    }
+
     /// Supply domain names for [Self::link_named]. Use [LinkedGraph::source]
     /// to assemble the resulting modules.
     pub fn with_symbols(mut self, symbols: Symbols) -> Self {
@@ -363,6 +371,7 @@ impl Linker {
             reads: plan.reads,
             writes: plan.writes,
             calls: plan.calls,
+            word_calls: plan.word_calls,
             arity: body.inputs.len(),
         };
         self.definitions.insert(target, signature);

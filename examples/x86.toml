@@ -17,6 +17,7 @@ flush_to_zero = false
 denormals_are_zero = false
 
 [analysis]
+bridge_calls = false
 max_call_depth = 24
 max_branch_depth = 24
 max_expanded_instructions = 2048

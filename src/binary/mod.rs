@@ -34,6 +34,8 @@ pub struct BlockedCall {
 pub struct Translation {
     slots: externals::Slots,
     pub profile: Profile,
+    /// Guest implementations required by surviving word calls and their RET cleanup in bytes.
+    pub bridges: BTreeMap<u32, u16>,
     /// Address, instruction and effect of decoded execution-mode writes.
     pub controls: BTreeMap<u32, (String, ControlChange)>,
     pub format: &'static str,
@@ -59,16 +61,88 @@ impl Translation {
     ) -> std::io::Result<crate::ir::Project> {
         let runtime =
             (hooks && !self.graph.boundaries.is_empty()).then(|| externals::runtime(&self.slots));
-        self.graph.write_workspace(
-            dir,
-            runtime.as_deref(),
-            &[
-                ("entries.tsv", self.report()),
-                ("blockers.tsv", self.blocker_report()),
-                ("controls.tsv", self.control_report()),
-                ("profile.txt", format!("{:#?}\n", self.profile)),
-            ],
-        )
+        let mut reports = vec![
+            ("entries.tsv", self.report()),
+            ("blockers.tsv", self.blocker_report()),
+            ("controls.tsv", self.control_report()),
+            ("profile.txt", format!("{:#?}\n", self.profile)),
+        ];
+        if self.profile.analysis.bridge_calls {
+            reports.push(("bridges.tsv", self.bridge_report()));
+            reports.push(("bridge_targets.tsv", self.bridge_target_report()));
+        }
+        self.graph
+            .write_workspace(dir, runtime.as_deref(), &reports)
+    }
+
+    /// List actual host edges. The register contract is shared by all sites.
+    pub fn bridge_report(&self) -> String {
+        let mut report = String::from("caller\ttarget\tcleanup_bytes\treason\n");
+        for edge in &self.graph.boundaries {
+            if let crate::ir::HostTarget::Missing(id) = edge.target
+                && let Some(n) = self.bridges.get(&id)
+            {
+                writeln!(
+                    report,
+                    "{:08x}\t{id:08x}\t{n}\t{}",
+                    edge.caller, self.skipped[&id]
+                )
+                .unwrap();
+            }
+        }
+        report
+    }
+
+    /// Rank targets by entries for which this is the only host dependency.
+    /// Repeated sites and diamond-shaped paths count once per entry.
+    pub fn bridge_target_report(&self) -> String {
+        // Absent means no host call, Some(id) means exactly one guest
+        // target, None means multiple targets or another kind of host call.
+        let mut sole = BTreeMap::<u32, Option<u32>>::new();
+        let mut direct = BTreeMap::<u32, BTreeSet<u32>>::new();
+        let mut counts = BTreeMap::<u32, usize>::new();
+        for edge in &self.graph.boundaries {
+            let target = match edge.target {
+                crate::ir::HostTarget::Missing(id) if self.bridges.contains_key(&id) => {
+                    direct.entry(id).or_default().insert(edge.caller);
+                    counts.entry(id).or_default();
+                    Some(id)
+                }
+                _ => None,
+            };
+            let current = sole.entry(edge.caller).or_insert(target);
+            if *current != target {
+                *current = None;
+            }
+        }
+        let mut order: Vec<_> = self.graph.functions.iter().collect();
+        order.sort_unstable_by_key(|(_, f)| f.link_depth);
+        for (&id, f) in order {
+            for callee in &f.linked_targets {
+                if let Some(&target) = sole.get(callee) {
+                    let current = sole.entry(id).or_insert(target);
+                    if *current != target {
+                        *current = None;
+                    }
+                }
+            }
+            if let Some(&Some(target)) = sole.get(&id) {
+                *counts.get_mut(&target).unwrap() += 1;
+            }
+        }
+        let mut ranked: Vec<_> = counts.into_iter().collect();
+        ranked.sort_unstable_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
+        let mut out = String::from("target\tsole_dependency_for\tdirect_callers\treason\n");
+        for (id, count) in ranked {
+            writeln!(
+                out,
+                "{id:08x}\t{count}\t{}\t{}",
+                direct[&id].len(),
+                self.skipped[&id]
+            )
+            .unwrap();
+        }
+        out
     }
 
     pub fn source(&self) -> String {
@@ -164,8 +238,14 @@ impl Translation {
                     .unwrap_or_default();
                 writeln!(
                     out,
-                    "{id:08x}\temitted\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t\t\t\t",
-                    f.symbol, f.link_depth
+                    "{id:08x}\t{}\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t\t\t\t",
+                    if f.calls_word_host {
+                        "bridged"
+                    } else {
+                        "emitted"
+                    },
+                    f.symbol,
+                    f.link_depth
                 )
                 .unwrap();
             } else {
@@ -231,7 +311,8 @@ pub fn translate_with_profile(bytes: &[u8], profile: &Profile) -> Result<Transla
     translate_with_externals(bytes, profile, &Externals::default())
 }
 
-/// Only declared, statically addressed external calls can cross this boundary.
+/// Resolve declared external calls. Rejected guest functions require the
+/// separate opt-in bridge contract in the analysis profile.
 pub fn translate_with_externals(
     bytes: &[u8],
     profile: &Profile,
@@ -243,6 +324,7 @@ pub fn translate_with_externals(
     let discovery = image.discover()?;
     let calls::Batch {
         mut functions,
+        mut bridges,
         blocked_at,
         blocked_by,
         skipped,
@@ -275,13 +357,27 @@ pub fn translate_with_externals(
             .scan(base, &words, &discovery.entries, &symbols.strings);
     }
     let roots = functions.keys().copied().collect::<Vec<_>>();
-    let graph = Linker::default()
+    let mut linker = Linker::default();
+    if profile.analysis.bridge_calls {
+        linker = linker.with_word_calls();
+    }
+    let graph = linker
         .with_symbols(symbols)
         .link_named(roots, |id| {
             Ok(functions.remove(&id).map(|f| (f, Some(STACK))))
         })
         .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
+    let reached: BTreeSet<_> = graph
+        .boundaries
+        .iter()
+        .filter_map(|b| match b.target {
+            crate::ir::HostTarget::Missing(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    bridges.retain(|id, _| reached.contains(id));
     Ok(Translation {
+        bridges,
         slots,
         profile: *profile,
         controls,

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Batch {
     pub functions: BTreeMap<u32, Function>,
+    pub bridges: BTreeMap<u32, u16>,
     pub skipped: BTreeMap<u32, &'static str>,
     pub blocked_by: BTreeMap<u32, super::BlockedCall>,
     pub blocked_at: BTreeMap<u32, (u32, String)>,
@@ -31,70 +32,93 @@ pub(super) fn lower(
         }
     }
     let mut batch = Batch::default();
+    let mut bridges = BTreeMap::new();
+    let mut checked = BTreeSet::new();
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();
-    // Suspend on the first unknown target and retry after resolving it.
-    // Keep guest recursion off the compiler stack. Each retry resolves
-    // one more dependency or rejects the caller.
-    for &root in &d.entries {
-        let mut work = vec![root];
-        let mut active = BTreeSet::new();
-        while let Some(&id) = work.last() {
-            if abis.contains_key(&id) || batch.skipped.contains_key(&id) {
-                work.pop();
-                active.remove(&id);
-                continue;
+    // Freeze the complete graph first. Exploring a previously blocked path
+    // earlier can change which loop callees are available during discovery.
+    for bridge in [false, true] {
+        if bridge {
+            if !profile.analysis.bridge_calls {
+                break;
             }
-            active.insert(id);
-            let mut cx = Context::new(&abis, [true; 7], profile);
-            cx.slots = Some(slots);
-            cx.headers = Some(&headers);
-            let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
-                ir::check_stack(&f, STACK).map_err(|e| e.message)?;
-                Ok(f)
-            });
-            if result.is_err()
-                && let Some(i) = d.code.get(&cx.pc)
-            {
-                batch
-                    .blocked_at
-                    .insert(id, (cx.pc, format!("{:?}", i.code())));
+            for id in batch.blocked_by.keys() {
+                batch.skipped.remove(id);
             }
-            if let Some(target) = cx.missing {
-                if active.contains(&target) {
-                    batch.skipped.insert(id, "recursive call");
-                } else if !d.entries.contains(&target) {
-                    batch.skipped.insert(id, "missing call target");
-                } else if batch.skipped.contains_key(&target) {
-                    batch.skipped.insert(id, "unsupported callee");
-                    // The target has already failed. Reuse its first blocker
-                    // in constant space even for a very deep dependency chain.
-                    let (root, depth) = batch
-                        .blocked_by
-                        .get(&target)
-                        .map_or((target, 1), |cause| (cause.root, cause.depth + 1));
-                    batch.blocked_by.insert(
-                        id,
-                        super::BlockedCall {
-                            target,
-                            root,
-                            depth,
-                        },
-                    );
-                } else {
-                    work.push(target);
+            batch.blocked_by.clear();
+        }
+        // Suspend on the first unknown target and retry after resolving it.
+        // Keep guest recursion off the compiler stack. Each retry resolves
+        // one more dependency or rejects the caller.
+        for &root in &d.entries {
+            let mut work = vec![root];
+            let mut active = BTreeSet::new();
+            while let Some(&id) = work.last() {
+                if abis.contains_key(&id) || batch.skipped.contains_key(&id) {
+                    work.pop();
+                    active.remove(&id);
+                    continue;
                 }
-                continue;
-            }
-            match result {
-                Ok(f) => {
-                    batch.blocked_at.remove(&id);
-                    batch.functions.insert(id, f);
-                    order.push(id);
-                    abis.insert(id, cx.abi);
+                active.insert(id);
+                let mut cx = Context::new(&abis, [true; 7], profile);
+                cx.slots = Some(slots);
+                cx.bridges = Some(&bridges);
+                cx.headers = Some(&headers);
+                let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
+                    ir::check_stack(&f, STACK).map_err(|e| e.message)?;
+                    Ok(f)
+                });
+                if result.is_err()
+                    && let Some(i) = d.code.get(&cx.pc)
+                {
+                    batch
+                        .blocked_at
+                        .insert(id, (cx.pc, format!("{:?}", i.code())));
                 }
-                Err(reason) => {
-                    batch.skipped.insert(id, reason);
+                if let Some(target) = cx.missing {
+                    if active.contains(&target) {
+                        batch.skipped.insert(id, "recursive call");
+                    } else if !d.entries.contains(&target) {
+                        batch.skipped.insert(id, "missing call target");
+                    } else if batch.skipped.contains_key(&target) {
+                        if bridge
+                            && checked.insert(target)
+                            && let Some(n) = return_cleanup(d, target, profile)
+                        {
+                            bridges.insert(target, n);
+                            continue;
+                        }
+                        batch.skipped.insert(id, "unsupported callee");
+                        // The target has already failed. Reuse its first blocker
+                        // in constant space even for a very deep dependency chain.
+                        let (root, depth) = batch
+                            .blocked_by
+                            .get(&target)
+                            .map_or((target, 1), |cause| (cause.root, cause.depth + 1));
+                        batch.blocked_by.insert(
+                            id,
+                            super::BlockedCall {
+                                target,
+                                root,
+                                depth,
+                            },
+                        );
+                    } else {
+                        work.push(target);
+                    }
+                    continue;
+                }
+                match result {
+                    Ok(f) => {
+                        batch.blocked_at.remove(&id);
+                        batch.functions.insert(id, f);
+                        order.push(id);
+                        abis.insert(id, cx.abi);
+                    }
+                    Err(reason) => {
+                        batch.skipped.insert(id, reason);
+                    }
                 }
             }
         }
@@ -107,6 +131,9 @@ pub(super) fn lower(
     let mut needed: BTreeMap<_, _> = order.iter().map(|&id| (id, entry_outputs)).collect();
     loop {
         let mut links = Linker::default();
+        if profile.analysis.bridge_calls {
+            links = links.with_word_calls();
+        }
         let mut changed = false;
         for &id in &order {
             let outputs = needed[&id];
@@ -147,9 +174,56 @@ pub(super) fn lower(
     for (id, f) in &mut batch.functions {
         let mut cx = Context::new(&abis, needed[id], profile);
         cx.slots = Some(slots);
+        cx.bridges = Some(&bridges);
         cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
     }
+    batch.bridges = bridges;
     Ok(batch)
+}
+
+// A skipped callee has no validated IR frame. Inspect reachable returns
+// independently of arithmetic support. An unresolved exit, differing cleanup
+// or exhausted budget rules the bridge out. This is a contract for the host
+// to check on return, not proof that the callee actually balances its stack.
+fn return_cleanup(d: &Discovery, target: u32, profile: &Profile) -> Option<u16> {
+    use iced_x86::{Code, FlowControl};
+    let mut seen = BTreeSet::new();
+    let mut work = vec![target];
+    let mut result = None;
+    while let Some(pc) = work.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        if seen.len() > profile.analysis.max_expanded_instructions {
+            return None;
+        }
+        let i = d.code.get(&pc)?;
+        if lift::direct_branch(i) {
+            work.push(i.near_branch32());
+            if !i.is_jmp_short_or_near() {
+                work.push(i.next_ip32());
+            }
+        } else if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
+            let n = if i.code() == Code::Retnd {
+                0
+            } else {
+                i.immediate16()
+            };
+            if (n != 0 && profile.target.abi == super::profile::Abi::Cdecl)
+                || *result.get_or_insert(n) != n
+            {
+                return None;
+            }
+        } else if matches!(
+            i.flow_control(),
+            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
+        ) {
+            work.push(i.next_ip32());
+        } else {
+            return None;
+        }
+    }
+    result
 }

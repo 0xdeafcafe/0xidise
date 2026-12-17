@@ -572,6 +572,154 @@ fn main(){
 }
 
 #[test]
+fn an_optional_update_shares_loop_latches_and_faulting_suffixes() {
+    let arm = |update: bool, address: u32| {
+        let mut ops = vec![Op::Binary(Shr, Slot(1), 1u32.into())];
+        if update {
+            ops.push(Op::Binary(Xor, Slot(5), 0x82f63b78u32.into()));
+        }
+        let value = 5 + usize::from(update);
+        ops.push(Op::Binary(Sub, Slot(2), 1u32.into()));
+        ops.push(Op::Binary(Ne, Slot(2), 1u32.into()));
+        Box::new(Block {
+            ops,
+            exit: Exit::Branch {
+                condition: Slot(value + 2),
+                yes: Box::new(Block {
+                    ops: vec![],
+                    exit: Exit::Continue(vec![Slot(value), Slot(value + 1)]),
+                }),
+                no: Box::new(Block {
+                    ops: vec![
+                        Op::Store {
+                            address: 12u32.into(),
+                            value: Slot(value),
+                        },
+                        Op::StoreFence,
+                        Op::Load {
+                            address: address.into(),
+                            ty: U32,
+                        },
+                        Op::Binary(Xor, Slot(value + 3), Slot(value)),
+                    ],
+                    exit: Exit::Return(Slot(value + 4)),
+                }),
+            },
+        })
+    };
+    let make = |address| {
+        function(Block {
+            ops: vec![],
+            exit: Exit::Loop {
+                initial: vec![Slot(0), 8u32.into()],
+                body: Box::new(Block {
+                    ops: vec![
+                        Op::Binary(And, Slot(1), 1u32.into()),
+                        Op::Binary(Eq, Slot(3), 0u32.into()),
+                    ],
+                    exit: Exit::Branch {
+                        condition: Slot(4),
+                        yes: arm(false, 16),
+                        no: arm(true, address),
+                    },
+                }),
+            },
+        })
+        .compile()
+        .unwrap()
+        .source
+    };
+    let shared = make(16);
+    for effect in [".write(", ".store_fence(", ".read("] {
+        assert_eq!(shared.matches(effect).count(), 1, "{shared}");
+    }
+    // A single changed load deep in the exit path prevents the merge.
+    let different = make(20);
+    assert_eq!(different.matches(".write(").count(), 2, "{different}");
+    common::compile_and_run(
+        "shared-loop-suffix",
+        &(oxidise::ir::MEMORY_SOURCE.to_owned()
+            + &shared
+            + r#"
+struct Bus { fail:usize, events:Vec<u32>, expected:u32 }
+impl Bus {
+    fn event(&mut self, a:u32) -> Result<(),usize> {
+        self.events.push(a);
+        if self.events.len()==self.fail { Err(self.fail) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error=usize;
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),usize>{
+        assert_eq!((w,x),(4,self.expected));
+        self.event(a)
+    }
+    fn store_fence(&mut self)->Result<(),usize>{ self.event(0) }
+    fn read(&mut self,a:u32,w:u8)->Result<u32,usize>{
+        assert_eq!(w,4);
+        self.event(a)?;
+        Ok(37)
+    }
+}
+fn main(){
+    for key in (0..256u32).chain([u32::MAX,0x80000000]) {
+        let expected=(0..8).fold(key,|v,_| (v>>1) ^ (0u32.wrapping_sub(v&1)&0x82f63b78));
+        for fail in 1..=4 {
+            let mut bus=Bus{ fail,events:vec![],expected };
+            assert_eq!(candidate(key,&mut bus),if fail<=3 { Err(fail) } else { Ok(expected^37) });
+            assert_eq!(bus.events,[12,0,16][..fail.min(3)]);
+        }
+    }
+}"#),
+    );
+}
+
+#[test]
+fn different_address_expressions_share_a_read_but_indirect_loads_stay_lazy() {
+    let load = |address| Op::Load { address, ty: U32 };
+    let arm = |base| {
+        Box::new(Block {
+            ops: vec![base, load(Slot(2))],
+            exit: Exit::Return(Slot(3)),
+        })
+    };
+    let make = |a, b| {
+        function(Block {
+            ops: vec![Op::Binary(Eq, Slot(0), 0u32.into())],
+            exit: Exit::Branch {
+                condition: Slot(1),
+                yes: arm(a),
+                no: arm(b),
+            },
+        })
+        .compile()
+        .unwrap()
+        .source
+    };
+    let direct = make(
+        Op::Binary(Add, Slot(0), 12u32.into()),
+        Op::Binary(Sub, Slot(0), 4u32.into()),
+    );
+    assert_eq!(direct.matches("read(").count(), 1, "{direct}");
+    let indirect = make(load(8u32.into()), load(16u32.into()));
+    common::compile_and_run(
+        "shared-read",
+        &(direct.replace("candidate", "direct")
+            + &indirect
+            + r#"
+fn main(){
+    for (key,addr,base) in [(0,12,8),(2,u32::MAX-1,16),(40,36,16)] {
+        assert_eq!(direct(key,|a,_| Err(a)),Err(addr));
+        let mut events=vec![];
+        assert_eq!(candidate(key,|a,_|{ events.push(a); Ok::<_,()>(a+4) }),Ok(base+8));
+        assert_eq!(events,[base,base+4]);
+        assert_eq!(candidate(key,|a,_| Err(a)),Err(base));
+    }
+}"#),
+    );
+}
+
+#[test]
 fn dead_loop_updates_drop_their_inputs_but_keep_faulting_loads() {
     // The accumulator and its seed are unobservable. The load feeding its
     // update must still execute once for every successful iteration.

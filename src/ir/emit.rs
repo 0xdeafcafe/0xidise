@@ -318,24 +318,46 @@ fn forwards_result(next: &Block, result: usize) -> bool {
     value == Value::Slot(result) && !next.ops.iter().any(|op| op.touches_memory())
 }
 
-fn loop_role(body: &Block, slot: Value) -> &'static str {
-    let children = match &body.exit {
-        Exit::Branch { yes, no, .. } => Some([yes, no]),
-        _ => None,
-    };
-    for op in body
-        .ops
-        .iter()
-        .chain(children.into_iter().flatten().flat_map(|b| &b.ops))
-    {
-        match *op {
-            Op::Load { address, .. } if address == slot => return "source",
-            Op::Store { address, .. } if address == slot => return "destination",
-            Op::Binary(Binary::Sub, v, Value::Literal(_, 1)) if v == slot => return "remaining",
-            _ => {}
+// Follow all arms and call continuations. A nested loop owns its own
+// continue slots, so its updates cannot rename an enclosing parameter.
+#[derive(Clone, Copy, Default)]
+struct LoopBinding {
+    role: Option<&'static str>,
+    changed: bool,
+}
+
+fn loop_bindings(body: &Block, start: usize, bindings: &mut [LoopBinding]) {
+    for &op in &body.ops {
+        let (slot, role) = match op {
+            Op::Load { address, .. } => (address, "source"),
+            Op::Store { address, .. } => (address, "destination"),
+            Op::Binary(Binary::Sub, v, Value::Literal(_, 1)) => (v, "remaining"),
+            Op::Binary(Binary::Add, v, Value::Literal(_, 1)) => (v, "index"),
+            _ => continue,
+        };
+        if let Value::Slot(i) = slot
+            && let Some(n) = i.checked_sub(start)
+            && let Some(binding) = bindings.get_mut(n)
+            && (binding.role.is_none() || matches!(role, "source" | "destination"))
+        {
+            binding.role = Some(role);
         }
     }
-    "state"
+    match &body.exit {
+        Exit::Continue(values) => {
+            for (i, (binding, &v)) in bindings.iter_mut().zip(values).enumerate() {
+                binding.changed |= v != Value::Slot(start + i);
+            }
+        }
+        Exit::Branch { yes, no, .. } => {
+            loop_bindings(yes, start, bindings);
+            loop_bindings(no, start, bindings);
+        }
+        Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
+            loop_bindings(next, start, bindings)
+        }
+        _ => {}
+    }
 }
 
 // A guard must leave the current path explicitly. At the end of a loop
@@ -660,15 +682,27 @@ fn block(
             body: inner,
         } => {
             let start = scope.len();
+            let mut bindings = vec![LoopBinding::default(); initial.len()];
+            loop_bindings(inner, start, &mut bindings);
             for (i, &value) in initial.iter().enumerate() {
                 if plan.children[0].uses[start + i] == 0 {
                     scope.push(None);
                     continue;
                 }
                 let expr = resolve(value, &scope);
-                let role = loop_role(inner, Value::Slot(start + i));
+                let binding = bindings[i];
+                if !binding.changed && expr.atomic {
+                    scope.push(Some(expr));
+                    continue;
+                }
+                let role = binding.role.unwrap_or(if expr.ty == Type::Bool {
+                    "restart"
+                } else {
+                    "state"
+                });
+                let mutable = if binding.changed { "mut " } else { "" };
                 let name = fresh_name(role, &scope);
-                writeln!(out, "{indent}let mut {name} = {};", expr.text).unwrap();
+                writeln!(out, "{indent}let {mutable}{name} = {};", expr.text).unwrap();
                 scope.push(Some(Expr {
                     text: name,
                     ty: expr.ty,
@@ -802,15 +836,17 @@ fn block(
                     .map(|&v| resolve(v, &scope).text)
                     .collect::<Vec<_>>()
                     .join(", ");
-                let kind = if matches!(body.exit, Exit::Call { .. }) {
-                    "Call"
-                } else {
-                    "Tail"
+                let call = match &body.exit {
+                    Exit::CallMany { results, .. } => format!(
+                        "{host}.dispatch_words::<{}>({target}, &[{args}])",
+                        results.len()
+                    ),
+                    Exit::Call { .. } => {
+                        format!("{host}.dispatch(Transfer::Call, {target}, &[{args}])")
+                    }
+                    _ => format!("{host}.dispatch(Transfer::Tail, {target}, &[{args}])"),
                 };
-                (
-                    format!("{host}.dispatch(Transfer::{kind}, {target}, &[{args}])"),
-                    true,
-                )
+                (call, true)
             };
             // Scalar calls to a tuple definition request the primary word.
             let results = body.exit.call_results();
@@ -845,6 +881,8 @@ fn block(
                 }
                 let pattern = if names.len() == 1 {
                     names.pop().unwrap()
+                } else if plan.link.is_none() {
+                    format!("[{}]", names.join(", "))
                 } else {
                     format!("({})", names.join(", "))
                 };
@@ -1043,7 +1081,9 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         ),
     };
     let access = if plan.calls || plan.writes {
-        let (prefix, interface) = if plan.calls {
+        let (prefix, interface) = if plan.word_calls {
+            ("host", "WordHost")
+        } else if plan.calls {
             ("host", "Host")
         } else {
             ("memory", "Memory")
@@ -1139,6 +1179,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         reads_memory: plan.reads,
         writes_memory: plan.writes,
         calls_host: plan.calls,
+        calls_word_host: plan.word_calls,
         linked_targets,
         link_depth: plan.link_depth(),
     }

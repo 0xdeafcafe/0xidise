@@ -294,18 +294,27 @@ pub(super) fn discover(
                 }
                 // An unresolved call falls back to the ordinary walk, which
                 // requests the callee and retries discovery with its ABI.
-                let abi = cx.callees.get(&i.near_branch32())?;
-                if abi.volatile != 0 {
-                    return None;
-                }
+                let target = i.near_branch32();
                 calls = true;
                 live |= !defined;
-                for (n, reg) in RESULTS.into_iter().enumerate() {
-                    if abi.changed[n] {
+                if let Some(&cleanup) = cx.bridges.and_then(|m| m.get(&target)) {
+                    // A host call replaces every register except the checked ESP.
+                    for reg in RESULTS {
                         written |= 1 << reg;
                     }
+                    Some(i32::from(cleanup))
+                } else {
+                    let abi = cx.callees.get(&target)?;
+                    if abi.volatile != 0 {
+                        return None;
+                    }
+                    for (n, reg) in RESULTS.into_iter().enumerate() {
+                        if abi.changed[n] {
+                            written |= 1 << reg;
+                        }
+                    }
+                    Some(i32::from(abi.cleanup?))
                 }
-                Some(i32::from(abi.cleanup?))
             }
             _ => None,
         };

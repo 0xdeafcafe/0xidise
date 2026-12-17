@@ -13,6 +13,8 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 |---|---|
 | `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. |
 | `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
+| `bridges.tsv` | With [guest calls](#guest-calls) enabled, one row per direct host call site, including cleanup bytes. |
+| `bridge_targets.tsv` | In the same mode, rank targets by entries with no other host dependency. |
 | `controls.tsv` | Decoded instructions that change the execution mode. |
 | `profile.txt` | Effective target settings and analysis limits. |
 
@@ -41,6 +43,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `target.x87.precision` | `"extended"`, `"double"`, `"single"` or `"unknown"`. |
 | `target.x87` and `target.sse` | `rounding` accepts `"nearest-even"`, `"up"`, `"down"`, `"toward-zero"` or `"unknown"`. `exceptions` accepts `"masked"`, `"unmasked"` or `"unknown"`. |
 | `target.sse` | `flush_to_zero` and `denormals_are_zero` are booleans. |
+| `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
 
 These are entry assumptions. Non-default floating-point modes skip arithmetic that would require emulation. Independent integer code and supported exact moves can still translate. The optional `--controls` report lists decoded mode writes by address, even past an earlier blocker. A control word read from memory can change at runtime. The lifter stops at `fldcw`, `ldmxcsr` and unsupported state changes instead of assuming the entry mode still holds.
@@ -68,6 +71,30 @@ If a caller consumes a changed register, the callee returns a tuple with EAX fir
 Undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. By default, branches and call continuations can nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. The command doesn't execute the image or supply its external APIs.
+
+### Guest calls
+
+```toml
+[analysis]
+bridge_calls = true
+```
+
+[Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A skipped direct target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. That gives the host a contract to check. It doesn't prove the stack balances.
+
+`entries.tsv` marks callers that need a guest implementation as `bridged`, including indirect dependencies through other Rust functions. A new caller can require more register results from an existing function. Check `extra_registers` when switching profiles.
+
+[Implement WordHost](tests/binary/bridge.rs) on the same memory as the caller. Run the guest function or a replacement, or return an error. The caller has already written the continuation. There is no default result.
+
+| On entry to `dispatch_words` | Meaning |
+|---|---|
+| `target` | Guest entry address |
+| `arguments[0..8]` | EAX, ECX, EDX, EBX, ESP after the push, EBP, ESI, EDI |
+| `arguments[8..10]` | Expected continuation and callee cleanup in bytes |
+| `Ok([..])` | EAX, ECX, EDX, EBX, EBP, ESI, EDI after the return |
+
+The host must reject a different continuation, a final ESP other than `input_esp + 4 + cleanup` modulo 2³², backward direction, an unbalanced x87 stack or incompatible floating-point controls. The generated caller trusts the host. `--hooks` only covers declared external APIs.
+
+`bridge_targets.tsv` counts each entry once, even if several paths reach the same target. `sole_dependency_for` includes transitive callers and excludes entries with another host call target. It measures the current graph. Translating a missing body may expose further dependencies.
 
 ### External calls
 
@@ -138,7 +165,7 @@ Inputs get the first slots. Each operation adds one, except stores and fences. B
 | A graph to name | `link_named` | [Counter and pointer](examples/names.rs) |
 | Live registers or flags | `CallMany` and `ReturnMany` | [Carry flag](examples/results.rs) |
 
-Return `Ok(None)` for a missing dependency. Scalar calls can use `Host::dispatch`. Missing roots and unresolved tuple calls fail the link. Inspect `graph.boundaries` and `calls_host`. Emit the views and functions together.
+Return `Ok(None)` for a missing dependency. Scalar calls can use `Host::dispatch`. Missing roots fail the link. Unresolved tuple calls require `Linker::with_word_calls()` and `u32` results. Inspect `graph.boundaries` and `calls_host`. Emit the views and functions together.
 
 ```rust
 graph.write_project(std::path::Path::new("recovered"))?;

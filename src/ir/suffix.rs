@@ -1,0 +1,148 @@
+//! Merge a diamond when a single pure value accounts for the difference
+//! between the arms. Compare the entire suffix, including every effect,
+//! branch, loop update and returned word, in the same slot numbering.
+use super::{validate::Plan, *};
+use Value::Slot;
+
+pub(super) fn join(condition: Value, yes: &Block, no: &Block, plan: &Plan) -> Option<Block> {
+    let [a, b] = plan.children.as_slice() else {
+        return None;
+    };
+    let reverse = yes.ops.len() < no.ops.len();
+    let (left, right, a, b) = if reverse {
+        (no, yes, b, a)
+    } else {
+        (yes, no, a, b)
+    };
+    let difference = left.ops.len() - right.ops.len();
+    if difference > 1 || std::mem::discriminant(&left.exit) != std::mem::discriminant(&right.exit) {
+        return None;
+    }
+    let common = left
+        .ops
+        .iter()
+        .zip(&right.ops)
+        .take_while(|(x, y)| x == y)
+        .count();
+    let &first = left.ops.get(common)?;
+    if left.ops[..=common].iter().any(|op| op.touches_memory()) {
+        return None;
+    }
+    // Leave simple returns to the predicate and range recognisers.
+    let suffix = &left.ops[common + 1..];
+    if !matches!(left.exit, Exit::Branch { .. }) && !suffix.iter().any(|op| op.touches_memory()) {
+        return None;
+    }
+    let slot = plan.types.len() + common;
+    let ty = *a.types.get(slot)?;
+    let (second, other) = if difference == 0 {
+        // Both arms compute a value in the same slot. All uses after it
+        // must agree exactly, even in the children of subsequent branches.
+        let op = right.ops[common];
+        if op.touches_memory()
+            || *b.types.get(slot)? != ty
+            || suffix != &right.ops[common + 1..]
+            || left.exit != right.exit
+        {
+            return None;
+        }
+        (Some(op), Slot(slot + 1))
+    } else {
+        // One arm updates a value that the other keeps. Prove this by
+        // erasing the update, substituting its input, and comparing trees.
+        let candidates = match first {
+            Op::Unary(_, x) | Op::Cast(_, x, _) => [x, x],
+            Op::Binary(_, x, y) | Op::Select { yes: x, no: y, .. } => [x, y],
+            _ => return None,
+        };
+        let old = candidates.into_iter().find(|&old| {
+            let old_ty = match old {
+                Slot(i) => a.types[i],
+                Value::Literal(t, _) => t,
+            };
+            if old_ty != ty {
+                return false;
+            }
+            let mut probe = left.clone();
+            probe.ops.remove(common);
+            remap(&mut probe, &|v| match v {
+                Slot(i) if i == slot => old,
+                Slot(i) if i > slot => Slot(i - 1),
+                _ => v,
+            })
+            .is_some()
+                && probe == *right
+        })?;
+        (None, old)
+    };
+
+    // Both alternatives are pure and depend only on the common prefix.
+    // The select replaces the first result for all users in the suffix.
+    let mut joined = left.clone();
+    let added = 1 + usize::from(second.is_some());
+    remap(&mut joined, &|v| match v {
+        Slot(i) if i >= slot => Slot(i + added),
+        _ => v,
+    })?;
+    if let Some(op) = second {
+        joined.ops.insert(common + 1, op);
+    }
+    let (yes, no) = if reverse {
+        (other, Slot(slot))
+    } else {
+        (Slot(slot), other)
+    };
+    joined
+        .ops
+        .insert(common + added, Op::Select { condition, yes, no });
+    Some(joined)
+}
+
+// The two arms have independent slots after the split. Renumber every
+// reference, including those in deeper scopes. Leave calls and nested
+// loops alone, as they introduce their own parameters and linking rules.
+fn remap(block: &mut Block, map: &impl Fn(Value) -> Value) -> Option<()> {
+    let replace = |v: &mut Value| *v = map(*v);
+    for op in &mut block.ops {
+        match op {
+            Op::StoreFence => {}
+            Op::Unary(_, x) | Op::Cast(_, x, _) | Op::Load { address: x, .. } => replace(x),
+            Op::Binary(_, x, y)
+            | Op::Store {
+                address: x,
+                value: y,
+            } => {
+                replace(x);
+                replace(y);
+            }
+            Op::Select { condition, yes, no } => {
+                replace(condition);
+                replace(yes);
+                replace(no);
+            }
+        }
+    }
+    match &mut block.exit {
+        Exit::Return(value) => replace(value),
+        Exit::ReturnWithStack { value, pointer } => {
+            replace(value);
+            replace(pointer);
+        }
+        Exit::ReturnMany { values, pointer } => {
+            values.iter_mut().for_each(replace);
+            if let Some(v) = pointer {
+                replace(v);
+            }
+        }
+        Exit::Continue(values) => values.iter_mut().for_each(replace),
+        Exit::Branch { condition, yes, no } => {
+            replace(condition);
+            remap(yes, map)?;
+            remap(no, map)?;
+        }
+        Exit::Call { .. } | Exit::CallMany { .. } | Exit::TailCall { .. } | Exit::Loop { .. } => {
+            return None;
+        }
+    }
+    Some(())
+}

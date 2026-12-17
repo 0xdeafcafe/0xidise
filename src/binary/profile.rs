@@ -37,6 +37,8 @@ impl Profile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Analysis {
+    /// Allow host execution of rejected direct callees with known cleanup.
+    pub bridge_calls: bool,
     pub max_call_depth: usize,
     pub max_branch_depth: usize,
     pub max_expanded_instructions: usize,
@@ -45,6 +47,7 @@ pub struct Analysis {
 impl Default for Analysis {
     fn default() -> Self {
         Self {
+            bridge_calls: false,
             max_call_depth: 24,
             max_branch_depth: 24,
             max_expanded_instructions: 2048,

@@ -1,0 +1,105 @@
+use super::*;
+use oxidise::binary::{Profile, translate_with_profile};
+const OPT_IN: &str = "[analysis]\nbridge_calls=true";
+
+#[test]
+fn rejected_dependency_is_explicit_and_never_returns_a_default() {
+    // Root calls a wrapper, which pushes an argument and calls a body
+    // containing CPUID. The host must supply all seven register outputs.
+    let mut image = caller(
+        &[0xe8, 27, 0, 0, 0, 0x01, 0xd0, 0xc3],
+        &[0x6a, 42, 0xe8, 25, 0, 0, 0, 0x01, 0xf0, 0xc3],
+    );
+    image[0x140..0x145].copy_from_slice(&[0x0f, 0xa2, 0xc2, 4, 0]);
+    let strict = translate(&image).unwrap();
+    assert_eq!(strict.skipped[&0x1000], "unsupported callee");
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    assert_eq!(t.bridges.get(&0x1040), Some(&4));
+    assert!(t.bridge_report().contains("00001020\t00001040\t4\t"));
+    assert!(t.bridge_target_report().contains("00001040\t2\t1\t"));
+    assert_eq!(t.graph.boundaries.len(), 1);
+    assert_eq!(t.graph.boundaries[0].caller, 0x1020);
+    assert!(t.skipped.contains_key(&0x1040));
+    for id in [0x1000, 0x1020] {
+        assert!(t.graph.functions[&id].calls_word_host);
+        assert!(t.report().contains(&format!("{id:08x}\tbridged\t")));
+    }
+    let test = r#"
+struct Bus { step:usize, stop:usize }
+impl Bus {
+    fn record(&mut self)->Result<(),usize>{
+        self.step+=1;
+        if self.stop==self.step { Err(self.step) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self,_:u32,_:u8)->Result<u32,usize>{unreachable!()}
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),usize>{
+        assert_eq!((a,w,x),[(0xffc,4,0x1005),(0xff8,4,42),(0xff4,4,0x1027)][self.step]);
+        self.record()
+    }
+}
+impl Host for Bus {
+    fn dispatch(&mut self,_:Transfer,_:u32,_:&[u32])->Result<u32,usize>{unreachable!()}
+}
+impl WordHost for Bus {
+    fn dispatch_words<const N:usize>(&mut self,target:u32,args:&[u32])->Result<[u32;N],usize>{
+        assert_eq!(target,0x1040);
+        assert_eq!(args,[1,2,3,4,0xff4,6,7,8,0x1027,4]);
+        self.record()?;
+        Ok([10,20,30,40,60,70,80].as_slice().try_into().unwrap())
+    }
+}
+fn main(){
+    for stop in 1..=5 {
+        let mut bus=Bus{step:0,stop};
+        let got=ROOT(1,2,3,4,0x1000,6,7,8,&mut bus);
+        assert_eq!(got,if stop<5{Err(stop)}else{Ok(110)});
+        assert_eq!(bus.step,stop.min(4));
+    }
+}"#;
+    common::compile_and_run(
+        "bridge",
+        &(t.source() + &test.replace("ROOT", &t.graph.functions[&0x1000].symbol)),
+    );
+}
+
+#[test]
+fn no_bridge_for_unknown_or_inconsistent_cleanup() {
+    let code = [0xe8, 27, 0, 0, 0, 0xc3];
+    for rejected in [
+        &[0x0f, 0xa2, 0xff, 0xe0][..],
+        &[0x0f, 0xa2, 0x74, 1, 0xc3, 0xc2, 4, 0],
+        &[0x0f, 0xa2, 0xeb, 0xfe],
+    ] {
+        let t = profiled(OPT_IN, &code, rejected);
+        assert!(!t.graph.functions.contains_key(&0x1000));
+        assert!(t.graph.boundaries.is_empty());
+    }
+    let t = profiled(
+        "[target]\nabi='cdecl'\n[analysis]\nbridge_calls=true",
+        &code,
+        &[0x0f, 0xa2, 0xc2, 4, 0],
+    );
+    assert!(t.skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn shared_and_repeated_dependencies_count_once_but_mixed_callers_do_not() {
+    // Root calls wrapper and a second unsupported function. The wrapper
+    // calls 1040 twice, but only needs one host implementation.
+    let mut image = caller(
+        &[0xe8, 27, 0, 0, 0, 0xe8, 86, 0, 0, 0, 0xc3],
+        &[0xe8, 27, 0, 0, 0, 0xe8, 22, 0, 0, 0, 0xc3],
+    );
+    for at in [0x140, 0x160] {
+        image[at..at + 3].copy_from_slice(&[0x0f, 0xa2, 0xc3]);
+    }
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    let report = t.bridge_target_report();
+    let mut rows = report.lines().skip(1);
+    assert!(rows.next().unwrap().starts_with("00001040\t1\t1\t"));
+    assert!(rows.next().unwrap().starts_with("00001060\t0\t1\t"));
+    assert!(rows.next().is_none());
+}
