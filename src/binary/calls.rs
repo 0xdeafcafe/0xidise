@@ -21,7 +21,7 @@ pub(super) struct Batch {
 }
 
 // Full register file, continuation and cleanup. Distinct from the
-// eight- or forty-word signatures of direct x86 calls.
+// eight- or forty-two-word signatures of direct x86 calls.
 pub(super) fn linker(profile: &Profile, reasons: &BTreeMap<(u32, u32), &'static str>) -> Linker {
     let mut links = Linker::default();
     if profile.analysis.bridge_calls {

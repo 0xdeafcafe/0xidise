@@ -41,6 +41,8 @@ pub struct Analysis {
     pub bridge_calls: bool,
     /// Expose live incoming XMM lanes as explicit binary32 word arguments.
     pub xmm_inputs: bool,
+    /// Accept FS and GS bases as explicit arguments for segmented memory operands.
+    pub segment_inputs: bool,
     pub max_call_depth: usize,
     pub max_branch_depth: usize,
     pub max_expanded_instructions: usize,
@@ -51,6 +53,7 @@ impl Default for Analysis {
         Self {
             bridge_calls: false,
             xmm_inputs: true,
+            segment_inputs: true,
             max_call_depth: 24,
             max_branch_depth: 24,
             max_expanded_instructions: 2048,

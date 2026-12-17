@@ -237,3 +237,52 @@ fn main(){
 }"#),
     );
 }
+
+#[test]
+fn combine_constant_steps_modulo_the_operand_width() {
+    for ty in [U8, U16, U32, U64] {
+        let max = u64::MAX >> (64 - ty.bits());
+        for (first, m, second, n, expected) in [
+            (Add, 1, Add, 1, "x.wrapping_add(2)"),
+            (Sub, 7, Add, 2, "x.wrapping_sub(5)"),
+            (Sub, max, Sub, max, "x.wrapping_add(2)"),
+            (Add, max, Add, max, "x.wrapping_sub(2)"),
+        ] {
+            let src = emit(
+                &[("x", ty)],
+                vec![
+                    Op::Binary(first, Slot(0), Literal(ty, m)),
+                    Op::Binary(second, Slot(1), Literal(ty, n)),
+                ],
+                "step",
+            );
+            assert!(src.contains(expected), "{src}");
+            assert_eq!(src.matches("wrapping_").count(), 1);
+        }
+    }
+    let src = emit(
+        &[("addr", U32)],
+        vec![
+            Op::Load {
+                address: Slot(0),
+                ty: U8,
+            },
+            Op::Binary(Add, Literal(U8, 255), Slot(1)),
+            Op::Binary(Add, Slot(2), Literal(U8, 1)),
+        ],
+        "step",
+    );
+    assert!(!src.contains("wrapping_"), "{src}");
+    common::compile_and_run(
+        "cancel-steps",
+        &(src
+            + r#"
+fn main() {
+    for x in 0..=255 {
+        assert_eq!(step(7, |a,w| {assert_eq!((a,w),(7,1));Ok::<u32,()>(x)}), Ok(x as u8));
+    }
+    assert_eq!(step(7, |_,_|Err(9)), Err(9));
+}
+"#),
+    );
+}

@@ -197,6 +197,11 @@ impl Region {
             }
         }
         state.region = Some(self);
+        // A preheader may jump straight to the test at the bottom of the
+        // loop. Emit that test again after the first actual body, this time
+        // with loop parameters. Keep the outer path and the header marker
+        // so leaving the region cannot silently restart the enclosing loop.
+        path.retain(|&pc| pc <= self.start || pc > self.end);
         // The recursive block charges the header instruction.
         cx.budget += 1;
         let body = if let Some(inner) = self.inner {
@@ -230,6 +235,29 @@ impl Region {
     }
 }
 
+// A backward branch to an earlier epilogue is an exit, not an iteration.
+// Only follow fallthrough and stop at the branch itself. Charge this extra
+// scan separately so repeated branches cannot cause quadratic discovery.
+fn returns_before(
+    code: &BTreeMap<u32, Instruction>,
+    mut pc: u32,
+    branch: u32,
+    fuel: &mut usize,
+) -> bool {
+    while pc < branch && *fuel != 0 {
+        *fuel -= 1;
+        let Some(i) = code.get(&pc) else {
+            return false;
+        };
+        match i.flow_control() {
+            FlowControl::Return => return true,
+            FlowControl::Next => pc = i.next_ip32(),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Follow forward edges in address order. At a join, a register is defined
 /// only if every predecessor wrote it. Exits can still use the old value.
 pub(super) fn discover(
@@ -249,6 +277,7 @@ pub(super) fn discover(
     let mut balanced_headers = BTreeSet::new();
     let mut calls = false;
     let mut remaining = cx.budget + 1;
+    let mut exit_fuel = remaining;
     while let Some((pc, (mut defined, mut stack))) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
         let i = code.get(&pc)?;
@@ -373,7 +402,10 @@ pub(super) fn discover(
                     return None;
                 }
                 end = Some(pc);
-            } else if target < start || target > limit {
+            } else if target < start
+                || target > limit
+                || (target < pc && returns_before(code, target, pc, &mut exit_fuel))
+            {
                 live |= !defined;
             } else if target <= pc {
                 // Only resume a second, already scanned header. Both its
@@ -424,4 +456,91 @@ pub(super) fn discover(
         calls,
         direction,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::StackLayout;
+    use iced_x86::{Decoder, DecoderOptions};
+
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/mod.rs"));
+
+    fn lower(bytes: &[u8]) -> Result<Function> {
+        let code: BTreeMap<_, _> = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE)
+            .into_iter()
+            .map(|i| (i.ip32(), i))
+            .collect();
+        let headers = code
+            .values()
+            .filter(|i| direct_branch(i) && i.near_branch32() <= i.ip32())
+            .map(|i| (i.near_branch32(), i.ip32()))
+            .collect();
+        let callees = BTreeMap::new();
+        let profile = Profile::default();
+        let mut cx = Context::new(&callees, PRIMARY, &profile);
+        cx.headers = Some(&headers);
+        lift(0x1000, &code, &mut cx)
+    }
+
+    #[test]
+    fn bottom_entry_and_shared_earlier_return_keep_exact_trip_counts() {
+        let mut src = String::new();
+        for (name, code) in [
+            (
+                "bottom",
+                &[
+                    0x31, 0xc0, 0xeb, 3, // xor eax,eax; jmp test
+                    0x01, 0xc8, 0x49, // body: add eax,ecx; dec ecx
+                    0x85, 0xc9, 0x75, 0xf9, 0xc3, // test: test ecx,ecx; jnz body; ret
+                ][..],
+            ),
+            (
+                "nested",
+                &[
+                    0x31, 0xc0, // xor eax,eax
+                    0x31, 0xd2, // xor edx,edx
+                    0x85, 0xc9, 0x74, 8, // outer: test ecx,ecx; jz done
+                    0x89, 0xca, // mov edx,ecx
+                    0x40, 0x4a, 0x75, 0xfc, // inner: inc eax; dec edx; jnz inner
+                    0xeb, 1, 0xc3, // jmp latch; done: ret
+                    0x49, 0x74, 0xfc, 0xeb, 0xee, // latch: dec ecx; jz done; jmp outer
+                ][..],
+            ),
+        ] {
+            let rust = lower(code)
+                .unwrap()
+                .compile_with_stack(StackLayout {
+                    pointer: 4,
+                    first_argument: 4,
+                    argument_stride: 4,
+                })
+                .unwrap();
+            assert_eq!(rust.used_inputs, [1]);
+            src += &rust.source.replacen("candidate", name, 1);
+        }
+        src += r#"
+fn main() {
+    for n in [0u32, 1, 2, 13, 50] {
+        let sum = n * (n + 1) / 2;
+        assert_eq!(bottom(n), sum);
+        assert_eq!(nested(n), sum);
+    }
+}
+"#;
+        compile_and_run("rotated-and-shared-return", &src);
+    }
+
+    #[test]
+    fn bottom_entry_still_rejects_stack_drift_and_stale_flags() {
+        for code in [
+            // Enter at DEC. Every iteration then pushes a word.
+            &[0xeb, 1, 0x52, 0x49, 0x75, 0xfc, 0xc3][..],
+            // STC; jump to DEC; ADC consumes carry at the body header.
+            // DEC preserves carry, which ADC may change on the next pass.
+            &[0xf9, 0xeb, 2, 0x11, 0xd0, 0x49, 0x75, 0xfb, 0xc3],
+        ] {
+            assert!(lower(code).is_err(), "{code:x?}");
+        }
+    }
 }

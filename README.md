@@ -55,11 +55,11 @@ write_vec3(memory, output.wrapping_add(28), axis_z)?;
 
 Why the `u32`s? They're the bits of each float. [Float32](src/ir/float32.rs) keeps the NaN payloads. Even the order of the adds matters.
 
-The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Seven functions call it directly at 73 sites. Another 34 reach it through those callers.
+The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Seven functions call it directly at 73 sites. Another 39 reach it through those callers.
 
 ## Where does it go?
 
-The Halo 2 export has 3,932 functions in 35 implementation crates, with 584 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 4,073 functions in 39 implementation crates, with 613 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -139,7 +139,7 @@ flowchart TD
 | Stage | What happens |
 |---|---|
 | 1. [Validate](src/ir/validate.rs) | Check operand widths and which values each branch can see. |
-| 2. [Simplify](src/ir/simplify.rs) | Turn flag calculations back into comparisons and [stack offsets](src/ir/stack.rs) into locals. |
+| 2. [Simplify](src/ir/simplify.rs) | Turn flag calculations back into comparisons, combine constant offsets and recover [stack locals](src/ir/stack.rs). |
 | 3. [Link](src/ir/link.rs) | Turn [direct calls](src/binary/calls.rs) into Rust calls. Drop unused arguments and return extra registers only when a caller uses them. |
 | 4. [Recover fields](src/ir/views.rs) | Follow pointers across calls. If a field consistently points at another record, give it a typed accessor. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Recover `contains`, `min`, `max` and `clamp`. Trace floating-point products back to [matrices and transforms](src/ir/transforms.rs). |
@@ -173,17 +173,17 @@ I run the same build against all three original Xbox executables. Each address c
 
 | Original XBE | Candidates | Standalone | Needs guest host | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,274 | 1,518 | 1,259 | 53,463 | 700,345 |
-| Halo 2 | 15,354 | 3,932 | 2,927 | 3,903 | 166,040 | 2,289,934 |
-| Burnout 3 | 21,268 | 15,453 | 1,246 | 15,436 | 728,367 | 2,668,665 |
+| Halo 1 | 7,920 | 1,302 | 1,528 | 1,286 | 54,452 | 725,920 |
+| Halo 2 | 15,354 | 4,073 | 2,990 | 4,042 | 170,676 | 2,393,433 |
+| Burnout 3 | 21,268 | 15,491 | 1,250 | 15,473 | 729,768 | 2,691,637 |
 
 Standalone is the default. You supply memory. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls).
 
 I try 48 inputs per standalone function against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
 
-20,598 entries matched on every call I could compare. The other 61 had no complete [reference run](REFERENCE.md#replay-limits).
+20,801 entries matched on every call I could compare. The other 65 had no complete [reference run](REFERENCE.md#replay-limits).
 
-Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 108 start inside another decoded instruction. **106 still passed replay.** Matching the bytes from an address doesn't prove a function starts there.
+Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 112 start inside another decoded instruction. **110 still passed replay.** Matching the bytes from an address doesn't prove a function starts there.
 
 | Other checks | Result |
 |---|---|
@@ -196,7 +196,13 @@ Did we pick the right start address? Of the standalone entries [found only throu
 | zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-All three workspaces build in both modes. In Halo 2, 487 callers hit the same first blocker. Fixing it could just reveal the next one. `bridge_targets.tsv` finds 1,396 Halo 2 callers with a single missing host target.
+All three workspaces build in both modes. In Halo 2, 512 callers hit the same first blocker. The callee moves the stack pointer by a runtime amount. `bridge_targets.tsv` finds 1,462 callers with a single missing host target.
+
+[Compare two exports](REFERENCE.md#compare-exports) of the same binary by address.
+
+```sh
+cargo run --example compare -- before/ after/ > changes.tsv
+```
 
 A function can match every input we try and still have a terrible name.
 

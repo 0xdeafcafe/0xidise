@@ -1,4 +1,4 @@
-//! Lower flat-address x86 functions to the portable IR.
+//! Lower 32-bit x86 functions to the portable IR.
 //! A branch inherits SSA bindings. Its two arms lower independently, including
 //! any shared suffix, so a join never silently picks one path's register state.
 mod carry;
@@ -24,8 +24,8 @@ pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, 
 pub(super) struct Abi {
     volatile: u8,
     // None uses the original eight-word signature. Otherwise bits select
-    // demanded lanes in XMM0..7, least significant word first.
-    xmm_inputs: Option<u32>,
+    // demanded words in XMM0..7 (low word first), then FS and GS bases.
+    extra_inputs: Option<u64>,
     pub outputs: [bool; 7],
     changed: [bool; 7],
     cleanup: Option<u16>,
@@ -118,14 +118,16 @@ pub(super) fn lift(
     cx: &mut Context<'_>,
 ) -> Result<Function> {
     // Keep the small signature on the fast path. Retry only when an
-    // instruction actually consumes an undefined lane. A call still kills
-    // every lane, so a post-call use cannot borrow the entry value.
+    // instruction or callee needs a lane or segment base. A call kills
+    // all XMM lanes. Segment bases stay fixed for a translated call chain.
     if let Some(known) = cx.callees.get(&entry) {
-        return lower(entry, code, cx, known.xmm_inputs.is_some());
+        return lower(entry, code, cx, known.extra_inputs.is_some());
     }
     let result = lower(entry, code, cx, false);
-    if !cx.profile.analysis.xmm_inputs || !matches!(result, Err("unknown XMM input")) {
-        return result;
+    match result {
+        Err("unknown XMM input") if cx.profile.analysis.xmm_inputs => {}
+        Err("unknown segment base") if cx.profile.analysis.segment_inputs => {}
+        _ => return result,
     }
     *cx = Context {
         slots: cx.slots,
@@ -139,7 +141,7 @@ pub(super) fn lift(
 
 impl Abi {
     pub(super) fn record_inputs(&mut self, uses: &[usize]) {
-        if let Some(mask) = &mut self.xmm_inputs {
+        if let Some(mask) = &mut self.extra_inputs {
             for (lane, &n) in uses[INPUTS.len()..].iter().enumerate() {
                 if n != 0 {
                     *mask |= 1 << lane;
@@ -148,15 +150,20 @@ impl Abi {
         }
     }
 
-    fn append_lanes(&self, state: &State, arguments: &mut Vec<Value>) -> Result<()> {
-        if let Some(mask) = self.xmm_inputs {
-            for (i, lane) in state.xmm.iter().flatten().enumerate() {
+    fn append_inputs(&self, state: &State, arguments: &mut Vec<Value>) -> Result<()> {
+        if let Some(mask) = self.extra_inputs {
+            let inputs = state.xmm.iter().flatten().chain(&state.segment_bases);
+            for (i, word) in inputs.enumerate() {
                 // Preserve IR slot positions. Dead operands are discarded by
                 // the linker. Never invent a value for a consumed lane.
                 arguments.push(if mask & (1 << i) == 0 {
                     0u32.into()
                 } else {
-                    lane.ok_or("unknown XMM input")?
+                    word.ok_or(if i < 32 {
+                        "unknown XMM input"
+                    } else {
+                        "unknown segment base"
+                    })?
                 });
             }
         }
@@ -168,20 +175,34 @@ fn lower(
     entry: u32,
     code: &BTreeMap<u32, Instruction>,
     cx: &mut Context<'_>,
-    xmm_inputs: bool,
+    extended: bool,
 ) -> Result<Function> {
     let mut inputs: Vec<_> = INPUTS.map(|name| (name.into(), Type::U32)).into();
     let mut xmm = [[None; 4]; 8];
-    if xmm_inputs {
-        cx.abi.xmm_inputs = Some(0);
+    let mut segment_bases = [None; 2];
+    if extended {
+        cx.abi.extra_inputs = Some(0);
         for (reg, lanes) in xmm.iter_mut().enumerate() {
             for (lane, value) in lanes.iter_mut().enumerate() {
-                *value = Some(Value::Slot(inputs.len()));
+                *value = cx
+                    .profile
+                    .analysis
+                    .xmm_inputs
+                    .then_some(Value::Slot(inputs.len()));
                 inputs.push((format!("xmm{reg}_{lane}"), Type::U32));
             }
         }
+        for (base, name) in segment_bases.iter_mut().zip(["fs_base", "gs_base"]) {
+            *base = cx
+                .profile
+                .analysis
+                .segment_inputs
+                .then_some(Value::Slot(inputs.len()));
+            inputs.push((name.into(), Type::U32));
+        }
     }
     let state = State {
+        segment_bases,
         volatile: 0,
         regs: std::array::from_fn(Value::Slot),
         direction: cx.profile.target.direction,
@@ -201,6 +222,7 @@ struct State {
     // ECX and EDX have no defined value after an imported x86 call.
     volatile: u8,
     regs: [Value; 8],
+    segment_bases: [Option<Value>; 2],
     direction: Direction,
     xmm: [[Option<Value>; 4]; 8],
     fp: x87::Stack,
@@ -305,7 +327,12 @@ impl State {
             let comparison = compare::decode(i);
             if i.has_lock_prefix()
                 || (i.has_repne_prefix() && comparison.is_none())
-                || i.has_segment_prefix()
+                // Only explicit data operands go through Builder::address.
+                // Never reinterpret a segmented import slot as a flat address.
+                || (i.has_segment_prefix()
+                    && (!matches!(i.segment_prefix(), Register::FS | Register::GS)
+                        || !i.op_kinds().any(|op| op == OpKind::Memory)
+                        || matches!(i.mnemonic(), M::Call | M::Jmp)))
             {
                 return Err("unsupported prefix");
             }
@@ -469,9 +496,11 @@ impl State {
                 let mut arguments = b.state.regs.to_vec();
                 arguments[4] = address;
                 callee
-                    .append_lanes(&b.state, &mut arguments)
-                    .inspect_err(|_| {
-                        cx.missing_lanes = Some(target);
+                    .append_inputs(&b.state, &mut arguments)
+                    .inspect_err(|reason| {
+                        if *reason == "unknown XMM input" {
+                            cx.missing_lanes = Some(target);
+                        }
                     })?;
                 // The callee balances its own frame. RET consumes the saved
                 // address, then optionally discards arguments on the stack.
@@ -685,11 +714,21 @@ impl Builder {
             });
         }
         let disp = i.memory_displacement32();
-        Ok(match address {
+        let offset = match address {
             None => disp.into(),
             Some(a) if disp == 0 => a,
             Some(a) => self.bin(B::Add, a, disp.into()),
-        })
+        };
+        // LEA calculates only the effective offset, even with an override.
+        if i.mnemonic() == M::Lea {
+            return Ok(offset);
+        }
+        let base = match i.segment_prefix() {
+            Register::FS => self.state.segment_bases[0],
+            Register::GS => self.state.segment_bases[1],
+            _ => return Ok(offset),
+        };
+        Ok(self.bin(B::Add, base.ok_or("unknown segment base")?, offset))
     }
 
     fn place(&mut self, i: &Instruction, n: u32) -> Result<Place> {
@@ -1397,7 +1436,7 @@ mod tests {
             &[0x74, 0, 0xc3],                   // unknown entry flags
             &[0x85, 0xc0, 0x74, 1, 0xc3],       // missing taken path
             &[0x85, 0xc0, 0x74, 1, 0xcc, 0xc3], // unsupported fallthrough
-            &[0x64, 0x8b, 0x00, 0xc3],          // FS override
+            &[0x64, 0xa4, 0xc3],                // implicit FS string source
             &[0x67, 0x8b, 0x00, 0xc3],          // 16-bit addressing
             &[0xf0, 0xff, 0x00, 0xc3],          // locked increment
             &[0x66, 0xc3],                      // 16-bit return

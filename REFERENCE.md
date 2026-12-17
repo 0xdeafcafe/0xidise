@@ -27,6 +27,14 @@ let translation = oxidise::binary::translate(&image)?;
 translation.write_project(std::path::Path::new("recovered"), false)?;
 ```
 
+### Compare exports
+
+```sh
+cargo run --example compare -- before/ after/ > changes.tsv
+```
+
+The [comparison](examples/compare.rs) joins both `entries.tsv` files by guest address. Use the same image and load address. It prints counts to stderr and writes one row per status change to stdout. `absent` means discovery missed the address entirely. `skipped` means it found a candidate but couldn't translate it. `emitted` and `bridged` distinguish standalone entries from those needing guest calls. Renames and code changes within a status don't appear.
+
 ### Target profiles
 
 ```sh
@@ -45,6 +53,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `target.x87` and `target.sse` | `rounding` accepts `"nearest-even"`, `"up"`, `"down"`, `"toward-zero"` or `"unknown"`. `exceptions` accepts `"masked"`, `"unmasked"` or `"unknown"`. |
 | `target.sse` | `flush_to_zero` and `denormals_are_zero` are booleans. |
 | `analysis.xmm_inputs` | Allow incoming XMM lanes as Rust arguments. On by default. Disable for callers that supply only integer registers. |
+| `analysis.segment_inputs` | Allow FS and GS bases as Rust arguments. On by default. Disable if the caller can't supply them. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
 
@@ -58,7 +67,9 @@ In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot
 
 ### Image and calling constraints
 
-The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance before each `ret`. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
+The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance before each `ret`. The [stack checker](src/ir/stack.rs) can cancel a variable adjustment when the same value is added back. Loading it twice from the same address doesn't establish equality. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
+
+An explicit FS or GS memory operand takes `fs_base` or `gs_base` as a byte address. These occupy input slots 40 and 41 after the XMM lanes. Only live arguments appear in Rust. Supply the guest thread's bases and keep them stable across calls. They wrap with the offset at 32 bits. `lea` uses only the offset. Segment limits, selector changes, segmented import slots and string overrides are unsupported.
 
 [Direct calls](src/binary/calls.rs) become ordinary Rust calls when the entire chain can be lifted. The caller writes the continuation address to guest memory before entering the callee. Every return path must agree on how many argument bytes `ret` pops. Caller cleanup remains in the caller.
 
@@ -66,7 +77,7 @@ If a caller consumes a changed register, the callee returns a tuple with EAX fir
 
 [Carry and shifts](src/binary/lift/carry.rs) covers `adc`, `sbb`, single-step `rcl` and `rcr`, and double shifts (`shld` and `shrd`). Memory destinations preserve the read and write as separate fault points, even when the effective count is zero. Reading a flag with no known definition blocks translation.
 
-[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. Loop discovery resolves a direct call's stack cleanup even if another branch skips the call and reaches the next iteration first. Constant `lea esp, [esp + offset]` adjustments count towards the stack balance. Stack offsets must agree at joins and balance on every back edge. Defined scalar XMM lanes can pass between iterations. Two nested loop headers can share one Rust loop when both have balanced stacks. A Boolean picks which header to resume. Deeper cycles and jumps back from outside the region can still block translation.
+[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. A jump straight to the test can skip the first iteration. A backward jump to a straight-line return sequence is an exit. Loop discovery resolves a direct call's stack cleanup even if another branch skips the call and reaches the next iteration first. Constant `lea esp, [esp + offset]` adjustments count towards the stack balance. Stack offsets must agree at joins and balance on every back edge. Defined scalar XMM lanes can pass between iterations. Two nested loop headers can share one Rust loop when both have balanced stacks. A Boolean picks which header to resume. Deeper cycles and jumps back from outside the region can still block translation.
 
 `movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order. [Comparisons and scans](src/binary/lift/compare.rs) handle `cmps` and `scas` for bytes, words and dwords. With `repe` or `repne`, a zero count leaves the flags untouched. Otherwise the final comparison supplies them.
 
@@ -84,9 +95,11 @@ The emitted Rust compiles as a library. To run it, pass the registers it uses an
 
 The [XBE results](README.md#how-much-gets-through) use a separate reference interpreter and synthetic memory. Each of the 48 inputs per entry gets up to 1,024 instructions, 256 data accesses, 32 stack frames and 64 iterations per repeated string instruction. The interpreter checks each return address and stack pointer. The return instruction's own stack read is outside the data trace.
 
-When none of the inputs complete, the harness retries with direct instruction decoding at addresses missing from the reference lifter's function map. For entries still unchecked, it raises the limits to 8,192 instructions, 1,024 data accesses and 1,024 repetitions and stops at the first complete input. That last pass accounts for 114 functions with one checked input each.
+When none of the inputs complete, the harness retries with direct instruction decoding at addresses missing from the reference lifter's function map. For entries still unchecked, it raises the limits to 8,192 instructions, 1,024 data accesses and 1,024 repetitions and stops at the first complete input. That last pass accounts for 117 functions with one checked input each.
 
-Only completed reference runs count. Unsupported instructions, indirect transfers, accesses to the entry return slot and exceeded limits can leave an input unchecked. For each completed run, the generated Rust must match EAX, ordered accesses and final bytes. Failing each access in turn must produce the same trace up to the fault and preserve only earlier writes. This checks standalone functions on those inputs. It doesn't test host implementations or boot a game.
+Six additional entries explicitly read the saved return address as data. A separate pass allows those reads and checks each one for faults. Writes to that slot remain excluded. FS inputs use four synthetic bases, including zero and one near the end of the address space.
+
+Only completed reference runs count. Unsupported instructions, indirect transfers and exceeded limits can leave an input unchecked. For each completed run, the generated Rust must match EAX, ordered accesses and final bytes. Failing each access in turn must produce the same trace up to the fault and preserve only earlier writes. This checks standalone functions on those inputs. It doesn't test host implementations or boot a game.
 
 ### Guest calls
 

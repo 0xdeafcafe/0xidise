@@ -1496,6 +1496,8 @@ fn main(){
 mod float_conversion;
 #[path = "binary/packed.rs"]
 mod packed;
+#[path = "binary/segments.rs"]
+mod segments;
 
 #[path = "binary/bridge.rs"]
 mod bridge;

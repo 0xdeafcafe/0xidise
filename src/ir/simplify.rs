@@ -340,6 +340,35 @@ impl Scope {
             Op::Binary(Or, a, b) if a == all || b == all => Alias(all),
             Op::Binary(Add | Or | Xor | Sub, a, b) if b == zero => Alias(a),
             Op::Binary(Add | Or | Xor, a, b) if a == zero => Alias(b),
+            // Combine successive constant steps in the original integer
+            // width. Keep the first operation if other users still need it.
+            Op::Binary(Add, Literal(_, n), x)
+            | Op::Binary(Add, x, Literal(_, n))
+            | Op::Binary(Sub, x, Literal(_, n)) => {
+                let (base, prior) = match self.def(x) {
+                    Some(
+                        Op::Binary(Add, base, Literal(_, m)) | Op::Binary(Add, Literal(_, m), base),
+                    ) => (base, m),
+                    Some(Op::Binary(Sub, base, Literal(_, m))) => (base, m.wrapping_neg()),
+                    _ => return Keep(op),
+                };
+                let delta = if matches!(op, Op::Binary(Sub, ..)) {
+                    prior.wrapping_sub(n)
+                } else {
+                    prior.wrapping_add(n)
+                } & ty.mask();
+                if delta == 0 {
+                    Alias(base)
+                } else if delta > ty.mask() / 2 {
+                    Keep(Op::Binary(
+                        Sub,
+                        base,
+                        Literal(ty, delta.wrapping_neg() & ty.mask()),
+                    ))
+                } else {
+                    Keep(Op::Binary(Add, base, Literal(ty, delta)))
+                }
+            }
             Op::Binary(Xor, a, b)
                 if ty == Type::Bool
                     && let Some(cmp) = self.signed_less(a, b) =>
