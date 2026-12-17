@@ -2,6 +2,7 @@
 //! Functions project EAX and ordered data memory accesses. See [Translation].
 mod calls;
 mod discover;
+pub use discover::{Boundary, BoundaryKind};
 mod externals;
 pub use externals::Externals;
 mod image;
@@ -39,6 +40,7 @@ pub struct Translation {
     pub bridges: BTreeMap<u32, u16>,
     /// Register and memory calls keyed by (caller, instruction address).
     pub indirect_sites: BTreeMap<(u32, u32), u16>,
+    cleanup_sources: BTreeMap<(u32, u32), &'static str>,
     host_reasons: BTreeMap<(u32, u32), &'static str>,
     /// Address, instruction and effect of decoded execution-mode writes.
     pub controls: BTreeMap<u32, (String, ControlChange)>,
@@ -68,12 +70,14 @@ impl Translation {
         let mut reports = vec![
             ("entries.tsv", self.report()),
             ("candidates.tsv", self.candidate_report()),
+            ("boundaries.tsv", self.boundary_report()),
             ("blockers.tsv", self.blocker_report()),
             ("controls.tsv", self.control_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
         ];
         if self.profile.analysis.bridge_calls {
             reports.push(("bridges.tsv", self.bridge_report()));
+            reports.push(("cleanup.tsv", self.cleanup_report()));
             reports.push(("bridge_targets.tsv", self.bridge_target_report()));
         }
         self.graph
@@ -107,6 +111,20 @@ impl Translation {
                 "{caller:08x}\tindirect\t{cleanup}\tcall at {pc:08x}"
             )
             .unwrap();
+        }
+        report
+    }
+
+    /// One row per indirect site in a lifted body, before branch folding.
+    pub fn cleanup_report(&self) -> String {
+        let mut report = String::from("caller\tsite\tcleanup_bytes\tevidence\n");
+        for (&(caller, pc), bytes) in &self.indirect_sites {
+            let source = self
+                .cleanup_sources
+                .get(&(caller, pc))
+                .copied()
+                .unwrap_or("zero");
+            writeln!(report, "{caller:08x}\t{pc:08x}\t{bytes}\t{source}").unwrap();
         }
         report
     }
@@ -220,6 +238,42 @@ impl Translation {
                     report.push(',');
                 }
                 write!(report, "{pc:08x}").unwrap();
+            }
+            report.push('\n');
+        }
+        report
+    }
+
+    /// Function start evidence from image entry points and disconnected calls.
+    pub fn boundary(&self, entry: u32) -> Option<Boundary> {
+        self.evidence.get(&entry).map(|source| source.boundary)
+    }
+
+    /// Include competing interpretations, even for successfully lifted entries.
+    pub fn boundary_report(&self) -> String {
+        let mut report = String::from(
+            "entry\tkind\timage_kind\tcall_site\tinside_instruction\tswitch_site\tbranch_site\tfallthrough_site\n",
+        );
+        for (entry, source) in &self.evidence {
+            let b = source.boundary;
+            write!(
+                report,
+                "{entry:08x}\t{}\t{}",
+                b.kind.as_str(),
+                b.image_kind.as_str()
+            )
+            .unwrap();
+            for addr in [
+                b.call_site,
+                b.inside,
+                b.switch_site,
+                b.branch_site,
+                b.fallthrough_site,
+            ] {
+                report.push('\t');
+                if let Some(addr) = addr {
+                    write!(report, "{addr:08x}").unwrap();
+                }
             }
             report.push('\n');
         }
@@ -379,6 +433,7 @@ pub fn translate_with_externals(
         mut functions,
         mut bridges,
         indirect_sites,
+        cleanup_sources,
         host_reasons,
         blocked_at,
         blocked_by,
@@ -430,6 +485,7 @@ pub fn translate_with_externals(
     bridges.retain(|id, _| reached.contains(id));
     Ok(Translation {
         indirect_sites,
+        cleanup_sources,
         evidence: discovery.evidence,
         bridges,
         host_reasons,

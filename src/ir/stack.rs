@@ -134,6 +134,64 @@ impl Frame {
     }
 }
 
+/// Collect the call sites on each straight or branching path to a
+/// concrete return. An unresolved frame or loop needs separate analysis.
+/// Calls cannot occur inside a Join's yield-only arms.
+pub(crate) fn return_paths(
+    f: &super::Function,
+    layout: StackLayout,
+    site: impl Fn(&[Value]) -> Option<u32>,
+) -> Option<Vec<(Vec<u32>, i32)>> {
+    let inputs = f.inputs.iter().map(|(_, t)| *t).collect::<Vec<_>>();
+    let frame = Frame::new(layout, &inputs).ok()?;
+    let mut work = vec![(&f.body, frame, Vec::new())];
+    let mut paths = Vec::new();
+    let mut fuel = 65536usize;
+    while let Some((mut block, mut frame, mut sites)) = work.pop() {
+        loop {
+            fuel = fuel.checked_sub(block.ops.len() + 1)?;
+            for &op in &block.ops {
+                if op.produces_value() {
+                    frame.push(op);
+                }
+            }
+            for _ in 0..block.exit.child_slots() {
+                frame.push_unknown();
+            }
+            block = match &block.exit {
+                Exit::Branch { yes, no, .. } => {
+                    // Bound both the number of paths and the cost of cloning prefixes.
+                    if work.len() + paths.len() >= 255 {
+                        return None;
+                    }
+                    fuel = fuel.checked_sub(frame.offsets.len() + sites.len())?;
+                    work.push((no, frame.clone(), sites.clone()));
+                    yes
+                }
+                Exit::Call { next, .. } | Exit::Join { next, .. } => next,
+                Exit::CallMany {
+                    arguments, next, ..
+                } => {
+                    if let Some(pc) = site(arguments) {
+                        sites.push(pc);
+                    }
+                    next
+                }
+                Exit::ReturnWithStack { pointer, .. }
+                | Exit::ReturnMany {
+                    pointer: Some(pointer),
+                    ..
+                } => {
+                    paths.push((sites, frame.offset(*pointer)?));
+                    break;
+                }
+                _ => return None,
+            };
+        }
+    }
+    Some(paths)
+}
+
 // Both keys and values are fixed byte offsets from the entry pointer.
 // A matching store is evidence for trying a check, never a forwarded load.
 type Saves = BTreeMap<i32, i32>;

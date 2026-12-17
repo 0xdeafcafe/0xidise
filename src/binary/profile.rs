@@ -39,6 +39,10 @@ impl Profile {
 pub struct Analysis {
     /// Allow checked host calls to rejected callees and indirect targets.
     pub bridge_calls: bool,
+    /// Keep data-only pointers inside anchored instructions out of Rust output.
+    pub exclude_instruction_interiors: bool,
+    /// How to propose checked guest cleanup when several sites share a deficit.
+    pub multi_call_cleanup: MultiCallCleanup,
     /// Pass changed values to a shared continuation after straight-line branches.
     pub branch_joins: bool,
     /// Follow nested conditional paths to a common continuation.
@@ -64,6 +68,8 @@ impl Default for Analysis {
     fn default() -> Self {
         Self {
             bridge_calls: false,
+            exclude_instruction_interiors: false,
+            multi_call_cleanup: MultiCallCleanup::Pushes,
             branch_joins: true,
             nested_joins: true,
             shared_loop_exits: true,
@@ -112,6 +118,14 @@ impl Default for Target {
 #[serde(rename_all = "lowercase")]
 pub enum Architecture {
     X86,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MultiCallCleanup {
+    Off,
+    Paths,
+    Pushes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]

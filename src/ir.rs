@@ -44,7 +44,7 @@ pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::{FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
-pub(crate) use stack::guard_returns;
+pub(crate) use stack::{guard_returns, return_paths};
 
 /// Follow a failed validation path to recover its concrete frame imbalance.
 /// A frontend may propose a different call contract, then validate again.

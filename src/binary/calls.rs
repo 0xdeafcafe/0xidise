@@ -1,5 +1,6 @@
 //! Close the direct call graph before handing it to the IR linker.
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
+mod equations;
 pub(super) mod switch;
 use super::image::Image;
 use super::{
@@ -16,6 +17,7 @@ pub(super) struct Batch {
     pub functions: BTreeMap<u32, Function>,
     pub bridges: BTreeMap<u32, u16>,
     pub indirect_sites: BTreeMap<(u32, u32), u16>,
+    pub cleanup_sources: BTreeMap<(u32, u32), &'static str>,
     pub host_reasons: BTreeMap<(u32, u32), &'static str>,
     pub skipped: BTreeMap<u32, &'static str>,
     pub blocked_by: BTreeMap<u32, super::BlockedCall>,
@@ -54,6 +56,17 @@ pub(super) fn lower(
         }
     }
     let mut batch = Batch::default();
+    if profile.analysis.exclude_instruction_interiors {
+        for (&entry, source) in &d.evidence {
+            if source.call_site.is_none()
+                && source.boundary.kind == super::BoundaryKind::InstructionInterior
+            {
+                batch
+                    .skipped
+                    .insert(entry, "data pointer inside a reachable instruction");
+            }
+        }
+    }
     let mut bridges = BTreeMap::new();
     let mut checked = BTreeSet::new();
     let mut sites = BTreeMap::<u32, BTreeMap<u32, u16>>::new();
@@ -125,14 +138,13 @@ pub(super) fn lower(
                             Ok(f)
                         }
                         Err(e) => {
-                            // One unresolved cleanup and a fixed deficit give
-                            // one contract to try. Never split the deficit
-                            // across calls. Require a second full validation
-                            // and a host check on every actual return.
+                            // Every proposal requires a full relift, validation
+                            // and a checked host return at each site.
                             if profile.target.abi == super::profile::Abi::Auto
                                 && !cx.indirect_sites.is_empty()
                             {
-                                retry = infer_cleanup(&f, &e, &cx.indirect_sites);
+                                retry =
+                                    infer_cleanup(&f, &e, &cx, profile.analysis.multi_call_cleanup);
                             }
                             Err(e.message)
                         }
@@ -143,10 +155,15 @@ pub(super) fn lower(
                     && cx.missing_lanes.is_none()
                     && retry.is_none()
                 {
-                    retry = cx.loop_cleanup;
+                    retry = cx
+                        .loop_cleanup
+                        .map(|(pc, n)| (BTreeMap::from([(pc, n)]), "loop"));
                 }
-                if let Some((pc, n)) = retry {
-                    sites.entry(id).or_default().insert(pc, n);
+                if let Some((contracts, source)) = retry {
+                    for (pc, n) in contracts {
+                        batch.cleanup_sources.insert((id, pc), source);
+                        sites.entry(id).or_default().insert(pc, n);
+                    }
                     continue;
                 }
                 // An entry can reach a shared teardown without establishing
@@ -334,23 +351,59 @@ fn guard_frame(f: &mut Function, abis: &BTreeMap<u32, Abi>) -> bool {
     })
 }
 
-// Different arms can each have a single unresolved call. Only count
-// sites on the failing path. Previously checked contracts remain fixed.
-fn infer_cleanup(f: &Function, e: &ir::Error, sites: &BTreeMap<u32, u16>) -> Option<(u32, u16)> {
-    let mut unresolved = Vec::new();
-    let delta = ir::return_displacement(f, STACK, e, |args| {
-        if let [.., ir::Value::Literal(ir::Type::U32, pc)] = args
-            && args.len() == 12
-            && sites.get(&(*pc as u32)) == Some(&0)
-        {
-            unresolved.push(*pc as u32);
-        }
-    })?;
-    let [pc] = unresolved.as_slice() else {
-        return None;
+// Prefer an isolated deficit on the failed path. If multiple calls
+// contribute, use all return paths before consulting push groups.
+fn infer_cleanup(
+    f: &Function,
+    e: &ir::Error,
+    cx: &Context<'_>,
+    mode: super::profile::MultiCallCleanup,
+) -> Option<(BTreeMap<u32, u16>, &'static str)> {
+    use super::profile::MultiCallCleanup;
+    let site = |args: &[ir::Value]| {
+        let [.., ir::Value::Literal(ir::Type::U32, pc)] = args else {
+            return None;
+        };
+        let pc = *pc as u32;
+        (args.len() == 12 && cx.indirect_sites.get(&pc) == Some(&0)).then_some(pc)
     };
-    let bytes = u16::try_from(delta.checked_neg()?).ok()?;
-    (bytes != 0).then_some((*pc, bytes))
+    let mut unresolved = Vec::new();
+    let delta = ir::return_displacement(f, STACK, e, |args| unresolved.extend(site(args)))?;
+    if let [pc] = unresolved.as_slice() {
+        let bytes = u16::try_from(delta.checked_neg()?).ok()?;
+        return (bytes != 0).then_some((BTreeMap::from([(*pc, bytes)]), "return"));
+    }
+    if unresolved.is_empty() || mode == MultiCallCleanup::Off {
+        return None;
+    }
+    let mut rows = ir::return_paths(f, STACK, site)?;
+    for (_, offset) in &mut rows {
+        *offset = offset.checked_neg()?;
+    }
+    let (mut contracts, source) = if let Some(solution) = equations::solve(&rows) {
+        (solution, "paths")
+    } else {
+        if mode != MultiCallCleanup::Pushes {
+            return None;
+        }
+        // Every contributing call must have its own nonempty group, and
+        // their exact sizes must satisfy every path. Never divide a residue
+        // or propagate a signature based on the address of a mutable slot.
+        let mut groups = BTreeMap::new();
+        for (sites, _) in &rows {
+            for &pc in sites {
+                let bytes = *cx.pushed.get(&pc)?;
+                if bytes == 0 || bytes == u16::MAX {
+                    return None;
+                }
+                groups.insert(pc, bytes);
+            }
+        }
+        rows.extend(groups.into_iter().map(|(pc, n)| (vec![pc], i32::from(n))));
+        (equations::solve(&rows)?, "pushes")
+    };
+    contracts.retain(|_, bytes| *bytes != 0);
+    (!contracts.is_empty()).then_some((contracts, source))
 }
 
 // A skipped callee has no validated IR frame. Inspect reachable returns

@@ -1,7 +1,9 @@
 //! Follow control flow independently of translation. An unsupported caller
 //! can still lead us to useful callees and contribute string evidence.
+mod boundary;
 use super::image::Image;
 use crate::ir::StringIndex;
+pub use boundary::{Boundary, BoundaryKind};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +13,7 @@ pub(super) struct Evidence {
     pub data_slot: Option<u32>,
     pub call_site: Option<u32>,
     pub inside: Vec<u32>,
+    pub boundary: Boundary,
 }
 
 pub(super) struct Discovery {
@@ -148,6 +151,7 @@ impl Image<'_> {
         if entries.is_empty() {
             return Err("no executable entry points found".into());
         }
+        drop(visited);
         index.function_order(entries.iter().copied());
         // Attribute references along each entry's own control flow. A shared
         // tail may belong to several callers. Bound overlap on hostile input.
@@ -207,6 +211,7 @@ impl Image<'_> {
                 }
             }
         }
+        boundary::classify(self, &code, &mut evidence);
         Ok(Discovery {
             evidence,
             entries,

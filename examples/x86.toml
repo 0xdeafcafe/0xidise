@@ -19,6 +19,8 @@ denormals_are_zero = false
 
 [analysis]
 bridge_calls = false
+exclude_instruction_interiors = false
+multi_call_cleanup = "pushes"
 branch_joins = true
 nested_joins = true
 shared_loop_exits = true

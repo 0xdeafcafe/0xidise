@@ -68,6 +68,28 @@ fn candidate_sources_survive_overlapping_decodes() {
     );
     assert!(t.graph.functions.contains_key(&0x1001));
     assert!(t.graph.functions.contains_key(&0x1002));
+    use oxidise::binary::{BoundaryKind, Profile, translate_with_profile};
+    assert_eq!(
+        t.boundary(0x1001).unwrap().kind,
+        BoundaryKind::InstructionInterior
+    );
+    assert_eq!(t.boundary(0x1002).unwrap().kind, BoundaryKind::DirectCall);
+    assert!(
+        t.boundary_report()
+            .contains("00001002\tdirect_call\tdirect_call\t00001005\t00001000")
+    );
+    assert!(t.boundary(0x1234).is_none());
+    let strict = Profile::from_toml("[analysis]\nexclude_instruction_interiors=true").unwrap();
+    let filtered = translate_with_profile(&image, &strict).unwrap();
+    assert_eq!(t.candidate_report(), filtered.candidate_report());
+    assert_eq!(t.boundary_report(), filtered.boundary_report());
+    assert!(!filtered.graph.functions.contains_key(&0x1001));
+    assert_eq!(
+        filtered.skipped[&0x1001],
+        "data pointer inside a reachable instruction"
+    );
+    assert!(filtered.graph.functions.contains_key(&0x1002));
+    assert!(filtered.graph.functions.contains_key(&0x1005));
 }
 
 const REGISTRY: [u32; 12] = [
@@ -702,6 +724,7 @@ fn profiles_are_strict_and_defaults_preserve_existing_output() {
         "[target]\narchitecture='arm'",
         "[target]\nbits=64",
         "[analysis]\nmax_branch_depth=33",
+        "[analysis]\nmulti_call_cleanup='guess'",
         "[analysis]\nmax_expanded_instructions=0",
         "[target.sse]\nflush_to_zreo=true",
         "[target.x87]\nrounding='arbitrary'",

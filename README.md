@@ -77,6 +77,7 @@ halo2-rust/
 ├── index.tsv                          address → crate, file, line and calls
 ├── entries.tsv                        what got through and what didn't
 ├── candidates.tsv                     why each address looks like a function
+├── boundaries.tsv                     calls, branch targets and overlapping code
 └── blockers.tsv                       which callees held up the most callers
 ```
 
@@ -181,10 +182,10 @@ I run the same build against all three original Xbox executables. Each address c
 
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,499 | 2,230 | 4,191 | 1,494 | 61,425 | 955,009 |
-| Halo 2 | 15,354 | 4,619 | 4,996 | 5,739 | 4,596 | 190,357 | 3,116,696 |
-| Burnout 3 | 21,268 | 15,859 | 2,514 | 2,895 | 15,842 | 739,363 | 3,192,817 |
-| **Total** | **44,542** | **21,977** | **9,740** | **12,825** | **21,932** | **991,145** | **7,264,522** |
+| Halo 1 | 7,920 | 1,499 | 2,239 | 4,182 | 1,494 | 61,425 | 955,009 |
+| Halo 2 | 15,354 | 4,619 | 5,019 | 5,716 | 4,596 | 190,357 | 3,116,696 |
+| Burnout 3 | 21,268 | 15,859 | 2,573 | 2,836 | 15,842 | 739,363 | 3,192,817 |
+| **Total** | **44,542** | **21,977** | **9,831** | **12,734** | **21,932** | **991,145** | **7,264,522** |
 
 Standalone is the default. You supply memory. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
@@ -196,7 +197,7 @@ I start with 48 inputs per standalone function and check the Rust against a sepa
 
 21,932 entries matched on every call I could compare. The other 45 had no complete return within the [main replay limits](REFERENCE.md#replay-limits). Twelve finished on longer runs and four more with specific inputs. That leaves 29 unchecked.
 
-Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 118 start inside another decoded instruction. **116 still passed replay.** Matching the bytes from an address doesn't prove a function starts there.
+Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 118 start inside another decoded instruction. **116 still passed replay.** Matching the bytes from an address doesn't prove a function starts there. [boundaries.tsv](REFERENCE.md#candidates) shows what else reaches it.
 
 | Other checks | Result |
 |---|---|
@@ -213,7 +214,9 @@ Did we pick the right start address? Of the standalone entries [found only throu
 | zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-All three workspaces build in both modes. In Halo 2, `blockers.tsv` traces 338 callers back to one recursive call. `bridge_targets.tsv` finds 891 callers with a single missing host target.
+If two indirect calls leave 12 bytes on the stack, how many should each one have popped? 0xidise [compares return paths](REFERENCE.md#guest-calls) and counts pushes before each call. `cleanup.tsv` shows the contract your host has to verify.
+
+All three workspaces build in both modes. In Halo 2, `blockers.tsv` traces 338 callers back to one recursive call. `bridge_targets.tsv` finds 884 callers with a single missing host target.
 
 [Compare two exports](REFERENCE.md#compare-exports) of the same binary by address.
 

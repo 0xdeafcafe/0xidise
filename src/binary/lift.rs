@@ -53,6 +53,7 @@ pub(super) struct Context<'a> {
     pub missing_lanes: Option<u32>,
     pub indirect: bool,
     pub indirect_sites: BTreeMap<u32, u16>,
+    pub pushed: BTreeMap<u32, u16>,
     pub host_sites: Option<&'a BTreeMap<u32, u16>>,
     pub bridges: Option<&'a BTreeMap<u32, u16>>,
     pub pc: u32,
@@ -79,6 +80,7 @@ impl<'a> Context<'a> {
             missing_lanes: None,
             indirect: false,
             indirect_sites: BTreeMap::new(),
+            pushed: BTreeMap::new(),
             host_sites: None,
             bridges: None,
             pc: 0,
@@ -362,6 +364,9 @@ impl State {
             state: self,
             ops: vec![],
         };
+        // Only count pushes in the same straight-line fragment. A join,
+        // call or other stack adjustment ends the argument group.
+        let mut pushed = 0u16;
         let exit = loop {
             cx.pc = pc;
             if let Some(region) = b.state.region {
@@ -522,6 +527,7 @@ impl State {
                     && (probe::inline(&mut b, i, code, cx)?
                         || stack_helper::inline(&mut b, i, code, cx)?)
                 {
+                    pushed = 0;
                     pc = i.next_ip32();
                     continue;
                 }
@@ -541,6 +547,14 @@ impl State {
                     // In particular CALL [esp] reads the old top of stack.
                     let destination = if indirect {
                         cx.indirect_sites.insert(pc, cleanup);
+                        cx.pushed
+                            .entry(pc)
+                            .and_modify(|n| {
+                                if *n != pushed {
+                                    *n = 0;
+                                }
+                            })
+                            .or_insert(pushed);
                         b.operand(i, 0)?
                     } else {
                         target.into()
@@ -643,6 +657,7 @@ impl State {
                 return Err("unsupported branch width");
             }
             if direct_branch(i) {
+                pushed = 0;
                 pc = i.near_branch32();
                 if i.is_jmp_short_or_near() {
                     continue;
@@ -690,7 +705,13 @@ impl State {
                     no: Box::new(no),
                 };
             }
+            let before = b.state.regs[4];
             b.instruction(i, &cx.profile.target)?;
+            if i.mnemonic() == M::Push {
+                pushed = pushed.saturating_add(4);
+            } else if b.state.regs[4] != before {
+                pushed = 0;
+            }
             if i.mnemonic() == M::Cmp
                 && cx.profile.analysis.jump_tables
                 && let Some(image) = cx.image

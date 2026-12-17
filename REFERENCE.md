@@ -12,10 +12,12 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | File | What to look for |
 |---|---|
 | `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
+| `boundaries.tsv` | [Classify each start](#candidates) and show the instructions that support each interpretation. |
 | `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. `checks_frame` and `checks_target` include checks in linked callees. |
 | `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
 | `bridges.tsv` | With [guest calls](#guest-calls) enabled, linked direct host edges and lifted indirect sites with the expected stack cleanup. Indirect sites are listed before branch folding. |
 | `bridge_targets.tsv` | In the same mode, rank targets by entries with no other host dependency. |
+| `cleanup.tsv` | Expected bytes popped and the evidence for each indirect call site in host mode. |
 | `controls.tsv` | Decoded instructions that change the execution mode. |
 | `profile.txt` | Effective target settings and analysis limits. |
 
@@ -62,6 +64,8 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.stack_helpers` | Inline [frame helpers and stack probes](#image-and-calling-constraints) at direct calls. On by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
+| `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |
+| `analysis.exclude_instruction_interiors` | Skip data-only starts inside instructions reached from image seeds or direct call targets. Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
 
 These are entry assumptions. Non-default floating-point modes skip arithmetic that would require emulation. Independent integer code and supported exact moves can still translate. The optional `--controls` report lists decoded mode writes by address, even past an earlier blocker. A control word read from memory can change at runtime. The lifter stops at `fldcw`, `ldmxcsr` and unsupported state changes instead of assuming the entry mode still holds.
@@ -71,6 +75,18 @@ These are entry assumptions. Non-default floating-point modes skip arithmetic th
 [Discovery](src/binary/discover.rs) starts at the entry point, available function symbols and runs of code pointers. It follows branches and direct calls even through functions the lifter skips. Candidate boundaries are estimates. [Images](src/binary/image.rs) use file-backed bytes at link-time addresses. There's no loader or relocation pass.
 
 In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot` and `call_site` give the lowest addresses of a qualifying pointer and a direct call, when present. `inside_instructions` lists decoded instructions that span the start. Check entries found only through data first. On x86, starting a byte late can drop an instruction prefix and change the operation. Overlapping instructions can also be deliberate, so discovery keeps both decodes.
+
+[Boundary detection](src/binary/discover/boundary.rs) walks the decoded control flow twice. In `boundaries.tsv`, `image_kind` starts with addresses supplied by the image. `kind` also follows direct call targets from disconnected code, such as callbacks. The remaining columns give the lowest instruction address supporting each observation in that combined walk. Use `Translation::boundary(entry)` to read it from Rust.
+
+| Kind, in priority order | Evidence |
+|---|---|
+| `image_seed`, `direct_call` | The image supplies this start or a reached instruction calls it. A call to the next instruction counts as fallthrough. |
+| `switch_case`, `branch_target`, `fallthrough` | A checked jump table, branch or preceding instruction reaches this address. It may be a block in another function. |
+| `instruction_interior` | A reached instruction spans the address. |
+| `unanchored_call` | Discovery saw a call elsewhere, outside this walk. |
+| `data_overlap`, `data_only` | A data pointer remains. In the first case another speculative decode spans the address. |
+
+With `exclude_instruction_interiors = true`, only `instruction_interior` entries without a direct call in the raw evidence are skipped. Both reports retain those addresses. The filter can discard working translations, so the benchmark leaves it off.
 
 ### Image and calling constraints
 
@@ -157,7 +173,13 @@ bridge_calls = true
 
 [Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A direct guest target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. For [guarded jump tables](src/binary/calls/switch.rs), analysis checks the default and every indexed case against the file image. These case addresses stay out of the function list. The host still checks the actual return.
 
-For `call r/m32`, declared imports take priority. Otherwise Rust evaluates the target before pushing the continuation and passes the target to the host. A zero cleanup is tried first. In `auto` mode, a fixed stack deficit at a return, loop join or back edge can determine the cleanup for one unresolved indirect call. The lifter retries the whole function and checks the stack on every path. Ambiguous deficits stay skipped. The host must verify the inferred cleanup on each call. The full signature remains unknown.
+For `call r/m32`, declared imports take priority. Otherwise Rust evaluates the target before pushing the continuation and passes the target to the host. A zero cleanup is tried first. In `auto` mode, a fixed stack deficit at a return, loop join or back edge can determine the cleanup for one unresolved indirect call. The lifter retries the whole function and checks the stack on every path. The host must verify the inferred cleanup on each call. The full signature remains unknown.
+
+When several calls share a deficit, each concrete return gives an equation. If one path needs `a + b = 12` and another needs `a = 4`, the [solver](src/binary/calls/equations.rs) can assign 4 and 8 bytes. It requires a unique nonnegative whole-byte solution within the x86 return range. It bounds work at 32 sites, 256 paths and 4,096 call occurrences. Loops use their own checks.
+
+With `multi_call_cleanup = "pushes"`, an underdetermined system can also use separate groups of pushes. Every unresolved site must have a nonempty group and the proposed sizes must satisfy every return equation. This is a calling convention hypothesis. A push could save a register. The [host](src/ir/host.rs) must reject any actual return that violates the contract.
+
+`cleanup.tsv` records `zero` for the default, `return` or `loop` for one site, `paths` for a joint solution and `pushes` when push groups were needed. The [tests](tests/binary/bridge.rs) check argument order, separate cleanup sizes, early returns and faults.
 
 A recursive call or a call with an unavailable XMM argument can go to the host even when other calls to the same address link to Rust. Check `bridges.tsv` for the reason. The word interface carries no SIMD state. The host must supply any required XMM values from its own guest state or return an error.
 

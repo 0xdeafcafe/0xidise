@@ -422,3 +422,100 @@ fn loop_carried_frame_must_survive_every_back_edge() {
     code[5] = 0x45; // inc ebp
     assert!(profiled(OPT_IN, &code, &[]).skipped.contains_key(&0x1000));
 }
+
+#[test]
+fn shared_sites_use_constraints_from_other_returns() {
+    // The taken arm requires x+y = 12. The other requires x = 4.
+    let code = [
+        0x6a, 1, 0xff, 0xd0, // push 1; call eax
+        0x85, 0xc0, 0x74, 1, 0xc3, // test eax,eax; jz second; ret
+        0x6a, 2, 0x6a, 3, 0xff, 0xd1, 0xc3, // push 2; push 3; call ecx; ret
+    ];
+    let paths = profiled(&format!("{OPT_IN}\nmulti_call_cleanup='paths'"), &code, &[]);
+    assert_eq!(paths.indirect_sites[&(0x1000, 0x1002)], 4);
+    assert_eq!(paths.indirect_sites[&(0x1000, 0x100d)], 8);
+    assert!(
+        paths
+            .cleanup_report()
+            .contains("00001000\t0000100d\t8\tpaths")
+    );
+    let off = profiled(&format!("{OPT_IN}\nmulti_call_cleanup='off'"), &code, &[]);
+    assert!(off.skipped.contains_key(&0x1000));
+}
+
+const TWO_GROUPS: &[u8] = &[0x6a, 1, 0xff, 0xd0, 0x6a, 2, 0x6a, 3, 0xff, 0xd1, 0xc3];
+
+#[test]
+fn two_argument_groups_keep_separate_guest_contracts_and_fault_order() {
+    let t = profiled(OPT_IN, TWO_GROUPS, &[]);
+    assert_eq!(t.indirect_sites[&(0x1000, 0x1002)], 4);
+    assert_eq!(t.indirect_sites[&(0x1000, 0x1008)], 8);
+    assert_eq!(t.cleanup_report().matches("\tpushes\n").count(), 2);
+    let test = r#"
+struct Bus { step:usize, stop:usize }
+impl Bus {
+    fn record(&mut self)->Result<(),usize>{
+        self.step+=1;
+        if self.stop==self.step { Err(self.step) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error=usize;
+    fn read(&mut self,_:u32,_:u8)->Result<u32,usize>{unreachable!()}
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),usize>{
+        let expected=match self.step {
+            0=>(0xffc,1),1=>(0xff8,0x1004),3=>(0xffc,2),
+            4=>(0xff8,3),5=>(0xff4,0x100a),_=>panic!()
+        };
+        assert_eq!((a,x),expected);
+        assert_eq!(w,4);
+        self.record()
+    }
+}
+impl Host for Bus {
+    fn dispatch(&mut self,_:Transfer,_:u32,_:&[u32])->Result<u32,usize>{unreachable!()}
+}
+impl WordHost for Bus {
+    fn dispatch_words<const N:usize>(&mut self,target:u32,args:&[u32])->Result<[u32;N],usize>{
+        let (expected,sp,ret,cleanup,site)=match self.step {
+            2=>(1,0xff8,0x1004,4,0x1002),6=>(20,0xff4,0x100a,8,0x1008),_=>panic!()
+        };
+        assert_eq!((target,args[4],args[8],args[9],args[11]),(expected,sp,ret,cleanup,site));
+        self.record()?;
+        Ok([self.step as u32,20,30,40,60,70,80].as_slice().try_into().unwrap())
+    }
+}
+fn main(){
+    for stop in 1..=8 {
+        let mut bus=Bus{step:0,stop};
+        let got=ROOT(1,2,3,4,0x1000,6,7,8,&mut bus);
+        assert_eq!(got,if stop<8{Err(stop)}else{Ok(7)});
+        assert_eq!(bus.step,stop.min(7));
+    }
+}"#;
+    common::compile_and_run(
+        "two_groups",
+        &(t.source() + &test.replace("ROOT", &t.graph.functions[&0x1000].symbol)),
+    );
+}
+
+#[test]
+fn incomplete_or_contradictory_push_evidence_stays_skipped() {
+    for profile in [
+        "[target]\nabi='cdecl'\n[analysis]\nbridge_calls=true",
+        "[analysis]\nbridge_calls=true\nmulti_call_cleanup='paths'",
+        "[analysis]\nbridge_calls=true\nmulti_call_cleanup='off'",
+        "",
+    ] {
+        assert!(
+            profiled(profile, TWO_GROUPS, &[])
+                .skipped
+                .contains_key(&0x1000)
+        );
+    }
+    let mut conflicting = TWO_GROUPS[..10].to_vec();
+    conflicting.extend([0x83, 0xc4, 4, 0xc3]); // caller also discards a word
+    let t = profiled(OPT_IN, &conflicting, &[]);
+    assert!(t.skipped.contains_key(&0x1000));
+    assert!(t.indirect_sites.is_empty());
+}

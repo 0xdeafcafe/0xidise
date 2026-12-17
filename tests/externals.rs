@@ -298,6 +298,7 @@ fn binary_defaults_to_a_project_and_keeps_stdout_explicit() {
         "src/lib.rs",
         "entries.tsv",
         "candidates.tsv",
+        "boundaries.tsv",
         "controls.tsv",
         "profile.txt",
         "index.tsv",
