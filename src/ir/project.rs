@@ -22,6 +22,12 @@ struct Unit<'a> {
     views: Vec<&'a RecoveredStruct>,
 }
 
+#[derive(Default)]
+struct SharedUses {
+    callers: BTreeSet<u32>,
+    sites: usize,
+}
+
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
@@ -171,12 +177,14 @@ impl LinkedGraph {
             }
             readme.push('\n');
         }
-        readme.push_str("| Crate | Functions | Views | Direct imports |\n|---|---:|---:|---:|\n");
+        let mut shared_uses = BTreeMap::<u32, SharedUses>::new();
+        let mut crates = String::new();
+        crates.push_str("| Crate | Functions | Views | Direct imports |\n|---|---:|---:|---:|\n");
         for (name, unit) in &units {
             writeln!(root, "ox_{name} = {{ path = \"crates/{name}\" }}").unwrap();
             writeln!(exports, "pub use ::ox_{name}::*;").unwrap();
             let mut imports = BTreeMap::new();
-            for f in unit.functions.values() {
+            for (&caller, f) in &unit.functions {
                 for &target in &f.linked_targets {
                     if !unit.functions.contains_key(&target) {
                         if !units
@@ -188,12 +196,15 @@ impl LinkedGraph {
                             )));
                         }
                         imports.insert(target, self.functions[&target].symbol.as_str());
+                        let uses = shared_uses.entry(target).or_default();
+                        uses.sites += 1;
+                        uses.callers.insert(caller);
                         project.cross_crate_calls += 1;
                     }
                 }
             }
             writeln!(
-                readme,
+                crates,
                 "| [{name}](crates/{name}/README.md) | {} | {} | {} |",
                 unit.functions.len(),
                 unit.views.len(),
@@ -202,6 +213,24 @@ impl LinkedGraph {
             .unwrap();
             unit.write(name, imports, &mut files);
         }
+        if !shared_uses.is_empty() {
+            let mut ranked: Vec<_> = shared_uses.iter().collect();
+            ranked.sort_by_key(|(_, uses)| std::cmp::Reverse(uses.sites));
+            readme.push_str("## Most used shared functions\n\n| Function | Direct callers | Call sites |\n|---|---:|---:|\n");
+            for (id, uses) in ranked.into_iter().take(5) {
+                let (_, file, line) = &files.index[id];
+                let symbol = &self.functions[id].symbol;
+                writeln!(
+                    readme,
+                    "| [`{symbol}`]({file}#L{line}) | {} | {} |",
+                    uses.callers.len(),
+                    uses.sites
+                )
+                .unwrap();
+            }
+            readme.push_str("\n## Crates\n\n");
+        }
+        readme.push_str(&crates);
         files.add("Cargo.toml", root);
         files.add("src/lib.rs", exports);
         let mut index = String::from("entry\tsymbol\tcrate\tfile\tline\tcallees\n");
@@ -252,6 +281,13 @@ impl LinkedGraph {
                     .collect::<Vec<_>>()
                     .join(", ");
                 writeln!(list, "| `{id:08x}` | {} | {calls} |", link(id)).unwrap();
+            }
+            if name == "shared" && !shared_uses.is_empty() {
+                list.push_str("\n## Called from\n\n| Function | Direct callers |\n|---|---|\n");
+                for (id, uses) in &shared_uses {
+                    let callers = uses.callers.iter().map(link).collect::<Vec<_>>().join(", ");
+                    writeln!(list, "| {} | {callers} |", link(id)).unwrap();
+                }
             }
             files.add(&format!("crates/{name}/README.md"), list);
         }

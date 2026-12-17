@@ -418,6 +418,9 @@ pub(super) fn recover(
     // Discovery supplies callee-first order, so forwarding can follow any
     // number of direct links without traversing the guest graph recursively.
     for (id, f, plan) in bodies.iter_mut() {
+        if plan.transform.is_some() {
+            continue;
+        }
         let inputs: Vec<_> = f
             .inputs
             .iter()

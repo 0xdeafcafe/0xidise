@@ -1122,6 +1122,10 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         if plan.uses[i] > 0 {
             used_inputs.push(i);
             let mutable = if looping { "mut " } else { "" };
+            let name = plan
+                .transform
+                .as_ref()
+                .map_or(name.as_str(), |t| t.args[&i]);
             args.push(format!("{mutable}{name}: {}", ty.rust()));
         }
         scope.push(Some(Expr {
@@ -1152,7 +1156,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             ("memory", if plan.wide { "WideMemory" } else { "Memory" })
         };
         let mut name = prefix.to_owned();
-        while f.inputs.iter().any(|(param, _)| param == &name) {
+        while plan.transform.is_none() && f.inputs.iter().any(|(param, _)| param == &name) {
             name.push('_');
         }
         if plan.calls && plan.wide {
@@ -1205,7 +1209,9 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             arg.float = Some(name.clone());
         }
     }
-    if looping {
+    if let Some(transform) = &plan.transform {
+        source.push_str(&transform.body);
+    } else if looping {
         source.push_str("    'restart: loop {\n");
         block(
             &f.body,

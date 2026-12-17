@@ -448,6 +448,9 @@ pub(super) fn function(
         }
         views::children(b, p, |b, p| visit(b, p, defs, e));
     }
+    if let Some(transform) = &plan.transform {
+        return transform.name;
+    }
     let mut e = Effects::default();
     visit(&function.body, plan, defs, &mut e);
     // Both models can abstain. A descriptive name for a numeric function

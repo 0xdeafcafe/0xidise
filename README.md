@@ -1,8 +1,12 @@
 # 0xidise
 
-Leave your IR exposed to 0xidise and it starts to Rust.
+<p>
+  <img align="middle" width="54%" src="assets/warning.png" alt="Warning. Binaries may oxidise into suspiciously well-structured Rust.">
+  &emsp;&emsp;
+  <img align="middle" width="19%" src="assets/lifted-ir.png" alt="Oxidising agent, C air and lifted IR">
+</p>
 
-Give it a binary or [bring your own IR](REFERENCE.md#from-a-lift). 0xidise turns the bits it can make sense of into Rust and tells you where it got stuck.
+Give it a binary or [bring your own IR](REFERENCE.md#from-a-lift). 0xidise turns the bits it can make sense of into a Rust workspace and tells you where it got stuck.
 
 Wish I'd thought of this before rewriting Halo 2 the hard way.
 
@@ -16,21 +20,6 @@ cargo run --release -- binary app.exe
 cargo check --manifest-path app-rust/Cargo.toml --workspace --offline
 ```
 
-Open `app-rust/README.md`. Pick a crate, then follow a function straight to its Rust or any of the functions it calls.
-
-```text
-app-rust/
-├── Cargo.toml
-├── src/lib.rs         re-exports the recovered functions
-├── crates/
-│   ├── runtime/       guest memory and optional hooks
-│   ├── shared/        helpers used across crates
-│   └── …              recovered modules and groups
-├── index.tsv          address → crate, file, line and calls
-├── entries.tsv        what got through and what didn't
-└── blockers.tsv       which callees held up the most callers
-```
-
 Use `--out DIR` to pick a new directory. [Bring your own host](REFERENCE.md#external-calls) to run code that needs memory or external APIs.
 
 | Input | Support |
@@ -40,49 +29,91 @@ Use `--out DIR` to pick a new directory. [Bring your own host](REFERENCE.md#exte
 | Linux, x86 (ELF32) | Reads executables and shared objects |
 | Original Xbox (XBE) | Reads the extracted executable |
 
-## From this
+## What comes out?
 
-Two Halo 2 functions, in pseudocode.
-
-```text
-sub_0009ebe0: eax = 0x451e7c; ret
-sub_0009edc0: eax = 0x451e44; ret
-```
-
-## To this
+Take Halo 2. At `0x00142a60` there's a pile of packed SSE multiplies, adds and shuffles. Here's a bit of what the previous version emitted.
 
 ```rust
-pub mod unit {
-    pub fn enter_vehicle_label_addr() -> u32 {
-        0x451e7c_u32
-    }
-    pub fn exit_vehicle_label_addr() -> u32 {
-        0x451e44_u32
-    }
-    // ...
+let value_12 = Float32::add(Float32::mul(word_19, word_9), Float32::mul(word_18, word_12));
+let value_13 = Float32::add(Float32::mul(word_19, word_10), Float32::mul(word_18, word_13));
+let value_14 = Float32::add(Float32::mul(word_19, word_11), Float32::mul(word_18, word_14));
+```
+
+It's composing two 3D transforms. Follow the inputs all the way to each of the 13 output words and you can pick out the axes, scale and translation. Here's the same bit of maths in the generated `compose_transform_00142a60`.
+
+```rust
+let apply_basis = |[v_x, v_y, v_z]: [u32; 3]| -> [u32; 3] {
+    std::array::from_fn(|i| {
+        let x = Float32::mul(v_x, basis_x[i]);
+        let y = Float32::mul(v_y, basis_y[i]);
+        let z = Float32::mul(v_z, basis_z[i]);
+        Float32::add(x, Float32::add(y, z))
+    })
+};
+let axis_z = apply_basis([right_z_x, right_z_y, right_z_z]);
+write_vec3(memory, output.wrapping_add(28), axis_z)?;
+```
+
+Why the `u32`s? They're the bits of each float. [Float32](src/ir/float32.rs) keeps the NaN payloads. Even the order of the adds matters.
+
+The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Seven functions call it directly at 73 sites. Another 34 reach it through those callers.
+
+## Where does it go?
+
+The Halo 2 export has 3,830 functions in 33 implementation crates, with 540 calls across crate boundaries. Here's a slice of it.
+
+```text
+halo2-rust/
+├── Cargo.toml
+├── src/lib.rs                         re-exports the recovered functions
+├── crates/
+│   ├── runtime/                       memory and host interfaces
+│   ├── shared/src/
+│   │   └── part_000a5930.rs           compose_transform_00142a60
+│   ├── group_000ba160/                one of three crates that call it
+│   └── group_player_unit_weapon/src/modules/
+│       ├── player/
+│       ├── unit.rs
+│       └── weapon.rs
+├── index.tsv                          address → crate, file, line and calls
+├── entries.tsv                        what got through and what didn't
+└── blockers.tsv                       which callees held up the most callers
+```
+
+`group_000ba160` depends on the shared crate through Cargo.
+
+```toml
+ox_shared = { path = "../shared" }
+```
+
+Here's the import in its `src/lib.rs` and a call in `src/part_000ba160.rs`.
+
+```rust
+use ::ox_shared::compose_transform_00142a60;
+
+// ...
+let result_6 = self::compose_transform_00142a60(value_7, result_3, local_20_addr, memory)?;
+```
+
+Open the generated README to jump to the most used shared functions. Each crate links to its definitions and calls. The shared crate links back to the callers.
+
+## Where do the names come from?
+
+These two functions in `unit.rs` just load an address into EAX and return.
+
+```rust
+pub fn enter_vehicle_label_addr() -> u32 {
+    0x451e7c_u32
+}
+
+pub fn exit_vehicle_label_addr() -> u32 {
+    0x451e44_u32
 }
 ```
 
-No symbol map for this one. The addresses point at `unit-enter-vehicle` and `unit-exit-vehicle`. A neural net picks up `unit` across the strings. The return value tells us these functions give you the address of a label. Neither of them puts anyone in a vehicle.
+The addresses point at `unit-enter-vehicle` and `unit-exit-vehicle`. A neural net picks up `unit` across the strings. The return value tells us these functions give you the address of a label. Neither of them puts anyone in a vehicle.
 
-## What if there's no string in the function?
-
-At `0x002da010` in Halo 2, the function clears eight fields. A table at `0x411f28` gives us names for all eight offsets.
-
-```rust
-let arg_1_view = View002da010Base8(arg_1);
-arg_1_view.set_name(memory, 0u32)?;
-arg_1_view.set_cinfo_functions(memory, 0u32)?;
-arg_1_view.set_parent(memory, 0u32)?;
-arg_1_view.set_size_cinfo(memory, 0u32)?;
-arg_1_view.set_declared_enums(memory, 0u32)?;
-arg_1_view.set_num_declared_enums(memory, 0u32)?;
-arg_1_view.set_declared_members(memory, 0u32)?;
-arg_1_view.set_num_declared_members(memory, 0u32)?;
-Ok(arg_1)
-```
-
-The field names are inferred. We still don't have a good name for the type, hence `View002da010Base8`.
+Plenty of functions still get names like `sub_000ba160`. There's enough evidence to link the call, but very little to tell us what to call it.
 
 ## How it works
 
@@ -111,7 +142,7 @@ flowchart TD
 | 2. [Simplify](src/ir/simplify.rs) | Turn flag calculations back into comparisons and [stack offsets](src/ir/stack.rs) into locals. |
 | 3. [Link](src/ir/link.rs) | Turn [direct calls](src/binary/calls.rs) into Rust calls. Drop unused arguments and return extra registers only when a caller uses them. |
 | 4. [Recover fields](src/ir/views.rs) | Follow pointers across calls. If a field consistently points at another record, give it a typed accessor. |
-| 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Equivalent tests can become `contains`, `min`, `max` or `clamp`. |
+| 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Recover `contains`, `min`, `max` and `clamp`. Trace floating-point products back to [matrices and transforms](src/ir/transforms.rs). |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings, calls and neighbouring callbacks. |
 | 7. [Emit Rust](src/ir/emit.rs) | Recover loops, early returns, short-circuit conditions and `match`. |
 | 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together, pull out common helpers and link crates with Cargo path dependencies. |
@@ -155,7 +186,7 @@ Replay compares EAX and memory accesses against a separate lift and interpreter,
 | Other checks | Result |
 |---|---|
 | [x87](src/binary/lift/x87.rs) | 26 of 29 selected functions matched, six also in the loop column |
-| Halo 2 transform at `0x00142a60` | [Packed SSE](src/binary/lift/packed.rs) gets this one and 41 callers through. All 13 output words matched a handwritten transform composition across 4,096 finite inputs with separate buffers. |
+| Halo 2 transform at `0x00142a60` | All 13 words matched a handwritten reference on 4,096 finite inputs. The rewrite matched the previous export on 2,560 calls and 81,920 injected faults across 64 buffer layouts. |
 | Halo 2 CRC table | All 256 entries and five output registers matched, plus 780 injected memory faults across three buffer layouts |
 | Handwritten Halo 2 code | Four node mask routines matched on EAX and the final eight words across 4,096 calls |
 | Handwritten Halo 1 code | Still blocked on extended precision and an unsupported callee |

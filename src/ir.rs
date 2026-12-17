@@ -23,6 +23,7 @@ mod stack;
 mod suffix;
 mod symbols;
 mod topics;
+mod transforms;
 pub use symbols::{Record, Symbols};
 pub use topics::{Calibration, HitRate, ModuleHint, ModuleScore, StringIndex};
 mod validate;

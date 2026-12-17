@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Plan {
     pub restart: bool,
+    pub transform: Option<Box<transforms::Recovery>>,
     pub loop_slots: Option<(usize, usize)>,
     pub steps: Vec<counter::Step>,
     pub locals: std::collections::BTreeMap<usize, &'static str>,
@@ -494,6 +495,7 @@ fn block(
     }
     let mut plan = Plan {
         restart: false,
+        transform: None,
         loop_slots: links.loop_slots,
         steps: Vec::new(),
         locals: Default::default(),

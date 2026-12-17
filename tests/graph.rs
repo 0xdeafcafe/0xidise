@@ -402,6 +402,13 @@ fn cargo_workspace_runs_shared_calls_and_indexes_every_definition() {
     let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
     assert!(read("crates/topic_queue/Cargo.toml").contains("path = \"../shared\""));
     assert!(read("crates/topic_queue/README.md").contains("../../crates/shared/src/"));
+    let root = read("README.md");
+    assert!(root.contains("](crates/shared/src/"));
+    assert!(root.contains("| 2 | 2 |"));
+    let shared = read("crates/shared/README.md");
+    let (_, back_links) = shared.split_once("## Called from").unwrap();
+    assert!(back_links.contains("../../crates/topic_queue/src/"));
+    assert!(back_links.contains("../../crates/topic_pool/src/"));
     let index = read("index.tsv");
     assert_eq!(index.lines().count(), 4);
     for row in index.lines().skip(1) {

@@ -343,6 +343,7 @@ impl Linker {
             return Err(error("duplicate link target"));
         }
         let mut plan = validate::analyse(body, layout, self, true)?;
+        plan.transform = transforms::recover(body, &plan).map(Box::new);
         if self.can_loop(body, layout) {
             flow::tail_loops(&body.body, &mut plan, target, body.inputs.len())?;
         }
@@ -425,7 +426,8 @@ impl Linker {
     ) -> Result<RustFunction, Error> {
         let plan = validate::analyse(function, layout, self, false)?;
         let body = simplify::run(function, &plan);
-        let plan = validate::analyse(&body, layout, self, true)?;
+        let mut plan = validate::analyse(&body, layout, self, true)?;
+        plan.transform = transforms::recover(&body, &plan).map(Box::new);
         Ok(emit::render(&body, &plan, "candidate"))
     }
 

@@ -188,7 +188,7 @@ memory.write_words(destination, 1, [y, z])?;
 
 The [exporter](src/ir/project.rs) writes a library called `oxidised`. Import it as a path dependency or use individual crates. No network access is needed to build them.
 
-* Each crate's README links functions to definitions and callees. Search `index.tsv` by address or symbol.
+* The workspace README links the five shared functions with the most call sites and counts distinct direct callers separately. Crate READMEs link to definitions and callees. The shared crate also links back to each caller. Search `index.tsv` by address or symbol.
 * Callers share an `ox_shared` dependency for ungrouped leaves with multiple callers, no shared views and no host calls.
 * Direct calls elsewhere, shared views and common module names keep functions together. Named groups and groups with at least eight functions get their own crates. Smaller groups share crates by behaviour, up to 1,024 functions each.
 * `ox_runtime` supplies the common memory and host interfaces. Two independent crates can still touch the same guest memory.
@@ -277,6 +277,8 @@ The [model](examples/train_layouts.rs) scores the table and access pattern. A sc
 `Unary::I32ToF32` converts a signed 32-bit integer to binary32. `Unary::F32Sqrt` and `Binary::F32Add`, `F32Sub`, `F32Mul`, `F32Div` use `u32` bits at the boundary. The adapter must allow Rust's scalar rounding and NaN behaviour or explicitly handle differences. `F32Eq`, `F32Lt` and `F32Unordered` compare two binary32 bit patterns and return a boolean. Unordered is true if either input is NaN. [Tests](tests/math.rs).
 
 For explicit NaN bits use `F32QuietAdd`, `F32QuietSub`, `F32QuietMul`, `F32QuietDiv` and `F32QuietSqrt`. They preserve the first NaN's sign and payload, set its quiet bit and return `0xffc00000` for invalid arithmetic on numbers. The x86 frontend uses this policy for scalar SSE. x87 has its own operand selection rules.
+
+[Transform recovery](src/ir/transforms.rs) follows the values stored by a straight-line function returning its destination pointer. It checks all nine dot products for a 3×3 matrix multiply, plus any translation and uniform scale. Both inputs and the destination must use the same field offsets. The [emitter](src/ir/transforms/emit.rs) preserves operand order, grouping, memory access widths and fault order. If any lane disagrees or a read is missing, ordinary emission takes over. [Tests](tests/transforms.rs).
 
 Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::source()` includes it once when needed. For standalone functions where `uses_float32()` is true, import `oxidise::ir::Float32` or include `FLOAT32_SOURCE` once.
 
