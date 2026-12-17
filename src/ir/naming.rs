@@ -406,7 +406,127 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
     roles
 }
 
-// Summarise only known field effects. These templates keep the guest
+// A predicted field role can describe a getter only when the function
+// returns that exact load. Fixed-address transfers need no domain guess.
+// Check the whole effect sequence, including unused reads and fences.
+fn memory_leaf(f: &Function, plan: &Plan) -> Option<&'static str> {
+    use Value::{Literal, Slot};
+    let (Exit::Return(result) | Exit::ReturnWithStack { value: result, .. }) = f.body.exit else {
+        return None;
+    };
+    let mut effects = f
+        .body
+        .ops
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, op)| op.has_effect());
+    let first = effects.next()?;
+    let second = effects.next();
+    let third = effects.next();
+    if effects.next().is_some() {
+        return None;
+    }
+    let input = |v| matches!(v, Slot(i) if i < f.inputs.len());
+    // All operations before the final store in these shapes produce a slot.
+    let slot = |i| Slot(f.inputs.len() + i);
+    let absolute = |v| matches!(v, Literal(Type::U32, _));
+    match (first, second, third) {
+        ((i, Op::Load { address, ty }), None, None) if result == slot(i) => {
+            if absolute(address) && ty == Type::U32 {
+                return Some("read_u32");
+            }
+            let field = plan.fields.get(&i)?;
+            if field.record.is_some() || field.repeated {
+                return None;
+            }
+            match field.role? {
+                "pointer" => Some("read_pointer"),
+                "index" => Some("read_index"),
+                "flags" => Some("read_flags"),
+                "tag" => Some("read_tag"),
+                "counter" => Some("read_counter"),
+                "shift" => Some("read_shift"),
+                "limit" => Some("read_limit"),
+                "callback" => Some("read_callback"),
+                _ => None,
+            }
+        }
+        ((_, Op::Store { address, value }), None, None)
+            if absolute(address) && (input(result) || result == value) =>
+        {
+            match value {
+                Literal(Type::U32, 0) => Some("clear_u32"),
+                Literal(Type::U32, _) => Some("write_u32"),
+                Slot(id) if input(value) && plan.types[id] == Type::U32 => Some("write_u32"),
+                _ => None,
+            }
+        }
+        (
+            (
+                i,
+                Op::Load {
+                    address: from,
+                    ty: Type::U32,
+                },
+            ),
+            Some((_, Op::Store { address: to, value })),
+            None,
+        ) if absolute(from)
+            && absolute(to)
+            && from != to
+            && value == slot(i)
+            && (input(result) || result == value) =>
+        {
+            Some("copy_u32")
+        }
+        (
+            (
+                i,
+                Op::Load {
+                    address: a,
+                    ty: Type::U32,
+                },
+            ),
+            Some((
+                j,
+                Op::Load {
+                    address: b,
+                    ty: Type::U32,
+                },
+            )),
+            Some((
+                _,
+                Op::Store {
+                    address,
+                    value: Slot(out),
+                },
+            )),
+        ) if absolute(a)
+            && absolute(b)
+            && absolute(address)
+            && (input(result) || result == Slot(out)) =>
+        {
+            let Op::Binary(op, lhs, rhs) = f.body.ops[out.checked_sub(f.inputs.len())?] else {
+                return None;
+            };
+            if (lhs, rhs) != (slot(i), slot(j)) && (lhs, rhs) != (slot(j), slot(i)) {
+                return None;
+            }
+            use Binary::*;
+            match op {
+                F32Add | F32QuietAdd => Some("store_f32_sum"),
+                F32Sub | F32QuietSub => Some("store_f32_difference"),
+                F32Mul | F32QuietMul => Some("store_f32_product"),
+                F32Div | F32QuietDiv => Some("store_f32_quotient"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+// Summarise known effects. These templates keep the guest
 // address in the symbol and leave arbitrary or mixed calls unnamed.
 pub(super) fn function(
     function: &Function,
@@ -471,6 +591,9 @@ pub(super) fn function(
             (Concept::Clamp, Clamp(..)) => return "clamp",
             _ => {}
         }
+    }
+    if let Some(name) = memory_leaf(function, plan) {
+        return name;
     }
     if plan.calls || e.unknown {
         return "sub";

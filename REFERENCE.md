@@ -86,6 +86,10 @@ In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot
 | `unanchored_call` | Discovery saw a call elsewhere, outside this walk. |
 | `data_overlap`, `data_only` | A data pointer remains. In the first case another speculative decode spans the address. |
 
+[Coverage](src/binary/coverage.rs) counts each candidate once. In `coverage.tsv`, `image` includes image seeds and direct calls reached from those seeds. `disconnected` counts direct calls reached only after adding the other call targets. An image-reachable block or overlapping instruction takes precedence over such a call. `control_flow` groups switch cases, branches and fallthroughs. The other tiers keep their names from the table. Each tier describes how the decoder reached the address.
+
+`coverage_blockers.tsv` groups skips by the caller's tier, immediate failure and underlying failure. Use `Translation::coverage_report()` and `coverage_blocker_report()` to get the same tables in memory.
+
 With `exclude_instruction_interiors = true`, only `instruction_interior` entries without a direct call in the raw evidence are skipped. Both reports retain those addresses. The filter can discard working translations, so the benchmark leaves it off.
 
 ### Image and calling constraints
@@ -96,7 +100,7 @@ Some compilers call a helper to set up or tear down a frame. The helper moves it
 
 Both paths keep the actual memory accesses. If the moved address differs from the continuation, the caller stops with `TargetError` before it resumes. This sets `checks_target`, just like a [jump table](#jump-tables). If an entry reaches a shared teardown without an established frame, host mode can retry through the usual [guest call](#guest-calls) checks.
 
-A call can obscure EBP, or the code can save a frame pointer to memory and read it back later. The [stack checker](src/ir/stack.rs) tracks fixed stack slots, drops overwritten saves and keeps only facts shared by both arms of a join. It uses this evidence to decide where to try a runtime check. The Rust still uses the actual register or loaded word. At return it compares ESP with the entry ESP. A mismatch gives `FrameError { expected, actual }`. Earlier accesses can fault and earlier writes remain visible. A known imbalance or a missing original frame still blocks translation.
+An aligned frame can save the original ESP in EBX, EBP, ESI or EDI. A call may change that register. The lifter follows its corresponding result across calls and loop back edges, including through compact return tuples. The [stack checker](src/ir/stack.rs) tracks fixed stack slots, drops overwritten saves and keeps only facts shared by both arms of a join. It uses this evidence to decide where to try a runtime check. The Rust still uses the actual register or loaded word. At return it compares ESP with the entry ESP. A mismatch gives `FrameError { expected, actual }`. Earlier accesses can fault and earlier writes remain visible. A known imbalance or a missing original frame still blocks translation.
 
 With `checks_frame = true` in `entries.tsv`, the memory error type must implement `From<FrameError>`. The generated hooks preserve the error as `HookError::Frame`. The unit error type discards the details. Set `analysis.runtime_stack_checks` to false for static checks only.
 
@@ -108,11 +112,15 @@ If a caller consumes a changed register, the callee returns a tuple with EAX fir
 
 [32-bit division](src/binary/lift/divide.rs) uses EDX:EAX as the dividend. `div` and `idiv` return the quotient in EAX and remainder in EDX. A memory fault comes first. A zero divisor or overflowing quotient stops execution before either register changes. The flags become unknown.
 
+[Unlocked exchanges](src/binary/lift/instructions.rs) capture the effective address before updating registers. A failed `cmpxchg` still writes back the old destination. `xadd` returns the old destination through its source operand. Locked forms remain unsupported. Cache prefetch hints produce no guest data accesses. `inc` and `dec` preserve a known carry.
+
 [Carry and shifts](src/binary/lift/carry.rs) covers `adc`, `sbb`, single-step `rcl` and `rcr`, and double shifts (`shld` and `shrd`). Memory destinations preserve the read and write as separate fault points, even when the effective count is zero. Reading a flag with no known definition blocks translation.
 
 [Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. A jump straight to the test can skip the first iteration. A backward jump to a straight-line return sequence is an exit. Loop discovery resolves a direct call's stack cleanup even if another branch skips the call and reaches the next iteration first. Constant `lea esp, [esp + offset]` adjustments count towards the stack balance. Stack offsets must agree at joins and balance on every back edge. Defined scalar XMM lanes can pass between iterations. [Balanced headers](tests/binary/loop_flow.rs) can share one Rust loop. Two use a Boolean to pick where to resume. More use a numeric index. Each extra header costs one branch level. If the address range leaves a cycle unresolved, the lifter checks which reachable instructions can get back to the header. That includes out-of-line loop arms and excludes shared cleanup blocks. An unresolved stack adjustment takes priority over this retry. Unsupported edges and conflicting stack offsets can still block translation.
 
-`movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order. [Comparisons and scans](src/binary/lift/compare.rs) handle `cmps` and `scas` for bytes, words and dwords. With `repe` or `repne`, a zero count leaves the flags untouched. Otherwise the final comparison supplies them.
+A [guarded jump table or repeated transfer inside a loop](tests/binary/flow_recovery.rs) can rejoin the outer loop. Each repeated transfer needs a known direction and balanced stack at its resume point. Switch dispatch checks the live table target before executing the case.
+
+Single-step `lods` updates the accumulator and source index. `movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order. [Comparisons and scans](src/binary/lift/compare.rs) handle `cmps` and `scas` for bytes, words and dwords. With `repe` or `repne`, a zero count leaves the flags untouched. Otherwise the final comparison supplies them.
 
 [Scalar SSE](src/binary/lift/scalar.rs) tracks single-precision loads, stores, arithmetic, square root, signed integer conversion and comparisons. Arithmetic quiets the first NaN input or returns the negative indefinite NaN for invalid numeric operations. Scalar min and max keep the second operand on ties and unordered inputs. The return projection excludes XMM registers. With exceptions masked, `cvttss2si` (`F32TruncToI32`) rounds toward zero and returns `i32::MIN` for NaN, infinity and out-of-range results.
 
@@ -120,9 +128,11 @@ Legacy `cmpss` and `cmpps` select one of eight predicates with the low three imm
 
 [Packed SSE](src/binary/lift/packed.rs) tracks four lanes per XMM register. Moves, shuffles, unpacking, bitwise operations, arithmetic, min, max and square root preserve lane order and rounding. A scalar memory load clears the high lanes. A scalar register move preserves them. Each incoming lane used by the function becomes a `u32` argument carrying the original float bits. In `used_inputs`, slots 0–7 are the integer registers and `8 + 4 * register + lane` identifies an XMM word, low word first. For example, `xmm7_0` is slot 36. Linked callers forward only the required lanes. A call invalidates every XMM lane, including the ones supplied on entry. A store needs every lane it writes. [Examples and fault tests](tests/binary/packed.rs).
 
-[x87](src/binary/lift/x87.rs) assumes an empty stack on entry. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. The stack must balance at calls, returns and loop back edges. It tracks binary32 loads and stores, signed 16/32-bit integer loads, zero, one, copies, swaps, sign changes and absolute values. A single add, subtract, multiply, divide or square root on exact binary32 inputs can round at the binary32 store. A result that might have lost precision can't feed another arithmetic operation. This also applies to 32-bit integer loads. Invalid arithmetic on numbers produces the negative indefinite NaN. NaN operands are quieted with x87 payload selection, including destination priority on ties. Comparisons can set integer flags directly or feed `fnstsw ax` followed by `sahf` or a supported `test ah`. The full status word, other precision modes and x87 return values are outside the projection.
+[x87](src/binary/lift/x87.rs) starts with an empty stack. A call, return or loop back edge requires a balanced stack. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. Runtime changes to the control word, the full status word and floating-point returns in ST(0) remain outside this model.
 
-With masked exceptions, `fist` and `fistp` store signed 16 or 32-bit integers. Exact binary32 inputs support nearest-even and truncation. For nearest-even products of two binary32 inputs the lifter keeps both operands and rounds the exact product once. An original integer load can keep its full value. Invalid conversions produce the signed minimum for the destination width. Other cases that need unavailable precision stay skipped.
+[Extended](src/ir/extended.rs) keeps a 64-bit significand and a 15-bit exponent. Binary32 and signed word or dword loads widen exactly. Add, subtract, multiply, divide and square root round each result to extended precision. Invalid numeric operations yield the negative indefinite NaN. NaNs propagate by quiet bit, then payload, then destination priority. Comparisons feed integer flags directly or go through `fnstsw ax` and `sahf` or a supported `test ah`.
+
+`fst` rounds the stored copy to binary32. The original stays on the stack. For example, adding one to 2⁵³, storing and subtracting 2⁵³ still gives one. `fist` and `fistp` store signed 16-bit or 32-bit integers with nearest-even rounding or truncation under the selected mode. Invalid conversions produce the signed minimum for that width.
 
 By default, undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can normally nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
@@ -152,11 +162,11 @@ If no input completes, the harness retries with direct decoding where the refere
 
 Longer traces get up to 65,536 instructions and 16,384 accesses. The harness tries seven of the original inputs, then file-backed memory outside the synthetic stack, then a calendar record for 19 January 2038 at 03:14:07 UTC as the first argument. The extended and long passes stop at the first complete input. These inputs are specific to the benchmark.
 
-The main table includes 16 entries with relocated returns. Fifteen complete within those limits. Halo 2 at `0x00210280` needs the higher repetition limit below. Its full trace and all 2,172 fault prefixes match.
+The main table includes 17 entries with relocated returns. Sixteen complete within those limits. Halo 2 at `0x00210280` needs the higher repetition limit below. Its full trace and all 2,172 fault prefixes match.
 
-Eight long loops complete with up to 2 million instructions, 500,000 data accesses and file-backed memory outside the synthetic stack and input buffers. Four more complete with the repeated string limit raised to 65,536. These runs check the complete trace and inject faults at powers of two and at the final access.
+Eight long loops complete with up to 2 million instructions, 500,000 data accesses and file-backed memory outside the synthetic stack and input buffers. Six more complete with the repeated string limit raised to 65,536. These runs check the complete trace and inject faults at powers of two and at the final access.
 
-Four Burnout 3 routines complete with dedicated inputs. A one-item list, aligned buffers, a record matching the requested category and an empty circular list match 587, 453, 1,019 and 21 fault prefixes respectively. All sixteen extra returns are separate from the main counts.
+Four Burnout 3 routines complete with dedicated inputs. A one-item list, aligned buffers, a record matching the requested category and an empty circular list match 587, 453, 1,019 and 21 fault prefixes respectively. All eighteen extra returns are separate from the main counts.
 
 A separate pass tries 112 inputs per standalone entry marked `checks_target`, using file-backed table data and small integer indices. It counts only completed calls that take an indirect jump or switch, with at most 1,024 data accesses. It checks every fault prefix again. A default branch alone cannot pass this check.
 
@@ -371,6 +381,8 @@ For each contiguous table of 3–128 function pointers, `callback_table` records
 
 `calibrate()` hides each function's strings in one of five folds. For call graph suggestions, `rate(&ranked)` measures exact token matches by score decile. For tables it measures agreement with the module inferred from the hidden strings. `preferred` requires at least ten trials and a smoothed hit rate of 75%. Tables also need a 50% token match estimate across all masked predictions. The original source names are still unknown.
 
+[Operation names](src/ir/naming.rs) come from the data flow. A fixed-address word copy can become `copy_u32`. Two loads and a store can become `store_f32_difference` if the subtraction uses those exact loads and supplies the stored result. A getter can borrow the model's field role when it returns the field directly.
+
 [Known names](src/ir/symbols.rs) take priority. Supply `symbols.functions` by address, `globals` by address and width, or a `Record` at a function and input index. A layout must agree with the accessed offsets and widths. [Executable examples](tests/symbols.rs).
 
 ## Layout evidence
@@ -398,6 +410,8 @@ The [model](examples/train_layouts.rs) scores the table and access pattern. A sc
 For explicit NaN bits use `F32QuietAdd`, `F32QuietSub`, `F32QuietMul`, `F32QuietDiv` and `F32QuietSqrt`. They preserve the first NaN's sign and payload, set its quiet bit and return `0xffc00000` for invalid arithmetic on numbers. The x86 frontend uses this policy for scalar SSE. x87 has its own operand selection rules.
 
 [Transform recovery](src/ir/transforms.rs) follows the values stored by a straight-line function returning its destination pointer. It checks all nine dot products for a 3×3 matrix multiply, plus any translation and uniform scale. Both inputs and the destination must use the same field offsets. The [emitter](src/ir/transforms/emit.rs) preserves operand order, grouping, memory access widths and fault order. If any lane disagrees or a read is missing, ordinary emission takes over. [Tests](tests/transforms.rs).
+
+The portable IR represents extended intermediates as `Type::F80`. Use `Unary::F32ToF80` for raw binary32 bits and `F80Quiet` for a masked load. `I32ToF80` widens a signed dword. `F80Relation` encodes less, equal, greater and unordered as binary32 −1, 0, 1 and NaN for comparison with zero. Integer operations, casts and raw literals cannot construct an extended value. Generated projects include [Extended](src/ir/extended.rs) only when needed. For a single function with `uses_extended()`, import `oxidise::ir::Extended` or include `EXTENDED_SOURCE` once.
 
 Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::source()` includes it once when needed. For standalone functions where `uses_float32()` is true, import `oxidise::ir::Float32` or include `FLOAT32_SOURCE` once.
 

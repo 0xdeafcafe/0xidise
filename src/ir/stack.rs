@@ -292,7 +292,7 @@ impl Trial {
 pub(crate) fn guard_returns(
     f: &mut super::Function,
     layout: StackLayout,
-    preserved: impl Fn(Value, &[Value]) -> Option<(usize, Value)>,
+    preserved: impl Fn(Value, &[Value], usize) -> Option<Value>,
 ) -> bool {
     // A loop may pass a saved frame through several calls. Accept only the
     // same input or its corresponding call result on every back edge.
@@ -300,20 +300,20 @@ pub(crate) fn guard_returns(
         block: &Block,
         mut next: usize,
         index: usize,
-        value: Value,
-        preserved: &impl Fn(Value, &[Value]) -> Option<(usize, Value)>,
+        mut aliases: Vec<Value>,
+        preserved: &impl Fn(Value, &[Value], usize) -> Option<Value>,
     ) -> bool {
         next += block.ops.iter().filter(|op| op.produces_value()).count();
         match &block.exit {
             Exit::Branch { yes, no, .. } => {
-                carried(yes, next, index, value, preserved)
-                    && carried(no, next, index, value, preserved)
+                carried(yes, next, index, aliases.clone(), preserved)
+                    && carried(no, next, index, aliases, preserved)
             }
             Exit::Join { next: child, .. } | Exit::Call { next: child, .. } => carried(
                 child,
                 next + block.exit.child_slots(),
                 index,
-                value,
+                aliases,
                 preserved,
             ),
             Exit::CallMany {
@@ -322,15 +322,18 @@ pub(crate) fn guard_returns(
                 next: child,
                 results,
             } => {
-                let after = match preserved(*target, arguments) {
-                    Some((reg, before)) if before == value && reg < results.len() => {
-                        Slot(next + reg)
+                // Several result registers can carry the same saved frame.
+                // Follow each through the loop and let the latch select it.
+                for reg in 0..results.len() {
+                    if let Some(before) = preserved(*target, arguments, reg)
+                        && aliases.contains(&before)
+                    {
+                        aliases.push(Slot(next + reg));
                     }
-                    _ => value,
-                };
-                carried(child, next + results.len(), index, after, preserved)
+                }
+                carried(child, next + results.len(), index, aliases, preserved)
             }
-            Exit::Continue(args) => args.get(index) == Some(&value),
+            Exit::Continue(args) => args.get(index).is_some_and(|v| aliases.contains(v)),
             _ => true,
         }
     }
@@ -339,7 +342,7 @@ pub(crate) fn guard_returns(
         block: &mut Block,
         mut exact: Frame,
         mut trial: Trial,
-        preserved: &impl Fn(Value, &[Value]) -> Option<(usize, Value)>,
+        preserved: &impl Fn(Value, &[Value], usize) -> Option<Value>,
     ) -> bool {
         for &op in &block.ops {
             if op.produces_value() {
@@ -370,7 +373,13 @@ pub(crate) fn guard_returns(
                 trial.saves.clear();
                 for (i, &before) in initial.iter().enumerate() {
                     if let Some(offset) = trial.frame.offset(before)
-                        && carried(body, start + initial.len(), i, Slot(start + i), preserved)
+                        && carried(
+                            body,
+                            start + initial.len(),
+                            i,
+                            vec![Slot(start + i)],
+                            preserved,
+                        )
                     {
                         trial.frame.offsets[start + i] = Offset::Fixed(offset);
                     }
@@ -386,11 +395,12 @@ pub(crate) fn guard_returns(
                 next,
                 results,
             } => {
-                if let Some((index, before)) = preserved(*target, arguments)
-                    && index < results.len()
-                    && let Some(offset) = trial.frame.offset(before)
-                {
-                    trial.frame.offsets[start + index] = Offset::Fixed(offset);
+                for index in 0..results.len() {
+                    if let Some(before) = preserved(*target, arguments, index)
+                        && let Some(offset) = trial.frame.offset(before)
+                    {
+                        trial.frame.offsets[start + index] = Offset::Fixed(offset);
+                    }
                 }
                 walk(next, exact, trial, preserved)
             }
@@ -467,7 +477,7 @@ mod tests {
     fn a_spill_uses_the_actual_reload_and_faults_before_the_frame_check() {
         let mut f = spilled();
         assert!(f.compile_with_stack(LAYOUT).is_err());
-        assert!(guard_returns(&mut f, LAYOUT, |_, _| None));
+        assert!(guard_returns(&mut f, LAYOUT, |_, _, _| None));
         let code = f.compile_with_stack(LAYOUT).unwrap();
         assert!(code.checks_frame);
         let source = crate::ir::MEMORY_SOURCE.to_owned() + &code.source;
@@ -526,7 +536,7 @@ fn main() {
         ] {
             let mut f = spilled();
             f.body.ops[index] = replacement;
-            assert!(!guard_returns(&mut f, LAYOUT, |_, _| None));
+            assert!(!guard_returns(&mut f, LAYOUT, |_, _, _| None));
         }
         for address in [Slot(2), 92u32.into()] {
             let mut f = spilled();
@@ -537,7 +547,7 @@ fn main() {
                     value: Literal(Type::U8, 0),
                 },
             );
-            assert!(!guard_returns(&mut f, LAYOUT, |_, _| None));
+            assert!(!guard_returns(&mut f, LAYOUT, |_, _, _| None));
         }
     }
 
@@ -617,7 +627,7 @@ fn main() {
                     },
                 },
             };
-            assert_eq!(guard_returns(&mut f, LAYOUT, |_, _| None), matches);
+            assert_eq!(guard_returns(&mut f, LAYOUT, |_, _, _| None), matches);
             assert_eq!(f.compile_with_stack(LAYOUT).is_ok(), matches);
         }
     }

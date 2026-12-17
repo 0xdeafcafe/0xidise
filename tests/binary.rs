@@ -686,16 +686,28 @@ fn main(){
 }
 
 #[test]
-fn x87_rejects_lost_precision_and_unmodelled_stack_effects() {
+fn x87_never_rounds_a_live_stack_slot_at_a_store() {
+    // (x + 1) - x. Storing the sum must leave its low bit on the stack.
+    float_leaf(
+        "x87-chain",
+        &[
+            0xd9, 0, 0xd9, 0xe8, 0xde, 0xc1, 0xd9, 0x11, 0xd8, 0x20, 0xd9, 0x19, 0xc3,
+        ],
+        r#"
+fn main() {
+    for power in [24, 53, 54, 63, 64] {
+        let x = (power + 127) << 23;
+        let result = if power == 64 { 0 } else { 1f32.to_bits() };
+        assert_eq!(run(x), [x, result]);
+    }
+}"#,
+    );
+}
+
+#[test]
+fn x87_rejects_unmodelled_stack_effects() {
     for (code, reason) in [
-        // (2^24 + 1) - 2^24 would be zero with an intermediate f32 rounding.
-        (
-            &[
-                0xd9, 0, 0xd9, 0xe8, 0xde, 0xc1, 0xd8, 0x20, 0xd9, 0x19, 0xc3,
-            ][..],
-            "needs extended precision",
-        ),
-        (&[0xd9, 0x19, 0xc3], "unknown x87 input"),
+        (&[0xd9, 0x19, 0xc3][..], "unknown x87 input"),
         (&[0xd9, 0, 0xc3], "live x87 stack at boundary"),
         (
             &[0xd9, 0xe8, 0x49, 0x75, 0xfb, 0xd9, 0x19, 0xc3],
@@ -995,12 +1007,17 @@ fn main(){
         assert!(t.skipped[&0x1020].contains("unsupported SSE"));
         assert_eq!(t.skipped[&0x1000], "unsupported callee");
     }
-    // A prior arithmetic result may be rounded in binary32 but still
-    // have extra precision on the x87 stack. Refuse that comparison.
-    let x87 = [0xd9, 1, 0xd9, 0, 0xd9, 0xfa, 0xdf, 0xf1, 0xdd, 0xd8, 0xc3];
-    assert_eq!(
-        profiled("", &x87, &[]).skipped[&0x1000],
-        "needs extended precision"
+    // sqrt(2) is larger than its nearest binary32 value. Premature
+    // rounding would report equality here.
+    compiled_leaf(
+        "extended-compare",
+        &[
+            0xd9, 1, 0xd9, 0, 0xd9, 0xfa, 0xdf, 0xf1, 0xdd, 0xd8, 0x0f, 0x97, 0xc0, 0xc3,
+        ],
+        r#"
+fn main() {
+    assert_eq!(ROOT(0,4,|a,_|Ok::<_,()>(if a==0 {2f32.to_bits()} else {0x3fb504f3})), Ok(1));
+}"#,
     );
 }
 
@@ -1524,14 +1541,22 @@ mod packed;
 #[path = "binary/segments.rs"]
 mod segments;
 
+#[path = "binary/boundary_report.rs"]
+mod boundary_report;
 #[path = "binary/bridge.rs"]
 mod bridge;
+#[path = "binary/flow_recovery.rs"]
+mod flow_recovery;
+#[path = "binary/instructions.rs"]
+mod instructions;
 #[path = "binary/joins.rs"]
 mod joins;
 #[path = "binary/jump_table.rs"]
 mod jump_table;
 #[path = "binary/loop_flow.rs"]
 mod loop_flow;
+#[path = "binary/stack_contracts.rs"]
+mod stack_contracts;
 #[path = "binary/stack_helpers.rs"]
 mod stack_helpers;
 

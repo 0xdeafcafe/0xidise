@@ -1,6 +1,8 @@
 //! Offline 32-bit x86 analysis. No execution, project symbols or plugins.
 //! Functions project EAX and ordered data memory accesses. See [Translation].
 mod calls;
+mod coverage;
+pub use coverage::BoundaryTier;
 mod discover;
 pub use discover::{Boundary, BoundaryKind};
 mod externals;
@@ -71,6 +73,8 @@ impl Translation {
             ("entries.tsv", self.report()),
             ("candidates.tsv", self.candidate_report()),
             ("boundaries.tsv", self.boundary_report()),
+            ("coverage.tsv", self.coverage_report()),
+            ("coverage_blockers.tsv", self.coverage_blocker_report()),
             ("blockers.tsv", self.blocker_report()),
             ("controls.tsv", self.control_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),

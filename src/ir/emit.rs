@@ -9,6 +9,7 @@ impl Type {
             Self::U16 => "u16",
             Self::U32 => "u32",
             Self::U64 => "u64",
+            Self::F80 => "Extended",
         }
     }
     fn signed(self) -> &'static str {
@@ -17,7 +18,7 @@ impl Type {
             Self::U16 => "i16",
             Self::U32 => "i32",
             Self::U64 => "i64",
-            Self::Bool => unreachable!(),
+            Self::Bool | Self::F80 => unreachable!(),
         }
     }
 }
@@ -138,6 +139,15 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 }
             };
             match op {
+                Unary::F32ToF80 => (format!("Extended::from_f32({})", v.text), true),
+                Unary::I32ToF80 => (format!("Extended::from_i32({})", v.text), true),
+                Unary::F80Quiet => (format!("{x}.quiet()"), true),
+                Unary::F80Neg => (format!("{x}.flipped()"), true),
+                Unary::F80Abs => (format!("{x}.abs()"), true),
+                Unary::F80Sqrt => (format!("{x}.sqrt()"), true),
+                Unary::F80ToF32 => (format!("{x}.to_f32()"), true),
+                Unary::F80TruncToI32 => (format!("{x}.trunc_i32()"), true),
+                Unary::F80RoundToI32 => (format!("{x}.round_i32()"), true),
                 Unary::Not => (format!("!{x}"), false),
                 Unary::Neg => (format!("{x}.wrapping_neg()"), true),
                 Unary::SwapBytes => (format!("{x}.swap_bytes()"), true),
@@ -189,6 +199,13 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 (format!("{x}.{m}({arg})"), true)
             };
             match op {
+                F80Add => method("plus"),
+                F80Sub => method("minus"),
+                F80ReverseSub => method("reverse_minus"),
+                F80Mul => method("times"),
+                F80Div => method("over"),
+                F80ReverseDiv => method("reverse_over"),
+                F80Relation => method("relation"),
                 Add => method("wrapping_add"),
                 Sub => method("wrapping_sub"),
                 Mul => method("wrapping_mul"),

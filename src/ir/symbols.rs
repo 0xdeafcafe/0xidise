@@ -194,6 +194,9 @@ impl LinkedGraph {
         if self.functions.values().any(RustFunction::uses_float32) {
             out.push_str(FLOAT32_SOURCE);
         }
+        if self.functions.values().any(RustFunction::uses_extended) {
+            out.push_str(EXTENDED_SOURCE);
+        }
         for view in &self.structs {
             writeln!(out, "{}", view.source).unwrap();
         }
@@ -223,6 +226,9 @@ impl LinkedGraph {
                 }
                 if f.uses_float32() {
                     imports.insert("Float32");
+                }
+                if f.uses_extended() {
+                    imports.insert("Extended");
                 }
                 if f.calls_host {
                     imports.insert(if f.calls_word_host {

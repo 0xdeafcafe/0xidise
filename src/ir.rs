@@ -10,6 +10,10 @@ mod emit;
 pub use division::DivideError;
 /// Include once for standalone functions with checked integer division.
 pub const DIVISION_SOURCE: &str = include_str!("ir/division.rs");
+mod extended;
+pub use extended::Extended;
+/// Include once for standalone functions using extended binary arithmetic.
+pub const EXTENDED_SOURCE: &str = include_str!("ir/extended.rs");
 mod float32;
 pub use float32::Float32;
 mod flow;
@@ -115,6 +119,8 @@ pub enum Type {
     U16,
     U32,
     U64,
+    /// Extended binary floating point. Construct from bits via a typed conversion.
+    F80,
 }
 
 impl Type {
@@ -125,10 +131,11 @@ impl Type {
             Self::U16 => 16,
             Self::U32 => 32,
             Self::U64 => 64,
+            Self::F80 => 80,
         }
     }
     fn mask(self) -> u64 {
-        u64::MAX >> (64 - self.bits())
+        u64::MAX >> 64u32.saturating_sub(self.bits())
     }
 }
 
@@ -165,6 +172,15 @@ pub enum Unary {
     /// Round binary32 bits to the nearest signed dword, ties to even.
     /// Invalid conversions produce the integer indefinite (i32::MIN).
     F32RoundToI32,
+    F32ToF80,
+    I32ToF80,
+    F80ToF32,
+    F80RoundToI32,
+    F80TruncToI32,
+    F80Quiet,
+    F80Abs,
+    F80Neg,
+    F80Sqrt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -205,6 +221,14 @@ pub enum Binary {
     F32Lt,
     /// True if either binary32 operand is NaN, including signalling NaNs.
     F32Unordered,
+    F80Add,
+    F80Sub,
+    F80ReverseSub,
+    F80Mul,
+    F80Div,
+    F80ReverseDiv,
+    /// Return the binary32 encoding of -1, 0, +1 or NaN for comparison with zero.
+    F80Relation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -485,6 +509,11 @@ pub struct RustFunction {
 }
 
 impl RustFunction {
+    /// Whether this function needs [Extended] in scope.
+    pub fn uses_extended(&self) -> bool {
+        self.source.contains("Extended")
+    }
+
     /// Whether this function needs [Float32] in scope.
     pub fn uses_float32(&self) -> bool {
         self.source.contains("Float32::")

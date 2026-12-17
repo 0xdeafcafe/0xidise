@@ -6,6 +6,7 @@ mod compare;
 mod dispatch;
 mod divide;
 mod frame;
+mod instructions;
 mod join;
 mod loops;
 mod packed;
@@ -444,9 +445,7 @@ impl State {
                     return Err("unknown string direction");
                 }
                 if i.has_rep_prefix() {
-                    break b
-                        .state
-                        .repeat((copy, ty), code, i.next_ip32(), path, depth, cx)?;
+                    break b.repeat((copy, ty), code, i.next_ip32(), path, depth, cx)?;
                 }
                 b.transfer(copy, ty);
                 pc = i.next_ip32();
@@ -792,6 +791,7 @@ fn index(r: Register) -> Result<usize> {
 #[derive(Clone, Copy)]
 enum Flags {
     Integer(IntegerFlags),
+    Increment(IntegerFlags, Value),
     Float(Value, Value),
     X87Status(Value, Value),
     Computed(carry::Computed),
@@ -966,7 +966,10 @@ impl Builder {
 
     fn condition(&mut self, cc: C) -> Result<Value> {
         let f = match self.state.flags.ok_or("unknown condition flags")? {
-            Flags::Integer(f) => f,
+            Flags::Increment(f, carry) if matches!(cc, C::b | C::ae | C::be | C::a) => {
+                return Ok(self.increment_condition(f, carry, cc));
+            }
+            Flags::Integer(f) | Flags::Increment(f, _) => f,
             Flags::Float(a, b) => return self.float_condition(cc, a, b),
             Flags::Computed(f) => return f.condition(self, cc),
             Flags::X87Status(a, b) => {
@@ -1072,7 +1075,11 @@ impl Builder {
     fn instruction(&mut self, i: &Instruction, target: &Target) -> Result<()> {
         let m = i.mnemonic();
         match m {
-            M::Nop => {}
+            // PREFETCHh is an ignorable cache hint. A guest memory read would
+            // introduce faults and device effects. LOCK is rejected above.
+            M::Nop | M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 => {}
+            M::Xadd | M::Cmpxchg => self.exchange(i)?,
+            M::Lodsb | M::Lodsw | M::Lodsd => self.load_string(i)?,
             M::Div | M::Idiv => self.divide(i)?,
             M::Sfence => self.ops.push(Op::StoreFence),
             M::Lahf => {
@@ -1289,14 +1296,23 @@ impl Builder {
                     _ => B::Sub,
                 };
                 let result = self.bin(op, left, right);
-                self.state.flags = Some(Flags::Integer(IntegerFlags {
+                let flags = IntegerFlags {
                     op,
                     left,
                     right,
                     result,
                     ty,
                     preserves_carry: matches!(m, M::Inc | M::Dec),
-                }));
+                };
+                self.state.flags = Some(
+                    if flags.preserves_carry
+                        && let Ok(carry) = self.condition(C::b)
+                    {
+                        Flags::Increment(flags, carry)
+                    } else {
+                        Flags::Integer(flags)
+                    },
+                );
                 if !matches!(m, M::Cmp | M::Test) {
                     self.write(dst, result);
                 }

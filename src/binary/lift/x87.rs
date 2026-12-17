@@ -1,38 +1,10 @@
-//! Model only x87 values whose final binary32 projection is known. A rounded
-//! projection can be stored, copied or have its sign changed. Feeding it to
-//! more arithmetic could introduce an intermediate rounding that x87 never did.
+//! Keep stack slots in extended precision. A store projects a copy of
+//! ST(0) and leaves the original intact unless the instruction also pops.
 use super::*;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Float {
-    bits: Value,
-    source: Source,
-}
-
-// Keep the exact source of an integer conversion separate from the
-// binary32 projection used by FST. In particular FST without a pop must
-// not round ST(0) for a subsequent FISTP.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Binary32,
-    Integer(Value),
-    Product(Value, Value),
-    Projected,
-}
-
-impl Float {
-    fn operand(self) -> Result<Value> {
-        if matches!(self.source, Source::Binary32) {
-            Ok(self.bits)
-        } else {
-            Err("needs extended precision")
-        }
-    }
-}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Stack {
-    slots: [Option<Float>; 8],
+    slots: [Option<Value>; 8],
     pub(super) comparison: Option<(Value, Value)>,
 }
 
@@ -55,11 +27,11 @@ impl Stack {
         }
     }
 
-    fn get(self, n: usize) -> Result<Float> {
+    fn get(self, n: usize) -> Result<Value> {
         self.slots[n].ok_or("unknown x87 input")
     }
 
-    fn push(&mut self, value: Float) -> Result<()> {
+    fn push(&mut self, value: Value) -> Result<()> {
         if self.slots[7].is_some() {
             return Err("x87 stack overflow");
         }
@@ -75,17 +47,14 @@ impl Stack {
 }
 
 impl Builder {
-    fn store_integer(&mut self, i: &Instruction, top: Float, mode: profile::X87) -> Result<()> {
+    fn store_integer(&mut self, i: &Instruction, top: Value, mode: profile::X87) -> Result<()> {
         use profile::Rounding::{NearestEven, TowardZero};
         if mode.exceptions != profile::Exceptions::Masked {
             return Err("unsupported x87 exception mode");
         }
-        let word = match (top.source, mode.rounding) {
-            (Source::Integer(n), _) => n,
-            (Source::Binary32, NearestEven) => self.emit(Op::Unary(Unary::F32RoundToI32, top.bits)),
-            (Source::Binary32, TowardZero) => self.emit(Op::Unary(Unary::F32TruncToI32, top.bits)),
-            (Source::Product(a, b), NearestEven) => self.bin(B::F32ProductToI32, a, b),
-            (Source::Projected, _) => return Err("needs extended precision"),
+        let word = match mode.rounding {
+            NearestEven => self.emit(Op::Unary(Unary::F80RoundToI32, top)),
+            TowardZero => self.emit(Op::Unary(Unary::F80TruncToI32, top)),
             _ => return Err("unsupported x87 conversion mode"),
         };
         let dst = self.place(i, 0)?;
@@ -148,40 +117,9 @@ impl Builder {
         Ok(())
     }
 
-    // The host can choose its own NaN sign and payload. x87 instead
-    // returns the negative indefinite for invalid arithmetic on numbers.
-    // With NaN operands, unsigned magnitudes rank NaNs above infinity,
-    // quiet above signalling, and larger payloads first. Ties keep ST(dst).
-    fn float_result(&mut self, result: Value, dst: Value, src: Option<Value>) -> Value {
-        let abs = 0x7fff_ffffu32.into();
-        let inf = 0x7f80_0000u32.into();
-        let magnitude = self.bin(B::And, dst, abs);
-        let operand = if let Some(src) = src {
-            let other = self.bin(B::And, src, abs);
-            let condition = self.bin(B::Ult, magnitude, other);
-            self.emit(Op::Select {
-                condition,
-                yes: src,
-                no: dst,
-            })
-        } else {
-            dst
-        };
-        let largest = self.bin(B::And, operand, abs);
-        let input_nan = self.bin(B::Ult, inf, largest);
-        let quiet = self.bin(B::Or, operand, 0x0040_0000u32.into());
-        let nan = self.emit(Op::Select {
-            condition: input_nan,
-            yes: quiet,
-            no: 0xffc0_0000u32.into(),
-        });
-        let magnitude = self.bin(B::And, result, abs);
-        let condition = self.bin(B::Ult, inf, magnitude);
-        self.emit(Op::Select {
-            condition,
-            yes: nan,
-            no: result,
-        })
+    fn x87_memory(&mut self, i: &Instruction) -> Result<Value> {
+        let bits = self.operand(i, 0)?;
+        Ok(self.emit(Op::Unary(Unary::F32ToF80, bits)))
     }
 
     pub(super) fn x87(&mut self, i: &Instruction, mode: profile::X87) -> Result<()> {
@@ -208,13 +146,13 @@ impl Builder {
                 if mode.exceptions != profile::Exceptions::Masked {
                     return Err("unsupported x87 exception mode");
                 }
-                let a = stack.get(0)?.operand()?;
+                let a = stack.get(0)?;
                 let b = match i.code() {
-                    Fcom_m32fp | Fcomp_m32fp => self.operand(i, 0)?,
-                    Fcompp | Fucompp => stack.get(1)?.operand()?,
-                    _ => stack.get(i.op1_register().number())?.operand()?,
+                    Fcom_m32fp | Fcomp_m32fp => self.x87_memory(i)?,
+                    Fcompp | Fucompp => stack.get(1)?,
+                    _ => stack.get(i.op1_register().number())?,
                 };
-                stack.comparison = Some((a, b));
+                stack.comparison = Some((self.bin(B::F80Relation, a, b), 0u32.into()));
                 if matches!(i.mnemonic(), M::Fcomp | M::Fucomp | M::Fcompp | M::Fucompp) {
                     stack.pop();
                 }
@@ -229,44 +167,34 @@ impl Builder {
                 if i.code() == Fild_m32int && mode.rounding != profile::Rounding::NearestEven {
                     return Err("unsupported x87 conversion mode");
                 }
-                let mut source = Source::Binary32;
-                let bits = match i.code() {
-                    Fld1 => 1.0f32.to_bits().into(),
-                    Fldz => 0u32.into(),
+                let value = match i.code() {
+                    Fld1 | Fldz => {
+                        let n = u32::from(i.code() == Fld1);
+                        self.emit(Op::Unary(Unary::I32ToF80, n.into()))
+                    }
                     Fld_m32fp => {
-                        // Masked FLD quiets a signalling NaN even for a plain copy.
-                        let bits = self.operand(i, 0)?;
-                        let abs = self.bin(B::And, bits, 0x7fff_ffffu32.into());
-                        let condition = self.bin(B::Ult, 0x7f80_0000u32.into(), abs);
-                        let yes = self.bin(B::Or, bits, 0x0040_0000u32.into());
-                        self.emit(Op::Select {
-                            condition,
-                            yes,
-                            no: bits,
-                        })
+                        let raw = self.x87_memory(i)?;
+                        self.emit(Op::Unary(Unary::F80Quiet, raw))
                     }
                     _ => {
                         let mut n = self.operand(i, 0)?;
                         if i.code() == Fild_m16int {
                             n = self.emit(Op::Cast(Cast::SignExtend, n, Type::U32));
-                        } else {
-                            source = Source::Integer(n);
                         }
-                        self.emit(Op::Unary(Unary::I32ToF32, n))
+                        self.emit(Op::Unary(Unary::I32ToF80, n))
                     }
                 };
-                stack.push(Float { bits, source })?;
+                stack.push(value)?;
             }
             Fld_sti => stack.push(stack.get(i.op0_register().number())?)?,
             Fcomi_st0_sti | Fucomi_st0_sti | Fcomip_st0_sti | Fucomip_st0_sti => {
                 if mode.exceptions != profile::Exceptions::Masked {
                     return Err("unsupported x87 exception mode");
                 }
-                // The comparison happens at x87 precision. Only exact
-                // binary32 operands have the same ordering after projection.
-                let a = stack.get(0)?.operand()?;
-                let b = stack.get(i.op1_register().number())?.operand()?;
-                self.state.flags = Some(Flags::Float(a, b));
+                let a = stack.get(0)?;
+                let b = stack.get(i.op1_register().number())?;
+                let order = self.bin(B::F80Relation, a, b);
+                self.state.flags = Some(Flags::Float(order, 0u32.into()));
                 if matches!(i.code(), Fcomip_st0_sti | Fucomip_st0_sti) {
                     stack.pop();
                 }
@@ -286,7 +214,8 @@ impl Builder {
                 let top = stack.get(0)?;
                 if i.op0_kind() == OpKind::Memory {
                     let dst = self.place(i, 0)?;
-                    self.write(dst, top.bits);
+                    let bits = self.emit(Op::Unary(Unary::F80ToF32, top));
+                    self.write(dst, bits);
                 } else {
                     let n = i.op0_register().number();
                     stack.get(n)?;
@@ -296,27 +225,16 @@ impl Builder {
                     stack.pop();
                 }
             }
-            Fabs | Fchs => {
-                let mut top = stack.get(0)?;
-                if !matches!(top.source, Source::Binary32) {
-                    top.source = Source::Projected;
-                }
-                top.bits = if i.code() == Fabs {
-                    self.bin(B::And, top.bits, 0x7fff_ffffu32.into())
-                } else {
-                    self.bin(B::Xor, top.bits, 0x8000_0000u32.into())
+            Fabs | Fchs | Fsqrt => {
+                let op = match i.code() {
+                    Fabs => Unary::F80Abs,
+                    Fchs => Unary::F80Neg,
+                    _ => {
+                        arithmetic()?;
+                        Unary::F80Sqrt
+                    }
                 };
-                stack.slots[0] = Some(top);
-            }
-            Fsqrt => {
-                arithmetic()?;
-                let input = stack.get(0)?.operand()?;
-                let result = self.emit(Op::Unary(Unary::F32Sqrt, input));
-                let bits = self.float_result(result, input, None);
-                stack.slots[0] = Some(Float {
-                    bits,
-                    source: Source::Projected,
-                });
+                stack.slots[0] = Some(self.emit(Op::Unary(op, stack.get(0)?)));
             }
             Fadd_m32fp | Fmul_m32fp | Fsub_m32fp | Fsubr_m32fp | Fdiv_m32fp | Fdivr_m32fp
             | Fadd_st0_sti | Fmul_st0_sti | Fsub_st0_sti | Fsubr_st0_sti | Fdiv_st0_sti
@@ -324,34 +242,24 @@ impl Builder {
             | Fdiv_sti_st0 | Fdivr_sti_st0 | Faddp_sti_st0 | Fmulp_sti_st0 | Fsubp_sti_st0
             | Fsubrp_sti_st0 | Fdivp_sti_st0 | Fdivrp_sti_st0 => {
                 arithmetic()?;
-                let (dst, mut right) = if i.op0_kind() == OpKind::Memory {
-                    (0, self.operand(i, 0)?)
+                let (dst, right) = if i.op0_kind() == OpKind::Memory {
+                    (0, self.x87_memory(i)?)
                 } else {
                     (
                         i.op0_register().number(),
-                        stack.get(i.op1_register().number())?.operand()?,
+                        stack.get(i.op1_register().number())?,
                     )
                 };
-                let mut left = stack.get(dst)?.operand()?;
-                let operands = (left, right);
                 let m = i.mnemonic();
-                if matches!(m, M::Fsubr | M::Fsubrp | M::Fdivr | M::Fdivrp) {
-                    std::mem::swap(&mut left, &mut right);
-                }
                 let op = match m {
-                    M::Fadd | M::Faddp => B::F32Add,
-                    M::Fmul | M::Fmulp => B::F32Mul,
-                    M::Fsub | M::Fsubp | M::Fsubr | M::Fsubrp => B::F32Sub,
-                    _ => B::F32Div,
+                    M::Fadd | M::Faddp => B::F80Add,
+                    M::Fmul | M::Fmulp => B::F80Mul,
+                    M::Fsub | M::Fsubp => B::F80Sub,
+                    M::Fsubr | M::Fsubrp => B::F80ReverseSub,
+                    M::Fdivr | M::Fdivrp => B::F80ReverseDiv,
+                    _ => B::F80Div,
                 };
-                let result = self.bin(op, left, right);
-                let bits = self.float_result(result, operands.0, Some(operands.1));
-                let source = if op == B::F32Mul {
-                    Source::Product(left, right)
-                } else {
-                    Source::Projected
-                };
-                stack.slots[dst] = Some(Float { bits, source });
+                stack.slots[dst] = Some(self.bin(op, stack.get(dst)?, right));
                 if matches!(
                     m,
                     M::Faddp | M::Fmulp | M::Fsubp | M::Fsubrp | M::Fdivp | M::Fdivrp
@@ -369,7 +277,7 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{FLOAT32_SOURCE, MEMORY_SOURCE, StackLayout};
+    use crate::ir::{EXTENDED_SOURCE, MEMORY_SOURCE, StackLayout};
     use iced_x86::{Decoder, DecoderOptions};
 
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/mod.rs"));
@@ -388,7 +296,7 @@ mod tests {
 
     #[test]
     fn integer_stores_keep_ties_invalid_results_and_fault_order() {
-        let mut src = format!("{MEMORY_SOURCE}\n{FLOAT32_SOURCE}\n");
+        let mut src = format!("{MEMORY_SOURCE}\n{EXTENDED_SOURCE}\n");
         for (name, bytes) in [
             // fld [eax]; fist word [ecx]; fistp dword [ecx]
             ("convert", &[0xd9, 0, 0xdf, 0x11, 0xdb, 0x19, 0xc3][..]),
@@ -466,10 +374,7 @@ fn main(){
     fn integer_store_requires_a_supported_exact_source_and_mode() {
         let mut p = Profile::default();
         let code = [0xd9, 0, 0xdb, 0x19, 0xc3];
-        assert_eq!(
-            lower(&[0xd9, 0, 0xd8, 0, 0xdb, 0x19, 0xc3], &p).unwrap_err(),
-            "needs extended precision"
-        );
+        assert!(lower(&[0xd9, 0, 0xd8, 0, 0xdb, 0x19, 0xc3], &p).is_ok());
         p.target.x87.rounding = profile::Rounding::Up;
         assert_eq!(
             lower(&code, &p).unwrap_err(),

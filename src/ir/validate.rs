@@ -155,6 +155,7 @@ fn ty(v: Value, scope: &[Type]) -> Check {
             .get(i)
             .copied()
             .ok_or("slot is not defined on this path"),
+        Value::Literal(Type::F80, _) => Err("use a conversion for extended literals"),
         Value::Literal(t, n) if n <= t.mask() => Ok(t),
         _ => Err("literal exceeds its type"),
     }
@@ -207,6 +208,9 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
         }
         Op::Cast(kind, a, to) => {
             let from = get(a)?;
+            if from == F80 || to == F80 {
+                return Err("integer cast involving extended value");
+            }
             if match kind {
                 Cast::Truncate => from.bits() < to.bits(),
                 _ => from.bits() > to.bits(),
@@ -217,6 +221,26 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
         }
         Op::Unary(op, a) => {
             let t = get(a)?;
+            match op {
+                Unary::F32ToF80 | Unary::I32ToF80 if t == U32 => return Ok(Some(F80)),
+                Unary::F80ToF32 | Unary::F80RoundToI32 | Unary::F80TruncToI32 if t == F80 => {
+                    return Ok(Some(U32));
+                }
+                Unary::F80Quiet | Unary::F80Abs | Unary::F80Neg | Unary::F80Sqrt if t == F80 => {
+                    return Ok(Some(F80));
+                }
+                Unary::F32ToF80
+                | Unary::I32ToF80
+                | Unary::F80ToF32
+                | Unary::F80RoundToI32
+                | Unary::F80TruncToI32
+                | Unary::F80Quiet
+                | Unary::F80Abs
+                | Unary::F80Neg
+                | Unary::F80Sqrt => return Err("incorrect extended operand type"),
+                _ if t == F80 => return Err("invalid extended unary operation"),
+                _ => {}
+            }
             if op == Unary::I32ToF32 && t != U32 {
                 return Err("i32 conversion expects u32 bits");
             }
@@ -233,6 +257,18 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
         }
         Op::Binary(op, a, b) => {
             let (x, y) = (get(a)?, get(b)?);
+            if matches!(
+                op,
+                F80Add | F80Sub | F80ReverseSub | F80Mul | F80Div | F80ReverseDiv | F80Relation
+            ) {
+                if x != F80 || y != F80 {
+                    return Err("extended operation needs two extended operands");
+                }
+                return Ok(Some(if op == F80Relation { U32 } else { F80 }));
+            }
+            if x == F80 || y == F80 {
+                return Err("invalid extended binary operation");
+            }
             if matches!(op, F32Eq | F32Lt | F32Unordered) {
                 if x != U32 || y != U32 {
                     return Err("f32 comparison expects u32 bits");

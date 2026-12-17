@@ -1,5 +1,6 @@
 //! Explicit loop parameters avoid replaying the preheader or unrolling a
 //! guessed trip count. String operations need a known direction.
+use super::super::calls::switch;
 use super::*;
 use iced_x86::{FlowControl, InstructionInfoFactory, OpAccess};
 
@@ -19,6 +20,46 @@ pub(super) fn string_op(i: &Instruction) -> Option<(bool, Type)> {
 }
 
 impl Builder {
+    pub(super) fn repeat(
+        &mut self,
+        op: (bool, Type),
+        code: &BTreeMap<u32, Instruction>,
+        next: u32,
+        path: BTreeSet<u32>,
+        depth: usize,
+        cx: &mut Context<'_>,
+    ) -> Result<Exit> {
+        let Some(region) = self.state.region else {
+            return self.state.repeat(op, code, next, path, depth, cx);
+        };
+        // Continue always targets the nearest IR loop. In a surrounding
+        // loop, make REP one more header of that loop so both the repeat
+        // and the outer latch can still resume their own instruction.
+        let pc = cx.pc;
+        if !region.is_header(pc) {
+            return Err("untracked repeat header");
+        }
+        let count = self.state.regs[1];
+        let condition = self.bin(B::Ne, count, 0u32.into());
+        let mut step = Builder {
+            state: self.state,
+            ops: vec![],
+        };
+        step.transfer(op.0, op.1);
+        step.state.regs[1] = step.bin(B::Sub, count, 1u32.into());
+        let yes = Block {
+            ops: step.ops,
+            exit: region.resume(step.state, pc)?,
+        };
+        self.state.regs[1] = 0u32.into();
+        let no = self.state.block(code, next, path, depth + 1, cx)?;
+        Ok(Exit::Branch {
+            condition,
+            yes: Box::new(yes),
+            no: Box::new(no),
+        })
+    }
+
     pub(super) fn transfer(&mut self, copy: bool, ty: Type) {
         let bytes = ty.bits() / 8;
         let advance = match self.state.direction {
@@ -66,7 +107,7 @@ impl State {
             .collect()
     }
 
-    pub(super) fn repeat(
+    fn repeat(
         mut self,
         op: (bool, Type),
         code: &BTreeMap<u32, Instruction>,
@@ -359,19 +400,26 @@ impl Plan {
     }
 }
 
+struct Order {
+    ranks: BTreeMap<u32, usize>,
+    // Keep privately decoded switch blocks out of function discovery.
+    private: BTreeMap<u32, Instruction>,
+    cases: BTreeMap<u32, Vec<u32>>,
+}
+
 // On a cycle retry, separate blocks that can return to the header from
 // shared exits, independent of where the compiler placed them. Reverse
 // postorder makes every edge except DFS backedges a forward dataflow edge.
-fn loop_order(
-    code: &BTreeMap<u32, Instruction>,
-    start: u32,
-    mut fuel: usize,
-) -> Option<BTreeMap<u32, usize>> {
+fn loop_order(code: &BTreeMap<u32, Instruction>, start: u32, cx: &Context<'_>) -> Option<Order> {
+    let mut fuel = cx.budget + 1;
+    let mut table_fuel = fuel;
+    let mut private = BTreeMap::new();
+    let mut cases = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut parents = BTreeMap::<u32, Vec<u32>>::new();
     let mut postorder = Vec::new();
-    let mut work = vec![(start, false)];
-    while let Some((pc, finish)) = work.pop() {
+    let mut work = vec![(start, cx.in_case, false)];
+    while let Some((pc, in_case, finish)) = work.pop() {
         if finish {
             postorder.push(pc);
             continue;
@@ -380,21 +428,41 @@ fn loop_order(
             continue;
         }
         fuel = fuel.checked_sub(1)?;
-        let i = code.get(&pc)?;
-        work.push((pc, true));
-        let mut edge = |child| {
+        let i = match code.get(&pc) {
+            Some(i) => i,
+            None if in_case => private.entry(pc).or_insert(switch::decode(cx.image?, pc)?),
+            None => return None,
+        };
+        // Only the existing range-check recognizer can supply edges for
+        // an indirect jump. Lowering still consumes its original budget
+        // and checks the live target before entering any case.
+        if i.mnemonic() == M::Cmp
+            && cx.profile.analysis.jump_tables
+            && let Some(image) = cx.image
+            && let Some(table) = switch::table(image, i, &mut table_fuel)
+            && cases.insert(table.jump.ip32(), table.cases).is_some()
+        {
+            return None;
+        }
+        work.push((pc, in_case, true));
+        let mut edge = |child, private_arm| {
             parents.entry(child).or_default().push(pc);
-            work.push((child, false));
+            work.push((child, private_arm, false));
         };
         if direct_branch(i) {
-            edge(i.near_branch32());
+            edge(i.near_branch32(), in_case);
             if !i.is_jmp_short_or_near() {
-                edge(i.next_ip32());
+                edge(i.next_ip32(), in_case);
             }
         } else {
             match i.flow_control() {
                 FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => {
-                    edge(i.next_ip32())
+                    edge(i.next_ip32(), in_case)
+                }
+                FlowControl::IndirectBranch => {
+                    for &target in cases.get(&pc)? {
+                        edge(target, true);
+                    }
                 }
                 FlowControl::Return => {}
                 _ => return None,
@@ -408,15 +476,17 @@ fn loop_order(
             todo.extend(parents.remove(&pc).into_iter().flatten());
         }
     }
-    Some(
-        postorder
+    Some(Order {
+        ranks: postorder
             .into_iter()
             .rev()
             .filter(|pc| members.contains(pc))
             .enumerate()
             .map(|(index, pc)| (pc, index))
             .collect(),
-    )
+        private,
+        cases,
+    })
 }
 
 /// Follow forward edges in scan order. At a join, a register is defined
@@ -430,7 +500,7 @@ pub(super) fn discover(
 ) -> Option<Plan> {
     let mut info = InstructionInfoFactory::new();
     let order = if cx.loop_exits {
-        loop_order(code, start, cx.budget + 1)
+        loop_order(code, start, cx)
     } else {
         None
     };
@@ -448,14 +518,31 @@ pub(super) fn discover(
     let mut exit_fuel = remaining;
     while let Some(((position, pc), (mut defined, mut stack))) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
-        let i = code.get(&pc)?;
+        let i = code.get(&pc).or_else(|| order.as_ref()?.private.get(&pc))?;
         if pc != start && stack.offset == 0 && (order.is_some() || cx.headers?.contains_key(&pc)) {
             balanced_headers.insert(pc, defined);
         }
         // DF isn't a loop parameter. A direction write could change the
         // next iteration even if the first iteration was well defined.
-        if i.has_rep_prefix() || i.has_repne_prefix() || matches!(i.mnemonic(), M::Cld | M::Std) {
+        if i.has_repne_prefix() || matches!(i.mnemonic(), M::Cld | M::Std) {
             return None;
+        }
+        if i.has_rep_prefix() {
+            // Only split a proven member of the loop, and only where
+            // resuming it with the loop's original ESP is valid.
+            let (copy, _) = string_op(i)?;
+            if order.is_none() || stack.offset != 0 || direction == Direction::Unknown {
+                return None;
+            }
+            if pc != start && !inner[..count].contains(&pc) {
+                *inner.get_mut(count)? = pc;
+                count += 1;
+            }
+            // With a zero count neither index changes. Carry both their
+            // initial values and the count through the implicit backedge.
+            let updates = (1 << 1) | (1 << 7) | if copy { 1 << 6 } else { 0 };
+            written |= updates;
+            live |= updates & !defined;
         }
         // RET consumes ESP after leaving the loop. Its implicit stack
         // adjustment is not an update to the next iteration.
@@ -593,7 +680,7 @@ pub(super) fn discover(
                 return Some(());
             }
             let next = match &order {
-                Some(ranks) => ranks.get(&target).copied(),
+                Some(order) => order.ranks.get(&target).copied(),
                 None if target < start
                     || target > limit
                     || (target < pc && returns_before(code, target, pc, &mut exit_fuel)) =>
@@ -629,6 +716,10 @@ pub(super) fn discover(
             if !i.is_jmp_short_or_near() {
                 edge(i.next_ip32())?;
             }
+        } else if let Some(targets) = order.as_ref().and_then(|order| order.cases.get(&pc)) {
+            for &target in targets {
+                edge(target)?;
+            }
         } else if i.flow_control() == FlowControl::Next || call {
             edge(i.next_ip32())?;
         } else {
@@ -640,7 +731,7 @@ pub(super) fn discover(
         return None;
     }
     Some(Plan {
-        members: order.map(|ranks| ranks.into_keys().collect()),
+        members: order.map(|order| order.ranks.into_keys().collect()),
         region: Region {
             start,
             end,

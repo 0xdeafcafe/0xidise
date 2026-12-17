@@ -150,6 +150,9 @@ impl LinkedGraph {
         if self.functions.values().any(RustFunction::uses_float32) {
             runtime.push_str(super::FLOAT32_SOURCE);
         }
+        if self.functions.values().any(RustFunction::uses_extended) {
+            runtime.push_str(super::EXTENDED_SOURCE);
+        }
         if host {
             runtime.push_str(HOST_SOURCE);
             runtime.push_str(hooks.unwrap_or_default());
@@ -348,7 +351,12 @@ impl Unit<'_> {
         let mut manifest = manifest(&format!("ox_{name}"));
         let mut lib = String::new();
         let runtime = self.functions.values().any(|f| {
-            f.divides || f.writes_memory || f.uses_wide_memory || f.calls_host || f.uses_float32()
+            f.divides
+                || f.writes_memory
+                || f.uses_wide_memory
+                || f.calls_host
+                || f.uses_float32()
+                || f.uses_extended()
         });
         if runtime || !imports.is_empty() {
             manifest.push_str("\n[dependencies]\n");
@@ -453,6 +461,9 @@ impl Unit<'_> {
                     }
                     if f.uses_float32() {
                         uses.insert("::ox_runtime::Float32".to_owned());
+                    }
+                    if f.uses_extended() {
+                        uses.insert("::ox_runtime::Extended".to_owned());
                     }
                     if f.calls_host {
                         uses.insert(

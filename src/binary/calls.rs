@@ -326,28 +326,44 @@ pub(super) fn lower(
     Ok(batch)
 }
 
-// In the full register tuple EBP follows EBX. After liveness analysis,
-// count only results that the linked callee actually returns.
+// Some aligned frames keep the unaligned stack in a nonvolatile GPR.
+// A call may still change that register. Follow its corresponding output
+// only to propose a check of the actual ESP at return.
 fn guard_frame(f: &mut Function, abis: &BTreeMap<u32, Abi>) -> bool {
-    ir::guard_returns(f, STACK, |target, args| {
-        let before = *args.get(5)?;
-        let index = match args.len() {
-            // The checked host contract keeps the incoming binding. Its
-            // unused EBP result must not replace a loop-carried value.
-            10..=12 if args.get(10).is_none_or(|mask| *mask == 0u32.into()) => 4,
+    ir::guard_returns(f, STACK, |target, args, index| {
+        let reg = match args.len() {
+            10..=12 => {
+                let reg = *lift::RESULTS.get(index)?;
+                // A checked host preservation mask keeps the incoming
+                // binding. The unused output must not replace it.
+                if let Some(mask) = args.get(10) {
+                    let ir::Value::Literal(ir::Type::U32, mask) = *mask else {
+                        return None;
+                    };
+                    if mask & (1 << reg) != 0 {
+                        return None;
+                    }
+                }
+                reg
+            }
             8 | 42 => {
                 let ir::Value::Literal(ir::Type::U32, id) = target else {
                     return None;
                 };
                 let abi = abis.get(&(id as u32))?;
-                if !abi.outputs[4] || !abi.changed[4] {
+                // Compact linked calls omit dead results. Unchanged
+                // registers still use the original input binding.
+                let slot = (0..lift::RESULTS.len())
+                    .filter(|&n| abi.outputs[n])
+                    .nth(index)?;
+                if !abi.changed[slot] {
                     return None;
                 }
-                abi.outputs[..4].iter().filter(|&&live| live).count()
+                lift::RESULTS[slot]
             }
             _ => return None,
         };
-        Some((index, before))
+        matches!(reg, 3 | 5 | 6 | 7).then_some(args[reg])
     })
 }
 
