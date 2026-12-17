@@ -129,6 +129,15 @@ fn binary() -> Result<(), String> {
             "{checks} entries check the return stack at runtime, including checks in callees"
         );
     }
+    let targets = result
+        .graph
+        .functions
+        .values()
+        .filter(|f| f.checks_target)
+        .count();
+    if targets != 0 {
+        eprintln!("{targets} entries check jump table destinations, including checks in callees");
+    }
     if profile.analysis.bridge_calls {
         let bridged = result
             .graph

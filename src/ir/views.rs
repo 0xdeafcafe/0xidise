@@ -168,6 +168,7 @@ impl Evidence {
                 Op::Wide { store: Some(_), .. }
                 | Op::Store { .. }
                 | Op::CheckFrame { .. }
+                | Op::CheckTarget { .. }
                 | Op::StoreFence => continue,
                 Op::Load { ty: Type::U32, .. } => {
                     let s = Site {

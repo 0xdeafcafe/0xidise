@@ -235,7 +235,7 @@ fn collect(
                 }
                 Unknown
             }
-            Op::CheckFrame { .. } | Op::StoreFence => continue,
+            Op::CheckFrame { .. } | Op::CheckTarget { .. } | Op::StoreFence => continue,
             Op::Load { address, ty } => {
                 observe_address(loads, address);
                 let mut uses = Uses::default();

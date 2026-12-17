@@ -1,6 +1,6 @@
 //! Close the direct call graph before handing it to the IR linker.
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
-mod switch;
+pub(super) mod switch;
 use super::image::Image;
 use super::{
     Profile, STACK,
@@ -90,6 +90,7 @@ pub(super) fn lower(
                 }
                 active.insert(id);
                 let mut cx = Context::new(&abis, [true; 7], profile);
+                cx.image = Some(image);
                 cx.host_sites = sites.get(&id);
                 cx.indirect = bridge;
                 cx.slots = Some(slots);
@@ -127,12 +128,23 @@ pub(super) fn lower(
                         }
                     }
                 });
+                if result.is_err()
+                    && cx.missing.is_none()
+                    && cx.missing_lanes.is_none()
+                    && retry.is_none()
+                {
+                    retry = cx.loop_cleanup;
+                }
                 if let Some((pc, n)) = retry {
                     sites.entry(id).or_default().insert(pc, n);
                     continue;
                 }
                 if result.is_err()
-                    && let Some(i) = d.code.get(&cx.pc)
+                    && let Some(i) = d
+                        .code
+                        .get(&cx.pc)
+                        .copied()
+                        .or_else(|| switch::decode(image, cx.pc))
                 {
                     batch
                         .blocked_at
@@ -157,7 +169,7 @@ pub(super) fn lower(
                         continue;
                     }
                 }
-                if !bridge && matches!(result, Err("indirect or unsupported call")) {
+                if !bridge && matches!(result, Err("indirect or unsupported call" | "cycle")) {
                     retry_sites.insert(id);
                 }
                 if let Some(target) = cx.missing {
@@ -255,6 +267,7 @@ pub(super) fn lower(
     for (id, f) in &mut batch.functions {
         let mut cx = Context::new(&abis, needed[id], profile);
         cx.host_sites = sites.get(id);
+        cx.image = Some(image);
         cx.indirect = profile.analysis.bridge_calls;
         cx.slots = Some(slots);
         cx.bridges = Some(&bridges);
@@ -339,8 +352,9 @@ fn return_cleanup(d: &Discovery, target: u32, profile: &Profile, image: &Image<'
                 &decoded
             }
         };
-        if let Some(edges) = switch::targets(image, i, &mut budget) {
-            work.extend(edges);
+        if let Some(table) = switch::table(image, i, &mut budget) {
+            work.push(table.guard.near_branch32());
+            work.extend(table.cases);
         } else if lift::direct_branch(i) {
             work.push(i.near_branch32());
             if !i.is_jmp_short_or_near() {

@@ -21,6 +21,7 @@ pub(super) struct Plan {
     pub wide: bool,
     pub divides: bool,
     pub checks_frame: bool,
+    pub checks_target: bool,
     pub link: Option<link::Signature>,
     pub children: Vec<Plan>,
 }
@@ -182,6 +183,12 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
             }
             Ok(None)
         }
+        Op::CheckTarget { actual, .. } => {
+            if get(actual)? != U32 {
+                return Err("target check requires a u32 address");
+            }
+            Ok(None)
+        }
         Op::StoreFence => Ok(None),
         Op::Store { address, value } => {
             let t = get(value)?;
@@ -303,6 +310,10 @@ fn block(
         .ops
         .iter()
         .any(|op| matches!(op, Op::CheckFrame { .. }));
+    let mut checks_target = body
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::CheckTarget { .. }));
     let mut divides = body.ops.iter().any(|op| matches!(op, Op::Divide { .. }));
     let mut next_group = 0;
     let mut types = outer.to_vec();
@@ -378,6 +389,7 @@ fn block(
             wide |= signature.wide;
             divides |= signature.divides;
             checks_frame |= signature.checks_frame;
+            checks_target |= signature.checks_target;
             link = Some(signature.clone());
         } else {
             calls = true;
@@ -520,6 +532,7 @@ fn block(
         wide |= child.wide;
         divides |= child.divides;
         checks_frame |= child.checks_frame;
+        checks_target |= child.checks_target;
     }
     let mut plan = Plan {
         restart: false,
@@ -540,6 +553,7 @@ fn block(
         wide,
         divides,
         checks_frame,
+        checks_target,
         link,
         children,
     };
@@ -691,6 +705,11 @@ impl Plan {
                     mark(actual);
                     mark(expected);
                 }
+                Op::CheckTarget { actual, .. } => {
+                    // Like a frame check, this uses the memory error channel.
+                    self.writes = true;
+                    mark(actual);
+                }
                 Op::StoreFence => self.writes = true,
                 Op::Store { address, value } => {
                     self.writes = true;
@@ -713,5 +732,88 @@ impl Plan {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Value::Slot;
+
+    #[test]
+    fn target_checks_validate_before_simplification_and_produce_no_slot() {
+        let guard = Op::CheckTarget {
+            actual: Slot(0),
+            expected: 0x401000,
+        };
+        assert!(!guard.produces_value());
+        let mut f = Function {
+            inputs: vec![("address".into(), Type::U16)],
+            body: Block {
+                ops: vec![guard],
+                exit: Exit::Return(1u32.into()),
+            },
+        };
+        assert_eq!(
+            f.compile().unwrap_err().message,
+            "target check requires a u32 address"
+        );
+        f.inputs[0].1 = Type::U32;
+        f.body.exit = Exit::Return(Slot(1));
+        assert_eq!(
+            f.compile().unwrap_err().message,
+            "slot is not defined on this path"
+        );
+    }
+
+    #[test]
+    fn target_check_keeps_its_load_and_precedes_the_case_and_caller() {
+        let callee = Function {
+            inputs: vec![("address".into(), Type::U32)],
+            body: Block {
+                ops: vec![
+                    Op::Load {
+                        address: Slot(0),
+                        ty: Type::U32,
+                    },
+                    Op::Binary(Binary::Add, Slot(1), 0u32.into()),
+                    Op::CheckTarget {
+                        actual: Slot(2),
+                        expected: 0xffff1234,
+                    },
+                    Op::Store {
+                        address: 16u32.into(),
+                        value: 7u32.into(),
+                    },
+                ],
+                exit: Exit::Return(1u32.into()),
+            },
+        };
+        let mut links = Linker::default();
+        let code = links.define(1, &callee, None).unwrap();
+        assert_eq!(code.used_inputs, [0]);
+        assert!(code.checks_target);
+        assert!(!code.checks_frame);
+        let source = &code.source;
+        assert_eq!(source.matches(".read(").count(), 1);
+        let guard = source.find("return Err(TargetError").unwrap();
+        assert!(source.find(".read(").unwrap() < guard);
+        assert!(guard < source.find(".write(").unwrap());
+
+        let caller = Function {
+            inputs: vec![("table".into(), Type::U32)],
+            body: Block {
+                ops: vec![],
+                exit: Exit::Call {
+                    target: 1u32.into(),
+                    arguments: vec![Slot(0)],
+                    next: Box::new(Block::returning(0u32.into())),
+                },
+            },
+        };
+        let caller = links.define(2, &caller, None).unwrap();
+        assert!(caller.checks_target);
+        assert!(caller.source.contains("E: From<TargetError>"));
+        assert_eq!(caller.used_inputs, [0]);
     }
 }

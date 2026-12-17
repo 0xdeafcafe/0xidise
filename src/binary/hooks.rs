@@ -8,11 +8,18 @@ pub enum HookError<E> {
     Missing(&'static str),
     InvalidCall(u32),
     Frame(FrameError),
+    Target(TargetError),
 }
 
 impl<E> From<FrameError> for HookError<E> {
     fn from(error: FrameError) -> Self {
         Self::Frame(error)
+    }
+}
+
+impl<E> From<TargetError> for HookError<E> {
+    fn from(error: TargetError) -> Self {
+        Self::Target(error)
     }
 }
 

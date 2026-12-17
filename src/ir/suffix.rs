@@ -119,7 +119,10 @@ fn remap(block: &mut Block, map: &impl Fn(Value) -> Value) -> Option<()> {
                 replace(divisor);
             }
             Op::StoreFence => {}
-            Op::Unary(_, x) | Op::Cast(_, x, _) | Op::Load { address: x, .. } => replace(x),
+            Op::Unary(_, x)
+            | Op::Cast(_, x, _)
+            | Op::Load { address: x, .. }
+            | Op::CheckTarget { actual: x, .. } => replace(x),
             Op::Binary(_, x, y)
             | Op::CheckFrame {
                 actual: x,

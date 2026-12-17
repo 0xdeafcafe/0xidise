@@ -12,7 +12,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | File | What to look for |
 |---|---|
 | `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
-| `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. `checks_frame` includes checks in linked callees. |
+| `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. `checks_frame` and `checks_target` include checks in linked callees. |
 | `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
 | `bridges.tsv` | With [guest calls](#guest-calls) enabled, linked direct host edges and lifted indirect sites with the expected stack cleanup. Indirect sites are listed before branch folding. |
 | `bridge_targets.tsv` | In the same mode, rank targets by entries with no other host dependency. |
@@ -55,6 +55,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.xmm_inputs` | Allow incoming XMM lanes as Rust arguments. On by default. Disable for callers that supply only integer registers. |
 | `analysis.segment_inputs` | Allow FS and GS bases as Rust arguments. On by default. Disable if the caller can't supply them. |
 | `target.preserve_host_ebp` | Require the guest host to verify EBP is unchanged on return. Off by default. Applies only to guest bridges. |
+| `analysis.jump_tables` | Lift [bounded jump tables](#jump-tables) into Rust. On by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
@@ -85,7 +86,7 @@ If a caller consumes a changed register, the callee returns a tuple with EAX fir
 
 [Carry and shifts](src/binary/lift/carry.rs) covers `adc`, `sbb`, single-step `rcl` and `rcr`, and double shifts (`shld` and `shrd`). Memory destinations preserve the read and write as separate fault points, even when the effective count is zero. Reading a flag with no known definition blocks translation.
 
-[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. A jump straight to the test can skip the first iteration. A backward jump to a straight-line return sequence is an exit. Loop discovery resolves a direct call's stack cleanup even if another branch skips the call and reaches the next iteration first. Constant `lea esp, [esp + offset]` adjustments count towards the stack balance. Stack offsets must agree at joins and balance on every back edge. Defined scalar XMM lanes can pass between iterations. Two nested loop headers can share one Rust loop when both have balanced stacks. A Boolean picks which header to resume. Deeper cycles and jumps back from outside the region can still block translation.
+[Loops](src/binary/lift/loops.rs) can have forward branches, early returns and several jumps back to one header. At a join, a register counts as overwritten only if every path wrote it. Conditional jumps, `jmp`, `loop`, `loope`, `loopne` and `jecxz` can form back edges. A jump straight to the test can skip the first iteration. A backward jump to a straight-line return sequence is an exit. Loop discovery resolves a direct call's stack cleanup even if another branch skips the call and reaches the next iteration first. Constant `lea esp, [esp + offset]` adjustments count towards the stack balance. Stack offsets must agree at joins and balance on every back edge. Defined scalar XMM lanes can pass between iterations. [Balanced headers](tests/binary/loop_flow.rs) can share one Rust loop. Two use a Boolean to pick where to resume. More use a numeric index. Each extra header costs one branch level. Jumps back from outside the region can still block translation.
 
 `movs` and `stos` work in either known direction, with or without `rep`. If a callee returns with different directions on different paths, a subsequent string operation needs an explicit direction. Repeated copies read and write one element at a time, so overlapping ranges and faults keep their original order. [Comparisons and scans](src/binary/lift/compare.rs) handle `cmps` and `scas` for bytes, words and dwords. With `repe` or `repne`, a zero count leaves the flags untouched. Otherwise the final comparison supplies them.
 
@@ -101,6 +102,22 @@ By default, undeclared indirect calls, missing targets and recursion skip the ca
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. Functions marked `uses_wide_memory` also need `WideMemory`, even for reads. The command doesn't execute the image or supply its external APIs.
 
+### Jump tables
+
+[Discovery](src/binary/calls/switch.rs) looks for an unsigned bound followed by an indexed jump. For example, these four slots can point to fewer than four distinct blocks.
+
+```asm
+cmp ecx, 3
+ja  default
+jmp dword ptr [ecx*4 + table]
+```
+
+`jae` gives an exclusive bound. The index can pass through a byte map. Independent instructions around the guard keep their original order. A path that bypasses the comparison gets no bound. Each slot costs one unit of the instruction budget.
+
+[Generated Rust](src/binary/lift/dispatch.rs) reads the live target once. It can follow any case found in the image for this table, even if a slot changed. An unknown destination returns `TargetError` before any case runs. The default branch skips the table read. Large tables split into balanced groups. Case blocks don't become function candidates just because a table points at them.
+
+With `checks_target = true`, pass a `Memory` implementation whose error type implements `From<TargetError>`. Hooks expose `HookError::Target`. The [tests](tests/binary/jump_table.rs) exercise changed slots, aliases, failed reads and linked callers.
+
 ### Replay limits
 
 The [XBE results](README.md#how-much-gets-through) use a separate reference interpreter and synthetic memory. Each of the first 48 inputs per entry gets up to 1,024 instructions, 256 data accesses, 32 stack frames and 64 iterations per repeated string instruction. The interpreter checks each return address and stack pointer. The return instruction's own stack read is outside the data trace.
@@ -108,6 +125,10 @@ The [XBE results](README.md#how-much-gets-through) use a separate reference inte
 If no input completes, the harness retries with direct decoding where the reference lifter has no instruction. It then tries up to 8,192 instructions, 1,024 accesses and 1,024 repetitions. It repeats these passes with small integer arguments and memory contents if needed.
 
 Longer traces get up to 65,536 instructions and 16,384 accesses. The harness tries seven of the original inputs, then file-backed memory outside the synthetic stack, then a calendar record for 19 January 2038 at 03:14:07 UTC as the first argument. The extended and long passes stop at the first complete input. These inputs are specific to the benchmark.
+
+Five long loops complete with up to 2 million instructions, 500,000 data accesses and file-backed memory outside the synthetic stack and input buffers. These runs check the complete trace and inject faults at powers of two and at the final access. One additional Burnout 3 routine reaches a divide fault with an empty list. A single populated record gives it a normal return and 587 fault prefixes to check. All six extra returns are separate from the main counts.
+
+A separate pass tries 112 inputs per standalone entry marked `checks_target`, using file-backed table data and small integer indices. It counts only completed calls that take an indirect jump or switch, with at most 1,024 data accesses. It checks every fault prefix again. A default branch alone cannot pass this check.
 
 Explicit reads of the saved return address count as data accesses. Writes to that slot remain excluded. FS inputs use four synthetic bases, including zero and one near the end of the address space.
 
@@ -124,7 +145,7 @@ bridge_calls = true
 
 [Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A direct guest target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. For [guarded jump tables](src/binary/calls/switch.rs), analysis checks the default and every indexed case against the file image. These case addresses stay out of the function list. The host still checks the actual return.
 
-For `call r/m32`, declared imports take priority. Otherwise Rust evaluates the target before pushing the continuation and passes the target to the host. A zero cleanup is tried first. In `auto` mode, a fixed stack deficit on a return path with one unresolved indirect call gives one cleanup to try. All exits must then pass stack validation. Ambiguous deficits stay skipped. The host must verify the inferred cleanup on each call. The full signature remains unknown.
+For `call r/m32`, declared imports take priority. Otherwise Rust evaluates the target before pushing the continuation and passes the target to the host. A zero cleanup is tried first. In `auto` mode, a fixed stack deficit at a return, loop join or back edge can determine the cleanup for one unresolved indirect call. The lifter retries the whole function and checks the stack on every path. Ambiguous deficits stay skipped. The host must verify the inferred cleanup on each call. The full signature remains unknown.
 
 A recursive call or a call with an unavailable XMM argument can go to the host even when other calls to the same address link to Rust. Check `bridges.tsv` for the reason. The word interface carries no SIMD state. The host must supply any required XMM values from its own guest state or return an error.
 
@@ -220,9 +241,11 @@ Return `Ok(None)` for a missing dependency. Scalar calls can use `Host::dispatch
 graph.write_project(std::path::Path::new("recovered"))?;
 ```
 
-Scalar readers take a callback. Writes and fences use [Memory](src/ir/memory.rs). `sfence` calls `Memory::store_fence`. The default uses a sequentially consistent host fence for ordinary RAM. Override it for buffered writes or devices. [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
+Scalar readers without runtime guards take a callback. Writes, fences and runtime guards use [Memory](src/ir/memory.rs). `sfence` calls `Memory::store_fence`. The default uses a sequentially consistent host fence for ordinary RAM. Override it for buffered writes or devices. [Host](src/ir/host.rs) adds external calls. A failed operation stops execution. Earlier writes stick.
 
-In typed IR, `Op::CheckFrame` has no result slot. To validate a dynamic stack return, put it last in the block with `actual` equal to the return pointer and `expected` equal to the entry stack pointer. `RustFunction::checks_frame` includes transitive checks.
+In typed IR, `Op::CheckTarget { actual, expected }` compares a `u32` value against a literal destination. It produces no result slot. A mismatch reports the actual address and the expected address at that check.
+
+`Op::CheckFrame` has no result slot. To validate a dynamic stack return, put it last in the block with `actual` equal to the return pointer and `expected` equal to the entry stack pointer. `RustFunction::checks_frame` includes transitive checks.
 
 Use `Op::Wide` for one 8- or 16-byte access. Supply consecutive lanes starting at zero with the same address, width and direction. Each load lane defines a `u32` slot. Each store lane takes a `u32` and defines no slot. The validator rejects incomplete groups. Even a discarded load still performs the whole access.
 

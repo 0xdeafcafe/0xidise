@@ -42,7 +42,7 @@ pub(crate) fn checked_inputs(f: &Function, stack: StackLayout) -> Result<Vec<usi
 }
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
-pub use memory::{FrameError, Memory, WideMemory};
+pub use memory::{FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::guard_returns;
 
@@ -277,6 +277,12 @@ pub enum Op {
         actual: Value,
         expected: Value,
     },
+    /// Fail if a dynamic jump would leave its selected case. The guard
+    /// produces no slot and runs before any effects of that case.
+    CheckTarget {
+        actual: Value,
+        expected: u32,
+    },
     /// Order prior guest stores before subsequent stores. Produces no slot.
     StoreFence,
 }
@@ -288,6 +294,7 @@ impl Op {
             Self::Store { .. }
                 | Self::Wide { store: Some(_), .. }
                 | Self::CheckFrame { .. }
+                | Self::CheckTarget { .. }
                 | Self::StoreFence
         )
     }
@@ -297,6 +304,7 @@ impl Op {
             self,
             Self::Divide { .. }
                 | Self::CheckFrame { .. }
+                | Self::CheckTarget { .. }
                 | Self::Load { .. }
                 | Self::Wide { .. }
                 | Self::Store { .. }
@@ -442,6 +450,8 @@ pub struct RustFunction {
     pub divides: bool,
     /// A return in the call tree can raise [FrameError].
     pub checks_frame: bool,
+    /// A jump in the call tree can raise [TargetError].
+    pub checks_target: bool,
     /// If true the final argument is a mutable [Host], including for memory.
     pub calls_host: bool,
     /// This function or a transitive dependency uses [WordHost].

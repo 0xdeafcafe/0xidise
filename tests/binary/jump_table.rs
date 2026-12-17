@@ -1,0 +1,283 @@
+use super::*;
+
+// Keep the table in .text so the data-pointer scanner cannot pre-seed cases.
+fn switch(dispatch: &[u8]) -> Vec<u8> {
+    let mut image = caller(
+        &[0x83, 0xf9, 2, 0x77, 0x1b], // cmp ecx,2; ja 1020
+        &[0xb8, 99, 0, 0, 0, 0xc3],   // default
+    );
+    image[0x105..0x105 + dispatch.len()].copy_from_slice(dispatch);
+    for (offset, value) in [(0x140, 11), (0x150, 22)] {
+        image[offset..offset + 6].copy_from_slice(&[0xb8, value, 0, 0, 0, 0xc3]);
+    }
+    for (slot, pc) in [(0x1c0, 0x1040), (0x1c4, 0x1050), (0x1c8, 0x1040)] {
+        put(&mut image, slot, pc);
+    }
+    image
+}
+
+const DIRECT: &[u8] = &[0xff, 0x24, 0x8d, 0xc0, 0x10, 0, 0]; // jmp [ecx*4+10c0]
+
+#[test]
+fn dispatch_reads_the_live_target_once_and_never_guesses_an_unknown_case() {
+    let t = translate(&switch(DIRECT)).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.graph.functions.len(), 1);
+    let entry = &t.graph.functions[&0x1000];
+    assert_eq!(entry.used_inputs, [1]);
+    assert!(!entry.calls_host);
+    assert!(
+        t.report()
+            .lines()
+            .any(|row| row.starts_with("00001000\t") && row.ends_with("\ttrue"))
+    );
+    let test = r#"
+#[derive(Debug,PartialEq)]
+enum Fault { Access, Target(u32) }
+impl From<TargetError> for Fault {
+    fn from(e:TargetError)->Self { Self::Target(e.actual) }
+}
+struct Bus { read_at:Option<u32>, word:Option<u32> }
+impl Memory for Bus {
+    type Error=Fault;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,Fault>{
+        assert_eq!(w,4);
+        assert!(self.read_at.replace(a).is_none());
+        self.word.ok_or(Fault::Access)
+    }
+    fn write(&mut self,_:u32,_:u8,_:u32)->Result<(),Fault>{unreachable!()}
+}
+fn main(){
+    for (index,word,expected) in [
+        (0,Some(0x1040),Ok(11)),
+        (1,Some(0x1050),Ok(22)),
+        (2,Some(0x1040),Ok(11)),
+        (0,Some(0x1050),Ok(22)), // changed to another known case
+        (1,Some(0x1060),Err(Fault::Target(0x1060))),
+        (2,None,Err(Fault::Access)),
+        (3,None,Ok(99)),
+        (u32::MAX,None,Ok(99)),
+    ] {
+        let mut bus=Bus{read_at:None,word};
+        assert_eq!(ROOT(index,&mut bus),expected);
+        assert_eq!(bus.read_at,(index<=2).then(||0x10c0+4*index));
+    }
+}"#;
+    common::compile_and_run(
+        "jump-table",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+}
+
+#[test]
+fn byte_map_and_stack_effects_keep_guest_order_even_when_the_table_faults() {
+    let mut image = switch(&[
+        0x51, // push ecx
+        0x0f, 0xb6, 0x91, 0xd0, 0x10, 0, 0, // movzx edx,byte [ecx+10d0]
+        0xff, 0x24, 0x95, 0xc0, 0x10, 0, 0, // jmp [edx*4+10c0]
+    ]);
+    image[0x1d0..0x1d3].copy_from_slice(&[1, 0, 1]);
+    image[0x140..0x143].copy_from_slice(&[0x58, 0x40, 0xc3]); // pop eax; inc eax; ret
+    image[0x150..0x155].copy_from_slice(&[0x58, 0x83, 0xc0, 32, 0xc3]);
+    let t = translate(&image).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let entry = &t.graph.functions[&0x1000];
+    assert_eq!(entry.used_inputs, [1, 4]);
+    let test = r#"
+struct Bus { step:usize, stop:usize, slot:u32 }
+impl Bus {
+    fn access(&mut self)->Result<(),()> {
+        self.step+=1;
+        if self.stop==self.step {Err(())} else {Ok(())}
+    }
+}
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()>{
+        let (address,width,value)=match self.step {
+            1=>(0x10d2,1,self.slot),
+            2=>(0x10c0+4*self.slot,4,if self.slot==0 {0x1040} else {0x1050}),
+            3=>(96,4,2),
+            _=>unreachable!(),
+        };
+        assert_eq!((a,w),(address,width));
+        self.access()?;
+        Ok(value)
+    }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()>{
+        assert_eq!((self.step,a,w,x),(0,96,4,2));
+        self.access()
+    }
+}
+fn main(){
+    for slot in [0,1] {
+        for stop in 1..=5 {
+            let mut bus=Bus{step:0,stop,slot};
+            assert_eq!(ROOT(3,100,&mut bus),Ok(99));
+            assert_eq!(bus.step,0);
+            let result=ROOT(2,100,&mut bus);
+            assert_eq!(bus.step,stop.min(4));
+            assert_eq!(result,if stop<=4 {Err(())} else if slot==0 {Ok(3)} else {Ok(34)});
+        }
+    }
+}"#;
+    common::compile_and_run(
+        "jump-byte-map",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+}
+
+#[test]
+fn every_path_needs_a_bound_and_every_table_slot_needs_executable_code() {
+    let mut outside = switch(DIRECT);
+    put(&mut outside, 0x1c8, 0x1100); // just beyond .text
+    let mut data = switch(DIRECT);
+    put(&mut data, 0x1c4, 0x4000);
+    let mut truncated = switch(DIRECT);
+    put(&mut truncated, 0x108, 0x10f8); // last table slot outside the image
+    let mut huge = switch(DIRECT);
+    huge[0x102] = 0xff; // cmp ecx,-1 leaves all 2^32 indices
+    let mut wrong_index = switch(DIRECT);
+    wrong_index[0x101] = 0xf8; // cmp eax,2
+    let mut bypass = switch(DIRECT);
+    put(&mut bypass, 24, 0x1080);
+    // test eax,eax; jz 1005; jmp 1000. One arm skips the guard.
+    bypass[0x180..0x184].copy_from_slice(&[0x85, 0xc0, 0x74, 0x81]);
+    // The second jump needs a rel32 to reach 1000 from 1084.
+    bypass[0x184..0x189].copy_from_slice(&[0xe9, 0x77, 0xff, 0xff, 0xff]);
+    for image in [outside, data, truncated, huge, wrong_index, bypass] {
+        let t = translate(&image).unwrap();
+        assert!(t.skipped.contains_key(&t.entry), "{:?}", t.report());
+        assert!(!t.graph.functions.contains_key(&t.entry));
+    }
+}
+
+#[test]
+fn exclusive_bound_covers_all_twelve_targets_and_propagates_through_a_call() {
+    use oxidise::binary::{Profile, translate_with_profile};
+
+    let mut image = switch(DIRECT);
+    image[0x102..0x104].copy_from_slice(&[12, 0x73]); // cmp ecx,12; jae default
+    for i in 0..12 {
+        let start = 0x140 + 6 * i;
+        image[start..start + 6].copy_from_slice(&[0xb8, i as u8, 0, 0, 0, 0xc3]);
+        put(&mut image, 0x1c0 + 4 * (11 - i), 0x1040 + 6 * i as u32);
+    }
+    // A linked caller adds one to the selected result.
+    put(&mut image, 24, 0x10a0);
+    image[0x1a0..0x1a7].copy_from_slice(&[0xe8, 0x5b, 0xff, 0xff, 0xff, 0x40, 0xc3]);
+    let off = Profile::from_toml("[analysis]\njump_tables=false").unwrap();
+    let disabled = translate_with_profile(&image, &off).unwrap();
+    assert!(disabled.skipped.contains_key(&0x1000));
+    let t = translate(&image).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.graph.functions.len(), 2);
+    let entry = &t.graph.functions[&0x10a0];
+    assert_eq!(entry.used_inputs, [1, 4]);
+    assert!(entry.checks_target);
+    let test = r#"
+struct Bus { index:u32, target:u32, step:usize }
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()>{
+        assert_eq!((self.step,a,w),(1,0x10c0+4*self.index,4));
+        self.step+=1;
+        Ok(self.target)
+    }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()>{
+        assert_eq!((self.step,a,w,x),(0,96,4,0x10a5));
+        self.step+=1;
+        Ok(())
+    }
+}
+fn main(){
+    for index in 0..12 {
+        let mut bus=Bus{index,target:0x1040+6*(11-index),step:0};
+        assert_eq!(ROOT(index,100,&mut bus),Ok(12-index));
+        assert_eq!(bus.step,2);
+    }
+    let mut bus=Bus{index:12,target:0,step:0};
+    assert_eq!(ROOT(12,100,&mut bus),Ok(100));
+    assert_eq!(bus.step,1);
+    // An address inside a case must fail before reaching the caller's INC.
+    let mut bus=Bus{index:5,target:0x1053,step:0};
+    assert_eq!(ROOT(5,100,&mut bus),Err(()));
+    assert_eq!(bus.step,2);
+}"#;
+    common::compile_and_run(
+        "jump-table-linked",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+}
+
+#[test]
+fn scheduled_work_preserves_the_compare_and_index_or_rejects_the_table() {
+    // cmp ecx,2; push ebx; ja default; xor edx,edx; jmp [ecx*4+10c0]
+    let mut image = switch(DIRECT);
+    image[0x103..0x108].copy_from_slice(&[0x53, 0x77, 0x1a, 0x31, 0xd2]);
+    image[0x108..0x10f].copy_from_slice(DIRECT);
+    for start in [0x120, 0x140, 0x150] {
+        image[start..start + 3].copy_from_slice(&[0x58, 0x40, 0xc3]); // pop eax; inc eax; ret
+    }
+    let t = translate(&image).unwrap();
+    let entry = &t.graph.functions[&0x1000];
+    assert!(entry.checks_target);
+    assert_eq!(entry.used_inputs, [1, 3, 4]);
+    let test = r#"
+struct Bus { step:usize, index:u32 }
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()> {
+        assert_eq!(w,4);
+        self.step+=1;
+        if self.index<=2 && self.step==2 {
+            assert_eq!(a,0x10c0+4*self.index);
+            return Ok(0x1040);
+        }
+        assert_eq!((a,self.step),(96,2+usize::from(self.index<=2)));
+        Ok(41)
+    }
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()> {
+        assert_eq!((self.step,a,w,x),(0,96,4,41));
+        self.step+=1;
+        Ok(())
+    }
+}
+fn main(){
+    for index in [1,3] {
+        let mut bus=Bus{step:0,index};
+        assert_eq!(ROOT(index,41,100,&mut bus),Ok(42));
+        assert_eq!(bus.step,2+usize::from(index<=2));
+    }
+}"#;
+    common::compile_and_run(
+        "jump-table-scheduled",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+    for clobber in [[0xb5, 0], [0x31, 0xc9]] {
+        // mov ch,0 or xor ecx,ecx
+        image[0x106..0x108].copy_from_slice(&clobber);
+        assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
+    }
+    // Before the guard even a write to unrelated EDX must preserve FLAGS.
+    image[0x103..0x108].copy_from_slice(&[0x53, 0x31, 0xd2, 0x77, 0x18]);
+    assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn repeated_slots_still_cost_budget_but_share_one_checked_arm() {
+    let mut image = switch(DIRECT);
+    image[0x102] = 15;
+    for offset in (0x1c0..0x200).step_by(4) {
+        put(&mut image, offset, 0x1040);
+    }
+    let limited =
+        oxidise::binary::Profile::from_toml("[analysis]\nmax_expanded_instructions=12").unwrap();
+    let t = oxidise::binary::translate_with_profile(&image, &limited).unwrap();
+    assert!(t.skipped.contains_key(&0x1000));
+    let t = translate(&image).unwrap();
+    let entry = &t.graph.functions[&0x1000];
+    assert!(entry.checks_target);
+    assert_eq!(entry.source.matches("return Err(TargetError").count(), 1);
+    assert_eq!(entry.source.matches(".read(").count(), 1);
+}

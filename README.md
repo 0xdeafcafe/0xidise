@@ -55,11 +55,11 @@ write_vec3(memory, output.wrapping_add(28), axis_z)?;
 
 Why the `u32`s? They're the bits of each float. [Float32](src/ir/float32.rs) keeps the NaN payloads. Even the order of the adds matters.
 
-The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Nine functions call it directly at 87 sites. Another 44 reach it through those callers.
+The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Nine functions call it directly at 87 sites. Another 45 reach it through those callers.
 
 ## Where does it go?
 
-The Halo 2 export has 4,248 functions in 38 implementation crates, with 705 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 4,367 functions in 38 implementation crates, with 741 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -92,7 +92,7 @@ Here's the import in its `src/lib.rs` and a call in `src/part_000ba160.rs`.
 use ::ox_shared::compose_transform_00142a60;
 
 // ...
-let result_6 = self::compose_transform_00142a60(value_7, result_3, local_20_addr, memory)?;
+let result_8 = self::compose_transform_00142a60(value_8, result_5, local_20_addr, memory)?;
 ```
 
 Open the generated README to jump to the most used shared functions. Each crate links to its definitions and calls. The shared crate links back to the callers.
@@ -144,7 +144,7 @@ flowchart TD
 | 4. [Recover fields](src/ir/views.rs) | Follow pointers across calls. If a field consistently points at another record, give it a typed accessor. |
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Recover `contains`, `min`, `max` and `clamp`. Trace floating-point products back to [matrices and transforms](src/ir/transforms.rs). |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings, calls and neighbouring callbacks. |
-| 7. [Emit Rust](src/ir/emit.rs) | Recover loops, early returns, short-circuit conditions and `match`. |
+| 7. [Emit Rust](src/ir/emit.rs) | Recover [loops](src/binary/lift/loops.rs), early returns, short-circuit conditions and `match` arms from [jump tables](REFERENCE.md#jump-tables). |
 | 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together, pull out common helpers and link crates with Cargo path dependencies. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
@@ -173,24 +173,26 @@ I run the same build against all three original Xbox executables. Each address c
 
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,342 | 2,022 | 4,556 | 1,337 | 56,187 | 786,436 |
-| Halo 2 | 15,354 | 4,248 | 4,595 | 6,511 | 4,231 | 177,573 | 2,654,296 |
-| Burnout 3 | 21,268 | 15,655 | 2,240 | 3,373 | 15,648 | 734,014 | 2,959,721 |
-| **Total** | **44,542** | **21,245** | **8,857** | **14,440** | **21,216** | **967,774** | **6,400,453** |
+| Halo 1 | 7,920 | 1,398 | 2,126 | 4,396 | 1,393 | 58,126 | 806,467 |
+| Halo 2 | 15,354 | 4,367 | 4,792 | 6,195 | 4,347 | 181,982 | 2,711,713 |
+| Burnout 3 | 21,268 | 15,717 | 2,385 | 3,166 | 15,707 | 735,833 | 2,982,192 |
+| **Total** | **44,542** | **21,482** | **9,303** | **13,757** | **21,447** | **975,941** | **6,500,372** |
 
 Standalone is the default. You supply memory. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
-127 standalone functions [check the stack at runtime](REFERENCE.md#image-and-calling-constraints). If a call leaves the stack in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof.
+143 standalone functions [check the stack at runtime](REFERENCE.md#image-and-calling-constraints). If a call leaves the stack in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof.
 
 I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
 
-21,216 entries matched on every call I could compare. The other 29 had no complete [reference run](REFERENCE.md#replay-limits).
+21,447 entries matched on every call I could compare. The other 35 had no complete return within the [standard replay limits](REFERENCE.md#replay-limits). Five finished on longer runs and one more with a populated input record. That leaves 29 unchecked.
 
-Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 112 start inside another decoded instruction. **110 still passed replay.** Matching the bytes from an address doesn't prove a function starts there.
+Did we pick the right start address? Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 114 start inside another decoded instruction. **112 still passed replay.** Matching the bytes from an address doesn't prove a function starts there.
 
 | Other checks | Result |
 |---|---|
-| [Integer division](tests/binary/divide.rs) | 474 divide faults across 66 entries matched through the last memory access, plus 8,598 injected faults |
+| [Long loops](tests/binary/loop_flow.rs) | Five more returns matched with higher limits, including a trace of 101,709 memory accesses. Faults sampled at 85 points. |
+| [Jump tables](tests/binary/jump_table.rs) | 4,087 calls matched across 659 distinct jumps from table to case, plus 50,547 injected faults |
+| [Integer division](tests/binary/divide.rs) | 534 divide faults across 69 entries matched through the last memory access, plus 9,346 injected faults |
 | [x87](src/binary/lift/x87.rs) | 26 of 29 selected functions matched |
 | Halo 2 transform at `0x00142a60` | All 13 words matched a handwritten reference on 4,096 finite inputs. The rewrite matched the previous export on 2,560 calls and 81,920 injected faults across 64 buffer layouts. |
 | Halo 2 CRC table | All 256 entries and five output registers matched, plus 780 injected memory faults across three buffer layouts |
@@ -200,7 +202,7 @@ Did we pick the right start address? Of the standalone entries [found only throu
 | zlib, Win32 DLL | 26 of 148 candidates emitted. Both CRC routines matched across 2,048 calls |
 | Small Win32 DLL | Both exports translated. The generated Rust matched across 2,048 calls |
 
-All three workspaces build in both modes. In Halo 2, 523 callers hit the same first blocker. The callee moves the stack pointer by a runtime amount. `bridge_targets.tsv` finds 1,176 callers with a single missing host target.
+All three workspaces build in both modes. In Halo 2, 564 callers hit the same first blocker. The callee moves the stack pointer by a runtime amount. `bridge_targets.tsv` finds 1,133 callers with a single missing host target.
 
 [Compare two exports](REFERENCE.md#compare-exports) of the same binary by address.
 

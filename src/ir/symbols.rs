@@ -209,6 +209,9 @@ impl LinkedGraph {
             writeln!(out, "pub mod {module} {{").unwrap();
             let mut imports = std::collections::BTreeSet::new();
             for &(id, f) in &functions {
+                if f.checks_target {
+                    imports.insert("TargetError");
+                }
                 if f.checks_frame {
                     imports.insert("FrameError");
                 }

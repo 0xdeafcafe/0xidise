@@ -138,6 +138,7 @@ fn inline_test(header: &Block, plan: &Plan, condition: Value) -> Option<()> {
             | Op::Wide { .. }
             | Op::Store { .. }
             | Op::CheckFrame { .. }
+            | Op::CheckTarget { .. }
             | Op::StoreFence => return None,
             Op::Load { .. } if read || plan.uses[i] != 1 => return None,
             Op::Load { .. } => {

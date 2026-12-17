@@ -91,6 +91,13 @@ impl Scope {
                     };
                     continue;
                 }
+                Op::CheckTarget { actual, expected } => {
+                    *op = Op::CheckTarget {
+                        actual: self.resolve(actual),
+                        expected,
+                    };
+                    continue;
+                }
                 Op::StoreFence => continue,
                 Op::Store { address, value } => {
                     *op = Op::Store {

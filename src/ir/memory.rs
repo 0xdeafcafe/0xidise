@@ -9,6 +9,17 @@ impl From<FrameError> for () {
     fn from(_: FrameError) {}
 }
 
+/// A guest jump selected a target other than the one in the translated case.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TargetError {
+    pub expected: u32,
+    pub actual: u32,
+}
+
+impl From<TargetError> for () {
+    fn from(_: TargetError) {}
+}
+
 /// Shared memory for generated functions that may write.
 ///
 /// Width is 1, 2 or 4 bytes. The adapter defines byte order, address mapping

@@ -93,7 +93,11 @@ impl Access {
 fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
     use Binary::*;
     let (text, atomic) = match op {
-        Op::CheckFrame { .. } | Op::Wide { .. } | Op::Store { .. } | Op::StoreFence => {
+        Op::CheckTarget { .. }
+        | Op::CheckFrame { .. }
+        | Op::Wide { .. }
+        | Op::Store { .. }
+        | Op::StoreFence => {
             unreachable!("memory effect has no result")
         }
         Op::Divide {
@@ -558,6 +562,13 @@ fn block(
                     .unwrap_or_else(|| site.field_name()),
             )
         });
+        if let Op::CheckTarget { actual, expected } = op {
+            let actual = resolve(actual, &scope).text;
+            writeln!(out, "{indent}if {actual} != {expected:#010x}u32 {{").unwrap();
+            writeln!(out, "{indent}    return Err(TargetError {{ expected: {expected:#010x}u32, actual: {actual} }}.into());").unwrap();
+            writeln!(out, "{indent}}}").unwrap();
+            continue;
+        }
         if let Op::CheckFrame { actual, expected } = op {
             let actual = resolve(actual, &scope).text;
             let expected = resolve(expected, &scope).text;
@@ -1219,12 +1230,17 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             args.join(", ")
         )
     } else if !matches!(access, Access::Pure) {
-        let error = match (plan.divides, plan.checks_frame) {
-            (true, true) => "E: From<DivideError> + From<FrameError>",
-            (true, false) => "E: From<DivideError>",
-            (false, true) => "E: From<FrameError>",
-            (false, false) => "E",
-        };
+        let mut error = String::from("E");
+        for (required, bound) in [
+            (plan.divides, "From<DivideError>"),
+            (plan.checks_frame, "From<FrameError>"),
+            (plan.checks_target, "From<TargetError>"),
+        ] {
+            if required {
+                error.push_str(if error.len() == 1 { ": " } else { " + " });
+                error.push_str(bound);
+            }
+        }
         format!(
             "pub fn {local}<{error}>(\n    {},\n) -> Result<{ret}, E> {{\n",
             args.join(",\n    ")
@@ -1306,6 +1322,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         uses_wide_memory: plan.wide,
         divides: plan.divides,
         checks_frame: plan.checks_frame,
+        checks_target: plan.checks_target,
         calls_host: plan.calls,
         calls_word_host: plan.word_calls,
         linked_targets,

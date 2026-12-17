@@ -3,6 +3,7 @@
 //! any shared suffix, so a join never silently picks one path's register state.
 mod carry;
 mod compare;
+mod dispatch;
 mod divide;
 mod frame;
 mod loops;
@@ -36,6 +37,9 @@ pub(super) struct Abi {
 }
 
 pub(super) struct Context<'a> {
+    pub image: Option<&'a super::image::Image<'a>>,
+    pub loop_cleanup: Option<(u32, u16)>,
+    in_case: bool,
     pub slots: Option<&'a super::externals::Slots>,
     profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
@@ -55,6 +59,9 @@ pub(super) struct Context<'a> {
 impl<'a> Context<'a> {
     pub fn new(callees: &'a BTreeMap<u32, Abi>, outputs: [bool; 7], profile: &'a Profile) -> Self {
         Self {
+            image: None,
+            loop_cleanup: None,
+            in_case: false,
             slots: None,
             profile,
             callees,
@@ -143,6 +150,7 @@ pub(super) fn lift(
         _ => return result,
     }
     *cx = Context {
+        image: cx.image,
         slots: cx.slots,
         headers: cx.headers,
         bridges: cx.bridges,
@@ -334,7 +342,19 @@ impl State {
                 .budget
                 .checked_sub(1)
                 .ok_or("expanded instruction limit")?;
-            let i = code.get(&pc).ok_or("missing instruction")?;
+            // Switch arms are private basic blocks, not new function seeds.
+            let decoded;
+            let i = match code.get(&pc) {
+                Some(i) => i,
+                None if cx.in_case => {
+                    decoded = cx
+                        .image
+                        .and_then(|image| super::calls::switch::decode(image, pc))
+                        .ok_or("missing instruction")?;
+                    &decoded
+                }
+                None => return Err("missing instruction"),
+            };
             if i.ip32() != pc || i.code_size() != CodeSize::Code32 || i.is_invalid() {
                 return Err("invalid 32-bit instruction");
             }
@@ -603,6 +623,13 @@ impl State {
                 };
             }
             b.instruction(i, &cx.profile.target)?;
+            if i.mnemonic() == M::Cmp
+                && cx.profile.analysis.jump_tables
+                && let Some(image) = cx.image
+                && let Some(table) = super::calls::switch::table(image, i, &mut cx.budget)
+            {
+                break b.dispatch(table, code, path, depth, cx)?;
+            }
             pc = i.next_ip32();
         };
         Ok(Block { ops: b.ops, exit })

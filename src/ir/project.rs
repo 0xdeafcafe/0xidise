@@ -439,6 +439,9 @@ impl Unit<'_> {
                 let path = format!("{dir}/src/{file}");
                 let mut uses = BTreeSet::new();
                 for &(id, f) in part {
+                    if f.checks_target {
+                        uses.insert("::ox_runtime::TargetError".to_owned());
+                    }
                     if f.checks_frame {
                         uses.insert("::ox_runtime::FrameError".to_owned());
                     }

@@ -87,7 +87,11 @@ impl Graph {
         for &op in &b.ops {
             let get = |v| resolve(v, &scope);
             let n = match op {
-                Op::Divide { .. } | Op::Wide { .. } | Op::CheckFrame { .. } | Op::StoreFence => {
+                Op::Divide { .. }
+                | Op::Wide { .. }
+                | Op::CheckFrame { .. }
+                | Op::CheckTarget { .. }
+                | Op::StoreFence => {
                     return None;
                 }
                 Op::Binary(c @ (Ult | Ule | Slt | Sle), a, b) => {

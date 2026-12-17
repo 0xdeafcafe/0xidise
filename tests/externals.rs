@@ -119,6 +119,8 @@ fn main(){
     let mut h = Hooks::with_log(Ram::default(),Vec::new());
     let frame = FrameError { expected: 100, actual: 96 };
     assert_eq!(HookError::<u32>::from(frame), HookError::Frame(frame));
+    let target = TargetError { expected: 0x1040, actual: 0x1042 };
+    assert_eq!(HookError::<u32>::from(target), HookError::Target(target));
     assert_eq!(h.read_words::<4>(16,16),Ok([33;4]));
     assert_eq!(h.write_words(9,1,[4,5]),Err(HookError::Host(97)));
     assert_eq!(GUEST(100,&mut h),Err(HookError::Missing("test.dll!Query")));

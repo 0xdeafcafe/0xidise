@@ -34,6 +34,7 @@ pub(super) struct Signature {
     pub wide: bool,
     pub divides: bool,
     pub checks_frame: bool,
+    pub checks_target: bool,
     arity: usize,
 }
 
@@ -447,6 +448,7 @@ impl Linker {
             wide: plan.wide,
             divides: plan.divides,
             checks_frame: plan.checks_frame,
+            checks_target: plan.checks_target,
             arity: body.inputs.len(),
         };
         self.definitions.insert(target, signature);

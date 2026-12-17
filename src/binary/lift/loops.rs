@@ -116,7 +116,9 @@ impl State {
 pub(super) struct Region {
     pub start: u32,
     pub end: u32,
-    inner: Option<u32>,
+    // Each extra header costs one branch. The profile caps depth at 32.
+    inner: [u32; 32],
+    count: usize,
     carried: u8,
     live_in: u8,
     // At discovery, all lanes of XMM registers written on any path. On entry, narrow
@@ -132,8 +134,23 @@ impl Region {
         (0..8).filter(|r| self.carried & (1 << r) != 0).collect()
     }
 
-    pub fn is_header(self, pc: u32) -> bool {
-        pc == self.start || self.inner == Some(pc)
+    fn headers(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.start).chain(self.inner[..self.count].iter().copied())
+    }
+
+    pub fn is_header(&self, pc: u32) -> bool {
+        self.headers().any(|entry| entry == pc)
+    }
+
+    fn selector(&self, pc: u32) -> Result<Value> {
+        if self.count == 1 {
+            return Ok(Value::Literal(Type::Bool, u64::from(pc == self.start)));
+        }
+        let index = self
+            .headers()
+            .position(|entry| entry == pc)
+            .ok_or("unknown loop header")?;
+        Ok((index as u32).into())
     }
 
     pub fn resume(self, state: State, pc: u32) -> Result<Exit> {
@@ -150,8 +167,8 @@ impl Region {
                 values.push(lane.ok_or("unknown XMM value at loop boundary")?);
             }
         }
-        if self.inner.is_some() {
-            values.push(Value::Literal(Type::Bool, u64::from(pc == self.start)));
+        if self.count != 0 {
+            values.push(self.selector(pc)?);
         }
         Ok(Exit::Continue(values))
     }
@@ -204,26 +221,43 @@ impl Region {
         path.retain(|&pc| pc <= self.start || pc > self.end);
         // The recursive block charges the header instruction.
         cx.budget += 1;
-        let body = if let Some(inner) = self.inner {
-            // Continue targets the nearest IR loop. Put both headers in
-            // that loop and carry one bit selecting the next block. Even
-            // the first fallthrough into the inner header is a transition,
-            // so neither the outer setup nor the inner body is duplicated.
-            initial.push(Value::Literal(Type::Bool, 1));
-            let condition = Value::Slot(state.next);
+        let body = if self.count != 0 {
+            // Continue targets the nearest IR loop. Keep the two-header
+            // selector boolean, and use an ordinal for more destinations.
+            // Mark all other headers visited, so even a fallthrough to a
+            // new header passes the current state exactly once.
+            initial.push(self.selector(self.start)?);
+            let selector = Value::Slot(state.next);
             state.next += 1;
-            let mut outer_path = path.clone();
-            outer_path.remove(&self.start);
-            outer_path.insert(inner);
-            path.remove(&inner);
-            Block {
-                ops: vec![],
-                exit: Exit::Branch {
-                    condition,
-                    yes: Box::new(state.block(code, self.start, outer_path, depth + 2, cx)?),
-                    no: Box::new(state.block(code, inner, path, depth + 2, cx)?),
-                },
+            path.extend(self.headers());
+            let mut arms = Vec::with_capacity(self.count);
+            for (index, entry) in self.headers().take(self.count).enumerate() {
+                let mut b = Builder { state, ops: vec![] };
+                let condition = if self.count == 1 {
+                    selector
+                } else {
+                    b.bin(B::Eq, selector, (index as u32).into())
+                };
+                state = b.state;
+                let mut arm_path = path.clone();
+                arm_path.remove(&entry);
+                let yes = state.block(code, entry, arm_path, depth + 2 + index, cx)?;
+                arms.push((b.ops, condition, yes));
             }
+            let last = self.inner[self.count - 1];
+            path.remove(&last);
+            let mut body = state.block(code, last, path, depth + 1 + self.count, cx)?;
+            while let Some((ops, condition, yes)) = arms.pop() {
+                body = Block {
+                    ops,
+                    exit: Exit::Branch {
+                        condition,
+                        yes: Box::new(yes),
+                        no: Box::new(body),
+                    },
+                };
+            }
+            body
         } else {
             path.remove(&self.start);
             state.block(code, self.start, path, depth + 1, cx)?
@@ -258,6 +292,43 @@ fn returns_before(
     false
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Cleanup {
+    #[default]
+    Known,
+    Site(u32),
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Stack {
+    offset: i32,
+    cleanup: Cleanup,
+}
+
+impl Stack {
+    // At a join, both paths must produce the same ESP. A backedge
+    // must also match the loop entry. Only one unresolved site on
+    // one side gives us a unique cleanup to try. Reject this pass
+    // either way so every edge is checked again with the contract.
+    fn merge(&mut self, other: Self, cx: &mut Context<'_>) -> Option<()> {
+        if self.offset != other.offset {
+            let (pc, deficit) = match (self.cleanup, other.cleanup) {
+                (Cleanup::Known, Cleanup::Site(pc)) => (pc, self.offset.checked_sub(other.offset)?),
+                (Cleanup::Site(pc), Cleanup::Known) => (pc, other.offset.checked_sub(self.offset)?),
+                _ => return None,
+            };
+            let bytes = u16::try_from(deficit).ok()?;
+            cx.loop_cleanup.get_or_insert((pc, bytes));
+            return None;
+        }
+        if self.cleanup != other.cleanup {
+            self.cleanup = Cleanup::Ambiguous;
+        }
+        Some(())
+    }
+}
+
 /// Follow forward edges in address order. At a join, a register is defined
 /// only if every predecessor wrote it. Exits can still use the old value.
 pub(super) fn discover(
@@ -268,21 +339,22 @@ pub(super) fn discover(
     direction: Direction,
 ) -> Option<Region> {
     let mut info = InstructionInfoFactory::new();
-    let mut pending = BTreeMap::from([(start, (0u8, 0i32))]);
+    let mut pending = BTreeMap::from([(start, (0u8, Stack::default()))]);
     let mut written = 0u8;
     let mut xmm = 0u32;
     let mut live = 0u8;
     let mut end = None;
-    let mut inner = None;
-    let mut balanced_headers = BTreeSet::new();
+    let mut inner = [0; 32];
+    let mut count = 0;
+    let mut balanced_headers = BTreeMap::new();
     let mut calls = false;
     let mut remaining = cx.budget + 1;
     let mut exit_fuel = remaining;
     while let Some((pc, (mut defined, mut stack))) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
         let i = code.get(&pc)?;
-        if pc != start && stack == 0 && cx.headers?.contains_key(&pc) {
-            balanced_headers.insert(pc);
+        if pc != start && stack.offset == 0 && cx.headers?.contains_key(&pc) {
+            balanced_headers.insert(pc, defined);
         }
         // DF isn't a loop parameter. A direction write could change the
         // next iteration even if the first iteration was well defined.
@@ -333,6 +405,14 @@ pub(super) fn discover(
                 calls = true;
                 live |= !defined;
                 if let Some(cleanup) = if indirect {
+                    if cx.profile.target.abi == profile::Abi::Auto
+                        && cx.host_sites.is_none_or(|sites| !sites.contains_key(&pc))
+                    {
+                        stack.cleanup = match stack.cleanup {
+                            Cleanup::Known => Cleanup::Site(pc),
+                            _ => Cleanup::Ambiguous,
+                        };
+                    }
                     Some(cx.indirect_cleanup(pc))
                 } else {
                     cx.bridge(pc, target)
@@ -366,7 +446,7 @@ pub(super) fn discover(
             }
             _ => None,
         };
-        stack = stack.wrapping_add(delta.unwrap_or(0));
+        stack.offset = stack.offset.wrapping_add(delta.unwrap_or(0));
         let regs = info.info(i).used_registers();
         let mut writes = 0u8;
         for reg in regs {
@@ -405,9 +485,7 @@ pub(super) fn discover(
         written |= writes;
         let mut edge = |target: u32| -> Option<()> {
             if target == start {
-                if stack != 0 {
-                    return None;
-                }
+                Stack::default().merge(stack, cx)?;
                 end = Some(pc);
             } else if target < start
                 || target > limit
@@ -415,19 +493,19 @@ pub(super) fn discover(
             {
                 live |= !defined;
             } else if target <= pc {
-                // Only resume a second, already scanned header. Both its
+                // Only resume an already scanned header. Both its
                 // forward predecessors and its latches must agree on ESP.
-                if stack != 0
-                    || !balanced_headers.contains(&target)
-                    || *inner.get_or_insert(target) != target
-                {
-                    return None;
+                let forward = *balanced_headers.get(&target)?;
+                Stack::default().merge(stack, cx)?;
+                // A latch can bypass a definition on the forward path.
+                live |= forward & !defined;
+                if !inner[..count].contains(&target) {
+                    *inner.get_mut(count)? = target;
+                    count += 1;
                 }
             } else {
-                let (mask, offset) = pending.entry(target).or_insert((defined, stack));
-                if *offset != stack {
-                    return None;
-                }
+                let (mask, prior) = pending.entry(target).or_insert((defined, stack));
+                prior.merge(stack, cx)?;
                 *mask &= defined;
             }
             Some(())
@@ -444,20 +522,17 @@ pub(super) fn discover(
         }
     }
     let end = end?;
-    if inner.is_some() && end != limit {
+    if count != 0 && end != limit {
         return None;
     }
     Some(Region {
         start,
         end,
         inner,
+        count,
         // A write in the outer body can kill a register on entry while
         // the inner backedge still needs to carry it between iterations.
-        carried: if inner.is_some() {
-            written
-        } else {
-            written & live
-        },
+        carried: if count != 0 { written } else { written & live },
         live_in: live,
         xmm,
         calls,

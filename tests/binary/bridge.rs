@@ -279,6 +279,8 @@ fn guarded_switch_checks_each_case_without_seeding_case_functions() {
     );
     put(&mut image, 0x180, 0x1040);
     put(&mut image, 0x184, 0x1050);
+    // Keep the first arm host-only even with bounded dispatch enabled.
+    image[0x140..0x143].copy_from_slice(&[0x0f, 0xa2, 0xc3]); // cpuid; ret
     let p = Profile::from_toml(OPT_IN).unwrap();
     let t = translate_with_profile(&image, &p).unwrap();
     assert_eq!(t.bridges.get(&0x1020), Some(&0));
@@ -346,7 +348,7 @@ fn restored_frame_is_checked_after_the_real_memory_accesses() {
     assert!(
         t.report()
             .lines()
-            .any(|row| row.starts_with("00001000\t") && row.ends_with("\ttrue"))
+            .any(|row| row.starts_with("00001000\t") && row.split('\t').nth(13) == Some("true"))
     );
     let root = &t.graph.functions[&0x1000];
     assert!(root.checks_frame);
