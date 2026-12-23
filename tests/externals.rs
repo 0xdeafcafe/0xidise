@@ -74,6 +74,8 @@ result = "ptr"
 "#
     );
     let t = compile(&code, &config).unwrap();
+    assert!(t.report().contains("00401000\texternal\t"));
+    assert!(t.coverage_report().contains("image\t1\t0\t0\t0\t1\n"));
     assert!(t.source().contains("trait Host"));
     assert!(!t.source().contains("struct Hooks"));
     let symbol = &t.graph.functions[&0x401000].symbol;
@@ -322,4 +324,13 @@ fn binary_defaults_to_a_project_and_keeps_stdout_explicit() {
     assert!(run(&["--out", "other"]).status.success());
     assert!(dir.join("other/Cargo.toml").is_file());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn declared_import_requirement_propagates_through_linked_callers() {
+    let code = [&[0xe8, 1, 0, 0, 0, 0xc3][..], CALL, &[0xc3]].concat();
+    let t = compile(&code, CONFIG).unwrap();
+    assert!(t.report().contains("00401000\texternal\t"));
+    assert!(t.report().contains("00401006\texternal\t"));
+    assert!(t.coverage_report().contains("image\t2\t0\t0\t0\t2\n"));
 }

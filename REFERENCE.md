@@ -35,7 +35,7 @@ translation.write_project(std::path::Path::new("recovered"), false)?;
 cargo run --example compare -- before/ after/ > changes.tsv
 ```
 
-The [comparison](examples/compare.rs) joins both `entries.tsv` files by guest address. Use the same image and load address. It prints counts to stderr and writes one row per status change to stdout. `absent` means discovery missed the address entirely. `skipped` means it found a candidate but couldn't translate it. `emitted` and `bridged` distinguish standalone entries from those needing guest calls. Renames and code changes within a status don't appear.
+The [comparison](examples/compare.rs) joins both `entries.tsv` files by guest address. Use the same image and load address. It prints counts to stderr and writes one row per status change to stdout. `absent` means discovery missed the address entirely. `skipped` means it found a candidate but couldn't translate it. `emitted` means the linked function needs no host calls. `external` requires `Host` only. `bridged` requires `WordHost`, even when the function also needs `Host`. These statuses include transitive dependencies. They say nothing about compilation or replay. Renames and code changes within a status don't appear.
 
 ### Target profiles
 
@@ -65,6 +65,8 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |
+| `analysis.callback_immediates` | Follow possible callback addresses passed at decoded calls. Off by default. |
+| `analysis.isolated_pointers` | Consider isolated aligned data pointers with additional boundary evidence. Off by default. |
 | `analysis.exclude_instruction_interiors` | Skip data-only starts inside instructions reached from image seeds or direct call targets. Off by default. |
 | `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
 
@@ -76,6 +78,13 @@ These are entry assumptions. Non-default floating-point modes skip arithmetic th
 
 In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot` and `call_site` give the lowest addresses of a qualifying pointer and a direct call, when present. `inside_instructions` lists decoded instructions that span the start. Check entries found only through data first. On x86, starting a byte late can drop an instruction prefix and change the operation. Overlapping instructions can also be deliberate, so discovery keeps both decodes.
 
+The [optional discovery pass](src/binary/discover/callbacks.rs) runs once after the ordinary walk. Both options require a valid first instruction in executable bytes that doesn't overlap known code. They reject leading zeroes, NOPs and breakpoints. New functions can lead to direct callees, but cannot seed more callback scans.
+
+- `callback_immediates` looks for a pushed address followed by up to seven more pushes and a call. It also recognises an immediate loaded into a register immediately pushed or called. `callback_site` records the first address of the push or load that proposed the entry.
+- `isolated_pointers` looks for single aligned words in data. `data_slot` records the first matching slot.
+
+Both accept a section start or a start immediately after a NOP, INT3 or near RET byte. A data pointer inside a section also needs two consecutive NOPs or INT3s, or a conventional EBP prologue. A constant can meet these conditions by accident. Keep these candidates separate when measuring coverage.
+
 [Boundary detection](src/binary/discover/boundary.rs) walks the decoded control flow twice. In `boundaries.tsv`, `image_kind` starts with addresses supplied by the image. `kind` also follows direct call targets from disconnected code, such as callbacks. The remaining columns give the lowest instruction address supporting each observation in that combined walk. Use `Translation::boundary(entry)` to read it from Rust.
 
 | Kind, in priority order | Evidence |
@@ -84,17 +93,20 @@ In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot
 | `switch_case`, `branch_target`, `fallthrough` | A checked jump table, branch or preceding instruction reaches this address. It may be a block in another function. |
 | `instruction_interior` | A reached instruction spans the address. |
 | `unanchored_call` | Discovery saw a call elsewhere, outside this walk. |
+| `callback`, `isolated_pointer` | An optional discovery rule proposed this start. Callback evidence takes priority when both apply. |
 | `data_overlap`, `data_only` | A data pointer remains. In the first case another speculative decode spans the address. |
 
-[Coverage](src/binary/coverage.rs) counts each candidate once. In `coverage.tsv`, `image` includes image seeds and direct calls reached from those seeds. `disconnected` counts direct calls reached only after adding the other call targets. An image-reachable block or overlapping instruction takes precedence over such a call. `control_flow` groups switch cases, branches and fallthroughs. The other tiers keep their names from the table. Each tier describes how the decoder reached the address.
+[Coverage](src/binary/coverage.rs) counts each candidate once. Each row partitions candidates into `emitted`, `bridged`, `skipped` and `external` using the same definitions as `entries.tsv`. In `coverage.tsv`, `image` includes image seeds and direct calls reached from those seeds. `disconnected` counts direct calls reached only after adding the other call targets. An image-reachable block or overlapping instruction takes precedence over such a call. `control_flow` groups switch cases, branches and fallthroughs. The other tiers keep their names from the table. Each tier describes how the decoder reached the address.
 
-`coverage_blockers.tsv` groups skips by the caller's tier, immediate failure and underlying failure. Use `Translation::coverage_report()` and `coverage_blocker_report()` to get the same tables in memory.
+`coverage_blockers.tsv` groups skips by the caller's tier, immediate failure and underlying failure. Only the first failed dependency appears. Other callees may still block translation after a fix. Use `Translation::coverage_report()` and `coverage_blocker_report()` to get the same tables in memory.
 
 With `exclude_instruction_interiors = true`, only `instruction_interior` entries without a direct call in the raw evidence are skipped. Both reports retain those addresses. The filter can discard working translations, so the benchmark leaves it off.
 
 ### Image and calling constraints
 
 The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and intact return addresses. It tracks integer registers, partial writes and supported flag conditions. ESP must balance at each function return. The [stack checker](src/ir/stack.rs) can cancel a variable adjustment when the same value is added back. Loading it twice from the same address doesn't establish equality. The result includes EAX and preserves ordered data reads, writes and faults. Fetching the saved address on return and final flags are outside the model.
+
+The 32-bit `PUSHAD` saves all eight registers, including the original ESP. `POPAD` reads seven words in reverse order, skipping the saved ESP without touching memory. Reads and writes remain visible to the memory implementation, including faults.
 
 Some compilers call a helper to set up or tear down a frame. The helper moves its own return address, so it has no fixed stack delta. The [lifter](src/binary/lift/stack_helper.rs) follows the load back to the slot written by `call` and emits the helper's instructions inside the caller. A [stack probe](src/binary/lift/probe.rs) also needs a known allocation size. The decoded loop supplies the page stride. Each executed instruction counts against the expansion budget, including repeated page touches.
 

@@ -138,7 +138,13 @@ fn binary() -> Result<(), String> {
     if targets != 0 {
         eprintln!("{targets} entries check control-flow targets, including checks in callees");
     }
-    if profile.analysis.bridge_calls {
+    let external = result
+        .graph
+        .functions
+        .values()
+        .filter(|f| f.calls_host && !f.calls_word_host)
+        .count();
+    if profile.analysis.bridge_calls || external != 0 {
         let bridged = result
             .graph
             .functions
@@ -146,8 +152,8 @@ fn binary() -> Result<(), String> {
             .filter(|f| f.calls_word_host)
             .count();
         eprintln!(
-            "{} emitted without guest bridges, {bridged} require a WordHost for {} direct targets and {} indirect sites",
-            count - bridged,
+            "{} host-free, {external} require only Host, {bridged} require WordHost for {} direct targets and {} indirect sites",
+            count - bridged - external,
             result.bridges.len(),
             result.indirect_sites.len()
         );

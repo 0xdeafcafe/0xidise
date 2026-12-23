@@ -1194,6 +1194,24 @@ impl Builder {
             | M::Mulss
             | M::Divss
             | M::Sqrtss => self.scalar(i, target.sse)?,
+            M::Pushad => {
+                // Snapshot all eight registers before the first decrement.
+                // The fifth word is the incoming ESP.
+                for value in self.state.regs {
+                    self.push_word(value);
+                }
+            }
+            M::Popad => {
+                for reg in (0..8).rev() {
+                    let address = self.state.regs[4];
+                    if reg == 4 {
+                        // Skip the saved ESP slot without a memory access.
+                        self.state.regs[4] = self.bin(B::Add, address, 4u32.into());
+                    } else {
+                        self.state.regs[reg] = self.pop(address);
+                    }
+                }
+            }
             M::Push
                 if matches!(
                     i.code(),
@@ -1201,9 +1219,7 @@ impl Builder {
                 ) =>
             {
                 let value = self.operand(i, 0)?;
-                let address = self.bin(B::Sub, self.state.regs[4], 4u32.into());
-                self.ops.push(Op::Store { address, value });
-                self.state.regs[4] = address;
+                self.push_word(value);
             }
             M::Pop if i.code() == Code::Pop_r32 => {
                 let dst = self.place(i, 0)?;
@@ -1437,6 +1453,12 @@ impl Builder {
             }
         }
         Ok(())
+    }
+
+    fn push_word(&mut self, value: Value) {
+        let address = self.bin(B::Sub, self.state.regs[4], 4u32.into());
+        self.ops.push(Op::Store { address, value });
+        self.state.regs[4] = address;
     }
 
     fn pop(&mut self, address: Value) -> Value {

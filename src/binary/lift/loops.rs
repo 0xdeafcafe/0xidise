@@ -659,6 +659,8 @@ pub(super) fn discover(
         let call = i.code() == Code::Call_rel32_32 || indirect;
         linear &= call || i.flow_control() == FlowControl::Next;
         let delta = match i.code() {
+            Code::Pushad => Some(-32),
+            Code::Popad => Some(32),
             Code::Push_r32 | Code::Push_rm32 | Code::Pushd_imm32 | Code::Pushd_imm8 => Some(-4),
             Code::Pop_r32 if i.op0_register() != Register::ESP => Some(4),
             Code::Add_rm32_imm8

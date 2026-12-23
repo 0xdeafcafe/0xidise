@@ -19,6 +19,8 @@ pub enum BoundaryKind {
     InstructionInterior,
     UnanchoredCall,
     DataOverlap,
+    Callback,
+    IsolatedPointer,
     #[default]
     DataOnly,
 }
@@ -34,6 +36,8 @@ impl BoundaryKind {
             Self::InstructionInterior => "instruction_interior",
             Self::UnanchoredCall => "unanchored_call",
             Self::DataOverlap => "data_overlap",
+            Self::Callback => "callback",
+            Self::IsolatedPointer => "isolated_pointer",
             Self::DataOnly => "data_only",
         }
     }
@@ -160,6 +164,10 @@ fn walk(
             BoundaryKind::InstructionInterior
         } else if e.call_site.is_some() {
             BoundaryKind::UnanchoredCall
+        } else if e.callback_site.is_some() {
+            BoundaryKind::Callback
+        } else if e.isolated {
+            BoundaryKind::IsolatedPointer
         } else if !e.inside.is_empty() {
             BoundaryKind::DataOverlap
         } else {
@@ -204,7 +212,10 @@ mod tests {
         for &(offset, block) in blocks {
             bytes[0x100 + offset..0x100 + offset + block.len()].copy_from_slice(block);
         }
-        Image::parse(&bytes).unwrap().discover().unwrap()
+        Image::parse(&bytes)
+            .unwrap()
+            .discover(&Analysis::default())
+            .unwrap()
     }
 
     #[test]

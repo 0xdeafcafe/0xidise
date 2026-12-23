@@ -18,6 +18,10 @@ pub enum BoundaryTier {
     ControlFlow,
     /// A reached instruction spans this address.
     InstructionInterior,
+    /// An executable address passed as an argument or called via a register.
+    Callback,
+    /// A single aligned data pointer with separate code boundary evidence.
+    IsolatedPointer,
     /// Only a speculative decode spans this data pointer's destination.
     DataOverlap,
     /// No additional evidence beyond the pointer.
@@ -33,6 +37,8 @@ impl BoundaryTier {
             Self::ControlFlow => "control_flow",
             Self::InstructionInterior => "instruction_interior",
             Self::DataOverlap => "data_overlap",
+            Self::Callback => "callback",
+            Self::IsolatedPointer => "isolated_pointer",
             Self::DataOnly => "data_only",
         }
     }
@@ -45,7 +51,7 @@ impl Boundary {
         use BoundaryKind::*;
         let kind = match self.image_kind {
             ImageSeed | DirectCall => return BoundaryTier::Image,
-            UnanchoredCall | DataOverlap | DataOnly => self.kind,
+            UnanchoredCall | Callback | IsolatedPointer | DataOverlap | DataOnly => self.kind,
             reached => reached,
         };
         match kind {
@@ -55,6 +61,8 @@ impl Boundary {
             SwitchCase | BranchTarget | Fallthrough => BoundaryTier::ControlFlow,
             InstructionInterior => BoundaryTier::InstructionInterior,
             DataOverlap => BoundaryTier::DataOverlap,
+            Callback => BoundaryTier::Callback,
+            IsolatedPointer => BoundaryTier::IsolatedPointer,
             DataOnly => BoundaryTier::DataOnly,
         }
     }
@@ -63,6 +71,7 @@ impl Boundary {
 #[derive(Default)]
 struct Counts {
     emitted: usize,
+    external: usize,
     bridged: usize,
     skipped: usize,
 }
@@ -75,21 +84,23 @@ impl Translation {
             let counts = tiers.entry(source.boundary.tier()).or_default();
             match self.graph.functions.get(id) {
                 Some(f) if f.calls_word_host => counts.bridged += 1,
+                Some(f) if f.calls_host => counts.external += 1,
                 Some(_) => counts.emitted += 1,
                 None => counts.skipped += 1,
             }
         }
-        let mut out = String::from("tier\tcandidates\temitted\tbridged\tskipped\n");
+        let mut out = String::from("tier\tcandidates\temitted\tbridged\tskipped\texternal\n");
         for (tier, counts) in tiers {
             let Counts {
                 emitted,
+                external,
                 bridged,
                 skipped,
             } = counts;
-            let candidates = emitted + bridged + skipped;
+            let candidates = emitted + bridged + skipped + external;
             writeln!(
                 out,
-                "{}\t{candidates}\t{emitted}\t{bridged}\t{skipped}",
+                "{}\t{candidates}\t{emitted}\t{bridged}\t{skipped}\t{external}",
                 tier.as_str()
             )
             .unwrap();

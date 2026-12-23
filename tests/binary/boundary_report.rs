@@ -18,14 +18,14 @@ fn separate_disconnected_calls_and_keep_excluded_starts_in_the_totals() {
     assert_eq!(
         t.coverage_report(),
         concat!(
-            "tier\tcandidates\temitted\tbridged\tskipped\n",
-            "image\t1\t1\t0\t0\n",
-            "disconnected\t1\t1\t0\t0\n",
-            "unanchored_call\t1\t1\t0\t0\n",
-            "control_flow\t1\t1\t0\t0\n",
-            "instruction_interior\t1\t1\t0\t0\n",
-            "data_overlap\t1\t1\t0\t0\n",
-            "data_only\t2\t2\t0\t0\n",
+            "tier\tcandidates\temitted\tbridged\tskipped\texternal\n",
+            "image\t1\t1\t0\t0\t0\n",
+            "disconnected\t1\t1\t0\t0\t0\n",
+            "unanchored_call\t1\t1\t0\t0\t0\n",
+            "control_flow\t1\t1\t0\t0\t0\n",
+            "instruction_interior\t1\t1\t0\t0\t0\n",
+            "data_overlap\t1\t1\t0\t0\t0\n",
+            "data_only\t2\t2\t0\t0\t0\n",
         )
     );
     assert_eq!(t.coverage_blocker_report().lines().count(), 1);
@@ -69,9 +69,9 @@ fn attribute_the_first_blocker_to_the_callers_own_tier() {
     assert_eq!(
         bridged.coverage_report(),
         concat!(
-            "tier\tcandidates\temitted\tbridged\tskipped\n",
-            "image\t3\t0\t2\t1\n",
-            "data_only\t2\t1\t1\t0\n",
+            "tier\tcandidates\temitted\tbridged\tskipped\texternal\n",
+            "image\t3\t0\t2\t1\t0\n",
+            "data_only\t2\t1\t1\t0\t0\n",
         )
     );
     assert_eq!(bridged.coverage_blocker_report().lines().count(), 2);
@@ -99,4 +99,80 @@ fn disconnected_calls_cannot_override_a_conflicting_image_decode() {
     assert_eq!(b.kind, BoundaryKind::DirectCall);
     assert_eq!(b.image_kind, BoundaryKind::InstructionInterior);
     assert_eq!(b.tier(), BoundaryTier::InstructionInterior);
+}
+
+#[test]
+fn callback_candidates_require_an_argument_or_called_register_and_do_not_reseed() {
+    let mut image = fixture(&[]);
+    image[0x100..0x200].fill(0xc3);
+    let code = [
+        0x68, 0x60, 0x10, 0, 0, // push 1060
+        0x6a, 1, 0xff, 0xd1, // push 1, call ecx
+        0xb8, 0x70, 0x10, 0, 0, 0xff, 0xd0, // mov eax,1070, call eax
+        0xba, 0x80, 0x10, 0, 0, 0x52, 0xe8, 0x35, 0, 0, 0, // push via edx then direct call
+        0xc3,
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x160..0x168].copy_from_slice(&[0x68, 0x90, 0x10, 0, 0, 0xff, 0xd1, 0xc3]);
+    image[0x170..0x173].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+    let default = translate(&image).unwrap();
+    assert!(default.boundary(0x1070).is_none());
+    let config = Profile::from_toml("[analysis]\ncallback_immediates=true").unwrap();
+    let t = translate_with_profile(&image, &config).unwrap();
+    for target in [0x1060, 0x1070, 0x1080] {
+        assert_eq!(t.boundary(target).unwrap().tier(), BoundaryTier::Callback);
+    }
+    assert!(
+        t.candidate_report()
+            .contains("00001070\tfalse\t\t\t\t00001009\n")
+    );
+    assert!(t.graph.functions.contains_key(&0x1070));
+    assert!(t.skipped.contains_key(&0x1060));
+    assert!(t.boundary(0x1090).is_none());
+}
+
+#[test]
+fn discard_weak_immediates_padding_and_known_instruction_interiors() {
+    let mut image = fixture(&[]);
+    image[0x100..0x200].fill(0xc3);
+    let code = [
+        0xb8, 0xc3, 0xc3, 0xc3, 0xc3, // 1002 looks like a start after a ret
+        0x68, 2, 0x10, 0, 0, 0xff, 0xd1, 0x68, 0x60, 0x10, 0, 0, 0x58, 0xff,
+        0xd1, // pop discards value
+        0xb8, 0x70, 0x10, 0, 0, 0xff, 0xd1, // call another register
+        0x68, 0x80, 0x10, 0, 0, 0xff, 0xd1, 0x68, 0x90, 0x10, 0, 0, 0xff, 0xd1, 0x68, 0x80, 0x40,
+        0, 0, 0xff, 0xd1, // data
+        0x68, 0xa0, 0x10, 0, 0, 0xc3, // no call
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x180] = 0xcc;
+    image[0x18f] = 0x42;
+    let config = Profile::from_toml("[analysis]\ncallback_immediates=true").unwrap();
+    let t = translate_with_profile(&image, &config).unwrap();
+    assert_eq!(t.candidate_report().lines().count(), 2);
+}
+
+#[test]
+fn isolated_data_requires_padding_or_a_frame_and_preserves_the_original_slot() {
+    let mut image = fixture(&[0x1040, 0, 0x1050, 0, 0x1060, 0, 0x1070, 0, 0x1040]);
+    image[0x100..0x200].fill(0xc3);
+    image[0x13e..0x143].copy_from_slice(&[0xcc, 0xcc, 0x31, 0xc0, 0xc3]);
+    image[0x150..0x155].copy_from_slice(&[0x55, 0x89, 0xe5, 0x5d, 0xc3]);
+    image[0x15f] = 0xcc; // one padding byte is insufficient
+    image[0x16e..0x171].fill(0xcc); // inside padding
+    let callbacks = Profile::from_toml("[analysis]\ncallback_immediates=true").unwrap();
+    let t = translate_with_profile(&image, &callbacks).unwrap();
+    assert!(t.boundary(0x1040).is_none());
+    let config = Profile::from_toml("[analysis]\nisolated_pointers=true").unwrap();
+    let t = translate_with_profile(&image, &config).unwrap();
+    for target in [0x1040, 0x1050] {
+        assert_eq!(
+            t.boundary(target).unwrap().tier(),
+            BoundaryTier::IsolatedPointer
+        );
+        assert!(t.graph.functions.contains_key(&target));
+    }
+    assert!(t.candidate_report().contains("00001040\tfalse\t00004000\t"));
+    assert!(t.boundary(0x1060).is_none());
+    assert!(t.boundary(0x1070).is_none());
 }

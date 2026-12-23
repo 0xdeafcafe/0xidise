@@ -226,8 +226,9 @@ impl Translation {
     /// One row per proposed function start. None of the evidence is proof
     /// that an address is a function boundary, even if its Rust builds.
     pub fn candidate_report(&self) -> String {
-        let mut report =
-            String::from("entry\timage_seed\tdata_slot\tcall_site\tinside_instructions\n");
+        let mut report = String::from(
+            "entry\timage_seed\tdata_slot\tcall_site\tinside_instructions\tcallback_site\n",
+        );
         for (entry, source) in &self.evidence {
             write!(report, "{entry:08x}\t{}", source.image_seed).unwrap();
             for addr in [source.data_slot, source.call_site] {
@@ -241,6 +242,10 @@ impl Translation {
                 if i > 0 {
                     report.push(',');
                 }
+                write!(report, "{pc:08x}").unwrap();
+            }
+            report.push('\t');
+            if let Some(pc) = source.callback_site {
                 write!(report, "{pc:08x}").unwrap();
             }
             report.push('\n');
@@ -350,6 +355,8 @@ impl Translation {
                     "{id:08x}\t{}\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t\t\t\t\t{}\t{}",
                     if f.calls_word_host {
                         "bridged"
+                    } else if f.calls_host {
+                        "external"
                     } else {
                         "emitted"
                     },
@@ -432,7 +439,7 @@ pub fn translate_with_externals(
     profile.validate()?;
     let image = Image::parse(bytes)?;
     let slots = external.resolve(&image, profile)?;
-    let discovery = image.discover()?;
+    let discovery = image.discover(&profile.analysis)?;
     let calls::Batch {
         mut functions,
         mut bridges,

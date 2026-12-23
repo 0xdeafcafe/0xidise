@@ -59,11 +59,11 @@ fn candidate_sources_survive_overlapping_decodes() {
     assert_eq!(
         t.candidate_report(),
         concat!(
-            "entry\timage_seed\tdata_slot\tcall_site\tinside_instructions\n",
-            "00001000\ttrue\t00004000\t\t\n",
-            "00001001\tfalse\t00004004\t\t00001000\n",
-            "00001002\tfalse\t00004008\t00001005\t00001000\n",
-            "00001005\tfalse\t0000400c\t\t\n",
+            "entry\timage_seed\tdata_slot\tcall_site\tinside_instructions\tcallback_site\n",
+            "00001000\ttrue\t00004000\t\t\t\n",
+            "00001001\tfalse\t00004004\t\t00001000\t\n",
+            "00001002\tfalse\t00004008\t00001005\t00001000\t\n",
+            "00001005\tfalse\t0000400c\t\t\t\n",
         )
     );
     assert!(t.graph.functions.contains_key(&0x1001));

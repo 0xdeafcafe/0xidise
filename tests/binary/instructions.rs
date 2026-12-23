@@ -146,3 +146,49 @@ fn main() {
             .contains_key(&0x1000)
     );
 }
+
+#[test]
+fn pushad_snapshots_esp_and_popad_skips_its_slot_even_on_faults() {
+    // Change EAX before the reload. Have memory return a different EAX too.
+    compiled_leaf(
+        "save-registers",
+        &[0x60, 0x31, 0xc0, 0x61, 0xc3],
+        r#"
+struct Bus { count: usize, stop: usize }
+impl Bus {
+    fn access(&mut self, address: u32, width: u8, value: Option<u32>) -> Result<u32, usize> {
+        let i = self.count;
+        self.count += 1;
+        let slot = [0,1,2,3,4,5,6,7,7,6,5,3,2,1,0][i];
+        let saved = [11,22,33,44,16,66,77,88][slot];
+        assert_eq!(address, 16u32.wrapping_sub((slot as u32 + 1) * 4));
+        assert_eq!(width, 4);
+        assert_eq!(value, (i < 8).then_some(saved));
+        if i == self.stop { Err(i) } else { Ok(saved + 1) }
+    }
+}
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, usize> { self.access(a,w,None) }
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), usize> {
+        self.access(a,w,Some(v)).map(|_| ())
+    }
+}
+fn main() {
+    for stop in 0..=15 {
+        let mut bus = Bus { count: 0, stop };
+        let result = ROOT(11,22,33,44,16,66,77,88,&mut bus);
+        assert_eq!(result, if stop < 15 { Err(stop) } else { Ok(12) });
+        assert_eq!(bus.count, (stop+1).min(15));
+    }
+}
+"#,
+    );
+    for code in [
+        &[0x60, 0xc3][..],
+        &[0x61, 0xc3],
+        &[0x66, 0x60, 0x66, 0x61, 0xc3],
+    ] {
+        assert!(profiled("", code, &[]).skipped.contains_key(&0x1000));
+    }
+}

@@ -1,7 +1,8 @@
 //! Follow control flow independently of translation. An unsupported caller
 //! can still lead us to useful callees and contribute string evidence.
 mod boundary;
-use super::image::Image;
+mod callbacks;
+use super::{image::Image, profile::Analysis};
 use crate::ir::StringIndex;
 pub use boundary::{Boundary, BoundaryKind};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
@@ -10,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Evidence {
     pub image_seed: bool,
+    pub isolated: bool,
+    pub callback_site: Option<u32>,
     pub data_slot: Option<u32>,
     pub call_site: Option<u32>,
     pub inside: Vec<u32>,
@@ -68,7 +71,7 @@ impl Image<'_> {
             })
     }
 
-    pub(super) fn discover(&self) -> Result<Discovery, String> {
+    pub(super) fn discover(&self, analysis: &Analysis) -> Result<Discovery, String> {
         let mut entries = self.seeds.clone();
         let mut evidence = BTreeMap::<u32, Evidence>::new();
         for &seed in &entries {
@@ -108,44 +111,61 @@ impl Image<'_> {
         let mut work: Vec<_> = entries.iter().copied().collect();
         let mut code = BTreeMap::new();
         let mut visited = BTreeSet::new();
-        while let Some(mut pc) = work.pop() {
-            while visited.insert(pc) {
-                if visited.len() > 4_000_000 || entries.len() > 200_000 {
-                    return Err("instruction discovery limit exceeded".into());
-                }
-                let Some(bytes) = self.bytes_at(pc, true) else {
-                    break;
-                };
-                let ins = Decoder::with_ip(32, bytes, u64::from(pc), DecoderOptions::NONE).decode();
-                if ins.is_invalid() || ins.next_ip32() <= pc {
-                    break;
-                }
-                code.insert(pc, ins);
-                let next = ins.next_ip32();
-                match ins.flow_control() {
-                    FlowControl::Next | FlowControl::IndirectCall => {}
-                    FlowControl::Call
-                    | FlowControl::ConditionalBranch
-                    | FlowControl::UnconditionalBranch => {
-                        if !matches!(ins.op0_kind(), OpKind::NearBranch32 | OpKind::NearBranch16) {
-                            break;
-                        }
-                        let target = ins.near_branch_target() as u32;
-                        if self.bytes_at(target, true).is_some() {
-                            if ins.flow_control() == FlowControl::Call {
-                                entries.insert(target);
-                                let site = &mut evidence.entry(target).or_default().call_site;
-                                *site = Some(site.map_or(pc, |prev| prev.min(pc)));
-                            }
-                            work.push(target);
-                        }
-                        if ins.flow_control() == FlowControl::UnconditionalBranch {
-                            break;
-                        }
+        // Finish the original walk first. Speculative callbacks cannot
+        // supply further callback seeds, even through their direct callees.
+        let expand = analysis.callback_immediates || analysis.isolated_pointers;
+        for wave in 0..=u8::from(expand) {
+            if wave == 1 {
+                for (target, seed) in callbacks::seeds(self, &code, analysis)? {
+                    if entries.insert(target) {
+                        evidence.insert(target, seed);
+                        work.push(target);
                     }
-                    _ => break,
                 }
-                pc = next;
+            }
+            while let Some(mut pc) = work.pop() {
+                while visited.insert(pc) {
+                    if visited.len() > 4_000_000 || entries.len() > 200_000 {
+                        return Err("instruction discovery limit exceeded".into());
+                    }
+                    let Some(bytes) = self.bytes_at(pc, true) else {
+                        break;
+                    };
+                    let ins =
+                        Decoder::with_ip(32, bytes, u64::from(pc), DecoderOptions::NONE).decode();
+                    if ins.is_invalid() || ins.next_ip32() <= pc {
+                        break;
+                    }
+                    code.insert(pc, ins);
+                    let next = ins.next_ip32();
+                    match ins.flow_control() {
+                        FlowControl::Next | FlowControl::IndirectCall => {}
+                        FlowControl::Call
+                        | FlowControl::ConditionalBranch
+                        | FlowControl::UnconditionalBranch => {
+                            if !matches!(
+                                ins.op0_kind(),
+                                OpKind::NearBranch32 | OpKind::NearBranch16
+                            ) {
+                                break;
+                            }
+                            let target = ins.near_branch_target() as u32;
+                            if self.bytes_at(target, true).is_some() {
+                                if ins.flow_control() == FlowControl::Call {
+                                    entries.insert(target);
+                                    let site = &mut evidence.entry(target).or_default().call_site;
+                                    *site = Some(site.map_or(pc, |prev| prev.min(pc)));
+                                }
+                                work.push(target);
+                            }
+                            if ins.flow_control() == FlowControl::UnconditionalBranch {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                    pc = next;
+                }
             }
         }
         if entries.is_empty() {

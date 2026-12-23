@@ -23,7 +23,7 @@ fn parse(text: &str) -> Result<Entries<'_>, String> {
             u32::from_str_radix(cols.next().ok_or_else(invalid)?, 16).map_err(|_| invalid())?;
         let status = cols.next().ok_or_else(invalid)?;
         let detail = cols.next().ok_or_else(invalid)?;
-        if !matches!(status, "skipped" | "bridged" | "emitted") || detail.is_empty() {
+        if !matches!(status, "skipped" | "bridged" | "external" | "emitted") || detail.is_empty() {
             return Err(invalid());
         }
         if entries.insert(id, (status, detail)).is_some() {
@@ -87,6 +87,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     const HEADER: &str = "entry\tstatus\tname_or_reason\tmore\n";
+
+    #[test]
+    fn accept_host_only_entries() {
+        let text = format!("{HEADER}04\texternal\tquery\tx\n");
+        let entries = parse(&text).unwrap();
+        assert_eq!(entries[&4].0, "external");
+    }
 
     #[test]
     fn report_status_changes_even_when_totals_are_equal() {

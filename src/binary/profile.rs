@@ -39,6 +39,10 @@ impl Profile {
 pub struct Analysis {
     /// Allow checked host calls to rejected callees and indirect targets.
     pub bridge_calls: bool,
+    /// Seed speculative callback addresses passed at decoded calls.
+    pub callback_immediates: bool,
+    /// Seed isolated data pointers with independent code boundary evidence.
+    pub isolated_pointers: bool,
     /// Keep data-only pointers inside anchored instructions out of Rust output.
     pub exclude_instruction_interiors: bool,
     /// How to propose checked guest cleanup when several sites share a deficit.
@@ -68,6 +72,8 @@ impl Default for Analysis {
     fn default() -> Self {
         Self {
             bridge_calls: false,
+            callback_immediates: false,
+            isolated_pointers: false,
             exclude_instruction_interiors: false,
             multi_call_cleanup: MultiCallCleanup::Pushes,
             branch_joins: true,

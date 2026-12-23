@@ -188,12 +188,14 @@ I run the same build against all three original Xbox executables. Each address c
 
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,709 | 2,356 | 3,855 | 1,703 | 69,535 | 1,274,908 |
+| Halo 1 | 7,920 | 1,709 | 2,357 | 3,854 | 1,703 | 69,535 | 1,274,908 |
 | Halo 2 | 15,354 | 5,040 | 5,359 | 4,955 | 5,015 | 203,510 | 3,652,951 |
 | Burnout 3 | 21,268 | 16,030 | 2,876 | 2,362 | 16,010 | 744,107 | 3,396,139 |
-| **Total** | **44,542** | **22,779** | **10,591** | **11,172** | **22,728** | **1,017,152** | **8,323,998** |
+| **Total** | **44,542** | **22,779** | **10,592** | **11,171** | **22,728** | **1,017,152** | **8,323,998** |
 
-Standalone is the default. You supply memory. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
+Standalone is the default. You supply memory. An entry that needs a declared external is marked `external` in `entries.tsv` and excluded from the standalone count. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
+
+The table leaves [speculative discovery](REFERENCE.md#candidates) off. Under `[analysis]`, `callback_immediates = true` finds 74 extra standalone entries and `isolated_pointers = true` finds 575. Together they add 649 and lose none on these three images. All 649 were missing from discovery. The original skips remain. The extra entries matched on 28,115 completed calls and 336,181 injected faults. 582 still have `sub_` names.
 
 How many are actually functions? Of the 158 starts supplied by the image or reached by direct calls from those seeds, 37 skip. Include calls in disconnected code and it's 3,402 of 15,648. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
 
@@ -227,7 +229,7 @@ Of the standalone entries [found only through data pointers](REFERENCE.md#candid
 
 If two indirect calls leave 12 bytes on the stack, how many should each one have popped? 0xidise [compares return paths](REFERENCE.md#guest-calls) and counts pushes before each call. `cleanup.tsv` shows the contract your host has to verify.
 
-All three workspaces build in both modes. In Halo 2, `blockers.tsv` traces 388 callers back to one recursive call. `bridge_targets.tsv` finds 808 callers with a single missing host target.
+All three workspaces build in both modes. In Halo 2, `blockers.tsv` lists one recursive call as the first blocker for 388 callers. Fix it and you can hit another blocker. `bridge_targets.tsv` finds 808 callers with a single missing host target.
 
 [Compare two exports](REFERENCE.md#compare-exports) of the same binary by address.
 
