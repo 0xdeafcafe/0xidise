@@ -286,3 +286,68 @@ fn main() {
 "#),
     );
 }
+
+#[test]
+fn negative_displacements_use_small_magnitudes_in_the_original_width() {
+    for ty in [U8, U16, U32, U64] {
+        let max = u64::MAX >> (64 - ty.bits());
+        for (op, magnitude, expected) in [
+            (Add, max, "x.wrapping_sub(1)"),
+            (Sub, max - 3, "x.wrapping_add(4)"),
+            (Add, max / 2 + 1, "x.wrapping_add("),
+        ] {
+            let code = emit(
+                &[("x", ty)],
+                vec![Op::Binary(op, Slot(0), Literal(ty, magnitude))],
+                "step",
+            );
+            assert!(code.contains(expected), "{code}");
+        }
+    }
+}
+
+#[test]
+fn signed_consumers_use_the_narrow_value_without_changing_width_or_accesses() {
+    let cast = |op, name| {
+        emit(
+            &[("x", U32)],
+            vec![
+                Op::Cast(Truncate, Slot(0), U16),
+                Op::Cast(SignExtend, Slot(1), U32),
+                op,
+            ],
+            name,
+        )
+    };
+    let convert = cast(Op::Unary(I32ToF32, Slot(2)), "convert");
+    let compare = cast(Op::Binary(Slt, 0u32.into(), Slot(2)), "positive");
+    let shift = cast(Op::Binary(Sar, Slot(2), 20u32.into()), "shift");
+    let both = cast(Op::Binary(Sle, Slot(2), Slot(0)), "both");
+    let shared = cast(Op::Binary(Sar, Slot(2), Slot(2)), "shared");
+    for code in [&convert, &compare, &shift, &both, &shared] {
+        assert!(!code.contains("as u16) as i16"), "{code}");
+        assert!(!code.contains("as u32) as i32"), "{code}");
+    }
+    common::compile_and_run(
+        "signed-consumers",
+        &(convert
+            + &compare
+            + &shift
+            + &both
+            + &shared
+            + r#"
+fn main() {
+    for low in 0..=65535u32 {
+        for x in [low, 0x80000000 | low, 0x7fff0000 | low] {
+            let y = x as i16 as i32;
+            assert_eq!(convert(x), (y as f32).to_bits());
+            assert_eq!(positive(x), y > 0);
+            assert_eq!(both(x), y <= x as i32);
+            assert_eq!(shift(x), (y >> 20) as u32);
+            assert_eq!(shared(x), (y >> (y as u32).min(31)) as u32);
+        }
+    }
+}
+"#),
+    );
+}

@@ -133,9 +133,14 @@ impl Frame {
             let depth = offset.unsigned_abs();
             return (depth >= bytes).then(|| format!("local_{depth}"));
         }
-        let pos = (offset as u32).checked_sub(self.layout.first_argument)?;
+        self.argument(address, bytes).map(|n| format!("arg_{n}"))
+    }
+
+    pub(super) fn argument(&self, address: Value, bytes: u32) -> Option<u32> {
+        let offset = u32::try_from(self.offset(address)?).ok()?;
+        let pos = offset.checked_sub(self.layout.first_argument)?;
         let stride = self.layout.argument_stride;
-        (pos.is_multiple_of(stride) && bytes <= stride).then(|| format!("arg_{}", pos / stride + 1))
+        (pos.is_multiple_of(stride) && bytes <= stride).then(|| pos / stride + 1)
     }
 }
 

@@ -36,10 +36,12 @@ fn parse(text: &str) -> Result<Entries<'_>, String> {
 fn compare(
     old: &Entries,
     new: &Entries,
+    details: bool,
     mut out: impl Write,
     mut summary: impl Write,
 ) -> io::Result<()> {
     let mut changes = BTreeMap::<_, usize>::new();
+    let (mut renamed, mut reasons) = (0, 0);
     let addresses: BTreeSet<_> = old.keys().chain(new.keys()).collect();
     writeln!(
         out,
@@ -50,8 +52,16 @@ fn compare(
         let &(after, b) = new.get(id).unwrap_or(&("absent", ""));
         if before != after {
             *changes.entry((before, after)).or_default() += 1;
-            writeln!(out, "{id:08x}\t{before}\t{after}\t{a}\t{b}")?;
+        } else if details && a != b {
+            if before == "skipped" {
+                reasons += 1;
+            } else {
+                renamed += 1;
+            }
+        } else {
+            continue;
         }
+        writeln!(out, "{id:08x}\t{before}\t{after}\t{a}\t{b}")?;
     }
     writeln!(summary, "{} → {} candidates", old.len(), new.len())?;
     if changes.is_empty() {
@@ -60,13 +70,23 @@ fn compare(
     for ((before, after), count) in changes {
         writeln!(summary, "{before} → {after}  {count}")?;
     }
+    if details {
+        writeln!(
+            summary,
+            "Same status · {renamed} renamed, {reasons} changed skip reason"
+        )?;
+    }
     out.flush()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [old, new] = args.as_slice() else {
-        return Err("usage: cargo run --example compare -- OLD_DIR NEW_DIR".into());
+    let (details, old, new) = match args.as_slice() {
+        [old, new] => (false, old, new),
+        [flag, old, new] if flag == "--details" => (true, old, new),
+        _ => {
+            return Err("usage: cargo run --example compare -- [--details] OLD_DIR NEW_DIR".into());
+        }
     };
     let files = [old, new].map(|arg| Path::new(arg).join("entries.tsv"));
     let [a, b] = files
@@ -77,6 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     compare(
         &parse(&a).map_err(|e| read(0, e))?,
         &parse(&b).map_err(|e| read(1, e))?,
+        details,
         io::BufWriter::new(io::stdout().lock()),
         io::stderr().lock(),
     )?;
@@ -107,6 +128,7 @@ mod tests {
         compare(
             &parse(&a).unwrap(),
             &parse(&b).unwrap(),
+            false,
             &mut out,
             &mut summary,
         )
@@ -129,6 +151,32 @@ mod tests {
                 .unwrap()
                 .contains("emitted → bridged  1")
         );
+    }
+
+    #[test]
+    fn details_separate_names_and_failures_from_status_changes() {
+        let a = format!(
+            "{HEADER}1\temitted\tsub_1\n2\tskipped\tcycle\n3\texternal\tkeep\n4\tskipped\tcycle\n"
+        );
+        let b = format!(
+            "{HEADER}1\temitted\tread_u32\n2\tskipped\tunknown flags\n3\texternal\tkeep\n4\temitted\tsub_4\n"
+        );
+        let (mut out, mut summary) = (Vec::new(), Vec::new());
+        compare(
+            &parse(&a).unwrap(),
+            &parse(&b).unwrap(),
+            true,
+            &mut out,
+            &mut summary,
+        )
+        .unwrap();
+        let rows = String::from_utf8(out).unwrap();
+        assert_eq!(rows.lines().count(), 4);
+        assert!(rows.contains("emitted\temitted\tsub_1\tread_u32"));
+        assert!(rows.contains("skipped\tskipped\tcycle\tunknown flags"));
+        let summary = String::from_utf8(summary).unwrap();
+        assert!(summary.contains("skipped → emitted  1"));
+        assert!(summary.contains("1 renamed, 1 changed skip reason"));
     }
 
     #[test]

@@ -175,6 +175,8 @@ fn compound_float_stores_require_all_three_sources() {
         (F32QuietSub, F32Mul, "scaled_difference"),
         (F32Add, F32QuietMul, "scaled_sum"),
         (F32QuietMul, F32QuietAdd, "product_plus_term"),
+        (F32Mul, F32QuietMul, "product"),
+        (F32QuietMul, F32Sub, "term_minus_product"),
     ] {
         assert_eq!(
             symbol(store(inner, outer, Slot(4))),
@@ -183,6 +185,21 @@ fn compound_float_stores_require_all_three_sources() {
         assert_eq!(symbol(store(inner, outer, Slot(1))), "sub_00000001");
     }
     assert_eq!(symbol(store(Sub, F32QuietMul, Slot(4))), "sub_00000001");
+    let mut reversed = store(F32QuietMul, F32Sub, Slot(4));
+    reversed.body.ops[4] = Op::Binary(F32Sub, Slot(3), Slot(4));
+    assert_eq!(symbol(reversed), "store_f32_product_minus_term_00000001");
+
+    let mut shuffled = store(F32QuietMul, F32QuietMul, Slot(4));
+    shuffled.body.ops[2] = Op::Binary(F32QuietMul, Slot(2), Slot(1));
+    let graph = Linker::default()
+        .link_named([1], |_| Ok(Some((shuffled.clone(), None))))
+        .unwrap();
+    let source = &graph.functions[&1].source;
+    assert!(source.find("let factor_b =").unwrap() < source.find("let factor_a =").unwrap());
+    assert!(
+        source.contains("Float32::mul(factor_c, Float32::mul(factor_a, factor_b))"),
+        "{source}"
+    );
 }
 
 fn vector_difference(extended: bool, flip_y: bool) -> Function {
@@ -259,4 +276,122 @@ fn cross_product_requires_all_axes_in_the_same_orientation() {
         extra.body.ops.push(load(12u32));
         assert_ne!(symbol(extra), "cross_product_00000001");
     }
+}
+
+fn stack_leaf(ops: Vec<Op>, value: Value) -> oxidise::ir::RustFunction {
+    let mut f = leaf(ops, value);
+    f.body.exit = Exit::ReturnWithStack {
+        value,
+        pointer: Slot(0),
+    };
+    let stack = oxidise::ir::StackLayout {
+        pointer: 0,
+        first_argument: 4,
+        argument_stride: 4,
+    };
+    Linker::default()
+        .link_named([1], |_| Ok(Some((f.clone(), Some(stack)))))
+        .unwrap()
+        .functions
+        .remove(&1)
+        .unwrap()
+}
+
+#[test]
+fn name_output_pointers_from_actual_accesses_and_require_a_complete_transfer() {
+    let compile = |mut ops: Vec<Op>, result| {
+        let mut args = vec![
+            Op::Binary(Add, Slot(0), 4u32.into()),
+            load(Slot(1)),
+            Op::Binary(Add, Slot(0), 8u32.into()),
+            load(Slot(3)),
+        ];
+        args.append(&mut ops);
+        stack_leaf(args, result)
+    };
+    let copy = Op::Store {
+        address: Slot(2),
+        value: Slot(6),
+    };
+    let transfer = [Op::Binary(Add, Slot(4), 12u32.into()), load(Slot(5)), copy];
+    let named = compile(transfer.to_vec(), Slot(2));
+    assert_eq!(named.symbol, "copy_u32_00000001");
+    assert!(
+        named
+            .source
+            .contains("let source = memory.read(arg_2_addr, 4)?"),
+        "{}",
+        named.source
+    );
+    assert!(
+        named
+            .source
+            .contains("let destination = memory.read(arg_1_addr, 4)?"),
+        "{}",
+        named.source
+    );
+    assert!(named.source.contains("Ok(destination)"));
+    let scalar = compile(
+        vec![Op::Store {
+            address: Slot(2),
+            value: Slot(4),
+        }],
+        Slot(2),
+    );
+    assert_eq!(scalar.symbol, "write_u32_00000001");
+    assert!(!scalar.source.contains("let source ="));
+    let returns_source = compile(transfer.to_vec(), Slot(4));
+    assert_eq!(returns_source.symbol, "copy_u32_00000001");
+    assert!(returns_source.source.contains("Ok(source)"));
+    assert_eq!(compile(transfer.to_vec(), Slot(0)).symbol, "sub_00000001");
+    let mut extra = transfer.to_vec();
+    extra.insert(2, load(4u32));
+    assert_eq!(compile(extra, Slot(2)).symbol, "sub_00000001");
+    let both = compile(
+        vec![
+            load(Slot(2)),
+            Op::Store {
+                address: Slot(2),
+                value: Slot(5),
+            },
+        ],
+        Slot(2),
+    );
+    assert!(both.source.contains("let pointer ="));
+    assert_eq!(both.symbol, "sub_00000001");
+    assert!(!both.source.contains("let source ="));
+    let masked = compile(
+        vec![
+            Op::Binary(And, Slot(2), (!3u32).into()),
+            load(Slot(5)),
+            copy,
+        ],
+        Slot(2),
+    );
+    assert!(masked.source.contains("let pointer ="));
+    assert!(!masked.source.contains("let destination ="));
+    assert_eq!(masked.symbol, "sub_00000001");
+}
+
+#[test]
+fn name_a_pointer_getter_only_when_it_returns_the_second_load() {
+    let compile = |value| {
+        stack_leaf(
+            vec![
+                Op::Binary(Add, Slot(0), 4u32.into()),
+                load(Slot(1)),
+                Op::Binary(Add, Slot(2), 8u32.into()),
+                load(Slot(3)),
+            ],
+            value,
+        )
+    };
+    let getter = compile(Slot(4));
+    assert_eq!(getter.symbol, "read_u32_00000001");
+    assert!(
+        getter.source.contains("read(source.wrapping_add(8), 4)"),
+        "{}",
+        getter.source
+    );
+    assert_eq!(compile(Slot(2)).symbol, "sub_00000001");
 }

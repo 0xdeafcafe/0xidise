@@ -168,12 +168,24 @@ impl Builder {
     }
 
     fn x87_memory(&mut self, i: &Instruction) -> Result<Value> {
-        if i.memory_size().size() == 8 {
-            let bits = self.load_pair(i)?;
-            return Ok(self.emit(Op::Unary(Unary::F64ToF80, bits)));
-        }
-        let bits = self.operand(i, 0)?;
-        Ok(self.emit(Op::Unary(Unary::F32ToF80, bits)))
+        use iced_x86::MemorySize;
+        // The operand format matters even at the same width. Convert signed
+        // integers directly to extended precision, without a binary32 step.
+        let (op, bits) = match i.memory_size() {
+            MemorySize::Int16 => {
+                let word = self.operand(i, 0)?;
+                (
+                    Unary::I32ToF80,
+                    self.emit(Op::Cast(Cast::SignExtend, word, Type::U32)),
+                )
+            }
+            MemorySize::Int32 => (Unary::I32ToF80, self.operand(i, 0)?),
+            MemorySize::Int64 => (Unary::I64ToF80, self.load_pair(i)?),
+            MemorySize::Float32 => (Unary::F32ToF80, self.operand(i, 0)?),
+            MemorySize::Float64 => (Unary::F64ToF80, self.load_pair(i)?),
+            _ => return Err("unsupported x87 memory format"),
+        };
+        Ok(self.emit(Op::Unary(op, bits)))
     }
 
     fn store_pair(&mut self, i: &Instruction, bits: Value) -> Result<()> {
@@ -243,17 +255,7 @@ impl Builder {
                         let raw = self.x87_memory(i)?;
                         self.emit(Op::Unary(Unary::F80Quiet, raw))
                     }
-                    Fild_m64int => {
-                        let bits = self.load_pair(i)?;
-                        self.emit(Op::Unary(Unary::I64ToF80, bits))
-                    }
-                    _ => {
-                        let mut n = self.operand(i, 0)?;
-                        if i.code() == Fild_m16int {
-                            n = self.emit(Op::Cast(Cast::SignExtend, n, Type::U32));
-                        }
-                        self.emit(Op::Unary(Unary::I32ToF80, n))
-                    }
+                    _ => self.x87_memory(i)?,
                 };
                 stack.push(Slot {
                     value,
@@ -338,10 +340,12 @@ impl Builder {
             }
             Fadd_m32fp | Fmul_m32fp | Fsub_m32fp | Fsubr_m32fp | Fdiv_m32fp | Fdivr_m32fp
             | Fadd_m64fp | Fmul_m64fp | Fsub_m64fp | Fsubr_m64fp | Fdiv_m64fp | Fdivr_m64fp
-            | Fadd_st0_sti | Fmul_st0_sti | Fsub_st0_sti | Fsubr_st0_sti | Fdiv_st0_sti
-            | Fdivr_st0_sti | Fadd_sti_st0 | Fmul_sti_st0 | Fsub_sti_st0 | Fsubr_sti_st0
-            | Fdiv_sti_st0 | Fdivr_sti_st0 | Faddp_sti_st0 | Fmulp_sti_st0 | Fsubp_sti_st0
-            | Fsubrp_sti_st0 | Fdivp_sti_st0 | Fdivrp_sti_st0 => {
+            | Fiadd_m16int | Fimul_m16int | Fisub_m16int | Fisubr_m16int | Fidiv_m16int
+            | Fidivr_m16int | Fiadd_m32int | Fimul_m32int | Fisub_m32int | Fisubr_m32int
+            | Fidiv_m32int | Fidivr_m32int | Fadd_st0_sti | Fmul_st0_sti | Fsub_st0_sti
+            | Fsubr_st0_sti | Fdiv_st0_sti | Fdivr_st0_sti | Fadd_sti_st0 | Fmul_sti_st0
+            | Fsub_sti_st0 | Fsubr_sti_st0 | Fdiv_sti_st0 | Fdivr_sti_st0 | Faddp_sti_st0
+            | Fmulp_sti_st0 | Fsubp_sti_st0 | Fsubrp_sti_st0 | Fdivp_sti_st0 | Fdivrp_sti_st0 => {
                 arithmetic()?;
                 let (dst, right) = if i.op0_kind() == OpKind::Memory {
                     (0, self.x87_memory(i)?)
@@ -353,12 +357,13 @@ impl Builder {
                 };
                 let m = i.mnemonic();
                 let op = match m {
-                    M::Fadd | M::Faddp => B::F80Add,
-                    M::Fmul | M::Fmulp => B::F80Mul,
-                    M::Fsub | M::Fsubp => B::F80Sub,
-                    M::Fsubr | M::Fsubrp => B::F80ReverseSub,
-                    M::Fdivr | M::Fdivrp => B::F80ReverseDiv,
-                    _ => B::F80Div,
+                    M::Fadd | M::Faddp | M::Fiadd => B::F80Add,
+                    M::Fmul | M::Fmulp | M::Fimul => B::F80Mul,
+                    M::Fsub | M::Fsubp | M::Fisub => B::F80Sub,
+                    M::Fsubr | M::Fsubrp | M::Fisubr => B::F80ReverseSub,
+                    M::Fdivr | M::Fdivrp | M::Fidivr => B::F80ReverseDiv,
+                    M::Fdiv | M::Fdivp | M::Fidiv => B::F80Div,
+                    _ => unreachable!(),
                 };
                 stack.slots[dst] = Some(Slot {
                     value: self.bin(op, stack.get(dst)?, right),
@@ -396,6 +401,98 @@ mod tests {
             &code,
             &mut Context::new(&BTreeMap::new(), PRIMARY, profile),
         )
+    }
+
+    #[test]
+    fn integer_arithmetic_keeps_the_operand_order_width_and_fault_prefix() {
+        let mut src = format!("{MEMORY_SOURCE}\n{EXTENDED_SOURCE}\n");
+        let mut calls = String::new();
+        for (opcode, width) in [(0xde, 2), (0xda, 4)] {
+            // FLD dword [eax], FIop [eax+4], FSTP dword [ecx], RET.
+            for (group, expected) in [
+                (0, 6f32),
+                (1, -16.),
+                (4, 10.),
+                (5, -10.),
+                (6, -4.),
+                (7, -0.25),
+            ] {
+                let bytes = [0xd9, 0, opcode, 0x40 | (group << 3), 4, 0xd9, 0x19, 0xc3];
+                let code = lower(&bytes, &Profile::default())
+                    .unwrap()
+                    .compile_with_stack(StackLayout {
+                        pointer: 4,
+                        first_argument: 4,
+                        argument_stride: 4,
+                    })
+                    .unwrap();
+                let name = format!("fi_{width}_{group}");
+                src += &code.source.replacen("candidate", &name, 1);
+                calls += &format!("check({name}, {width}, 8., -2, {expected:?});\n");
+            }
+        }
+        src += r#"
+struct Bus { step: usize, fault: usize, width: u8, value: f32, integer: i32, out: Option<u32> }
+impl Bus {
+    fn access(&mut self, write: bool, a: u32, w: u8) -> Result<(), usize> {
+        let expected = [(false,3,4), (false,7,self.width), (true,11,4)];
+        assert_eq!((write,a,w), expected[self.step]);
+        self.step += 1;
+        if self.step == self.fault { Err(self.step) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, usize> {
+        self.access(false, a, w)?;
+        Ok(if a == 3 { self.value.to_bits() }
+           else if w == 2 { self.integer as u16 as u32 }
+           else { self.integer as u32 })
+    }
+    fn write(&mut self, a: u32, w: u8, bits: u32) -> Result<(), usize> {
+        self.access(true, a, w)?;
+        self.out = Some(bits);
+        Ok(())
+    }
+}
+fn check(f: fn(u32, u32, &mut Bus) -> Result<u32, usize>, width: u8, value: f32, integer: i32, expected: f32) {
+    for fault in 1..=4 {
+        let mut bus = Bus { step: 0, fault, width, value, integer, out: None };
+        assert_eq!(f(3, 11, &mut bus), if fault <= 3 { Err(fault) } else { Ok(3) });
+        assert_eq!(bus.step, fault.min(3));
+        assert_eq!(bus.out, (fault == 4).then_some(expected.to_bits()));
+    }
+}
+fn main() {
+    // Rounding the integer before addition loses the low bit.
+    check(fi_4_0, 4, -16777216., 16777217, 1.);
+    check(fi_2_4, 2, 0., -32768, 32768.);
+    check(fi_4_6, 4, -1., 0, f32::NEG_INFINITY);
+"#;
+        src += &calls;
+        src += "}\n";
+        compile_and_run("x87-integer-arithmetic", &src);
+    }
+
+    #[test]
+    fn integer_arithmetic_needs_a_live_top_and_supported_precision() {
+        let mut p = Profile::default();
+        assert_eq!(
+            lower(&[0xda, 0, 0xc3], &p).unwrap_err(),
+            "unknown x87 input"
+        );
+        let code = [0xd9, 0xe8, 0xda, 0, 0xd9, 0x19, 0xc3];
+        p.target.x87.precision = profile::Precision::Double;
+        assert_eq!(
+            lower(&code, &p).unwrap_err(),
+            "unsupported x87 arithmetic mode"
+        );
+        p.target.x87.precision = profile::Precision::Extended;
+        p.target.x87.rounding = profile::Rounding::Up;
+        assert_eq!(
+            lower(&code, &p).unwrap_err(),
+            "unsupported x87 arithmetic mode"
+        );
     }
 
     #[test]

@@ -29,6 +29,9 @@ struct Expr {
     ty: Type,
     atomic: bool,
     float: Option<String>,
+    // Same bits interpreted as the signed integer of this width.
+    // Only inline casts carry this. A binding always reads its own value.
+    signed: Option<String>,
     view: Option<String>,
 }
 impl Expr {
@@ -38,6 +41,7 @@ impl Expr {
             ty: Type::U32,
             atomic: true,
             float: Some(value),
+            signed: None,
             view: None,
         }
     }
@@ -47,6 +51,12 @@ impl Expr {
             .clone()
             .unwrap_or_else(|| format!("f32::from_bits({})", self.text))
     }
+    fn as_signed(&self) -> String {
+        self.signed
+            .clone()
+            .unwrap_or_else(|| format!("{} as {}", self.atom(), self.ty.signed()))
+    }
+
     fn atom(&self) -> String {
         if self.atomic {
             self.text.clone()
@@ -68,6 +78,7 @@ fn literal(t: Type, n: u64) -> Expr {
         ty: t,
         atomic: true,
         float: None,
+        signed: None,
         view: None,
     }
 }
@@ -93,6 +104,7 @@ impl Access {
 
 fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
     use Binary::*;
+    let mut signed = None;
     let (text, atomic) = match op {
         Op::CheckTarget { .. }
         | Op::CheckFrame { .. }
@@ -160,7 +172,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Unary::TrailingZeros => count("trailing_zeros"),
                 Unary::LeadingZeros => count("leading_zeros"),
                 Unary::EvenParity8 => (format!("({x} as u8).count_ones() & 1 == 0"), false),
-                Unary::I32ToF32 => return Expr::from_float(format!("({x} as i32 as f32)")),
+                Unary::I32ToF32 => return Expr::from_float(format!("({} as f32)", v.as_signed())),
                 Unary::F32Sqrt => return Expr::from_float(format!("{}.sqrt()", v.as_float())),
                 Unary::F32QuietSqrt => (format!("Float32::sqrt({})", v.text), true),
                 Unary::F32TruncToI32 => (format!("Float32::trunc_i32({})", v.text), true),
@@ -176,12 +188,19 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
             }
             match kind {
                 Cast::Truncate if to == Type::Bool => (format!("{x} & 1 != 0"), false),
-                Cast::Truncate => (format!("{x} as {target}"), false),
+                Cast::Truncate => {
+                    signed = Some(format!("{x} as {}", to.signed()));
+                    (format!("{x} as {target}"), false)
+                }
                 Cast::ZeroExtend => (format!("{target}::from({})", v.text), true),
                 Cast::SignExtend if v.ty == Type::Bool => {
                     (format!("{target}::from({}).wrapping_neg()", v.text), true)
                 }
-                Cast::SignExtend => (format!("{x} as {} as {target}", v.ty.signed()), false),
+                Cast::SignExtend => {
+                    let source = v.as_signed();
+                    signed = Some(format!("{source} as {}", to.signed()));
+                    (format!("{source} as {target}"), false)
+                }
             }
         }
         Op::Select { condition, yes, no } => (
@@ -194,6 +213,15 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
             false,
         ),
         Op::Binary(op, a, b) => {
+            // Prefer a small positive magnitude for negative displacements.
+            // Keep the IR and operand order intact for frame and field recovery.
+            let (op, b) = match (op, b) {
+                (Add | Sub, Value::Literal(t, n)) if n.wrapping_neg() & t.mask() < n => (
+                    if op == Add { Sub } else { Add },
+                    Value::Literal(t, n.wrapping_neg() & t.mask()),
+                ),
+                pair => pair,
+            };
             let (left, right) = (get(a), get(b));
             let (x, y) = (left.atom(), right.atom());
             let method = |m: &str| {
@@ -283,7 +311,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                                 format!("({count}).min({})", width - 1)
                             };
                             (
-                                format!("(({x} as {}) >> {n}) as {}", ty.signed(), ty.rust()),
+                                format!("(({}) >> {n}) as {}", left.as_signed(), ty.rust()),
                                 false,
                             )
                         }
@@ -302,22 +330,21 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                     }
                 }
                 Slt | Sle => {
-                    let s = left.ty.signed();
                     // Put a constant on the right, with its signed value.
                     let (lhs, rhs, cmp) = match (a, b, op) {
-                        (Value::Literal(..), Value::Slot(_), Slt) => (y, a, ">"),
-                        (Value::Literal(..), Value::Slot(_), Sle) => (y, a, ">="),
-                        (_, _, Slt) => (x, b, "<"),
-                        _ => (x, b, "<="),
+                        (Value::Literal(..), Value::Slot(_), Slt) => (right.as_signed(), a, ">"),
+                        (Value::Literal(..), Value::Slot(_), Sle) => (right.as_signed(), a, ">="),
+                        (_, _, Slt) => (left.as_signed(), b, "<"),
+                        _ => (left.as_signed(), b, "<="),
                     };
                     let rhs = match rhs {
                         Value::Literal(_, n) => {
                             let shift = 64 - left.ty.bits();
                             (((n << shift) as i64) >> shift).to_string()
                         }
-                        _ => format!("({} as {s})", right.atom()),
+                        _ => format!("({})", right.as_signed()),
                     };
-                    (format!("({lhs} as {s}) {cmp} {rhs}"), false)
+                    (format!("({lhs}) {cmp} {rhs}"), false)
                 }
                 And | Or | Xor | Eq | Ne | Ult | Ule => {
                     let symbol = match op {
@@ -340,6 +367,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
         ty,
         atomic,
         float: None,
+        signed,
         view: None,
     }
 }
@@ -538,6 +566,7 @@ fn join(
                 ty,
                 atomic: true,
                 float: None,
+                signed: None,
                 view: None,
             }));
         }
@@ -649,6 +678,7 @@ fn block(
                             ty: Type::U32,
                             atomic: true,
                             float: None,
+                            signed: None,
                             view: None,
                         }));
                     }
@@ -765,6 +795,7 @@ fn block(
                     ty,
                     atomic: true,
                     float: None,
+                    signed: None,
                     view: None,
                 }));
             }
@@ -799,6 +830,7 @@ fn block(
                 ty,
                 atomic: true,
                 float: None,
+                signed: None,
                 view: Some(name),
             }));
             continue;
@@ -822,6 +854,7 @@ fn block(
                 ty,
                 atomic: true,
                 float: None,
+                signed: None,
                 view: None,
             }
         } else {
@@ -839,8 +872,11 @@ fn block(
                 .map(|name| format!("{name}_addr")),
         });
         if load || plan.uses[i] > 1 || (!returned && (location.is_some() || expr.text.len() > 56)) {
-            let prefix = location
-                .as_deref()
+            let prefix = plan
+                .argument_roles
+                .get(&index)
+                .map(|role| role.name())
+                .or(location.as_deref())
                 .or_else(|| addresses.get(&i).map(String::as_str))
                 .or_else(|| label.and_then(|l| l.field.as_deref()))
                 .or_else(|| plan.locals.get(&index).copied())
@@ -859,6 +895,7 @@ fn block(
                 ty,
                 atomic: true,
                 float: None,
+                signed: None,
                 view: None,
             };
         }
@@ -957,6 +994,7 @@ fn block(
                     ty: expr.ty,
                     atomic: true,
                     float: None,
+                    signed: None,
                     view: None,
                 }));
             }
@@ -1135,6 +1173,7 @@ fn block(
                         ty,
                         atomic: true,
                         float: None,
+                        signed: None,
                         view: None,
                     }));
                     names.push(name);
@@ -1338,6 +1377,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             ty: *ty,
             atomic: true,
             float: None,
+            signed: None,
             view: None,
         }));
     }

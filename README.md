@@ -59,7 +59,7 @@ The [recogniser](src/ir/transforms.rs) found one such routine across the three g
 
 ## Where does it go?
 
-The Halo 2 export has 5,040 functions in 38 implementation crates, with 1,127 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 5,045 functions in 38 implementation crates, with 1,127 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -188,16 +188,18 @@ I run the same build against all three original Xbox executables. Each address c
 
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped | Replayed | Complete calls | Injected faults |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,709 | 2,357 | 3,854 | 1,703 | 69,535 | 1,274,908 |
-| Halo 2 | 15,354 | 5,040 | 5,359 | 4,955 | 5,015 | 203,510 | 3,652,951 |
-| Burnout 3 | 21,268 | 16,030 | 2,876 | 2,362 | 16,010 | 744,107 | 3,396,139 |
-| **Total** | **44,542** | **22,779** | **10,592** | **11,171** | **22,728** | **1,017,152** | **8,323,998** |
+| Halo 1 | 7,920 | 1,720 | 2,364 | 3,836 | 1,714 | 69,980 | 1,294,351 |
+| Halo 2 | 15,354 | 5,045 | 5,364 | 4,945 | 5,020 | 203,724 | 3,658,313 |
+| Burnout 3 | 21,268 | 16,030 | 2,879 | 2,359 | 16,010 | 744,107 | 3,396,139 |
+| **Total** | **44,542** | **22,795** | **10,607** | **11,140** | **22,744** | **1,017,811** | **8,348,803** |
+
+The replay columns combine the baseline at `9f8404a` with 16 more entries recovered through x87 integer arithmetic. Those 16 matched on 659 calls and 24,805 injected faults. I keep reruns of existing addresses out of the totals.
 
 Standalone is the default. You supply memory. An entry that needs a declared external is marked `external` in `entries.tsv` and excluded from the standalone count. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
-The table leaves [speculative discovery](REFERENCE.md#candidates) off. Under `[analysis]`, `callback_immediates = true` finds 74 extra standalone entries and `isolated_pointers = true` finds 575. Together they add 649 and lose none on these three images. All 649 were missing from discovery. The original skips remain. The extra entries matched on 28,115 completed calls and 336,181 injected faults. 582 still have `sub_` names.
+The table leaves [speculative discovery](REFERENCE.md#candidates) off. Under `[analysis]`, `callback_immediates = true` finds 74 extra standalone entries and `isolated_pointers = true` finds 578. Together they add 652 and lose none on these three images. Those entries matched on 28,219 completed calls and 342,818 injected faults. Finding more candidates leaves the original skips in place.
 
-How many are actually functions? Of the 158 starts supplied by the image or reached by direct calls from those seeds, 37 skip. Include calls in disconnected code and it's 3,402 of 15,648. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
+How many are actually functions? Of the 158 starts supplied by the image or reached by direct calls from those seeds, 37 skip. Include calls in disconnected code and it's 3,383 of 15,648. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
 
 Some compilers call a helper to build a stack frame, move the return address and jump back. 0xidise [lifts the helper into the caller](REFERENCE.md#image-and-calling-constraints) and checks where it returns. A wrong address gives you a `TargetError`.
 
@@ -205,7 +207,7 @@ Some compilers call a helper to build a stack frame, move the return address and
 
 I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
 
-22,728 entries matched on every call I could compare. Of the 51 that didn't return within the [main replay limits](REFERENCE.md#replay-limits), 15 finished on longer runs, six with specific inputs and one with its jump table loaded from the image. That leaves 29 unchecked.
+22,744 entries matched on every call I could compare. Of the 51 that didn't return within the [main replay limits](REFERENCE.md#replay-limits), 15 finished on longer runs, six with specific inputs and one with its jump table loaded from the image. That leaves 29 unchecked.
 
 Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 123 start inside another decoded instruction. **121 still passed replay.** Matching the bytes from an address doesn't prove a function starts there. [boundaries.tsv](REFERENCE.md#candidates) shows what else reaches it.
 
@@ -229,9 +231,9 @@ Of the standalone entries [found only through data pointers](REFERENCE.md#candid
 
 If two indirect calls leave 12 bytes on the stack, how many should each one have popped? 0xidise [compares return paths](REFERENCE.md#guest-calls) and counts pushes before each call. `cleanup.tsv` shows the contract your host has to verify.
 
-All three workspaces build in both modes. In Halo 2, `blockers.tsv` lists one recursive call as the first blocker for 388 callers. Fix it and you can hit another blocker. `bridge_targets.tsv` finds 808 callers with a single missing host target.
+All three standalone workspaces build with both discovery options enabled. In Halo 2, `blockers.tsv` lists one recursive call as the first blocker for 388 callers. Fix it and you can hit another blocker. `bridge_targets.tsv` finds 811 callers with a single missing host target.
 
-[Compare two exports](REFERENCE.md#compare-exports) of the same binary by address.
+[Compare two exports](REFERENCE.md#compare-exports) of the same binary by address. Add `--details` before the two directories to see renames and changed skip reasons too.
 
 ```sh
 cargo run --example compare -- before/ after/ > changes.tsv

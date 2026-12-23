@@ -83,7 +83,27 @@ enum Origin {
     Masked(usize),
 }
 
+// Direction describes actual dereferences of this value. Never infer it
+// from a predicted field role or from passing the value to another call.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArgumentRole {
+    Source,
+    Destination,
+    Pointer,
+}
+
+impl ArgumentRole {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Destination => "destination",
+            Self::Pointer => "pointer",
+        }
+    }
+}
+
 struct LoadUse {
+    through: Option<ArgumentRole>,
     address: Option<Value>,
     field: Option<Site>,
     uses: Uses,
@@ -216,7 +236,22 @@ fn collect(
         let field = plan.fields.get(&index).copied();
         // View recovery can eliminate the arithmetic producing the original
         // address slot. Use the surviving base for displaced field accesses.
-        let observe_address = |loads: &mut [LoadUse], address| {
+        let observe_address = |loads: &mut [LoadUse], address, write: bool| {
+            let origin = field.map_or_else(|| get(address, &scope), |site| scope[site.slot]);
+            if let Load(i) | Offset(i) | Step(i) | Element(_, Some(i)) | Masked(i) = origin {
+                use ArgumentRole::*;
+                // A masked address may also carry a tag. Avoid claiming a
+                // direction, especially if other uses bypass the mask.
+                let seen = match origin {
+                    Masked(_) => Pointer,
+                    _ if write => Destination,
+                    _ => Source,
+                };
+                loads[i].through = Some(match loads[i].through {
+                    Some(previous) if previous != seen => Pointer,
+                    _ => seen,
+                });
+            }
             if let Some(site) = field {
                 if let Load(i) = scope[site.slot] {
                     loads[i]
@@ -229,7 +264,7 @@ fn collect(
         };
         let result = match op {
             Op::Wide { address, store, .. } => {
-                observe_address(loads, address);
+                observe_address(loads, address, store.is_some());
                 if store.is_some() {
                     continue;
                 }
@@ -237,12 +272,13 @@ fn collect(
             }
             Op::CheckFrame { .. } | Op::CheckTarget { .. } | Op::StoreFence => continue,
             Op::Load { address, ty } => {
-                observe_address(loads, address);
+                observe_address(loads, address, false);
                 let mut uses = Uses::default();
                 if ty != Type::U32 {
                     uses.mark(Narrow);
                 }
                 loads.push(LoadUse {
+                    through: None,
                     address: Some(address),
                     field,
                     uses,
@@ -250,7 +286,7 @@ fn collect(
                 Load(loads.len() - 1)
             }
             Op::Store { address, value } => {
-                observe_address(loads, address);
+                observe_address(loads, address, true);
                 match get(value, &scope) {
                     Load(i) => loads[i].uses.mark(Stored),
                     Step(i) | Bits(i) if loads[i].same_address(address, field) => {
@@ -326,6 +362,7 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
             .enumerate()
             .map(|(i, (_, ty))| {
                 local.push(LoadUse {
+                    through: None,
                     address: None,
                     field: None,
                     uses: Uses::default(),
@@ -378,6 +415,18 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
         for (index, op) in body.ops.iter().enumerate() {
             if let Op::Load { .. } = op {
                 let load = loads.next().unwrap();
+                if let Op::Load {
+                    address,
+                    ty: Type::U32,
+                } = *op
+                    && let Some(direction) = load.through
+                    && plan
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.argument(address, 4).is_some())
+                {
+                    plan.argument_roles.insert(index, direction);
+                }
                 let role = if let Some(site) = load.field {
                     roles.get(&key(site)).map(|&(role, _)| role)
                 } else {
@@ -520,14 +569,85 @@ fn cross_product(f: &Function, plan: &mut Plan) -> Option<&'static str> {
     Some("cross_product")
 }
 
+// A scalar transfer may return either the source or destination pointer.
+// Account for every access, including the argument loads.
+// The final store is the only slotless operation in accepted sequences.
+fn output_leaf(f: &Function, plan: &Plan, result: Value) -> Option<&'static str> {
+    use Value::{Literal, Slot};
+    if plan.argument_roles.is_empty() {
+        return None;
+    }
+    let role = |v| {
+        let Slot(slot) = v else { return None };
+        plan.argument_roles
+            .get(&slot.checked_sub(f.inputs.len())?)
+            .copied()
+    };
+    let mut effects = f
+        .body
+        .ops
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, op)| op.has_effect());
+    let (_, Op::Store { address, value }) = effects.next_back()? else {
+        return None;
+    };
+    if role(address) != Some(ArgumentRole::Destination)
+        || (address != result && role(result) != Some(ArgumentRole::Source))
+    {
+        return None;
+    }
+    let destination = address;
+    let mut payload = None;
+    for (i, op) in effects {
+        let Op::Load { address, ty } = op else {
+            return None;
+        };
+        if Slot(f.inputs.len() + i) == destination
+            || plan.argument_roles.get(&i) == Some(&ArgumentRole::Source)
+        {
+            continue;
+        }
+        // A scalar argument written straight to the output is a setter.
+        // Reserve copy names for a separate, non-frame data read.
+        let frame = plan.frame.as_ref()?;
+        let by_value = frame.argument(address, ty.bits() / 8).is_some();
+        if (!by_value && frame.offset(address).is_some())
+            || value != Slot(f.inputs.len() + i)
+            || payload.replace((ty, by_value)).is_some()
+        {
+            return None;
+        }
+    }
+    if result != destination && !matches!(payload, Some((_, false))) {
+        return None;
+    }
+    match (payload, value) {
+        (Some((Type::U8, false)), _) => Some("copy_u8"),
+        (Some((Type::U16, false)), _) => Some("copy_u16"),
+        (Some((Type::U32, false)), _) => Some("copy_u32"),
+        (None, Literal(Type::U8, 0)) => Some("clear_u8"),
+        (None, Literal(Type::U16, 0)) => Some("clear_u16"),
+        (None, Literal(Type::U32, 0)) => Some("clear_u32"),
+        (Some((Type::U8, true)), _) | (None, Literal(Type::U8, _)) => Some("write_u8"),
+        (Some((Type::U16, true)), _) | (None, Literal(Type::U16, _)) => Some("write_u16"),
+        (Some((Type::U32, true)), _) | (None, Literal(Type::U32, _)) => Some("write_u32"),
+        _ => None,
+    }
+}
+
 // A predicted field role can describe a getter only when the function
 // returns that exact load. Fixed-address transfers need no domain guess.
 // Check the whole effect sequence, including unused reads and fences.
-fn memory_leaf(f: &Function, plan: &Plan) -> Option<&'static str> {
+fn memory_leaf(f: &Function, plan: &mut Plan) -> Option<&'static str> {
     use Value::{Literal, Slot};
     let (Exit::Return(result) | Exit::ReturnWithStack { value: result, .. }) = f.body.exit else {
         return None;
     };
+    if let Some(name) = output_leaf(f, plan, result) {
+        return Some(name);
+    }
     let mut effects = f
         .body
         .ops
@@ -573,14 +693,45 @@ fn memory_leaf(f: &Function, plan: &Plan) -> Option<&'static str> {
         if !reads.iter().all(|v| [a, b, other].contains(v)) {
             return None;
         }
-        return match (outer, inner) {
-            (F32Mul | F32QuietMul, F32Sub | F32QuietSub) => Some("store_f32_scaled_difference"),
-            (F32Mul | F32QuietMul, F32Add | F32QuietAdd) => Some("store_f32_scaled_sum"),
-            (F32Add | F32QuietAdd, F32Mul | F32QuietMul) => Some("store_f32_product_plus_term"),
-            _ => None,
+        let (name, labels) = match (outer, inner) {
+            (F32Mul | F32QuietMul, F32Sub | F32QuietSub) => {
+                ("store_f32_scaled_difference", ["lhs", "rhs", "scale"])
+            }
+            (F32Mul | F32QuietMul, F32Add | F32QuietAdd) => {
+                ("store_f32_scaled_sum", ["lhs", "rhs", "scale"])
+            }
+            (F32Mul | F32QuietMul, F32Mul | F32QuietMul) => {
+                ("store_f32_product", ["factor_a", "factor_b", "factor_c"])
+            }
+            (F32Add | F32QuietAdd, F32Mul | F32QuietMul) => {
+                ("store_f32_product_plus_term", ["lhs", "rhs", "term"])
+            }
+            (F32Sub | F32QuietSub, F32Mul | F32QuietMul) => {
+                let name = if x == term {
+                    "store_f32_product_minus_term"
+                } else {
+                    "store_f32_term_minus_product"
+                };
+                (name, ["lhs", "rhs", "term"])
+            }
+            _ => return None,
         };
+        // Name the operands by their use, even when the loads interleave.
+        // Leave the expression tree, rounding and access order untouched.
+        for (v, label) in [a, b, other].into_iter().zip(labels) {
+            let Slot(id) = v else { unreachable!() };
+            plan.locals.entry(id - f.inputs.len()).or_insert(label);
+        }
+        return Some(name);
     }
     match (first, second, third) {
+        (
+            (base, Op::Load { ty: Type::U32, .. }),
+            Some((i, Op::Load { ty: Type::U32, .. })),
+            None,
+        ) if result == slot(i) && plan.argument_roles.get(&base) == Some(&ArgumentRole::Source) => {
+            Some("read_u32")
+        }
         ((i, Op::Load { address, ty }), None, None) if result == slot(i) => {
             if absolute(address) && ty == Type::U32 {
                 return Some("read_u32");
