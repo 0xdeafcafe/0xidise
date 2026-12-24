@@ -53,3 +53,8 @@ test = true
 name = "train_groups"
 required-features = ["domain-training"]
 test = true
+
+[[example]]
+name = "train_encoder"
+required-features = ["domain-training"]
+test = true

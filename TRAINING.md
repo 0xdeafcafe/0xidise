@@ -175,6 +175,39 @@ cargo run --quiet --release --offline --example train_placement -- \
 
 If a test result informs a change, reserve new test seeds before the next evaluation. Check the same images with `learned_islands` on and off. Compare function bodies, names, ordered calls and cross-crate dependencies. Inspect `islands.tsv` for misleading joins and check that unrelated files stayed put.
 
+## Learning a function encoder
+
+[The encoder](examples/train_encoder/encoder.rs) learns to match a function compiled at `-O0` to the same function at `-O2`. It can suggest matches for manual review. It never transfers names or changes generated code.
+
+[The corpus script](examples/train_encoder/corpus.sh) needs Bash, Clang, Zig's musl headers, ld.lld, curl, shasum and bsdtar. Use `MUSL_HEADERS` to point directly at Zig's `libc/include` directory. [The manifest](examples/train_encoder/sources.tsv) pins 522 C translation units across 30 open-source projects by archive digest. Pass an optional second directory containing `<project>.tar` archives for offline builds. **Never run the linked fixtures.** They have no startup code or external implementations.
+
+```sh
+work=$(mktemp -d)
+bash examples/train_encoder/corpus.sh "$work/corpus"
+cargo build --locked --release --example train_encoder --features domain-training
+enc="${CARGO_TARGET_DIR:-target}/release/examples/train_encoder"
+images="$work/corpus/images"
+"$enc" train "$images" "$work/run"
+"$enc" test "$images" "$work/run"
+"$enc" match "$work/run" "$images/flac.0.elf" "$images/flac.2.elf" > "$work/matches.tsv"
+```
+
+[Matching](examples/train_encoder/matcher.rs) reads the checkpoint, validation margin and two stripped i386 ELF images with the supported LLD unwind format. It needs no maps. The shortlist contains up to five target addresses in cosine order. `review` requires mutual first place and a sufficient lead over the runner-up in both directions. Everything else gets `abstain`. A similarity score cannot establish behavioural equivalence.
+
+1. Shuffle code sections separately for each build. [Decode each view](examples/train_encoder/data.rs) and construct the graph before reading the linker map. The input object and function section supply the training label. Require 12 decoded instructions on both sides. Exclude identical pairs and repeated input vectors in train, validation, test order.
+2. Embed mnemonics, hashed operand shapes and ordered mnemonic pairs. Square-root the counts and normalise each sparse vector. Neighbours share calls, callers, callees or fixed data. Project their pooled embedding through a learned 32 × 32 matrix, add the body embedding and normalise again.
+3. [Train](examples/train_encoder/main.rs) one shared table and message matrix for 100,000 updates. Sample projects proportional to pair count. Each batch contains six distinct pairs from one project. Minimise cross-entropy in both directions on the cosine matrix scaled by 12. SGD uses `0.012 / (1 + step / 20000)`.
+4. Train on 17 projects and check five separate projects every 10,000 steps. Keep the earliest highest project-mean reciprocal rank. Use the smallest 0.01-spaced mutual margin with at least 30 validation flags and 90% observed precision on paired queries. If none qualifies, abstain everywhere. The eight test projects play no part in selection.
+
+| Report | Question |
+|---|---|
+| `retrieval.tsv` | With one known counterpart per query, how do the old statistics, raw tokens, random embeddings, body-only and graph embeddings compare? |
+| `full-pool.tsv` | Can each paired query find its counterpart among all eligible targets? How often does the next, unrelated project trigger a review? |
+| `all-queries.tsv` | What happens when queries can also have no eligible counterpart? |
+| `modules.tsv` | Does weighting graph edges by embedding similarity improve same-object pair F1? Tune resolution and exponent on validation alone. |
+
+`encoder.bin` contains 8,192 rows of 32 little-endian floats followed by the message matrix in row order. Each of the three token families has 2,048 slots. The last 2,048 rows are unused. Keep `margin.txt` with the weights. Changes to token IDs, normalisation or graph rules require retraining.
+
 ## Guessing a domain from machine code
 
 The [domain experiment](examples/train_domains/main.rs) runs offline. Its four labels describe whole libraries. A memory allocator in a codec inherits the codec's label. The exporter never loads these weights.
@@ -256,7 +289,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD. The base rate is 0.015 unless specified above. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study, domain experiment and group benchmark write checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
+The function encoder has its own format [above](#learning-a-function-encoder). [The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD. The base rate is 0.015 unless specified above. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study, domain experiment and group benchmark write checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 

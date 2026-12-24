@@ -27,6 +27,11 @@ fn word(bytes: &[u8], at: usize) -> Result<u32, String> {
 }
 
 pub fn read(bytes: &[u8]) -> Result<Input, String> {
+    read_with(bytes, |_, _| {})
+}
+
+/// Expose decoded ranges to offline feature extractors without a symbol map.
+pub fn read_with(bytes: &[u8], mut visit: impl FnMut(u32, &[u8])) -> Result<Input, String> {
     let file = object::File::parse(bytes).map_err(|e| e.to_string())?;
     if file.architecture() != object::Architecture::I386
         || file.format() != object::BinaryFormat::Elf
@@ -156,6 +161,7 @@ pub fn read(bytes: &[u8]) -> Result<Input, String> {
             }
         }
         if valid {
+            visit(addr, code);
             input.nodes.insert(addr, node);
             if let Some(row) = features::extract(code) {
                 input.stats.insert(addr, row);
