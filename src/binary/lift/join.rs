@@ -265,7 +265,7 @@ impl Builder {
     // A branch may push and pop a temporary. Follow only the arithmetic
     // that produced its final ESP, retaining every intervening guest access.
     // Never equate a popped word with the value at the earlier store.
-    fn restore_stack_slot(&mut self, incoming: Value) {
+    pub(super) fn restore_stack_slot(&mut self, incoming: Value) {
         let mut sp = self.state.regs[4];
         if sp == incoming {
             return;

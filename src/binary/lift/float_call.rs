@@ -1,4 +1,4 @@
-//! Internal leaf helpers sometimes pass temporary values in the x87 stack.
+//! Internal leaf helpers may pass values via x87, XMM or condition flags.
 //! Keep those values in the caller's IR. No public floating point calling
 //! convention or host implementation is assumed.
 use super::*;
@@ -20,7 +20,17 @@ pub(super) fn inline(
         return false;
     }
     let live = b.state.fp.balanced().is_err();
-    if !live && cx.callees.contains_key(&call.near_branch32()) {
+    let target = call.near_branch32();
+    let linked = cx.callees.contains_key(&target);
+    let expected = cx.profile.target.direction;
+    let recover = !live
+        && linked
+        && cx.abi.leaf_outputs
+        && cx.bridge(call.ip32(), target).is_none()
+        && !import_slot(call, code)
+            .is_some_and(|slot| cx.slots.is_some_and(|s| s.contains_key(&slot)))
+        && (expected == Direction::Unknown || b.state.direction == expected);
+    if !live && linked && !recover {
         return false;
     }
     let mut trial = Builder {
@@ -30,7 +40,12 @@ pub(super) fn inline(
     let (sp, saved) = trial.push_continuation(call);
     trial.state.regs[4] = saved;
     let mut pc = call.near_branch32();
-    for used in 1..=cx.budget.min(32) {
+    let limit = if recover {
+        cx.profile.analysis.max_leaf_instructions
+    } else {
+        32
+    };
+    for used in 1..=cx.budget.min(limit) {
         let Some(i) = code.get(&pc) else {
             return false;
         };
@@ -45,9 +60,15 @@ pub(super) fn inline(
             return false;
         }
         if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
+            if recover {
+                trial.restore_stack_slot(saved);
+            }
+            // A linked helper must return balanced. An unlinked x87
+            // producer is useful only when it leaves a value on the stack.
+            let balanced = trial.state.fp.balanced().is_ok();
             if trial.state.regs[4] != saved
                 || trial.state.status_ax.is_some()
-                || (!live && trial.state.fp.balanced().is_ok())
+                || (!live && balanced != recover)
             {
                 return false;
             }

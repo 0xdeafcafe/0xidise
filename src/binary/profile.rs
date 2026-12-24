@@ -63,6 +63,8 @@ pub struct Analysis {
     pub runtime_stack_checks: bool,
     /// Expose live incoming XMM lanes as explicit binary32 word arguments.
     pub xmm_inputs: bool,
+    /// Retry missing register results by replaying straight-line guest helpers.
+    pub max_leaf_instructions: usize,
     /// Accept FS and GS bases as explicit arguments for segmented memory operands.
     pub segment_inputs: bool,
     pub max_call_depth: usize,
@@ -86,6 +88,7 @@ impl Default for Analysis {
             stack_helpers: true,
             runtime_stack_checks: true,
             xmm_inputs: true,
+            max_leaf_instructions: 64,
             segment_inputs: true,
             max_call_depth: 24,
             max_branch_depth: 24,

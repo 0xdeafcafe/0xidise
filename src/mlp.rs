@@ -48,7 +48,10 @@ impl<const INPUT: usize, const OUTPUT: usize, const HIDDEN: usize> Mlp<INPUT, OU
     }
 
     pub fn update(&mut self, input: &[f32; INPUT], label: usize) {
-        const RATE: f32 = 0.015;
+        self.update_with_rate(input, label, 0.015);
+    }
+
+    pub fn update_with_rate(&mut self, input: &[f32; INPUT], label: usize, rate: f32) {
         let (h, logits) = self.forward(input);
         // Stable softmax cross-entropy, stochastic gradient descent.
         let peak = logits.into_iter().fold(f32::NEG_INFINITY, f32::max);
@@ -59,16 +62,16 @@ impl<const INPUT: usize, const OUTPUT: usize, const HIDDEN: usize> Mlp<INPUT, OU
             let grad = p / sum - f32::from(i == label);
             for (j, w) in self.last[i].iter_mut().enumerate() {
                 dh[j] += *w * grad;
-                *w -= RATE * h[j] * grad;
+                *w -= rate * h[j] * grad;
             }
-            self.offset[i] -= RATE * grad;
+            self.offset[i] -= rate * grad;
         }
         for (i, delta) in dh.into_iter().enumerate() {
             if h[i] > 0. {
                 for (w, x) in self.first[i].iter_mut().zip(input) {
-                    *w -= RATE * delta * x;
+                    *w -= rate * delta * x;
                 }
-                self.bias[i] -= RATE * delta;
+                self.bias[i] -= rate * delta;
             }
         }
     }

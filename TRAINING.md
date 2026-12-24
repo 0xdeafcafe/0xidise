@@ -41,7 +41,7 @@ cargo run --quiet --release --offline --example train_placement -- \
     --checkpoints "$out/steps" > "$out/placement.bin" 2> "$out/placement.tsv"
 ```
 
-Every 1,000 SGD updates the trainer saves the current weights, checks 128 fixed validation graphs and switches to eight fresh [training graphs](examples/islands/corpus.rs). Omit `--checkpoints` to skip writing intermediate files. Training stops after 50,000 updates without a qualifying improvement, with a minimum of 100,000 and a maximum of one million updates.
+Every 1,000 SGD updates the trainer saves the current weights, checks 128 fixed validation graphs and switches to sixteen fresh [training graphs](examples/islands/corpus.rs). Omit `--checkpoints` to skip writing intermediate files. Training stops after 50,000 updates without a qualifying improvement, with a minimum of 100,000 and a maximum of one million updates.
 
 * `added_same` and `added_other` count new file neighbours by module. `lost_same` and `lost_other` count separated pairs. `possible` counts same-module pairs initially apart.
 * A replacement must beat the starting adjusted F0.5, reach 90% precision on new neighbours and gain more same-module pairs than it loses. Lost same-module pairs count as extra misses. Ties keep the earlier weights.
@@ -87,7 +87,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer, softmax cross-entropy and single-example SGD at 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. Only binary weights go to stdout. Log diagnostics to stderr.
+[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer, softmax cross-entropy and single-example SGD. Placement continues at 0.0015. The other trainers start at 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. Only binary weights go to stdout. Log diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 

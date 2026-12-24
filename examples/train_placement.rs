@@ -264,9 +264,9 @@ fn main() -> io::Result<()> {
         }
     };
     let mut net = decode(START);
-    let mut random = stream(0x41000000);
-    let mut validation = dataset(0x42000001, 64, false, &base);
-    validation.extend(dataset(0x42000002, 64, true, &base));
+    let mut random = stream(0x51000000);
+    let mut validation = dataset(0x52000001, 64, false, &base);
+    validation.extend(dataset(0x52000002, 64, true, &base));
     eprintln!(
         "updates\tadded_same\tadded_other\tlost_same\tlost_other\tpossible\tprecision\tquality"
     );
@@ -274,9 +274,9 @@ fn main() -> io::Result<()> {
     initial.print("0");
     let mut best = (initial.quality(), 0, *START);
     for batch in 1..=1000 {
-        let seed = 0x41000000 + 2 * batch;
-        let mut training = dataset(seed, 4, false, &base);
-        training.extend(dataset(seed + 1, 4, true, &base));
+        let seed = 0x51000000 + 2 * batch;
+        let mut training = dataset(seed, 8, false, &base);
+        training.extend(dataset(seed + 1, 8, true, &base));
         let mut samples = Vec::new();
         for graph in &training {
             for (&(a, b), e) in &graph.edges {
@@ -294,7 +294,7 @@ fn main() -> io::Result<()> {
         }
         for _ in 0..INTERVAL {
             let (x, positive, total) = &samples[random() as usize % samples.len()];
-            net.update(x, usize::from(random() as usize % total < *positive));
+            net.update_with_rate(x, usize::from(random() as usize % total < *positive), 0.0015);
         }
         let step = batch as usize * INTERVAL;
         let current = evaluate(&validation, &net);
@@ -319,8 +319,8 @@ fn main() -> io::Result<()> {
 // Validation is finished. These labels cannot affect checkpoint selection.
 fn report(base: &Model, weights: &[u8; 728]) {
     for (name, seed, hard) in [
-        ("ordinary", 0x43000001, false),
-        ("stress", 0x43000002, true),
+        ("ordinary", 0x53000001, false),
+        ("stress", 0x53000002, true),
     ] {
         let graphs = dataset(seed, 128, hard, base);
         evaluate(&graphs, &decode(START)).print(&format!("{name}-start"));

@@ -32,6 +32,8 @@ pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, 
 
 #[derive(Default)]
 pub(super) struct Abi {
+    // Replay the same lowering when compacting the signature.
+    leaf_outputs: bool,
     volatile: u8,
     xmm_preserved: u32,
     // None uses the original eight-word signature. Otherwise bits select
@@ -159,6 +161,7 @@ pub(super) fn lift(
     code: &BTreeMap<u32, Instruction>,
     cx: &mut Context<'_>,
 ) -> Result<Function> {
+    cx.abi.leaf_outputs = cx.callees.get(&entry).is_some_and(|abi| abi.leaf_outputs);
     let mut result = with_inputs(entry, code, cx);
     // Resolve a known stack deficit first. Retrying with a fresh CFG here
     // would discard the call site's cleanup before the linker can check it.
@@ -180,6 +183,19 @@ pub(super) fn lift(
         cx.reset();
         cx.loop_exits = true;
         cx.share_tails = true;
+        result = with_inputs(entry, code, cx);
+    }
+    // The integer call signature cannot carry flags or computed XMM
+    // words. Retry only callers that reached a linked call first.
+    if matches!(
+        result,
+        Err("unknown XMM input" | "unknown condition flags" | "unknown x87 comparison")
+    ) && cx.abi.depth > 0
+        && cx.profile.analysis.max_leaf_instructions > 0
+        && !cx.abi.leaf_outputs
+    {
+        cx.reset();
+        cx.abi.leaf_outputs = true;
         result = with_inputs(entry, code, cx);
     }
     result
@@ -208,6 +224,7 @@ fn with_inputs(
 
 impl Context<'_> {
     fn reset(&mut self) {
+        let leaf_outputs = self.abi.leaf_outputs;
         *self = Context {
             image: self.image,
             slots: self.slots,
@@ -219,6 +236,7 @@ impl Context<'_> {
             share_tails: self.share_tails,
             ..Context::new(self.callees, self.abi.outputs, self.profile)
         };
+        self.abi.leaf_outputs = leaf_outputs;
     }
 }
 

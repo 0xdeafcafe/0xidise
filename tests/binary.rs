@@ -281,7 +281,7 @@ fn unproven_transfers_cannot_leave_a_dangling_rust_call() {
         ),
         (
             &[0x85, 0xc0, 0xe8, 25, 0, 0, 0, 0x74, 0, 0xc3],
-            &[0xc3],
+            &[0x85, 0xc9, 0x74, 1, 0xc3, 0xc3], // branchy helper
             "unknown condition flags",
         ),
         (&[0xe8, 0xfb, 0xff, 0xff, 0xff], &[], "recursive call"),

@@ -168,10 +168,14 @@ fn partial_or_clobbered_registers_cannot_supply_a_full_vector() {
         &[
             0xf3, 0x0f, 0x10, 9, 0xf3, 0x0f, 0x10, 0xc1, 0x0f, 0x11, 1, 0xc3,
         ],
-        // With XMM analysis disabled, even a linked call invalidates XMM0.
+        // With both recovery passes disabled, the call invalidates XMM0.
         &[0x0f, 0x10, 0, 0xe8, 24, 0, 0, 0, 0x0f, 0x11, 1, 0xc3],
     ] {
-        let t = profiled("[analysis]\nxmm_inputs=false", code, &[0xc3]);
+        let t = profiled(
+            "[analysis]\nxmm_inputs=false\nmax_leaf_instructions=0",
+            code,
+            &[0xc3],
+        );
         assert!(t.skipped.contains_key(&0x1000), "{code:x?}");
     }
 }
@@ -328,7 +332,22 @@ fn main() {
     assert!(!root.calls_host);
     // A callee writing XMM7 invalidates that argument, even after its last read.
     let overwritten = [0xf3, 0x0f, 0x2c, 0xc7, 0x0f, 0x57, 0xff, 0xc3];
-    let t = profiled("", &twice, &overwritten);
+    let recovered = profiled("", &twice, &overwritten);
+    let root = &recovered.graph.functions[&0x1000];
+    assert!(!root.calls_host);
+    let test = r#"
+fn main() {
+    let mut ram = Ram::default();
+    assert_eq!(ROOT(64,&mut ram), Ok(0));
+    assert_eq!(ram.words[15], 0x100a);
+}
+"#;
+    let bus = BUS.replace("0x1005", "[0x1005,0x100a][self.events.len()]");
+    common::compile_and_run(
+        "xmm-overwritten",
+        &(recovered.source() + &bus + &test.replace("ROOT", &root.symbol)),
+    );
+    let t = profiled("[analysis]\nmax_leaf_instructions=0", &twice, &overwritten);
     assert_eq!(t.skipped[&0x1000], "unknown XMM input");
     assert_eq!(t.blocked_at[&0x1000].0, 0x1005);
 }

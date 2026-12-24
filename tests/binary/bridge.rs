@@ -114,7 +114,14 @@ fn the_host_can_supply_one_call_without_replacing_the_rust_callee() {
     assert!(!linked.graph.functions[&0x1000].calls_word_host);
     // xorps xmm7,xmm7 after the conversion invalidates the second argument.
     let overwritten = [0xf3, 0x0f, 0x2c, 0xc7, 0x0f, 0x57, 0xff, 0xc3];
-    let t = profiled(OPT_IN, &twice, &overwritten);
+    let recovered = profiled(OPT_IN, &twice, &overwritten);
+    assert!(!recovered.graph.functions[&0x1000].calls_host);
+    // Without leaf recovery, the second call still needs a host.
+    let t = profiled(
+        &format!("{OPT_IN}\nmax_leaf_instructions=0"),
+        &twice,
+        &overwritten,
+    );
     let root = &t.graph.functions[&0x1000];
     assert_eq!(root.linked_targets, [0x1020]);
     assert!(root.calls_word_host);

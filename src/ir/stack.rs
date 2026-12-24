@@ -225,47 +225,61 @@ impl Trial {
         Some(at)
     }
 
-    fn observe(&mut self, op: Op) {
-        match op {
-            Op::Store { address, value } => {
-                // Every scalar store is at most four bytes. Only u32
-                // values can carry an entry-relative offset.
-                if let Some(at) = self.invalidate(address, 4)
-                    && let Some(delta) = self.frame.offset(value)
-                {
-                    self.saves.insert(at, delta);
+    // After dynamic alignment, a push address need not have an entry
+    // offset. Within one block the same SSA address can still identify a
+    // possible reload. Aliases may change its contents, so this evidence
+    // only proposes a final ESP check. Never substitute the stored value.
+    fn observe_block(&mut self, ops: &[Op]) {
+        let mut dynamic = BTreeMap::new();
+        for &op in ops {
+            match op {
+                Op::Store { address, value } => {
+                    let delta = self.frame.offset(value);
+                    if let Some(at) = self.invalidate(address, 4) {
+                        if let Some(delta) = delta {
+                            self.saves.insert(at, delta);
+                        }
+                    } else if let Slot(at) = address {
+                        if let Some(delta) = delta {
+                            dynamic.insert(at, delta);
+                        } else {
+                            dynamic.remove(&at);
+                        }
+                    }
                 }
+                Op::Wide {
+                    address,
+                    width,
+                    store: Some(_),
+                    lane: 0,
+                } => {
+                    self.invalidate(address, width.words() as u32 * 4);
+                    if let Slot(at) = address {
+                        dynamic.remove(&at);
+                    }
+                }
+                Op::Load {
+                    address,
+                    ty: Type::U32,
+                } => {
+                    let saved = match (self.frame.offset(address), address) {
+                        (Some(at), _) => self.saves.get(&at),
+                        (None, Slot(at)) => dynamic.get(&at),
+                        _ => None,
+                    };
+                    self.frame
+                        .offsets
+                        .push(saved.copied().map_or(Offset::Unknown, Offset::Fixed));
+                }
+                _ if op.produces_value() => self.frame.push(op),
+                _ => {}
             }
-            Op::Wide {
-                address,
-                width,
-                store: Some(_),
-                lane: 0,
-            } => {
-                self.invalidate(address, width.words() as u32 * 4);
-            }
-            Op::Load {
-                address,
-                ty: Type::U32,
-            } => {
-                let saved = self
-                    .frame
-                    .offset(address)
-                    .and_then(|at| self.saves.get(&at));
-                self.frame
-                    .offsets
-                    .push(saved.copied().map_or(Offset::Unknown, Offset::Fixed));
-            }
-            _ if op.produces_value() => self.frame.push(op),
-            _ => {}
         }
     }
 
     fn arm(mut self, mut block: &Block) -> (Vec<Option<i32>>, Saves) {
         loop {
-            for &op in &block.ops {
-                self.observe(op);
-            }
+            self.observe_block(&block.ops);
             match &block.exit {
                 Exit::Join { yes, no, next, .. } => {
                     self.join(yes, no);
@@ -358,8 +372,8 @@ pub(crate) fn guard_returns(
             if op.produces_value() {
                 exact.push(op);
             }
-            trial.observe(op);
         }
+        trial.observe_block(&block.ops);
         let start = exact.offsets.len();
         for _ in 0..block.exit.child_slots() {
             exact.push_unknown();
@@ -568,21 +582,21 @@ fn main() {
                 frame: Frame::new(LAYOUT, &[Type::U32]).unwrap(),
                 saves: Saves::new(),
             };
-            trial.observe(Op::Binary(Add, Slot(0), (i32::MIN as u32).into()));
-            trial.observe(Op::Binary(Sub, Slot(1), distance.into()));
-            trial.observe(Op::Store {
+            trial.observe_block(&[Op::Binary(Add, Slot(0), (i32::MIN as u32).into())]);
+            trial.observe_block(&[Op::Binary(Sub, Slot(1), distance.into())]);
+            trial.observe_block(&[Op::Store {
                 address: Slot(1),
                 value: Slot(0),
-            });
+            }]);
             for lane in 0..2 {
-                trial.observe(Op::Wide {
+                trial.observe_block(&[Op::Wide {
                     address: Slot(2),
                     width: crate::ir::Wide::Pair,
                     lane,
                     store: Some(0u32.into()),
-                });
+                }]);
             }
-            trial.observe(load(Slot(1)));
+            trial.observe_block(&[load(Slot(1))]);
             assert_eq!(trial.frame.offset(Slot(3)), expected);
         }
     }

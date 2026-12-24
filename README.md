@@ -55,7 +55,7 @@ write_vec3(memory, output.wrapping_add(28), axis_z)?;
 
 Why the `u32`s? They're the bits of each float. [Float32](src/ir/float32.rs) keeps the NaN payloads. Even the order of the adds matters.
 
-The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Thirteen functions call it directly at 52 sites. Another 56 reach it through those callers.
+The [recogniser](src/ir/transforms.rs) found one such routine across the four games below. Thirteen functions call it directly at 52 sites. Another 56 reach it through those callers.
 
 ## Where does it go?
 
@@ -188,26 +188,29 @@ The [demo](examples/hooks/run.sh) lets you try both without a rebuild. A fallbac
 
 ## How much gets through?
 
-I run the same build against all three original Xbox executables. Each address counts once. Burnout 3 alone has 8,352 functions that copy one word between fixed addresses and return the incoming EAX.
+I run the same build against four original Xbox executables. Each candidate address counts once per game. Burnout 3 alone has 8,352 functions that copy one word between fixed addresses and return the incoming EAX.
 
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped |
 |---|---:|---:|---:|---:|
 | Halo 1 | 7,920 | 1,722 | 2,369 | 3,829 |
-| Halo 2 | 15,354 | 5,060 | 5,404 | 4,890 |
-| Burnout 3 | 21,268 | 16,036 | 2,898 | 2,334 |
-| **Total** | **44,542** | **22,818** | **10,671** | **11,053** |
+| Halo 2 | 15,354 | 5,060 | 5,405 | 4,889 |
+| Burnout 3 | 21,268 | 16,085 | 2,883 | 2,300 |
+| Black | 6,754 | 2,487 | 2,704 | 1,563 |
+| **Total** | **51,296** | **25,354** | **13,361** | **12,581** |
 
 Standalone is the default. You supply memory. An entry that needs a declared external is marked `external` in `entries.tsv` and excluded from the standalone count. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
-The table leaves [speculative discovery](REFERENCE.md#candidates) off. Under `[analysis]`, `callback_immediates = true` finds 74 extra standalone entries and `isolated_pointers = true` finds 578. Together they add 1,974 candidates. 652 are standalone and 1,322 skip. Every original address keeps its status. In the discovery benchmark those 652 matched on 28,219 completed calls and 342,818 injected faults.
+The table leaves [speculative discovery](REFERENCE.md#candidates) off. In a separate run on Halo 1, Halo 2 and Burnout 3, enabling both `callback_immediates` and `isolated_pointers` added 1,974 candidates. The 652 extra standalone entries matched on 28,219 completed calls and 342,818 injected faults.
 
-How many are actually functions? Of the 158 starts supplied by the image or reached by direct calls from those seeds, 37 skip. Include calls in disconnected code and it's 3,322 of 15,648. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
+How many are actually functions? With the host enabled, 53 of the 231 starts supplied by the image or reached by direct calls from those seeds still skip. Include calls in disconnected code and it's 3,836 of 18,558. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
 
 Some compilers call a helper to build a stack frame, move the return address and jump back. 0xidise [lifts the helper into the caller](REFERENCE.md#image-and-calling-constraints) and checks where it returns. A wrong address gives you a `TargetError`.
 
-249 standalone functions also check the stack pointer at runtime. If it comes back in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof of stack balance.
+452 standalone entries also check the stack pointer at runtime. If it comes back in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof of stack balance.
 
 I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. I compare EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops. For long traces I sample the fault positions.
+
+In Black, 2,472 of 2,487 standalone entries matched on at least one input. That's 97,157 completed calls and 1,414,493 injected faults. The reference couldn't complete a case for the other 15.
 
 The replay baseline at `7bd0ba0` covered 22,744 of 22,795 standalone entries across 1,017,811 completed calls and 8,348,803 injected faults. Of the 51 that didn't return within the [main replay limits](REFERENCE.md#replay-limits), 15 finished on longer runs, six with specific inputs and one with its jump table loaded from the image. That left 29 unchecked in the baseline.
 
@@ -220,6 +223,7 @@ In the original replay baseline, 123 standalone entries [found only through data
 | [SSE comparisons and sign masks](tests/binary/packed.rs) | 11 standalone entries matched on 244 calls and 4,576 injected faults. Another 48 calls exercised a linked Burnout 3 routine across all 17 pointer slots |
 | [Stack helpers](tests/binary/stack_helpers.rs) | 19 standalone entries in the table above matched on 606 calls and 29,354 injected faults |
 | [Guest calls](REFERENCE.md#guest-calls) | Four callers ran against a scripted host. 81 complete runs, 1,302 injected failures and 84 incorrect stack returns rejected by the host. |
+| [Helper returns](tests/binary/xmm_input.rs) | 27 more Black entries and 49 in Burnout 3. All 76 matched across 1,606 completed calls and 70,858 injected faults. |
 | [Long loops](tests/binary/loop_flow.rs) | Fifteen more returns matched with higher limits, including a trace of 101,709 memory accesses. Faults sampled at 244 points. |
 | [Narrow and rebased switches](tests/binary/jump_table.rs) | 16 dispatchers and 7 callers recovered. With both discovery options enabled, all 23 matched across 993 completed calls and 41,174 injected faults. A separate pass took each entry through a switch, including the ones that returned early in the first run. |
 | [Jump tables](tests/binary/jump_table.rs) | 5,996 calls matched across 801 distinct jumps from table to case, plus 222,483 injected faults |
@@ -236,7 +240,7 @@ In the original replay baseline, 123 standalone entries [found only through data
 
 If two indirect calls leave 12 bytes on the stack, how many should each one have popped? 0xidise [compares return paths](REFERENCE.md#guest-calls) and counts pushes before each call. `cleanup.tsv` shows the contract your host has to verify.
 
-All three standalone workspaces build with both discovery options enabled. In Halo 2, `blockers.tsv` lists one recursive call as the first blocker for 388 callers. Fix it and you can hit another blocker. `bridge_targets.tsv` finds 799 callers with a single missing host target.
+The Halo 1, Halo 2 and Burnout 3 workspaces also build with both discovery options enabled. In Halo 2, `blockers.tsv` lists one recursive call as the first blocker for 388 callers. Fix it and you can hit another blocker. `bridge_targets.tsv` finds 800 callers with a single missing host target.
 
 [Compare two exports](REFERENCE.md#compare-exports) of the same binary by address. `--details` includes renames and changed skip reasons. `--fail-on-loss` fails if even one standalone address drops out, however many you gained.
 

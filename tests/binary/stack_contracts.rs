@@ -82,6 +82,28 @@ fn main(){
         "aligned_frame",
         &(t.source() + &test.replace("ROOT", &root.symbol)),
     );
+
+    // Inlining removes the call boundary. The reloaded EDI still has to
+    // carry the original frame, even when ESP was aligned before the call.
+    let mut caller = code;
+    caller.splice(11..11, [0xf3, 0x0f, 0x2c, 0xc0]); // cvttss2si eax,xmm0
+    let leaf = [0x57, 0x31, 0xff, 0x0f, 0x57, 0xc0, 0x5f, 0xc3];
+    let inline = profiled("", &caller, &leaf);
+    let root = &inline.graph.functions[&0x1000];
+    assert!(root.checks_frame && !root.calls_host);
+    assert_eq!(root.used_inputs, [4, 7]);
+    let test = test
+        .replace("ROOT(123,", "ROOT(")
+        .replace("Ok(123)", "Ok(0)");
+    common::compile_and_run(
+        "aligned_inline",
+        &(inline.source() + &test.replace("ROOT", &root.symbol)),
+    );
+    let strict = profiled("[analysis]\nruntime_stack_checks=false", &caller, &leaf);
+    assert_eq!(
+        strict.skipped[&0x1000],
+        "cannot establish entry stack pointer at return"
+    );
 }
 
 #[test]
