@@ -1,6 +1,6 @@
 # Training the models
 
-The binary frontend and the IR API share nine weight files. A tenth predicts x87 signatures in the binary frontend. The structural role and cleanup trainers read Rust source. The other trainers generate labelled examples. Rebuilding the x87 weights also uses Clang. No game binaries, symbol maps, GPU or model service required.
+The binary frontend and the IR API share nine weight files. A tenth predicts x87 signatures in the binary frontend. The structural role and cleanup trainers read Rust source. The other bundled models use generated examples. Rebuilding the x87 weights also uses Clang. No game binaries, symbol maps, GPU or model service required.
 
 The networks suggest names, layouts, operations and groups of related functions. The [emitter](src/ir/emit.rs) writes Rust. A high score alone can't justify a rewrite. For example, [interval analysis](src/ir/interval.rs) checks what a suspected clamp actually returns.
 
@@ -175,6 +175,29 @@ cargo run --quiet --release --offline --example train_placement -- \
 
 If a test result informs a change, reserve new test seeds before the next evaluation. Check the same images with `learned_islands` on and off. Compare function bodies, names, ordered calls and cross-crate dependencies. Inspect `islands.tsv` for misleading joins and check that unrelated files stayed put.
 
+## Guessing a domain from machine code
+
+The [domain experiment](examples/train_domains/main.rs) runs offline. Its four labels describe whole libraries. A memory allocator in a codec inherits the codec's label. The exporter never loads these weights.
+
+```sh
+work=$(mktemp -d)
+sh examples/train_domains/fetch.sh "$work/archives"
+cargo run --locked --release --example train_domains --features domain-training -- "$work/archives" "$work/run"
+```
+
+[The manifest](examples/train_domains/sources.tsv) pins 48 Debian i386 packages by SHA-256. The script needs curl, shasum and bsdtar. To work offline, pass a second directory containing packages named `<package>.deb`. Only the specified static archive is extracted. Keep the archives outside the repo.
+
+- Split by source project. Train on 28, select on eight, then open the final 12. Earlier splits keep the first occurrence of each distinct feature vector.
+- [ELF symbols](examples/train_domains/archive.rs) bound functions and resolve edges within one archive. [48 instruction statistics](examples/train_domains/features.rs) exclude symbol names, addresses and literal values. Reject invalid bodies and those shorter than 12 instructions.
+- Train one 48 → 32 → 4 network for 400,000 updates. Sample a domain, project and function uniformly in turn. Use 1/8 feature dropout and a learning rate of `0.02 / (1 + step / 50000)`. Output order is image, compression, text, audio.
+- Check every 100,000 updates. Pick the earliest best validation score for combined calls and shared data. `selected.txt` points to the winning step. Each `<step>.bin` holds 6,800 bytes in the [shared format](#weight-format).
+
+[Scoring](examples/train_domains/score.rs) averages accuracy by project, then by domain. `test.tsv` compares a function alone with a 50/50 blend of its prediction and the mean of its neighbours. Calls work both ways. Skip callees with over 16 callers and data with over 16 users. The random control draws as many peers from the same library. The last two columns count correct predictions on linked functions.
+
+`components.tsv` also compares a single vote per connected group with 100 shuffles preserving group sizes. It excludes isolated functions. Each member counts once. Libraries have a single weak label, so even random groups get an advantage. Check the per-project results before trusting a gain.
+
+Run `cargo test --locked --features domain-training --example train_domains -- --include-ignored` with Clang's i386 ELF target to include the relocation fixture.
+
 ## Retrain one
 
 Run from the repo root. Pull the existing files first because the library embeds them at compile time. Cargo needs its dependencies cached for `--offline`.
@@ -206,7 +229,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD. The base rate is 0.015 unless specified above. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study writes checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
+[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD. The base rate is 0.015 unless specified above. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study and domain experiment write checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 

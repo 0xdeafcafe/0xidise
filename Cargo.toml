@@ -6,6 +6,7 @@ publish = false
 description = "Local Rust candidate synthesis and differential checking for lifted functions"
 
 [features]
+domain-training = ["dep:object"]
 cleanup-training = ["dep:syn"]
 proposal-study = []
 
@@ -18,7 +19,13 @@ name = "train_cleanup"
 required-features = ["cleanup-training"]
 test = true
 
+[[example]]
+name = "train_domains"
+required-features = ["domain-training"]
+test = true
+
 [dependencies]
+object = { version = "0.37.3", default-features = false, features = ["read", "std"], optional = true }
 syn = { version = "3", features = ["full", "visit", "extra-traits"], optional = true }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 
