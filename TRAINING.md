@@ -13,7 +13,7 @@ The networks suggest names, layouts, operations and groups of related functions.
 | `topics.bin` | [topics](examples/train_topics.rs) invents subsystems, strings, calls and callback tables. The generator knows which group owns each function. | [Five binary classifiers](src/ir/topics/features.rs) rank candidate module names | [symbols](tests/symbols.rs) |
 | `layouts.bin` | [layouts](examples/train_layouts.rs) generates 96,000 table and callback pairs. Shared callbacks, missing fields and mismatched offsets supply negative examples. | [16 table and access facts](src/ir/layouts/features.rs) → 16 hidden → 2 classes | [binary fixtures](tests/binary.rs) |
 | `islands.bin` | [islands](examples/train_islands.rs) generates modules, private resources and shared services. A pair is positive if both functions come from the same module. | [12 shared-use features](src/ir/islands/features.rs) → 12 hidden → 2 classes | [island tests](tests/island_model.rs) |
-| `placement.bin` | [placement](examples/train_placement.rs) samples a pair across two dependency components. Its label says whether they belong to the same module. | [12 component features](src/ir/islands/placement.rs) → 12 hidden → 2 classes | [placement tests](tests/island_model.rs) |
+| `placement.bin` | [placement](examples/train_placement.rs) scores file placement across whole synthetic graphs. Module membership supplies the pair labels. | [12 component features](src/ir/islands/placement.rs) → 12 hidden → 2 classes | [placement tests](tests/island_model.rs) |
 
 For example, if log messages keep turning into module names, start with `train_evidence` in the topic trainer. Use the same word in a label and in unrelated prose. Add a test with a different word. The network sees patterns in how a term is used. It doesn't learn a list of game-specific names.
 
@@ -41,17 +41,22 @@ cargo run --quiet --release --offline --example train_placement -- \
     --checkpoints "$out/steps" > "$out/placement.bin" 2> "$out/placement.tsv"
 ```
 
-Every 1,000 SGD updates the trainer saves the current weights, checks 128 fixed validation graphs and switches to sixteen fresh [training graphs](examples/islands/corpus.rs). Omit `--checkpoints` to skip writing intermediate files. Training stops after 50,000 updates without a qualifying improvement, with a minimum of 100,000 and a maximum of one million updates.
+Training scores the files produced by clustering. A confident edge can still put unrelated functions together or separate good neighbours.
 
-* `added_same` and `added_other` count new file neighbours by module. `lost_same` and `lost_other` count separated pairs. `possible` counts same-module pairs initially apart.
-* A replacement must beat the starting adjusted F0.5, reach 90% precision on new neighbours and gain more same-module pairs than it loses. Lost same-module pairs count as extra misses. Ties keep the earlier weights.
-* Stdout contains the selected weights. `selected 0` means the input weights won. The final rows compare input and selected weights on 128 ordinary and 128 stress graphs withheld from selection.
+1. Each of 96 rounds tries 16 changes in both directions on the same 16 fresh [synthetic graphs](examples/islands/corpus.rs). The changes affect the output bias, output weights or hidden units. Steps halve every 32 rounds.
+2. Score up to four improvements from each round on a fixed panel of 256 **training** graphs. Keep the one that improves the panel score most. Both comparisons use adjusted F0.5 minus twice the precision shortfall below 91%. Reject a change that loses at least as many same-module pairs as it adds, or retains less than 75% of the reference count of new same-module pairs. The round compares with its incumbent. On the panel, keep at least the shipped model's precision and adjusted F0.5. Use its original pair count for the floor.
+3. Freeze one challenger. Compare it once against the shipped model on 64 ordinary and 64 stress validation graphs. It must improve adjusted F0.5, reach 90% precision and add more same-module pairs than it loses. A tie keeps the shipped weights. Only then run 128 ordinary and 128 stress test graphs.
+
+The counter streams for training, validation and testing start with `0x91`, `0x92` and `0x93` respectively. The trainer reads no game inputs. Only training scores guide the search. Test results never select a checkpoint.
+
+* `added_same` and `added_other` count new file neighbours by module. `lost_same` and `lost_other` count separated pairs. `possible` counts same-module pairs initially apart. Adjusted F0.5 charges lost same-module pairs as extra misses.
+* Numbered rows show accepted training rounds. `--checkpoints` saves the incumbent after every round, including unchanged rounds. Stdout holds the selected weights. `selected 0` means the shipped model won.
 
 The simulation alternates interleaved addresses with module runs. It uses random roles, synthetic function sizes, the exporter's clustering algorithm and the 32-function and 48 KiB page limits. It omits topic splits. To evaluate one frozen checkpoint without training, run the following from the same shell.
 
 ```sh
 cargo run --quiet --release --offline --example train_placement -- \
-    --evaluate "$out/steps/0060000.bin"
+    --evaluate "$out/placement.bin"
 ```
 
 If a test result informs a change, reserve new test seeds before the next evaluation. Check the same images with `learned_islands` on and off. Compare function bodies, names, ordered calls and cross-crate dependencies. Inspect `islands.tsv` for misleading joins and check that unrelated files stayed put.
@@ -87,7 +92,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer, softmax cross-entropy and single-example SGD. Placement continues at 0.0015. The other trainers start at 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. Only binary weights go to stdout. Log diagnostics to stderr.
+[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD starting at 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. Only binary weights go to stdout. Log diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 

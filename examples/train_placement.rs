@@ -1,4 +1,4 @@
-//! Continue the saved placement network. Stdout holds the best validation checkpoint.
+//! Continue the saved placement network. Validate one frozen challenger before writing weights to stdout.
 #[path = "islands/corpus.rs"]
 mod corpus;
 #[path = "../src/ir/islands/features.rs"]
@@ -226,7 +226,140 @@ fn snapshot(model: &mut Model) -> [u8; 728] {
 }
 
 const START: &[u8; 728] = include_bytes!("../models/placement.bin");
-const INTERVAL: usize = 1000;
+// The graph stream keys used by the earlier pairwise trainer were 0x51..0x53.
+// Never reuse them as a blind test for this experiment.
+const RANDOM: u32 = 0x9100_0000;
+const PANEL: u32 = 0x91ff_0000;
+const VALIDATION: u32 = 0x9200_0000;
+const ORDINARY: u32 = 0x9300_0000;
+const STRESS: u32 = 0x9300_0001;
+const ROUNDS: u32 = 96;
+const DIRECTIONS: usize = 16;
+type Weights = [u8; 728];
+
+fn mixed(seed: u32, each: usize, base: &Model) -> Vec<Graph> {
+    let mut graphs = dataset(seed, each, false, base);
+    graphs.extend(dataset(seed + 1, each, true, base));
+    graphs
+}
+
+// The deployed cutoff and clustering make the true loss discontinuous.
+// A conservative precision target steers training while the hard gate below
+// remains independent. Never buy precision by discarding most good moves.
+fn objective(m: &Metrics, start: &Metrics) -> f64 {
+    if m.good <= m.lost || 4 * m.good < 3 * start.good {
+        return f64::NEG_INFINITY;
+    }
+    m.quality() - 2.0 * (0.91 - m.precision()).max(0.)
+}
+
+fn qualifies(candidate: &Metrics, start: &Metrics) -> bool {
+    candidate.precision() >= 0.90
+        && candidate.good > candidate.lost
+        && candidate.quality() > start.quality()
+}
+
+// Probe opposite steps around the same weights. Vary the logit difference
+// directly, then try feature changes in one hidden unit or the whole network.
+fn probes(
+    weights: &Weights,
+    direction: usize,
+    scale: f32,
+    random: &mut impl FnMut() -> u32,
+) -> [Weights; 2] {
+    let mut a = decode(weights);
+    let mut b = decode(weights);
+    let unit = random() as usize % 12;
+    let mut noise = || 2. * (random() as f32 / u32::MAX as f32) - 1.;
+    let head: [f32; 13] = std::array::from_fn(|_| noise());
+    for (i, (x, y)) in a.parameters().zip(b.parameters()).enumerate() {
+        // Parameter order: 12x12 inputs, 12 biases, two 12-wide outputs, two offsets.
+        let delta = if direction == 0 {
+            match i {
+                180 => -0.10,
+                181 => 0.10,
+                _ => 0.,
+            }
+        } else if i >= 156 {
+            let j = i - 156;
+            let coefficient = if j >= 24 { head[12] } else { head[j % 12] };
+            let sign = if j < 12 || j == 24 { -1. } else { 1. };
+            sign * coefficient * 0.055
+        } else if direction <= 2 {
+            0.
+        } else if direction <= 5 {
+            if i / 12 == unit || i == 144 + unit {
+                noise() * 0.18
+            } else {
+                0.
+            }
+        } else {
+            noise() * 0.04
+        };
+        *x += scale * delta;
+        *y -= scale * delta;
+    }
+    [snapshot(&mut a), snapshot(&mut b)]
+}
+
+fn proposals(
+    incumbent: &Weights,
+    graphs: &[Graph],
+    scale: f32,
+    random: &mut impl FnMut() -> u32,
+) -> impl Iterator<Item = Weights> {
+    let reference = evaluate(graphs, &decode(incumbent));
+    let score = objective(&reference, &reference);
+    let mut viable = Vec::new();
+    for direction in 0..DIRECTIONS {
+        for weights in probes(incumbent, direction, scale, random) {
+            let next = objective(&evaluate(graphs, &decode(&weights)), &reference);
+            if next > score {
+                viable.push((next, weights));
+            }
+        }
+    }
+    viable.sort_by(|a, b| b.0.total_cmp(&a.0));
+    viable.into_iter().take(4).map(|(_, weights)| weights)
+}
+
+fn train(base: &Model, dir: Option<&std::path::Path>) -> io::Result<(u32, Weights)> {
+    // This is a second TRAINING sample. It is reused to compare proposals.
+    let panel = mixed(PANEL, 128, base);
+    let start = evaluate(&panel, &decode(START));
+    let mut score = objective(&start, &start);
+    let mut weights = *START;
+    let mut best = 0;
+    let mut random = stream(RANDOM);
+    start.print("0");
+    for round in 1..=ROUNDS {
+        let fresh = mixed(RANDOM + 2 * round, 8, base);
+        // Fixed schedule, independent of validation and test scores.
+        let scale = [1., 0.5, 0.25][((round - 1) / (ROUNDS / 3)) as usize];
+        let incumbent = weights;
+        let mut improved = None;
+        for candidate in proposals(&incumbent, &fresh, scale, &mut random) {
+            let metrics = evaluate(&panel, &decode(&candidate));
+            let next = objective(&metrics, &start);
+            if next > score
+                && metrics.quality() >= start.quality()
+                && metrics.precision() >= start.precision()
+            {
+                weights = candidate;
+                score = next;
+                best = round;
+                improved = Some(metrics);
+            }
+        }
+        if let Some(metrics) = improved {
+            metrics.print(&round.to_string());
+        }
+        if let Some(dir) = dir {
+            std::fs::write(dir.join(format!("{round:07}.bin")), weights)?;
+        }
+    }
+    Ok((best, weights))
+}
 
 fn checkpoint(bytes: Vec<u8>) -> io::Result<[u8; 728]> {
     let weights: [u8; 728] = bytes
@@ -263,54 +396,21 @@ fn main() -> io::Result<()> {
             ));
         }
     };
-    let mut net = decode(START);
-    let mut random = stream(0x51000000);
-    let mut validation = dataset(0x52000001, 64, false, &base);
-    validation.extend(dataset(0x52000002, 64, true, &base));
     eprintln!(
-        "updates\tadded_same\tadded_other\tlost_same\tlost_other\tpossible\tprecision\tquality"
+        "round\tadded_same\tadded_other\tlost_same\tlost_other\tpossible\tprecision\tquality"
     );
-    let initial = evaluate(&validation, &net);
-    initial.print("0");
-    let mut best = (initial.quality(), 0, *START);
-    for batch in 1..=1000 {
-        let seed = 0x51000000 + 2 * batch;
-        let mut training = dataset(seed, 8, false, &base);
-        training.extend(dataset(seed + 1, 8, true, &base));
-        let mut samples = Vec::new();
-        for graph in &training {
-            for (&(a, b), e) in &graph.edges {
-                let (x, y) = (&graph.members[a], &graph.members[b]);
-                let same = x
-                    .iter()
-                    .map(|&i| {
-                        y.iter()
-                            .filter(|&&j| i / graph.size == j / graph.size)
-                            .count()
-                    })
-                    .sum::<usize>();
-                samples.push((e.input, same, x.len() * y.len()));
-            }
-        }
-        for _ in 0..INTERVAL {
-            let (x, positive, total) = &samples[random() as usize % samples.len()];
-            net.update_with_rate(x, usize::from(random() as usize % total < *positive), 0.0015);
-        }
-        let step = batch as usize * INTERVAL;
-        let current = evaluate(&validation, &net);
-        current.print(&step.to_string());
-        if let Some(dir) = &dir {
-            std::fs::write(dir.join(format!("{step:07}.bin")), snapshot(&mut net))?;
-        }
-        if current.precision() >= 0.90 && current.good > current.lost && current.quality() > best.0
-        {
-            best = (current.quality(), step, snapshot(&mut net));
-        }
-        if step >= 100_000 && step - best.1 >= 50_000 {
-            break;
-        }
-    }
-    let (_, step, weights) = best;
+    let (round, candidate) = train(&base, dir.as_deref())?;
+    // One comparison after search. No validation feedback or checkpoint sweep.
+    let validation = mixed(VALIDATION, 64, &base);
+    let initial = evaluate(&validation, &decode(START));
+    let challenger = evaluate(&validation, &decode(&candidate));
+    initial.print("validation-start");
+    challenger.print("validation-candidate");
+    let (step, weights) = if qualifies(&challenger, &initial) {
+        (round, candidate)
+    } else {
+        (0, *START)
+    };
     eprintln!("selected\t{step}");
     report(&base, &weights);
     io::stdout().lock().write_all(&weights)
@@ -318,10 +418,7 @@ fn main() -> io::Result<()> {
 
 // Validation is finished. These labels cannot affect checkpoint selection.
 fn report(base: &Model, weights: &[u8; 728]) {
-    for (name, seed, hard) in [
-        ("ordinary", 0x53000001, false),
-        ("stress", 0x53000002, true),
-    ] {
+    for (name, seed, hard) in [("ordinary", ORDINARY, false), ("stress", STRESS, true)] {
         let graphs = dataset(seed, 128, hard, base);
         evaluate(&graphs, &decode(START)).print(&format!("{name}-start"));
         evaluate(&graphs, &decode(weights)).print(name);
@@ -347,5 +444,61 @@ mod tests {
         }
         assert_eq!(page.push(48 * 1024), 1);
         assert_eq!(page.push(1), 2);
+    }
+    #[test]
+    fn protected_streams_never_supply_probes() {
+        let mut keys = std::collections::BTreeSet::from([RANDOM]);
+        for round in 1..=ROUNDS {
+            for key in [RANDOM + 2 * round, RANDOM + 2 * round + 1] {
+                assert!(keys.insert(key));
+            }
+        }
+        for key in [
+            PANEL,
+            PANEL + 1,
+            VALIDATION,
+            VALIDATION + 1,
+            ORDINARY,
+            STRESS,
+        ] {
+            assert!(keys.insert(key));
+        }
+    }
+
+    #[test]
+    fn probes_are_paired_and_reproducible() {
+        let mut rng = stream(RANDOM);
+        let mut replay = stream(RANDOM);
+        for direction in 0..DIRECTIONS {
+            let [a, b] = probes(START, direction, 0.5, &mut rng);
+            assert_eq!([a, b], probes(START, direction, 0.5, &mut replay));
+            assert_ne!(a, b);
+            for ((x, y), z) in decode(&a)
+                .parameters()
+                .zip(decode(&b).parameters())
+                .zip(decode(START).parameters())
+            {
+                assert!(((*x + *y) * 0.5 - *z).abs() <= f32::EPSILON * z.abs().max(1.));
+            }
+        }
+    }
+
+    #[test]
+    fn precision_alone_cannot_win() {
+        let metrics = |good, bad, lost| Metrics {
+            good,
+            bad,
+            lost,
+            possible: 100,
+            ..Metrics::default()
+        };
+        let start = metrics(60, 12, 10);
+        let collapse = metrics(10, 0, 1);
+        assert!(objective(&collapse, &start).is_infinite());
+        assert!(!qualifies(&collapse, &start));
+        assert!(!qualifies(&start, &start));
+        assert!(!qualifies(&metrics(88, 11, 0), &start));
+        assert!(!qualifies(&metrics(95, 0, 95), &start));
+        assert!(qualifies(&metrics(81, 9, 10), &start));
     }
 }
