@@ -1,11 +1,11 @@
-//! Train a single x87 boundary predictor. stdout is the best validation checkpoint.
+//! Synthetic-only reference run. Use proposal_study --scalar for the bundled checkpoint.
 //! The labels describe the synthetic source expressions before assembly.
 #[path = "../src/mlp.rs"]
 #[allow(dead_code)]
-mod mlp;
+pub(crate) mod mlp;
 #[path = "../src/binary/proposals.rs"]
 #[allow(dead_code)]
-mod proposals;
+pub(crate) mod proposals;
 
 use iced_x86::{Decoder, DecoderOptions};
 use proposals::{Features, Model, features, predict};
@@ -38,7 +38,7 @@ const PARTS: &[(i32, i32, [&[u8]; 2])] = &[
     (1, 1, [&[0xd9, 0xe1], &[0xd9, 0xfa]]),
 ];
 
-fn encode(bytes: &[u8], label: usize) -> Row {
+pub(crate) fn encode(bytes: &[u8], label: usize) -> Row {
     encode_from(bytes, 0, label)
 }
 fn encode_from(bytes: &[u8], entry: u32, label: usize) -> Row {
@@ -65,7 +65,7 @@ fn tree(r: &mut impl FnMut() -> u32, depth: u32, bytes: &mut Vec<u8>) {
     }
 }
 
-fn expression(r: &mut impl FnMut() -> u32, unseen: bool) -> Row {
+pub(crate) fn expression(r: &mut impl FnMut() -> u32, unseen: bool) -> Row {
     let input = r() % 3;
     let output = r() % 3;
     let mut body = Vec::new();
@@ -179,7 +179,7 @@ fn scalar(r: &mut impl FnMut() -> u32) -> Row {
     encode(&body, 3 * a + b)
 }
 
-fn mixed(random: &mut impl FnMut() -> u32) -> Row {
+pub(crate) fn mixed(random: &mut impl FnMut() -> u32) -> Row {
     match random() % 20 {
         0..=1 => sample(random, false),
         2 => expression(random, false),
@@ -195,7 +195,7 @@ fn mixed(random: &mut impl FnMut() -> u32) -> Row {
     }
 }
 
-fn sample(random: &mut impl FnMut() -> u32, held: bool) -> Row {
+pub(crate) fn sample(random: &mut impl FnMut() -> u32, held: bool) -> Row {
     let mut bytes = Vec::new();
     let mut level = 0;
     let mut inputs = 0;

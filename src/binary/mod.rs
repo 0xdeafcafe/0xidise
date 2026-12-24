@@ -11,6 +11,8 @@ mod image;
 mod lift;
 pub mod profile;
 mod proposals;
+#[cfg(feature = "proposal-study")]
+pub mod teacher;
 use profile::ControlChange;
 pub use profile::Profile;
 

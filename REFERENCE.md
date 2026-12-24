@@ -486,11 +486,11 @@ Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::
 
 [Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)
 
-Run `git lfs pull` first. Compare the six models trained from scratch with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
+Run `git lfs pull` first. Run the [x87 training check](TRAINING.md#training-x87-proposals) separately. Compare the five single-command trainers with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
 
 ```sh
 out=$(mktemp -d) || exit 1
-for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands proposals:proposals; do
+for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands; do
     cargo run --release --offline --example "train_${pair%:*}" > "$out/weights.bin" || exit 1
     cmp "models/${pair#*:}.bin" "$out/weights.bin" || exit 1
 done

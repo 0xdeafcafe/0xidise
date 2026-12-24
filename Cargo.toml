@@ -5,6 +5,13 @@ edition = "2024"
 publish = false
 description = "Local Rust candidate synthesis and differential checking for lifted functions"
 
+[features]
+proposal-study = []
+
+[[example]]
+name = "proposal_study"
+required-features = ["proposal-study"]
+
 [dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 

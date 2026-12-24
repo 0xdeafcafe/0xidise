@@ -118,7 +118,7 @@ pub(crate) fn features(entry: u32, code: &BTreeMap<u32, Instruction>) -> Feature
     x
 }
 
-pub(crate) fn predict(model: &Model, x: &Features) -> Option<(u8, u8)> {
+pub(crate) fn predict<const H: usize>(model: &Mlp<76, 10, H>, x: &Features) -> Option<(u8, u8)> {
     if x[..TOKENS].iter().all(|&v| v == 0.) {
         return None;
     }

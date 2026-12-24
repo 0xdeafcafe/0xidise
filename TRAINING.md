@@ -1,6 +1,6 @@
 # Training the models
 
-The binary frontend and the IR API share six weight files. A seventh predicts x87 signatures in the binary frontend. Each trainer generates its own labelled examples in Rust. No game files, symbol maps, GPU or model service required.
+The binary frontend and the IR API share six weight files. A seventh predicts x87 signatures in the binary frontend. The trainers generate their own labelled examples. Rebuilding the x87 weights also uses Clang. No game files, symbol maps, GPU or model service required.
 
 The networks suggest names, layouts, operations and groups of related functions. The [emitter](src/ir/emit.rs) writes Rust. A high score alone can't justify a rewrite. For example, [interval analysis](src/ir/interval.rs) checks what a suspected clamp actually returns.
 
@@ -14,21 +14,39 @@ The networks suggest names, layouts, operations and groups of related functions.
 | `layouts.bin` | [layouts](examples/train_layouts.rs) generates 96,000 table and callback pairs. Shared callbacks, missing fields and mismatched offsets supply negative examples. | [16 table and access facts](src/ir/layouts/features.rs) → 16 hidden → 2 classes | [binary fixtures](tests/binary.rs) |
 | `islands.bin` | [islands](examples/train_islands.rs) generates modules, private resources and shared services. A pair is positive if both functions come from the same module. | [12 shared-use features](src/ir/islands/features.rs) → 12 hidden → 2 classes | [island tests](tests/island_model.rs) |
 | `placement.bin` | [placement](examples/train_placement.rs) scores file placement across whole synthetic graphs. Module membership supplies the pair labels. | [12 component features](src/ir/islands/placement.rs) → 12 hidden → 2 classes | [placement tests](tests/island_model.rs) |
-| `proposals.bin` | [Proposals](examples/train_proposals.rs) generates x87 functions with known stack inputs and outputs. | [76 operation features](src/binary/proposals.rs) → 32 hidden → 10 classes | [signature tests](tests/binary/proposals.rs) |
+| `proposals.bin` | [Proposal study](examples/proposal_study/main.rs) mixes compiled C with generated x87 stack operations. | [76 operation features](src/binary/proposals.rs) → 32 hidden → 10 classes | [signature tests](tests/binary/proposals.rs) |
 
 For example, if log messages keep turning into module names, start with `train_evidence` in the topic trainer. Use the same word in a label and in unrelated prose. Add a test with a different word. The network sees patterns in how a term is used. It doesn't learn a list of game-specific names.
 
 ## Training x87 proposals
 
+The exporter asks for one signature after ordinary lifting fails on the x87 stack. The [verifier](REFERENCE.md#learned-reconstruction) still checks every proposal. Training and Clang are offline only.
+
 ```sh
 out=$(mktemp -d)
-cargo run --quiet --release --offline --example train_proposals > "$out/proposals.bin" &&
-    cmp models/proposals.bin "$out/proposals.bin"
+cargo build --release --offline --features proposal-study --example proposal_study
+study="${CARGO_TARGET_DIR:-target}/release/examples/proposal_study"
+"$study" "$out/corpus" &&
+    "$study" --scalar "$out/corpus" "$out/run" &&
+    cmp models/proposals.bin "$out/run/selected.bin"
 ```
 
-Training mixes generated scalar functions, expression trees, balanced stores and stack operations. Scalar functions usually return one value and take their arguments outside the x87 stack. Inference sees a histogram of 15 operation classes, the first three and last operations, and a count of calls it couldn't follow. The trace covers at most 256 instructions and follows up to four distinct direct calls. Labels 0–8 encode `3 × inputs + outputs`. Label 9 covers unsupported shapes. Empty traces, labels 0 and 9, and scores below 0.20 yield no proposal.
+1. [Generate C](examples/proposal_study/compiler.rs) from 31 families. Clang builds freestanding i386 objects at `-O0`, `-O1`, `-O2`, `-O3` and `-Os` with SSE disabled. Set `CLANG` to choose another compiler executable. The reference run used Apple Clang 21. Keep entire families together across optimisation levels, skip relocated bodies and remove duplicate machine code across all three splits.
+2. Start one 32-unit network on [synthetic examples](examples/train_proposals.rs). The first 400,000 single-example SGD updates reproduce the synthetic reference. For the remaining 4.6 million, draw 30% from compiled scalar returns and 70% from the synthetic stream, including nonstandard inputs and negatives. The learning rate is `0.015 / (1 + 0.09 × epoch)` with 10,000 updates per epoch.
+3. Every 100,000 updates, calculate the mean of three F1 scores on compiled scalar returns, unusual stack shapes and mixed examples. Keep the earliest best checkpoint. The scalar subset approximates which compiled functions need help. The full compiler test still includes balanced functions. Test scores never select a checkpoint.
+4. Read `validation.tsv`, `selected.txt` and `test.tsv`. A hit needs the exact nonempty signature. Compare against both a fixed one-return guess and the synthetic reference. Check accepted entries by address and [replay](src/verify.rs) new exports independently. High recall can come with more rejected proposals.
 
-One network runs for 40 epochs of 10,000 examples. The learning rate is `0.015 / (1 + 0.09 × epoch)`. Keep the first checkpoint with the most correct nonempty proposals on 8,192 fixed validation examples. The trainer reports correct, proposed and eligible counts for validation, fresh mixed examples, spills and wrappers. The last three sets use a separate random stream after checkpoint selection. A high count can hide false positives. Compare against always proposing one return and [replay](src/verify.rs) new exports independently. The selected file is 11,176 bytes.
+The [76 features](src/binary/proposals.rs) count 15 operation classes, encode the first three and last operations and count calls the trace couldn't follow. The trace spans at most 256 instructions and four distinct direct helpers. Labels 0–8 encode `3 × inputs + outputs`. Label 9 covers unsupported shapes. No x87 evidence, labels 0 or 9, or a score below 0.20 yield no proposal.
+
+### Comparing training data
+
+```sh
+"$study" "$out/corpus" "$out/comparison" path/to/training-image
+```
+
+Omit image paths for a compiler-only comparison against synthetic training. Supply XBE, PE32 or ELF32 paths to add an archive run. The [offline teacher](src/binary/teacher.rs) checks eight signatures on isolated functions and keeps a result only when exactly one passes. It drops contradictory feature vectors and counts duplicates once. These are weak labels. Keep whole projects out for evaluation and watch for shared library code.
+
+The comparison uses all compiled labels, including balanced functions. Its validation scores and the scalar run's scores describe different populations. The comparison also tries a wider network. Its 64-unit weights won't fit the bundled 32-unit reader. Only the scalar run reproduces the 11,176-byte bundled weights. No archive is used in that run.
 
 ## Training the island model
 
@@ -85,7 +103,7 @@ cargo run --release --offline --example train_topics > "$out/topics.bin" &&
     cmp models/topics.bin "$out/topics.bin"
 ```
 
-With unchanged sources and the same toolchain and platform, expect a byte match. A different math library can change floating-point results. To [check all six models trained from scratch](REFERENCE.md#rebuilding-the-models), run the loop in the reference.
+With unchanged sources and the same toolchain and platform, expect a byte match. A different math library can change floating-point results. To [check the other models trained from scratch](REFERENCE.md#rebuilding-the-models), run the loop in the reference.
 
 After changing a trainer, inspect the candidate before replacing the tracked file. An interrupted redirect straight into `models/` would truncate the current weights. For a change that keeps the same architecture, check the byte count first.
 
@@ -105,7 +123,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD with a base rate of 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. Only binary weights go to stdout. Log diagnostics to stderr.
+[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD with a base rate of 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study writes checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 
