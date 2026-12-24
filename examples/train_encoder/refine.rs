@@ -386,7 +386,7 @@ fn encoder(run: &Path) -> Result<Encoder, String> {
 fn save(out: &Path, name: &str, bytes: impl AsRef<[u8]>) -> Result<(), String> {
     fs::write(out.join(name), bytes).map_err(|e| e.to_string())
 }
-pub fn train(root: &Path, base: &Path, out: &Path) -> Result<(), String> {
+pub fn train(root: &Path, base: &Path, out: &Path, steps: usize) -> Result<(), String> {
     let mut enc = encoder(base)?;
     let gap = super::cutoff(base)?;
     let mut seen = data::Seen::new();
@@ -410,7 +410,7 @@ pub fn train(root: &Path, base: &Path, out: &Path) -> Result<(), String> {
         pool.each_ref().map(Vec::len),
         check.each_ref().map(Vec::len)
     );
-    for step in 1..=200_000 {
+    for step in 1..=steps {
         let class = rng() as usize % 4;
         let part = &pool[class];
         net.update_with_rate(
@@ -418,7 +418,7 @@ pub fn train(root: &Path, base: &Path, out: &Path) -> Result<(), String> {
             class % 2,
             0.012 / (1. + step as f32 / 60_000.),
         );
-        if step % 10_000 == 0 {
+        if step % 10_000 == 0 || step == steps {
             let loss = balanced_loss(&net, &check);
             if !loss.is_finite() {
                 return Err("unstable pair training".into());
@@ -430,10 +430,28 @@ pub fn train(root: &Path, base: &Path, out: &Path) -> Result<(), String> {
             }
         }
     }
-    let net = decode(&best.2)?;
+    save(out, "pair-validation.tsv", log)?;
+    // Calibrate each snapshot on the same validation projects. The last
+    // update is a control and never replaces an earlier winner by default.
+    write_checkpoint(out, &enc, &valid, &rows, best.1, &best.2)?;
+    let last = out.join("last");
+    fs::create_dir(&last).map_err(|e| e.to_string())?;
+    save(&last, "encoder.bin", enc.encode())?;
+    save(&last, "margin.txt", format!("{gap}\n"))?;
+    write_checkpoint(&last, &enc, &valid, &rows, steps, &encode(&mut net))
+}
+fn write_checkpoint(
+    out: &Path,
+    enc: &Encoder,
+    valid: &[Project],
+    rows: &[Rows],
+    step: usize,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let net = decode(bytes)?;
     let ts: Vec<_> = valid
         .iter()
-        .zip(&rows)
+        .zip(rows)
         .flat_map(|(p, r)| trials(p, r, Some(&net)))
         .collect();
     let cutoff = threshold(&ts);
@@ -443,7 +461,7 @@ pub fn train(root: &Path, base: &Path, out: &Path) -> Result<(), String> {
         writeln!(curve, "{v}\t{}", measure(&ts, v).fields()).unwrap();
     }
     save(out, "validation-curve.tsv", curve)?;
-    let sims: Vec<_> = valid.iter().map(|p| weights(p, &enc)).collect();
+    let sims: Vec<_> = valid.iter().map(|p| weights(p, enc)).collect();
     let links: Vec<Vec<f32>> = rows
         .iter()
         .map(|r| r.links.iter().map(|x| score(&net, x)).collect())
@@ -464,23 +482,21 @@ pub fn train(root: &Path, base: &Path, out: &Path) -> Result<(), String> {
         .map(|(p, s)| (&p.graph, s.as_slice()))
         .collect();
     let params = [
-        tune(&valid, &sim, &[0])?,
-        tune(&valid, &sim, &[1, 2, 4])?,
-        tune(&valid, &links, &[1, 2, 4])?,
-        tune(&valid, &extra, &[1, 2, 4])?,
+        tune(valid, &sim, &[0])?,
+        tune(valid, &sim, &[1, 2, 4])?,
+        tune(valid, &links, &[1, 2, 4])?,
+        tune(valid, &extra, &[1, 2, 4])?,
     ];
     let mut config = format!("{cutoff}\n");
     for (res, power) in params {
         writeln!(config, "{res} {power}").unwrap()
     }
     eprintln!(
-        "best step {} cutoff {cutoff} stats {} groups {params:?}",
-        best.1,
+        "step {step} cutoff {cutoff} stats {} groups {params:?}",
         measure(&ts, cutoff).fields()
     );
-    save(out, "pair-validation.tsv", log)?;
-    save(out, "pair-selected.txt", format!("{}\n", best.1))?;
-    save(out, "pair.bin", best.2)?;
+    save(out, "pair-selected.txt", format!("{step}\n"))?;
+    save(out, "pair.bin", bytes)?;
     save(out, "pair-settings.txt", config)
 }
 struct Model {
@@ -577,6 +593,7 @@ pub fn audit(root: &Path, run: &Path) -> Result<(), String> {
     let gap = super::cutoff(run)?;
     let projects = data::load(root, "fresh", &mut data::Seen::new())?;
     let rows = prepare(&m.enc, &projects);
+    let mut ranked = vec![];
     let mut table =
         String::from("project\tmethod\tqueries\tpaired\tflagged\tcorrect\tmissing\tunrelated\n");
     let mut groups = String::from(
@@ -589,6 +606,9 @@ pub fn audit(root: &Path, run: &Path) -> Result<(), String> {
             writeln!(table, "{}\t{name}\t{}", p.name, measure(&ts, cut).fields()).unwrap();
             if net.is_some() {
                 for (q, t) in r.same.iter().zip(ts) {
+                    if let Some((j, s)) = t.same {
+                        ranked.push((s, t.truth == Some(j)));
+                    }
                     let truth = t
                         .truth
                         .map(|j| format!("{:08x}", p.graph.ids[j]))
@@ -647,14 +667,37 @@ pub fn audit(root: &Path, run: &Path) -> Result<(), String> {
             .unwrap();
         }
     }
+    save(run, "audit-ranking.tsv", ranking_curve(ranked))?;
     save(run, "audit.tsv", table)?;
     save(run, "audit-groups.tsv", groups)?;
     save(run, "audit-queries.tsv", detail)
 }
 
+// Compare at equal review budgets, independent of validation cutoffs.
+// Never use the label or the entry address to break a tie at the boundary.
+fn ranking_curve(mut ranked: Vec<(f32, bool)>) -> String {
+    ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let mut report = String::from("suggestions\tcorrect\tprecision\n");
+    let (mut n, mut hits) = (0usize, 0usize);
+    for tied in ranked.chunk_by(|a, b| a.0 == b.0) {
+        n += tied.len();
+        hits += tied.iter().filter(|(_, hit)| *hit).count();
+        writeln!(report, "{n}\t{hits}\t{:.6}", hits as f64 / n as f64).unwrap();
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ranking_counts_all_ties_before_reporting_precision() {
+        let curve = ranking_curve(vec![(0.2, true), (0.7, false), (0.7, true)]);
+        assert_eq!(
+            curve,
+            "suggestions\tcorrect\tprecision\n2\t1\t0.500000\n3\t2\t0.666667\n"
+        );
+    }
     #[test]
     fn invalid_models_are_rejected() {
         let mut net = Net::new(&mut mlp::generator(2));

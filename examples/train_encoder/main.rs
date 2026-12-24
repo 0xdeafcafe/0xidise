@@ -90,10 +90,19 @@ fn main() -> Result<(), String> {
     {
         return refine::review(Path::new(run), Path::new(from), Path::new(to));
     }
-    if let [cmd, root, base, out] = &args[..]
+    if let [cmd, root, base, out, budget @ ..] = &args[..]
         && cmd == "refine"
     {
-        return refine::train(Path::new(root), Path::new(base), Path::new(out));
+        let steps = match budget {
+            [] => 200_000,
+            [value] => value
+                .to_str()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .ok_or("expected a positive update count")?,
+            _ => return Err("refine IMAGES BASE NEW_RUN [UPDATES]".into()),
+        };
+        return refine::train(Path::new(root), Path::new(base), Path::new(out), steps);
     }
     if let [cmd, run, from, to] = &args[..]
         && cmd == "match"
@@ -101,7 +110,7 @@ fn main() -> Result<(), String> {
         return matcher::report(Path::new(run), Path::new(from), Path::new(to));
     }
     let [cmd, root, out] = &args[..] else {
-        return Err("train_encoder train|test|audit IMAGES RUN, refine IMAGES BASE NEW_RUN, match|review RUN LEFT.elf RIGHT.elf, or group RUN INPUT.elf".into());
+        return Err("train_encoder train|test|audit IMAGES RUN, refine IMAGES BASE NEW_RUN [UPDATES], match|review RUN LEFT.elf RIGHT.elf, or group RUN INPUT.elf".into());
     };
     let (root, out) = (Path::new(root), Path::new(out));
     if cmd == "group" {
