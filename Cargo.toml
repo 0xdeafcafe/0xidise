@@ -10,3 +10,7 @@ iced-x86 = { version = "1.22", default-features = false, features = ["std", "dec
 
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[[example]]
+name = "train_placement"
+test = true

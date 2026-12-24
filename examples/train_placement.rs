@@ -1,4 +1,4 @@
-//! Learn whether a component merge will put related functions in one file.
+//! Continue the saved placement network. Stdout holds the best validation checkpoint.
 #[path = "islands/corpus.rs"]
 mod corpus;
 #[path = "../src/ir/islands/features.rs"]
@@ -13,6 +13,7 @@ use corpus::stream;
 use placement::{Edge, Group, Key, Model, THRESHOLD};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::path::PathBuf;
 
 struct Graph {
     members: Vec<Vec<u32>>,
@@ -20,6 +21,7 @@ struct Graph {
     edges: BTreeMap<Key, Edge>,
     // The fallback writer groups by role and reserves pages before moves.
     pages: Vec<usize>,
+    bytes: Vec<usize>,
 }
 fn groups(members: &[Vec<u32>]) -> Vec<Group<'static>> {
     members
@@ -36,7 +38,7 @@ fn groups(members: &[Vec<u32>]) -> Vec<Group<'static>> {
 fn dataset(seed: u32, count: usize, hard: bool, base: &features::Model) -> Vec<Graph> {
     let mut random = stream(seed);
     let mut result = Vec::new();
-    for _ in 0..count {
+    for index in 0..count {
         let (modules, size, pairs) = corpus::graph(&mut random, hard);
         let mut members: Vec<Vec<u32>> = Vec::new();
         // Generate indivisible call components. Some contain a helper from
@@ -44,7 +46,7 @@ fn dataset(seed: u32, count: usize, hard: bool, base: &features::Model) -> Vec<G
         let mut free: Vec<_> = (0..modules * size).collect();
         let mut pages = vec![0; free.len()];
         let mut owner = BTreeMap::new();
-        let mut roles = [0usize; 4];
+        let mut roles = vec![0; free.len()];
         while !free.is_empty() {
             let first = free.swap_remove(random() as usize % free.len());
             let mut ids = vec![first];
@@ -71,10 +73,25 @@ fn dataset(seed: u32, count: usize, hard: bool, base: &features::Model) -> Vec<G
             };
             for (pos, &id) in ids.iter().enumerate() {
                 owner.insert(id, (members.len(), pos));
-                pages[id as usize] = role + 4 * (roles[role] / 32);
-                roles[role] += 1;
+                roles[id as usize] = role;
             }
             members.push(ids);
+        }
+        // Alternate interleaved addresses with module runs. IDs only control
+        // ordering and labels. The network never sees an address or module ID.
+        let mut order: Vec<_> = (0..pages.len()).collect();
+        if index % 2 == 0 {
+            for i in (1..order.len()).rev() {
+                order.swap(i, random() as usize % (i + 1));
+            }
+        }
+        let bytes: Vec<_> = (0..pages.len())
+            .map(|_| 256 + random() as usize % 4096)
+            .collect();
+        let mut buckets = [Page::default(); 4];
+        for id in order {
+            let role = roles[id];
+            pages[id] = role + 4 * buckets[role].push(bytes[id]);
         }
         let edges = placement::candidates(pairs, &owner, &groups(&members), base);
         result.push(Graph {
@@ -82,9 +99,29 @@ fn dataset(seed: u32, count: usize, hard: bool, base: &features::Model) -> Vec<G
             size,
             edges,
             pages,
+            bytes,
         });
     }
     result
+}
+
+#[derive(Clone, Copy, Default)]
+struct Page {
+    number: usize,
+    count: usize,
+    bytes: usize,
+}
+impl Page {
+    fn push(&mut self, bytes: usize) -> usize {
+        if self.count >= 32 || self.bytes >= 48 * 1024 {
+            self.number += 1;
+            self.count = 0;
+            self.bytes = 0;
+        }
+        self.count += 1;
+        self.bytes += bytes;
+        self.number
+    }
 }
 
 #[derive(Default)]
@@ -119,7 +156,7 @@ impl Metrics {
     }
 }
 
-fn evaluate(graphs: &[Graph], model: Option<&Model>) -> Metrics {
+fn evaluate(graphs: &[Graph], model: &Model) -> Metrics {
     let mut m = Metrics::default();
     for graph in graphs {
         let mut g = groups(&graph.members);
@@ -127,21 +164,27 @@ fn evaluate(graphs: &[Graph], model: Option<&Model>) -> Metrics {
             .edges
             .iter()
             .filter_map(|(&k, e)| {
-                let (s, min) = match model {
-                    Some(net) => (placement::predict(net, &e.input), THRESHOLD),
-                    None => (e.score, features::MIN_SCORE),
-                };
-                (s >= min).then_some((k, s))
+                let s = placement::predict(model, &e.input);
+                (s >= THRESHOLD).then_some((k, s))
             })
             .collect();
-        let roots = placement::cluster(&mut g, &scores);
+        placement::cluster(&mut g, &scores);
         let mut files = graph.pages.clone();
         let n = files.len();
-        for (i, ids) in graph.members.iter().enumerate() {
-            if g[roots[i]].members.len() > 1 {
-                for &id in ids {
-                    files[id as usize] = n + roots[i];
-                }
+        for (root, group) in g.iter().enumerate() {
+            if group.members.len() < 2 {
+                continue;
+            }
+            let mut ids = group
+                .members
+                .iter()
+                .flat_map(|&i| graph.members[i].iter().copied())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            let mut page = Page::default();
+            for id in ids {
+                let i = id as usize;
+                files[i] = 4 * n + root * placement::LIMIT + page.push(graph.bytes[i]);
             }
         }
         for (i, &file) in files.iter().enumerate() {
@@ -162,25 +205,78 @@ fn evaluate(graphs: &[Graph], model: Option<&Model>) -> Metrics {
     m
 }
 
-fn main() -> io::Result<()> {
-    let mut base = features::Model::default();
-    let bytes: &[u8; 728] = include_bytes!("../models/islands.bin");
-    for (w, v) in base.parameters().zip(bytes.as_chunks::<4>().0) {
+fn decode(bytes: &[u8; 728]) -> Model {
+    let mut model = Model::default();
+    for (w, v) in model.parameters().zip(bytes.as_chunks::<4>().0) {
         *w = f32::from_le_bytes(*v);
     }
-    let mut validation = dataset(0x643a0001, 24, false, &base);
-    validation.extend(dataset(0x643a0002, 24, true, &base));
-    let mut best = None;
+    model
+}
+fn snapshot(model: &mut Model) -> [u8; 728] {
+    let mut bytes = [0; 728];
+    for (dst, w) in bytes
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(model.parameters())
+    {
+        *dst = w.to_le_bytes();
+    }
+    bytes
+}
+
+const START: &[u8; 728] = include_bytes!("../models/placement.bin");
+const INTERVAL: usize = 1000;
+
+fn checkpoint(bytes: Vec<u8>) -> io::Result<[u8; 728]> {
+    let weights: [u8; 728] = bytes
+        .try_into()
+        .map_err(|_| io::Error::other("expected 728 bytes of placement weights"))?;
+    if !weights
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|w| f32::from_le_bytes(*w).is_finite())
+    {
+        return Err(io::Error::other("non-finite checkpoint"));
+    }
+    Ok(weights)
+}
+
+fn main() -> io::Result<()> {
+    let base = decode(include_bytes!("../models/islands.bin"));
+    let dir = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => None,
+        [flag, path] if flag == "--checkpoints" => {
+            let dir = PathBuf::from(path);
+            std::fs::create_dir(&dir)?;
+            Some(dir)
+        }
+        [flag, path] if flag == "--evaluate" => {
+            let weights = checkpoint(std::fs::read(path)?)?;
+            report(&base, &weights);
+            return Ok(());
+        }
+        _ => {
+            return Err(io::Error::other(
+                "expected --checkpoints NEW_DIRECTORY or --evaluate FILE",
+            ));
+        }
+    };
+    let mut net = decode(START);
+    let mut random = stream(0x41000000);
+    let mut validation = dataset(0x42000001, 64, false, &base);
+    validation.extend(dataset(0x42000002, 64, true, &base));
     eprintln!(
-        "iteration\tadded_same\tadded_other\tlost_same\tlost_other\tpossible\tprecision\tquality"
+        "updates\tadded_same\tadded_other\tlost_same\tlost_other\tpossible\tprecision\tquality"
     );
-    evaluate(&validation, None).print("baseline");
-    for iteration in 1..=1000 {
-        let seed = 0x5a000000 + 3 * iteration;
-        let mut random = stream(seed);
-        let mut net = Model::new(&mut random);
-        let mut training = dataset(seed + 1, 4, false, &base);
-        training.extend(dataset(seed + 2, 4, true, &base));
+    let initial = evaluate(&validation, &net);
+    initial.print("0");
+    let mut best = (initial.quality(), 0, *START);
+    for batch in 1..=1000 {
+        let seed = 0x41000000 + 2 * batch;
+        let mut training = dataset(seed, 4, false, &base);
+        training.extend(dataset(seed + 1, 4, true, &base));
         let mut samples = Vec::new();
         for graph in &training {
             for (&(a, b), e) in &graph.edges {
@@ -196,34 +292,60 @@ fn main() -> io::Result<()> {
                 samples.push((e.input, same, x.len() * y.len()));
             }
         }
-        // Sample a cross-component label. A mixed merge is trained in
-        // proportion to the fraction of true neighbours it would create.
-        for _ in 0..8192 {
+        for _ in 0..INTERVAL {
             let (x, positive, total) = &samples[random() as usize % samples.len()];
             net.update(x, usize::from(random() as usize % total < *positive));
         }
-        let m = evaluate(&validation, Some(&net));
-        m.print(&iteration.to_string());
-        if m.precision() >= 0.90
-            && m.good > m.lost
-            && best.as_ref().is_none_or(|(q, _, _)| m.quality() > *q)
+        let step = batch as usize * INTERVAL;
+        let current = evaluate(&validation, &net);
+        current.print(&step.to_string());
+        if let Some(dir) = &dir {
+            std::fs::write(dir.join(format!("{step:07}.bin")), snapshot(&mut net))?;
+        }
+        if current.precision() >= 0.90 && current.good > current.lost && current.quality() > best.0
         {
-            best = Some((m.quality(), iteration, net))
+            best = (current.quality(), step, snapshot(&mut net));
+        }
+        if step >= 100_000 && step - best.1 >= 50_000 {
+            break;
         }
     }
-    let (_, winner, mut model) = best.expect("no eligible placement model");
-    eprintln!("selected\t{winner}");
-    for (label, seed, hard) in [
-        ("ordinary", 0x753a0001, false),
-        ("stress", 0x753a0002, true),
+    let (_, step, weights) = best;
+    eprintln!("selected\t{step}");
+    report(&base, &weights);
+    io::stdout().lock().write_all(&weights)
+}
+
+// Validation is finished. These labels cannot affect checkpoint selection.
+fn report(base: &Model, weights: &[u8; 728]) {
+    for (name, seed, hard) in [
+        ("ordinary", 0x43000001, false),
+        ("stress", 0x43000002, true),
     ] {
-        let graphs = dataset(seed, 64, hard, &base);
-        evaluate(&graphs, None).print(&format!("{label}-baseline"));
-        evaluate(&graphs, Some(&model)).print(label);
+        let graphs = dataset(seed, 128, hard, base);
+        evaluate(&graphs, &decode(START)).print(&format!("{name}-start"));
+        evaluate(&graphs, &decode(weights)).print(name);
     }
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    for w in model.parameters() {
-        out.write_all(&w.to_le_bytes())?;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_checkpoint_roundtrip() {
+        assert_eq!(&snapshot(&mut decode(START)), START);
+        assert!(checkpoint(vec![0; 727]).is_err());
+        let mut bad = *START;
+        bad[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(checkpoint(bad.to_vec()).is_err());
     }
-    out.flush()
+    #[test]
+    fn files_split_before_the_next_member() {
+        let mut page = Page::default();
+        for _ in 0..32 {
+            assert_eq!(page.push(1), 0);
+        }
+        assert_eq!(page.push(48 * 1024), 1);
+        assert_eq!(page.push(1), 2);
+    }
 }

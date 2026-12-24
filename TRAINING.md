@@ -33,21 +33,26 @@ The last four rows compare the eligibility filter alone with the selected model 
 
 ### Training file placement
 
-The [placement trainer](examples/train_placement.rs) reads the bundled `islands.bin`. If you change the pair model, install that file first and retrain placement too.
+The [placement trainer](examples/train_placement.rs) starts one network from `models/placement.bin`. It keeps the pair network in `models/islands.bin` fixed. If you change pair scoring, install those weights first. The original placement seed is candidate 380 from revision `6f089bb`.
 
 ```sh
 out=$(mktemp -d)
-cargo run --quiet --release --offline --example train_placement > "$out/placement.bin" 2> "$out/placement.tsv" &&
-    cmp models/placement.bin "$out/placement.bin"
+cargo run --quiet --release --offline --example train_placement -- \
+    --checkpoints "$out/steps" > "$out/placement.bin" 2> "$out/placement.tsv"
 ```
 
-Each of 1,000 candidates gets eight fresh graphs and 8,192 updates. The [generator](examples/islands/corpus.rs) gives every function a module. The trainer puts some unrelated helpers into the same dependency component. Sampling across both components gives a mixed merge less credit than a clean one.
+Every 1,000 SGD updates the trainer saves the current weights, checks 128 fixed validation graphs and switches to eight fresh [training graphs](examples/islands/corpus.rs). Omit `--checkpoints` to skip writing intermediate files. Training stops after 50,000 updates without a qualifying improvement, with a minimum of 100,000 and a maximum of one million updates.
 
-Selection runs the exporter's clustering algorithm on 48 validation graphs. The file simulation uses random roles and 32-function pages. It omits topic splits, address ordering and the 48 KiB source limit. The `baseline` row uses the pair model alone.
+* `added_same` and `added_other` count new file neighbours by module. `lost_same` and `lost_other` count separated pairs. `possible` counts same-module pairs initially apart.
+* A replacement must beat the starting adjusted F0.5, reach 90% precision on new neighbours and gain more same-module pairs than it loses. Lost same-module pairs count as extra misses. Ties keep the earlier weights.
+* Stdout contains the selected weights. `selected 0` means the input weights won. The final rows compare input and selected weights on 128 ordinary and 128 stress graphs withheld from selection.
 
-* `added_same` and `added_other` count new file neighbours by module. `lost_same` and `lost_other` count pairs split up. `possible` counts same-module pairs initially apart.
-* Require at least 90% precision among new neighbours and more same-module pairs gained than lost. Maximise adjusted F0.5, counting lost same-module pairs as extra misses. Ties go to the first model.
-* The final four rows compare both approaches on 64 ordinary and 64 stress graphs withheld from selection. The validation floor doesn't guarantee precision on new inputs.
+The simulation alternates interleaved addresses with module runs. It uses random roles, synthetic function sizes, the exporter's clustering algorithm and the 32-function and 48 KiB page limits. It omits topic splits. To evaluate one frozen checkpoint without training, run the following from the same shell.
+
+```sh
+cargo run --quiet --release --offline --example train_placement -- \
+    --evaluate "$out/steps/0060000.bin"
+```
 
 If a test result informs a change, reserve new test seeds before the next evaluation. Check the same images with `learned_islands` on and off. Compare function bodies, names, ordered calls and cross-crate dependencies. Inspect `islands.tsv` for misleading joins and check that unrelated files stayed put.
 
@@ -62,7 +67,7 @@ cargo run --release --offline --example train_topics > "$out/topics.bin" &&
     cmp models/topics.bin "$out/topics.bin"
 ```
 
-With unchanged sources and the same toolchain and platform, expect a byte match. A different math library can change floating-point results. To [check all six](REFERENCE.md#rebuilding-the-models), run the loop in the reference.
+With unchanged sources and the same toolchain and platform, expect a byte match. A different math library can change floating-point results. To [check the other five trainers](REFERENCE.md#rebuilding-the-models), run the loop in the reference.
 
 After changing a trainer, inspect the candidate before replacing the tracked file. An interrupted redirect straight into `models/` would truncate the current weights. For a change that keeps the same architecture, check the byte count first.
 
@@ -82,7 +87,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer, softmax cross-entropy and single-example SGD at 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Each run starts from fresh weights. Only binary weights go to stdout. Log diagnostics to stderr.
+[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer, softmax cross-entropy and single-example SGD at 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. Only binary weights go to stdout. Log diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 
