@@ -43,6 +43,8 @@ pub struct Analysis {
     pub frame_blocks: bool,
     /// Try a single learned floating-point boundary after ordinary lifting fails.
     pub learned_reconstruction: bool,
+    /// Suggest checked vector idioms when rendering Rust.
+    pub learned_cleanup: bool,
     /// Seed speculative callback addresses passed at decoded calls.
     pub callback_immediates: bool,
     /// Seed isolated data pointers with independent code boundary evidence.
@@ -82,6 +84,7 @@ impl Default for Analysis {
             bridge_calls: false,
             frame_blocks: false,
             learned_reconstruction: false,
+            learned_cleanup: false,
             callback_immediates: false,
             isolated_pointers: false,
             exclude_instruction_interiors: false,

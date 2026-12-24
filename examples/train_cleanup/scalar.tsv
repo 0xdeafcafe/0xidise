@@ -1,0 +1,23 @@
+file	source	license	sha256
+dear-imgui-rs-0.23.0/src/utils/geometry.rs	https://crates.io/crates/dear-imgui-rs/0.23.0	MIT OR Apache-2.0	82f4bcdd0eb594a91eef7ef7239b636c690b612fb6523fe0444a262f70d93672
+x11rb-0.13.2/examples/xeyes.rs	https://crates.io/crates/x11rb/0.13.2	MIT OR Apache-2.0	f2007ffe332d49bee3b40c6d0d8ac7aad73768352b94e93ca144293b36728d4d
+lyon_geom-1.0.17/src/cubic_bezier.rs	https://static.crates.io/crates/lyon_geom/lyon_geom-1.0.17.crate	MIT OR Apache-2.0	ff2ed9109c7a7b76be2fbd73bbc71622c2f52ba7586796c02e1a0fc26f4e8582
+delaunator-1.0.2/src/lib.rs	https://static.crates.io/crates/delaunator/delaunator-1.0.2.crate	ISC	78b0f1ab881dfb656b40b9a04a2654416c0998a4709569a3046e3740211e87aa
+emath-0.31.1/src/rot2.rs	https://static.crates.io/crates/emath/emath-0.31.1.crate	MIT OR Apache-2.0	3bd57b817b774aec068da9ed5793000b2d05dd098b06b8e7aa72053855477cb4
+vector2d-2.2.0/src/lib.rs	https://static.crates.io/crates/vector2d/vector2d-2.2.0.crate	Unlicense	0eaeff5753b0453b86dc98f7052812cdcc8aae45224ccb840d4280c7b4424615
+pbrt-0.1.5/src/core/geometry/vector.rs	https://static.crates.io/crates/pbrt/pbrt-0.1.5.crate	Apache-2.0	1831ead74eb27d7d22f79f065a94ebfbb2bb7103f5c2e0a3c8d8c37562d6b1b2
+emath-0.31.1/src/vec2.rs	https://static.crates.io/crates/emath/emath-0.31.1.crate	MIT OR Apache-2.0	a21a772bef2f6a65306544c27a5a55d2bb108494aaec886fab8149ed447cec82
+raytracer-0.2.2/src/vec3.rs	https://static.crates.io/crates/raytracer/raytracer-0.2.2.crate	Apache-2.0	25a8147c7bdac41c30e632d11a1c5d3aa88225651fd05ead37bdf663e79fd5f2
+raylib-5.5.1/src/core/math.rs	https://static.crates.io/crates/raylib/raylib-5.5.1.crate	Zlib	8fc956f4bf397915e31e9da0cc34ab60ee8e4a76272242722de2d33e1e7f3118
+spade-2.13.1/src/point.rs	https://static.crates.io/crates/spade/spade-2.13.1.crate	MIT OR Apache-2.0	3bd8461f78df6aaf11b3714bf85bc8f5291ef1ae7c4f8b33b44913508564debe
+micromath-2.1.0/src/vector/vector2d.rs	https://static.crates.io/crates/micromath/micromath-2.1.0.crate	Apache-2.0 OR MIT	64875338314497180d06b9188a85cf9a088b89d21004c42372d9c5e9327a79a4
+micromath-2.1.0/src/vector/vector3d.rs	https://static.crates.io/crates/micromath/micromath-2.1.0.crate	Apache-2.0 OR MIT	2d4eb3d7286b502b75d78754d905f6b6070fa4f3657c87a27fb98d94df47c260
+euclid-0.22.14/src/vector.rs	https://static.crates.io/crates/euclid/euclid-0.22.14.crate	MIT OR Apache-2.0	ef855e7da56035dbafb4b9dfb2eca81ed2f4a4417bc95df83680e2b6f9a04dc4
+kurbo-0.11.3/src/vec2.rs	https://static.crates.io/crates/kurbo/kurbo-0.11.3.crate	Apache-2.0 OR MIT	8c84f51219c6db3bc2c60123494edb231a2aee892bc59b1f133ab854f6e77b94
+raqote-0.8.5/src/stroke.rs	https://static.crates.io/crates/raqote/raqote-0.8.5.crate	BSD-3-Clause	3d33cda378e8c23b8e9d56b0f39927ed8b19523f8102c63fcb3f347d7075cd4d
+geo-types-0.7.16/src/geometry/point.rs	https://static.crates.io/crates/geo-types/geo-types-0.7.16.crate	MIT OR Apache-2.0	822f5f141c19c40bf3df9c702076078f3bea6277d207dcbf052a1f7c54631e1d
+windows-numerics-0.3.1/src/vector2.rs	https://crates.io/crates/windows-numerics/0.3.1	MIT OR Apache-2.0	86b34099d4da48c591d9715a6b1de4d5416d0ddf9d86090b07be78d01594b299
+windows-numerics-0.3.1/src/vector3.rs	https://crates.io/crates/windows-numerics/0.3.1	MIT OR Apache-2.0	82847210914a0be70e9b85fdf8e03454fac21fba4d33141249bd0bcb9ec88fa5
+windows-numerics-0.3.1/src/vector4.rs	https://crates.io/crates/windows-numerics/0.3.1	MIT OR Apache-2.0	a8c1c73c6b060f337f09c52fc2c7482cc1b80007788a88674fea10e8a68244b5
+resvg-0.45.1/src/filter/lighting.rs	https://crates.io/crates/resvg/0.45.1	Apache-2.0 OR MIT	f3da32d916444abf70c9fb1d830bf64a48c33eba4775e70a89f5bcde3e378d2b
+tiny-skia-path-0.11.4/src/lib.rs	https://crates.io/crates/tiny-skia-path/0.11.4	BSD-3-Clause	497bff2609b15972184c9730facc3d08082d7371c6e23f40065f45b5acf66135

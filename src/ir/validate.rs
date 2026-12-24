@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 pub(super) struct Plan {
+    pub learned_cleanup: bool,
     pub restart: bool,
     pub transform: Option<Box<transforms::Recovery>>,
     pub loop_slots: Option<(usize, usize)>,
@@ -627,6 +628,7 @@ fn block(
         checks_target |= child.checks_target;
     }
     let mut plan = Plan {
+        learned_cleanup: links.linker.learned_cleanup,
         restart: false,
         transform: None,
         loop_slots: links.loop_slots,

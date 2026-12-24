@@ -6,13 +6,20 @@ publish = false
 description = "Local Rust candidate synthesis and differential checking for lifted functions"
 
 [features]
+cleanup-training = ["dep:syn"]
 proposal-study = []
 
 [[example]]
 name = "proposal_study"
 required-features = ["proposal-study"]
 
+[[example]]
+name = "train_cleanup"
+required-features = ["cleanup-training"]
+test = true
+
 [dependencies]
+syn = { version = "3", features = ["full", "visit", "extra-traits"], optional = true }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 
 serde = { version = "1", features = ["derive"] }

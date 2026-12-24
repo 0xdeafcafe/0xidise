@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Place the definitions and callers in the same Rust module.
 #[derive(Clone, Default)]
 pub struct Linker {
+    pub(super) learned_cleanup: bool,
     tail_loops: bool,
     extended_roots: bool,
     host_signatures: BTreeSet<(u32, usize)>,
@@ -128,6 +129,12 @@ enum Style {
 }
 
 impl Linker {
+    /// Let a bundled classifier propose checked vector idioms during emission.
+    pub fn with_learned_cleanup(mut self) -> Self {
+        self.learned_cleanup = true;
+        self
+    }
+
     /// Accept typed x87 inputs on roots. Word calls still cannot supply them.
     pub(crate) fn allow_extended_roots(&mut self) {
         self.extended_roots = true;

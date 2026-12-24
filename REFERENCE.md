@@ -68,6 +68,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.learned_islands` | Group related [workspace components](#splitting-the-output) and write `islands.tsv`. On by default. |
 | `analysis.jump_tables` | Lift [bounded jump tables](#jump-tables) into Rust. On by default. |
 | `analysis.stack_helpers` | Inline [frame helpers and stack probes](#image-and-calling-constraints) at direct calls. On by default. |
+| `analysis.learned_cleanup` | `--learned-cleanup` enables [checked vector expressions](#learned-cleanup). Off by default. |
 | `analysis.learned_reconstruction` | `--learned-reconstruction` enables [experimental x87 signature recovery](#learned-reconstruction). Off by default. |
 | `analysis.frame_blocks` | `--frame-blocks` also exports [continuations](#candidates) with a known stack depth. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
@@ -297,6 +298,12 @@ Each command calls the same generated function, which returns `Query(32, -1) + 1
 | `quit` | Exits the demo |
 
 Use `hooks.on_query.unbind()` to remove a handler and `hooks.on_query.fallback = None` to remove the fallback. The host writes missing-call arguments to stderr only when using a fallback. Pass a different writer to `Hooks::with_log(memory, writer)` to redirect or discard them. Logging is best effort. A fallback cannot initialise output buffers, produce resources or guarantee the caller can continue. [Faults and handler errors](tests/externals.rs) always propagate.
+
+## Learned cleanup
+
+Enable `--learned-cleanup` on a binary or use `Linker::with_learned_cleanup()` with your own IR. It works independently of x87 recovery. The [classifier](TRAINING.md#training-vector-cleanup) chooses between leaving a sum alone and suggesting `Float32::dot`, `length_squared` or `distance_squared`. Scores below 0.8 leave the sum alone.
+
+The [emitter check](src/ir/cleanup.rs) requires two to four quiet binary32 products added left to right in one block. It keeps both operand orders, starts with the first product and rounds at each operation. A squared length needs identical operands in every product. A squared distance also needs a subtraction per lane. When another calculation uses a difference, the emitter keeps the binding and computes the squared length of the differences. Shared products and partial sums stay available. Memory operations remain in place.
 
 ## Learned reconstruction
 

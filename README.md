@@ -11,7 +11,7 @@ Wish I'd thought of this before rewriting Halo 2 the hard way.
 
 ## Give it a go
 
-You'll need Rust and [Git LFS](https://git-lfs.com/). The seven model files get compiled into the binary. [How to train them](TRAINING.md).
+You'll need Rust and [Git LFS](https://git-lfs.com/). The eight model files get compiled into the binary. [How to train them](TRAINING.md).
 
 ```sh
 git lfs pull
@@ -151,7 +151,7 @@ flowchart TD
     R --> P[Cargo workspace]
     P --> I[Linked crates and source index]
     R -. external calls .-> T[Your host or generated hooks]
-    N -. suggest names .-> R
+    N -. suggest names and vector maths .-> R
     N -. group related functions .-> P
 ```
 
@@ -168,6 +168,16 @@ flowchart TD
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
 Experimental `--learned-reconstruction` lets a network suggest how many values a function takes and returns on the x87 stack. The lifter [checks the suggestion](REFERENCE.md#learned-reconstruction) before using it. See `proposals.tsv` for the ones it rejected.
+
+Add [`--learned-cleanup`](REFERENCE.md#learned-cleanup) to let a second pass spot vector maths. It learnt from [Rust projects and games](TRAINING.md#training-vector-cleanup). This is the same calculation, in the same order.
+
+```rust
+// Before
+let sum = Float32::add(Float32::mul(x, x), Float32::mul(y, y));
+
+// With --learned-cleanup
+let length_squared = Float32::length_squared([x, y]);
+```
 
 [Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.
 

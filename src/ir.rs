@@ -3,6 +3,7 @@
 //! Slots start with function parameters. Stores and fences produce no slot.
 //! Branches inherit the enclosing slots and have separate local scopes.
 //! Loads, stores, fences and calls execute in order, even when their results are dead.
+mod cleanup;
 mod concepts;
 mod counter;
 mod division;

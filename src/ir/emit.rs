@@ -631,6 +631,7 @@ fn block(
     };
     let cases = flow::cases(body, plan);
     let summary = interval::recognise(body, plan);
+    let cleanups = cleanup::actions(body, plan, outer.len());
     let mut scope = outer.to_vec();
     let last_access = body.ops.iter().rposition(|op| op.has_effect());
     let addresses: std::collections::BTreeMap<_, _> = plan
@@ -787,6 +788,11 @@ fn block(
             scope.push(None);
             continue;
         }
+        let cleanup = cleanups.get(&i);
+        if matches!(cleanup, Some(cleanup::Action::Hide)) {
+            scope.push(None);
+            continue;
+        }
         let ty = plan.types[i];
         if let Some(step) = plan.steps.iter().find(|step| step.load == i) {
             let (view, field) = field.expect("counter field");
@@ -868,7 +874,37 @@ fn block(
             finish(out, &read);
             return;
         }
-        let mut expr = if let Some(getter) = getter {
+        let mut reduction_name = None;
+        let mut expr = if let Some(cleanup::Action::Reduce {
+            name,
+            method,
+            left,
+            right,
+        }) = cleanup
+        {
+            reduction_name = Some(*name);
+            let array = |lanes: &[Value]| {
+                let lanes = lanes
+                    .iter()
+                    .map(|&v| resolve(v, &scope).text)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("[{lanes}]")
+            };
+            let mut args = array(left);
+            if !right.is_empty() {
+                write!(args, ", {}", array(right)).unwrap();
+            }
+            Expr {
+                text: format!("Float32::{method}({args})"),
+                ty,
+                atomic: true,
+                float: None,
+                signed: None,
+                inverse: None,
+                view: None,
+            }
+        } else if let Some(getter) = getter {
             Expr {
                 text: format!("{getter}?"),
                 ty,
@@ -892,7 +928,11 @@ fn block(
                 .name(Value::Slot(i), 1)
                 .map(|name| format!("{name}_addr")),
         });
-        if load || plan.uses[i] > 1 || (!returned && (location.is_some() || expr.text.len() > 56)) {
+        if load
+            || plan.uses[i] > 1
+            || (!returned
+                && (reduction_name.is_some() || location.is_some() || expr.text.len() > 56))
+        {
             let prefix = plan
                 .argument_roles
                 .get(&index)
@@ -900,6 +940,7 @@ fn block(
                 .or(location.as_deref())
                 .or_else(|| addresses.get(&i).map(String::as_str))
                 .or_else(|| label.and_then(|l| l.field.as_deref()))
+                .or(reduction_name)
                 .or_else(|| plan.locals.get(&index).copied())
                 .unwrap_or(match (load, ty) {
                     (true, Type::U64) => "quotient_remainder",

@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -56,12 +56,13 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--hooks] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--hooks] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
     let mut frames = false;
     let mut learned = false;
+    let mut cleanup = false;
     let (mut external, mut hooks, mut bridge) = (None, false, false);
     while let Some(flag) = args.next() {
         let slot = if flag == "--stdout" && !stdout {
@@ -71,6 +72,9 @@ fn binary() -> Result<(), String> {
             &mut output
         } else if flag == "--learned-reconstruction" && !learned {
             learned = true;
+            continue;
+        } else if flag == "--learned-cleanup" && !cleanup {
+            cleanup = true;
             continue;
         } else if flag == "--frame-blocks" && !frames {
             frames = true;
@@ -110,6 +114,7 @@ fn binary() -> Result<(), String> {
     profile.analysis.bridge_calls |= bridge;
     profile.analysis.frame_blocks |= frames;
     profile.analysis.learned_reconstruction |= learned;
+    profile.analysis.learned_cleanup |= cleanup;
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let external = if let Some(file) = external {
         let text =

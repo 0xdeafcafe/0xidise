@@ -1,6 +1,6 @@
 # Training the models
 
-The binary frontend and the IR API share six weight files. A seventh predicts x87 signatures in the binary frontend. The trainers generate their own labelled examples. Rebuilding the x87 weights also uses Clang. No game files, symbol maps, GPU or model service required.
+The binary frontend and the IR API share seven weight files. An eighth predicts x87 signatures in the binary frontend. The cleanup trainer reads Rust source. The other trainers generate labelled examples. Rebuilding the x87 weights also uses Clang. No game binaries, symbol maps, GPU or model service required.
 
 The networks suggest names, layouts, operations and groups of related functions. The [emitter](src/ir/emit.rs) writes Rust. A high score alone can't justify a rewrite. For example, [interval analysis](src/ir/interval.rs) checks what a suspected clamp actually returns.
 
@@ -14,9 +14,46 @@ The networks suggest names, layouts, operations and groups of related functions.
 | `layouts.bin` | [layouts](examples/train_layouts.rs) generates 96,000 table and callback pairs. Shared callbacks, missing fields and mismatched offsets supply negative examples. | [16 table and access facts](src/ir/layouts/features.rs) → 16 hidden → 2 classes | [binary fixtures](tests/binary.rs) |
 | `islands.bin` | [islands](examples/train_islands.rs) generates modules, private resources and shared services. A pair is positive if both functions come from the same module. | [12 shared-use features](src/ir/islands/features.rs) → 12 hidden → 2 classes | [island tests](tests/island_model.rs) |
 | `placement.bin` | [placement](examples/train_placement.rs) scores file placement across whole synthetic graphs. Module membership supplies the pair labels. | [12 component features](src/ir/islands/placement.rs) → 12 hidden → 2 classes | [placement tests](tests/island_model.rs) |
+| `cleanup.bin` | [Vector cleanup](#training-vector-cleanup) mines Rust expressions and method calls. | [8 arithmetic features](src/ir/cleanup/features.rs) → 12 hidden → 4 classes | [bit and memory tests](tests/cleanup.rs) |
 | `proposals.bin` | [Proposal study](examples/proposal_study/main.rs) mixes compiled C with generated x87 stack operations. | [76 operation features](src/binary/proposals.rs) → 32 hidden → 10 classes | [signature tests](tests/binary/proposals.rs) |
 
 For example, if log messages keep turning into module names, start with `train_evidence` in the topic trainer. Use the same word in a label and in unrelated prose. Add a test with a different word. The network sees patterns in how a term is used. It doesn't learn a list of game-specific names.
+
+## Training vector cleanup
+
+The [trainer](examples/train_cleanup.rs) parses local Rust with `syn`. It never builds the input projects or expands their macros. It skips common generated paths and file headers. Use source trees you've checked, and keep whole projects in one split. The trainer trusts the split you supply.
+
+For the bundled weights, put each [pinned source tree](examples/train_cleanup/sources.tsv) under `$src` using its project name. Use the extracted crate root for registry packages and the repository root for games. Only Rust files are needed. The test sample from Veloren covers `common/src/util`, `common/src/comp/body`, `common/systems/src` and `world/src/util`. Package checksums cover the archives. Git checksums cover the sorted `shasum -a 256` listing of the selected Rust files.
+
+```sh
+out=$(mktemp -d)
+cargo build --release --features cleanup-training --example train_cleanup
+trainer="${CARGO_TARGET_DIR:-target}/release/examples/train_cleanup"
+"$trainer" "$src/bevy" "$src/bevy_math" "$src/bevy_transform" "$src/cgmath" \
+    "$src/ggez" "$src/glam" "$src/jumpy" "$src/macroquad" "$src/mint" \
+    "$src/nalgebra" "$src/ultraviolet" "$src/vek" "$src/zemeroth" \
+    --valid "$src/fyrox-core" "$src/fyrox-impl" \
+    --test "$src/parry3d" "$src/rapier3d" "$src/veloren" > "$out/cleanup.bin" &&
+    cmp "$out/cleanup.bin" models/cleanup.bin
+```
+
+1. **Labels.** The trainer takes short sums from function tails and local bindings. Names like `dot` or `length_squared` supply weak labels. Other names count as leave alone. It also expands known vector calls to two, three or four lanes. These calls teach the vocabulary and make the combined score optimistic.
+2. **Inputs.** The network sees lane count and fractions of products, repeated operands, differences and constants. It sees no identifiers. An expression like `dx * dx + dy * dy` looks like squared length unless the differences are visible. The IR check can follow local subtraction slots.
+3. **Selection.** One seeded network takes 100,000 class-balanced updates at `0.02 / (1 + step / 20000)`. Every 2,000 updates the trainer measures mean recall across labels present in validation. It keeps the earliest best checkpoint and scores the test projects afterwards. The bundled run selected step 18,000. Its 277 rows produced only 22 distinct feature vectors. Fyrox supplied no squared-distance labels.
+4. **Evaluation.** Read the scalar-only matrix separately. Rows are source labels and columns are predictions, both ordered leave alone, dot, squared length, squared distance. The rule baseline always chooses the most specific matching arithmetic shape. Use separate files with real scalar implementations as a second `--test` set. A label match measures naming agreement. [Generated Rust tests](tests/cleanup.rs) check result bits, read order and fault prefixes independently.
+
+The standard test split contains no explicitly named scalar positives. Repeat the command with the [scalar holdout](examples/train_cleanup/scalar.tsv) files as the arguments after `--test`. They come from separate packages and were chosen to include explicit implementations. Check the SHA-256 of each file before comparing runs.
+
+| Scalar-only label | Examples | Rule matches | Network matches |
+|---|---:|---:|---:|
+| Leave alone | 51 | 30 | 31 |
+| Dot | 20 | 20 | 20 |
+| Squared length | 7 | 7 | 7 |
+| Squared distance | 5 | 1 | 1 |
+
+The model avoids one extra rewrite on this sample. The four missed distances look like squared lengths at the final expression. This small, deliberately selected set gives no estimate of overall readability.
+
+To add a new idiom, change the label miner and shared features, then add a [checked lowering](src/ir/cleanup.rs) and a differential test before replacing the weights. Keep the original arithmetic available whenever the check fails.
 
 ## Training x87 proposals
 
@@ -123,7 +160,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD with a base rate of 0.015. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study writes checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
+[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD. The base rate is 0.015 unless specified above. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study writes checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 
@@ -144,4 +181,4 @@ The [topic reader](src/ir/topics.rs) expects these networks concatenated in **fi
 | Callback table | 5 → 8 → 2 | 264 |
 | Local string evidence | 16 → 12 → 2 | 920 |
 
-The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these seven files.
+The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these eight files.

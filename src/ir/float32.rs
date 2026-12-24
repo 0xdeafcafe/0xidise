@@ -16,6 +16,24 @@ impl Float32 {
         }
     }
 
+    /// Left fold in guest lane order. Starting at zero would lose negative zero.
+    pub fn dot<const N: usize>(a: [u32; N], b: [u32; N]) -> u32 {
+        assert!(N > 0);
+        let mut sum = Self::mul(a[0], b[0]);
+        for i in 1..N {
+            sum = Self::add(sum, Self::mul(a[i], b[i]));
+        }
+        sum
+    }
+
+    pub fn length_squared<const N: usize>(v: [u32; N]) -> u32 {
+        Self::dot(v, v)
+    }
+
+    pub fn distance_squared<const N: usize>(a: [u32; N], b: [u32; N]) -> u32 {
+        Self::length_squared::<N>(std::array::from_fn(|i| Self::sub(a[i], b[i])))
+    }
+
     pub fn add(a: u32, b: u32) -> u32 {
         Self::result(f32::from_bits(a) + f32::from_bits(b), a, b)
     }

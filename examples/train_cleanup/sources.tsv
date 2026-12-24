@@ -1,0 +1,19 @@
+split	project	version	revision	license	url	sha256
+train	glam	0.30.9	e7e588454babd944376baabaae539407992a7408	MIT OR Apache-2.0	https://static.crates.io/crates/glam/glam-0.30.9.crate	bd47b05dddf0005d850e5644cae7f2b14ac3df487979dbfff3b56f20b1a6ae46
+train	cgmath	0.18.0	637c566cc2141203d8d99c03e7ab770796c44f5f	Apache-2.0	https://static.crates.io/crates/cgmath/cgmath-0.18.0.crate	1a98d30140e3296250832bbaaff83b27dcd6fa3cc70fb6f1f3e5c9c0023b5317
+train	nalgebra	0.33.2	db2d242dd9032224bdaf4a38a072dfeae2de88c4	Apache-2.0	https://static.crates.io/crates/nalgebra/nalgebra-0.33.2.crate	26aecdf64b707efd1310e3544d709c5c0ac61c13756046aaaba41be5c4f66a3b
+train	ultraviolet	0.9.2	f7e2726348024cfed552db49ee639d2ad3da05b1	MIT OR Apache-2.0 OR Zlib	https://static.crates.io/crates/ultraviolet/ultraviolet-0.9.2.crate	6a28554d13eb5daba527cc1b91b6c341372a0ae45ed277ffb2c6fbc04f319d7e
+train	vek	0.17.1	a17f210f03f51b97e2fbb337c1069fea68e09712	MIT OR Apache-2.0	https://static.crates.io/crates/vek/vek-0.17.1.crate	86dce3b89992dbfee9b6f46d8a98a4a5ecf79f93f3b077fad3cc2759ebe92214
+train	bevy_math	0.16.1	383b3510455c431f34cf3f2c6e3c2d40eddce744	MIT OR Apache-2.0	https://static.crates.io/crates/bevy_math/bevy_math-0.16.1.crate	68553e0090fe9c3ba066c65629f636bd58e4ebd9444fdba097b91af6cd3e243f
+test	rapier3d	0.25.0	0.25.0	Apache-2.0	https://static.crates.io/crates/rapier3d/rapier3d-0.25.0.crate	e5880578346b99f4d0f449f1daca5cd66f5ac72ad22606b021a6b8507d75782a
+validation	fyrox-core	0.36.2	940271f713b474b8911a42421762d85ea9ad773a	MIT	https://static.crates.io/crates/fyrox-core/fyrox-core-0.36.2.crate	57efa70d210866d72add856346987703e6b9478ae7ac98c29ce4ab1791f6f394
+train	macroquad	0.4.14	2c60f754b0c0e053f4c5b272fee696fb45e5aca8	MIT OR Apache-2.0	https://static.crates.io/crates/macroquad/macroquad-0.4.14.crate	d2befbae373456143ef55aa93a73594d080adfb111dc32ec96a1123a3e4ff4ae
+test	parry3d	0.20.2	0.20.2	Apache-2.0	https://static.crates.io/crates/parry3d/parry3d-0.20.2.crate	bec55ce6f725367f8149f750575e79a8879d71b7257c02273259f9375822821f
+train	bevy	0.16.1	383b3510455c431f34cf3f2c6e3c2d40eddce744	MIT OR Apache-2.0	https://static.crates.io/crates/bevy/bevy-0.16.1.crate	4b8369c16b7c017437021341521f8b4a0d98e1c70113fb358c3258ae7d661d79
+train	bevy_transform	0.16.1	383b3510455c431f34cf3f2c6e3c2d40eddce744	MIT OR Apache-2.0	https://static.crates.io/crates/bevy_transform/bevy_transform-0.16.1.crate	df218e440bb9a19058e1b80a68a031c887bcf7bd3a145b55f361359a2fa3100d
+validation	fyrox-impl	0.36.2	940271f713b474b8911a42421762d85ea9ad773a	MIT	https://static.crates.io/crates/fyrox-impl/fyrox-impl-0.36.2.crate	b25c442f02460ce16e88d414ec6a6a4bf9879699e5818f6e9669046e820cdbcf
+train	mint	0.5.9	8ea6a9f531e9c15f3d79c376e38ec422c21f36c9	MIT	https://static.crates.io/crates/mint/mint-0.5.9.crate	e53debba6bda7a793e5f99b8dacf19e626084f525f7829104ba9898f367d85ff
+train	ggez	0.9.3	74ed4c7688cdd03a84c5c98f9c8650ec3947cf07	MIT	https://static.crates.io/crates/ggez/ggez-0.9.3.crate	faa9c608ac25c61dd7dc4b04201179373e8fe0cfa0a3801690d1341e2149c871
+train	zemeroth	git	fae7d89abe9702b25729453395e46fce105debbd	MIT OR Apache-2.0	https://github.com/ozkriff/zemeroth/tree/fae7d89abe9702b25729453395e46fce105debbd	c4a57df6ee1df116cf8bf8a5cada0d5a427c17f1e972a1fd6a8fc49783af5b2e
+train	jumpy	git	514557dc4b5d596a840d95977e06eae191296a77	MIT OR Apache-2.0	https://github.com/fishfolk/jumpy/tree/514557dc4b5d596a840d95977e06eae191296a77	23036d6c603faeb9e54bc1139a6742a66e8aad351a644bccb71b69b3900fcef7
+test	veloren	git	7534cf6630c8a670aa5b5e21090ec59cd4479d25	GPL-3.0-or-later	https://github.com/veloren/veloren/tree/7534cf6630c8a670aa5b5e21090ec59cd4479d25	79a31e7d8e32dac4bb6f42eda8858c2e9c3b6a62484a402fbc17f599bcdc741f

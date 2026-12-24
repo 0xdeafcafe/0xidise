@@ -32,6 +32,9 @@ pub(super) struct Batch {
 // eight- or forty-two-word signatures of direct x86 calls.
 pub(super) fn linker(profile: &Profile, reasons: &BTreeMap<(u32, u32), &'static str>) -> Linker {
     let mut links = Linker::default();
+    if profile.analysis.learned_cleanup {
+        links = links.with_learned_cleanup();
+    }
     if profile.analysis.learned_reconstruction {
         links.allow_extended_roots();
     }
