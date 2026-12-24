@@ -45,6 +45,8 @@ pub struct Analysis {
     pub learned_reconstruction: bool,
     /// Suggest checked vector idioms when rendering Rust.
     pub learned_cleanup: bool,
+    /// Infer shared layouts and typed indices after linking.
+    pub structural_recovery: bool,
     /// Seed speculative callback addresses passed at decoded calls.
     pub callback_immediates: bool,
     /// Seed isolated data pointers with independent code boundary evidence.
@@ -85,6 +87,7 @@ impl Default for Analysis {
             frame_blocks: false,
             learned_reconstruction: false,
             learned_cleanup: false,
+            structural_recovery: false,
             callback_immediates: false,
             isolated_pointers: false,
             exclude_instruction_interiors: false,

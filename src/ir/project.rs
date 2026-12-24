@@ -223,6 +223,9 @@ impl LinkedGraph {
         if self.functions.values().any(|f| f.divides) {
             runtime.push_str(super::DIVISION_SOURCE);
         }
+        if self.functions.values().any(RustFunction::uses_handle) {
+            runtime.push_str(super::HANDLE_SOURCE);
+        }
         if self.functions.values().any(RustFunction::uses_float32) {
             runtime.push_str(super::FLOAT32_SOURCE);
         }
@@ -408,6 +411,10 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             readme.push_str("\n[Island evidence](islands.tsv) lists grouping hints accepted by the workspace writer.\n");
             files.add("islands.tsv", grouping);
         }
+        if !self.relations.is_empty() {
+            readme.push_str("\n[Shared views](relations.tsv) lists layout and callback evidence. A view is a guest address and grants no exclusive access.\n");
+            files.add("relations.tsv", super::relations::report(&self.relations));
+        }
         files.add("README.md", readme);
         files.add(".gitignore", "/target/\n".into());
         files.save(dir)?;
@@ -466,6 +473,7 @@ impl Unit<'_> {
                 || f.writes_memory
                 || f.uses_wide_memory
                 || f.calls_host
+                || f.uses_handle()
                 || f.uses_float32()
                 || f.uses_extended()
         });
@@ -577,6 +585,9 @@ impl Unit<'_> {
                     }
                     if f.uses_wide_memory {
                         uses.insert("::ox_runtime::WideMemory".to_owned());
+                    }
+                    if f.uses_handle() {
+                        uses.insert("::ox_runtime::GuestHandle".to_owned());
                     }
                     if f.uses_float32() {
                         uses.insert("::ox_runtime::Float32".to_owned());

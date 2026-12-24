@@ -28,3 +28,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 [[example]]
 name = "train_placement"
 test = true
+
+[[example]]
+name = "train_relations"
+test = true

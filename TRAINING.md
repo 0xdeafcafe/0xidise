@@ -1,6 +1,6 @@
 # Training the models
 
-The binary frontend and the IR API share seven weight files. An eighth predicts x87 signatures in the binary frontend. The cleanup trainer reads Rust source. The other trainers generate labelled examples. Rebuilding the x87 weights also uses Clang. No game binaries, symbol maps, GPU or model service required.
+The binary frontend and the IR API share eight weight files. A ninth predicts x87 signatures in the binary frontend. The cleanup trainer reads Rust source. The other trainers generate labelled examples. Rebuilding the x87 weights also uses Clang. No game binaries, symbol maps, GPU or model service required.
 
 The networks suggest names, layouts, operations and groups of related functions. The [emitter](src/ir/emit.rs) writes Rust. A high score alone can't justify a rewrite. For example, [interval analysis](src/ir/interval.rs) checks what a suspected clamp actually returns.
 
@@ -15,9 +15,24 @@ The networks suggest names, layouts, operations and groups of related functions.
 | `islands.bin` | [islands](examples/train_islands.rs) generates modules, private resources and shared services. A pair is positive if both functions come from the same module. | [12 shared-use features](src/ir/islands/features.rs) → 12 hidden → 2 classes | [island tests](tests/island_model.rs) |
 | `placement.bin` | [placement](examples/train_placement.rs) scores file placement across whole synthetic graphs. Module membership supplies the pair labels. | [12 component features](src/ir/islands/placement.rs) → 12 hidden → 2 classes | [placement tests](tests/island_model.rs) |
 | `cleanup.bin` | [Vector cleanup](#training-vector-cleanup) mines Rust expressions and method calls. | [8 arithmetic features](src/ir/cleanup/features.rs) → 12 hidden → 4 classes | [bit and memory tests](tests/cleanup.rs) |
+| `relations.bin` | [Shared views](#training-shared-views) learns whether two views belong to the same synthetic record family. | [9 graph and access features](src/ir/relations/features.rs) → 12 hidden → 2 classes | [alias and fault tests](tests/relations.rs) |
 | `proposals.bin` | [Proposal study](examples/proposal_study/main.rs) mixes compiled C with generated x87 stack operations. | [76 operation features](src/binary/proposals.rs) → 32 hidden → 10 classes | [signature tests](tests/binary/proposals.rs) |
 
 For example, if log messages keep turning into module names, start with `train_evidence` in the topic trainer. Use the same word in a label and in unrelated prose. Add a test with a different word. The network sees patterns in how a term is used. It doesn't learn a list of game-specific names.
+
+## Training shared views
+
+The [trainer](examples/train_relations.rs) generates 2,400 graphs of pools, services, listeners and registries. It labels pairs by the record each function uses. The network gets counts and flags about fields, access order, callback positions and shared references. It never sees the addresses or the words in a string.
+
+```sh
+out=$(mktemp -d)
+cargo run --release --example train_relations > "$out/relations.bin"
+cmp "$out/relations.bin" models/relations.bin
+```
+
+One network trains for 100,000 SGD updates on 117,838 pairs. The learning rate is `0.02 / (1 + step / 40000)`. Every 5,000 updates we score 400 separate adapter graphs at a 0.95 cutoff. The highest validation F0.5 selects the weights, favouring precision.
+
+The bundled checkpoint at step 45,000 scored 96.78% precision and 71.78% recall on 37,870 pairs from 800 held-out plugin graphs. Those numbers measure synthetic pairs only. If you tune on those examples, reserve a fresh graph family for the next test. Check the [export rules](REFERENCE.md#structural-recovery) separately.
 
 ## Training vector cleanup
 
@@ -181,4 +196,4 @@ The [topic reader](src/ir/topics.rs) expects these networks concatenated in **fi
 | Callback table | 5 → 8 → 2 | 264 |
 | Local string evidence | 16 → 12 → 2 | 920 |
 
-The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these eight files.
+The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these nine files.

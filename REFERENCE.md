@@ -14,6 +14,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
 | `boundaries.tsv` | [Classify each start](#candidates) and show the instructions that support each interpretation. |
 | `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. `checks_frame` and `checks_target` include checks in linked callees. |
+| `relations.tsv` | Each pair in a shared view, its field count, matching callback displacement if present, shared reference counts and model score. Written when any views merge. |
 | `proposals.tsv` | With `--learned-reconstruction`, the proposed x87 input and output counts, abstentions and rejection reasons. Join `entry` to `entries.tsv` for the final export status. |
 | `frame_blocks.tsv` | With `--frame-blocks`, the enclosing entry, stack depth and host requirements for each [continuation](#candidates). |
 | `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
@@ -68,6 +69,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.learned_islands` | Group related [workspace components](#splitting-the-output) and write `islands.tsv`. On by default. |
 | `analysis.jump_tables` | Lift [bounded jump tables](#jump-tables) into Rust. On by default. |
 | `analysis.stack_helpers` | Inline [frame helpers and stack probes](#image-and-calling-constraints) at direct calls. On by default. |
+| `analysis.structural_recovery` | `--recover-structure` enables [shared guest views and typed handles](#structural-recovery). Off by default. |
 | `analysis.learned_cleanup` | `--learned-cleanup` enables [checked vector expressions](#learned-cleanup). Off by default. |
 | `analysis.learned_reconstruction` | `--learned-reconstruction` enables [experimental x87 signature recovery](#learned-reconstruction). Off by default. |
 | `analysis.frame_blocks` | `--frame-blocks` also exports [continuations](#candidates) with a known stack depth. Off by default. |
@@ -299,6 +301,14 @@ Each command calls the same generated function, which returns `Query(32, -1) + 1
 
 Use `hooks.on_query.unbind()` to remove a handler and `hooks.on_query.fallback = None` to remove the fallback. The host writes missing-call arguments to stderr only when using a fallback. Pass a different writer to `Hooks::with_log(memory, writer)` to redirect or discard them. Logging is best effort. A fallback cannot initialise output buffers, produce resources or guarantee the caller can continue. [Faults and handler errors](tests/externals.rs) always propagate.
 
+## Structural recovery
+
+Pass `--recover-structure` on a binary or use `Linker::with_structural_recovery(&index)` with `link_named` and your symbols. Supply callback addresses with `StringIndex::callback_table_at`. An unordered list alone can't establish positions.
+
+[Shared views](src/ir/relations.rs) require matching field methods and access order. Each pair needs at least two clues from matching displacements after label callbacks, shared global reads, strings and direct callees. Repeated callbacks lose their position evidence. The [pair model](TRAINING.md#training-shared-views) must score every pair in the group at least 0.95. A match suggests a useful common interface. It doesn't establish the original class or its lifetime.
+
+A `GuestHandle<MASK, STRIDE>` keeps all 32 bits and computes only the masked, wrapping byte offset. Guest addresses can alias. Reads and writes still borrow the memory adapter for each operation. Shared copy methods preserve the order of every access, including the first one that faults. The name `copy_fields` applies to the whole function only when the copy covers all effects and the function returns a destination address. Standalone emitters can use `RustFunction::uses_handle()` and include `HANDLE_SOURCE` once.
+
 ## Learned cleanup
 
 Enable `--learned-cleanup` on a binary or use `Linker::with_learned_cleanup()` with your own IR. It works independently of x87 recovery. The [classifier](TRAINING.md#training-vector-cleanup) chooses between leaving a sum alone and suggesting `Float32::dot`, `length_squared` or `distance_squared`. Scores below 0.8 leave the sum alone.
@@ -493,11 +503,11 @@ Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::
 
 [Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)
 
-Run `git lfs pull` first. Run the [x87 training check](TRAINING.md#training-x87-proposals) separately. Compare the five single-command trainers with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
+Run `git lfs pull` first. Run the [x87 training check](TRAINING.md#training-x87-proposals) separately. Compare the six single-command trainers with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
 
 ```sh
 out=$(mktemp -d) || exit 1
-for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands; do
+for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands relations:relations; do
     cargo run --release --offline --example "train_${pair%:*}" > "$out/weights.bin" || exit 1
     cmp "models/${pair#*:}.bin" "$out/weights.bin" || exit 1
 done

@@ -33,6 +33,7 @@ runtime_stack_checks = true
 frame_blocks = false
 learned_reconstruction = false
 learned_cleanup = false
+structural_recovery = false
 xmm_inputs = true
 max_leaf_instructions = 64
 segment_inputs = true

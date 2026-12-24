@@ -114,32 +114,40 @@ impl Image<'_> {
         }
         let mut strings = BTreeMap::new();
         let mut index = StringIndex::default();
+        let structure = analysis.structural_recovery || analysis.learned_islands;
         // An isolated small integer is poor evidence of a function pointer.
         // Look for runs in data. Do not decode every byte as an entry.
         for (base, words) in self.data() {
             // A run describes possible peers, never calls. Do not join
             // neighbouring tables across a non-code word or a section.
-            for run in words.split(|&w| self.bytes_at(w, true).is_none()) {
-                if run.len() >= 3 {
-                    index.callback_table(run);
+            let mut cursor = 0;
+            while cursor < words.len() {
+                let first = cursor;
+                while cursor < words.len() && self.bytes_at(words[cursor], true).is_some() {
+                    cursor += 1;
                 }
-            }
-            for (i, &word) in words.iter().enumerate() {
-                if self.bytes_at(word, true).is_some() {
-                    if [i.wrapping_sub(1), i + 1].into_iter().any(|j| {
-                        words
-                            .get(j)
-                            .is_some_and(|&a| self.bytes_at(a, true).is_some())
-                    }) {
+                let run = &words[first..cursor];
+                if run.len() >= 2 {
+                    let address = base + 4 * first as u32;
+                    if analysis.structural_recovery {
+                        index.callback_table_at(address, run);
+                    } else {
+                        index.callback_table(run);
+                    }
+                    for (i, &word) in run.iter().enumerate() {
                         entries.insert(word);
                         evidence
                             .entry(word)
                             .or_default()
                             .data_slot
-                            .get_or_insert(base + 4 * i as u32);
+                            .get_or_insert(address + 4 * i as u32);
                     }
-                } else if let Some(text) = self.text(word) {
-                    strings.insert(word, text);
+                }
+                if let Some(&word) = words.get(cursor) {
+                    if let Some(text) = self.text(word) {
+                        strings.insert(word, text);
+                    }
+                    cursor += 1;
                 }
             }
         }
@@ -231,9 +239,7 @@ impl Image<'_> {
                                 && ins.memory_index() == Register::None =>
                         {
                             let address = ins.memory_displacement32();
-                            if analysis.learned_islands
-                                && let Some(write) = global_write(ins, i, &mut info)
-                            {
+                            if structure && let Some(write) = global_write(ins, i, &mut info) {
                                 index.global_access(entry, address, write);
                             }
                             address
@@ -274,7 +280,7 @@ impl Image<'_> {
             }
         }
         boundary::classify(self, &code, &mut evidence);
-        if analysis.learned_islands {
+        if structure {
             for (&id, source) in &evidence {
                 if !source.inside.is_empty() {
                     index.exclude_from_grouping(id);
@@ -294,6 +300,70 @@ impl Image<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structural_discovery_keeps_slot_addresses_without_seeding_isolated_words() {
+        // Stripped ELF with a deliberately unaligned data section. The middle
+        // pointer is isolated. The second slot points inside the first MOV.
+        let mut bytes = [0; 0x140];
+        bytes[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        let mut put = |at: usize, word: u32| bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        for (at, word) in [
+            (16, 0x0003_0002),
+            (20, 1),
+            (24, 0x1000),
+            (28, 52),
+            (40, 0x0020_0034),
+            (44, 2),
+        ] {
+            put(at, word);
+        }
+        for (header, offset, base, size, flags) in
+            [(52, 0x100, 0x1000, 8, 5), (84, 0x121, 0x4001, 31, 4)]
+        {
+            for (i, word) in [1, offset, base, base, size, size, flags, 1]
+                .into_iter()
+                .enumerate()
+            {
+                put(header + 4 * i, word);
+            }
+        }
+        for (i, word) in [0x1000, 0x1001, 0, 0x1006, 0, 0x1000, 0x1007]
+            .into_iter()
+            .enumerate()
+        {
+            put(0x124 + 4 * i, word);
+        }
+        bytes[0x100..0x108].copy_from_slice(&[0xa1, 4, 0x40, 0, 0, 0xc3, 0xc3, 0xc3]);
+        let image = Image::parse(&bytes).unwrap();
+        let analysis = Analysis {
+            structural_recovery: true,
+            learned_islands: false,
+            ..Analysis::default()
+        };
+        let d = image.discover(&analysis).unwrap();
+        assert_eq!(
+            d.index.callback_slots().collect::<Vec<_>>(),
+            [
+                (0x4004, 0x1000),
+                (0x4008, 0x1001),
+                (0x4018, 0x1000),
+                (0x401c, 0x1007)
+            ]
+        );
+        assert_eq!(d.index.read_globals(0x1000).collect::<Vec<_>>(), [0x4004]);
+        assert!(d.index.is_excluded(0x1001));
+        assert!(!d.entries.contains(&0x1006));
+        assert_eq!(d.evidence[&0x1000].data_slot, Some(0x4004));
+        let plain = image
+            .discover(&Analysis {
+                structural_recovery: false,
+                ..analysis
+            })
+            .unwrap();
+        assert_eq!(plain.entries, d.entries);
+        assert_eq!(plain.index.callback_slots().count(), 0);
+    }
 
     #[test]
     fn fixed_data_access_uses_operand_direction_and_rejects_address_only_uses() {

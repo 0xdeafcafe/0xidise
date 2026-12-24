@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 
 pub(super) struct Plan {
     pub learned_cleanup: bool,
+    pub structure: bool,
+    pub transfer: Option<Box<relations::Transfer>>,
     pub restart: bool,
     pub transform: Option<Box<transforms::Recovery>>,
     pub loop_slots: Option<(usize, usize)>,
@@ -629,6 +631,8 @@ fn block(
     }
     let mut plan = Plan {
         learned_cleanup: links.linker.learned_cleanup,
+        structure: links.linker.structure.is_some(),
+        transfer: None,
         restart: false,
         transform: None,
         loop_slots: links.loop_slots,

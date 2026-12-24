@@ -18,6 +18,12 @@ pub const EXTENDED_SOURCE: &str = include_str!("ir/extended.rs");
 mod float32;
 pub use float32::Float32;
 mod flow;
+mod guest_handle;
+mod handles;
+pub use guest_handle::GuestHandle;
+pub const HANDLE_SOURCE: &str = include_str!("ir/guest_handle.rs");
+mod relations;
+pub use relations::Relation;
 mod interval;
 mod islands;
 mod layouts;
@@ -515,6 +521,11 @@ pub struct RustFunction {
 }
 
 impl RustFunction {
+    /// Whether this function uses a typed guest index.
+    pub fn uses_handle(&self) -> bool {
+        self.source.contains("GuestHandle::<")
+    }
+
     /// Whether this function needs [Extended] in scope.
     pub fn uses_extended(&self) -> bool {
         self.source.contains("Extended")

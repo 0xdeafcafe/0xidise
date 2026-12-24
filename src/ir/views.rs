@@ -347,6 +347,7 @@ impl Layout {
                 "Self"
                     | "Extended"
                     | "Float32"
+                    | "GuestHandle"
                     | "Host"
                     | "Memory"
                     | "Transfer"

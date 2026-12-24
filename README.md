@@ -11,7 +11,7 @@ Wish I'd thought of this before rewriting Halo 2 the hard way.
 
 ## Give it a go
 
-You'll need Rust and [Git LFS](https://git-lfs.com/). The eight model files get compiled into the binary. [How to train them](TRAINING.md).
+You'll need Rust and [Git LFS](https://git-lfs.com/). The nine model files get compiled into the binary. [How to train them](TRAINING.md).
 
 ```sh
 git lfs pull
@@ -151,7 +151,7 @@ flowchart TD
     R --> P[Cargo workspace]
     P --> I[Linked crates and source index]
     R -. external calls .-> T[Your host or generated hooks]
-    N -. suggest names and vector maths .-> R
+    N -. suggest names, shared views and vector maths .-> R
     N -. group related functions .-> P
 ```
 
@@ -178,6 +178,8 @@ let sum = Float32::add(Float32::mul(x, x), Float32::mul(y, y));
 // With --learned-cleanup
 let length_squared = Float32::length_squared([x, y]);
 ```
+
+With [`--recover-structure`](REFERENCE.md#structural-recovery), three Halo 2 callbacks share one `copy_fields_to` method. Each sits `0x64` bytes after a label callback (`projectile`, `turret` or `weapon`), reads the same global and copies the same four fields in order. `relations.tsv` shows why the [network](TRAINING.md#training-shared-views) grouped them.
 
 [Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.
 

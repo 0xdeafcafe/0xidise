@@ -541,7 +541,10 @@ pub fn translate_with_externals(
             .insert(id, ("frame_blocks".into(), format!("resume_{id:08x}")));
     }
     let roots = functions.keys().copied().collect::<Vec<_>>();
-    let linker = calls::linker(profile, &host_reasons);
+    let mut linker = calls::linker(profile, &host_reasons);
+    if profile.analysis.structural_recovery {
+        linker = linker.with_structural_recovery(&discovery.index);
+    }
     let graph = linker
         .with_symbols(symbols)
         .link_named(roots, |id| {

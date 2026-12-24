@@ -133,6 +133,19 @@ impl Symbols {
         if let Some((module, name)) = self.functions.get(&id) {
             return (module_name(module) && valid_name(name)).then(|| format!("{module}::{name}"));
         }
+        if let Some(copy) = &plan.transfer
+            && prefix == "sub"
+            && let Exit::Return(value) = f.body.exit
+            && copy.addresses.contains(&value)
+            && f.body
+                .ops
+                .iter()
+                .enumerate()
+                .all(|(i, op)| !op.has_effect() || copy.hidden.contains(&i))
+            && let Some(topic) = self.modules.get(&id).filter(|m| module_name(m))
+        {
+            return Some(format!("{topic}::copy_fields"));
+        }
         if !plan.calls
             && plan.writes
             && let Some(path) = field_initializer(&f.body, plan)
@@ -191,6 +204,9 @@ impl LinkedGraph {
         if self.functions.values().any(|f| f.divides) {
             out.push_str(DIVISION_SOURCE);
         }
+        if self.functions.values().any(RustFunction::uses_handle) {
+            out.push_str(HANDLE_SOURCE);
+        }
         if self.functions.values().any(RustFunction::uses_float32) {
             out.push_str(FLOAT32_SOURCE);
         }
@@ -223,6 +239,9 @@ impl LinkedGraph {
                 }
                 if f.uses_wide_memory {
                     imports.insert("WideMemory");
+                }
+                if f.uses_handle() {
+                    imports.insert("GuestHandle");
                 }
                 if f.uses_float32() {
                     imports.insert("Float32");

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
 pub struct Linker {
     pub(super) learned_cleanup: bool,
+    pub(super) structure: Option<std::sync::Arc<StringIndex>>,
     tail_loops: bool,
     extended_roots: bool,
     host_signatures: BTreeSet<(u32, usize)>,
@@ -49,6 +50,8 @@ impl Signature {
 /// Newly emitted functions and the dispatch sites left in their bodies.
 #[derive(Debug, Default)]
 pub struct LinkedGraph {
+    /// Evidence for shared address views inferred in this batch.
+    pub relations: Vec<Relation>,
     pub functions: BTreeMap<u32, RustFunction>,
     pub boundaries: Vec<HostBoundary>,
     /// Emit these address views once in the same module as the functions.
@@ -129,6 +132,12 @@ enum Style {
 }
 
 impl Linker {
+    /// Recover shared views using ordered callback, string and data references.
+    pub fn with_structural_recovery(mut self, index: &StringIndex) -> Self {
+        self.structure = Some(std::sync::Arc::new(index.clone()));
+        self
+    }
+
     /// Let a bundled classifier propose checked vector idioms during emission.
     pub fn with_learned_cleanup(mut self) -> Self {
         self.learned_cleanup = true;
@@ -367,15 +376,27 @@ impl Linker {
                 (style == Style::Named).then_some(&self.symbols),
             );
             if style == Style::Named {
+                if let Some(context) = &self.structure {
+                    relations::recover(&mut graph, &mut bodies, &pending.symbols, context);
+                }
                 let mut used: BTreeSet<_> =
                     self.definitions.values().map(Signature::name).collect();
                 for (id, body, plan) in &mut bodies {
                     // Signatures are copied into plans in callee-first order.
                     // Keep the registered names in sync for later compilations.
                     let prefix = naming::function(body, plan, &pending.definitions);
-                    let path = self.symbols.path(*id, body, plan, prefix);
+                    let path = pending.symbols.path(*id, body, plan, prefix);
                     let symbol = match path {
                         Some(path) if used.insert(path.clone()) => path,
+                        Some(path)
+                            if plan.transfer.is_some() && path.ends_with("::copy_fields") =>
+                        {
+                            let mut unique = format!("{path}_{id:08x}");
+                            while !used.insert(unique.clone()) {
+                                unique.push('_');
+                            }
+                            unique
+                        }
                         _ => format!("{prefix}_{id:08x}"),
                     };
                     self.symbols

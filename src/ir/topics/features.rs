@@ -33,7 +33,11 @@ pub struct StringIndex {
     neighbours: BTreeMap<u32, BTreeSet<u32>>,
     pub(super) calls: BTreeSet<(u32, u32)>,
     pub(super) tables: Vec<Vec<u32>>,
+    // Keep repeated targets and the original spacing independently of the
+    // topic model's sorted, distinct callback sets. None records a conflict.
+    slots: std::sync::Arc<BTreeMap<u32, Option<u32>>>,
     pub(super) globals: std::sync::Arc<BTreeMap<u32, BTreeMap<u32, bool>>>,
+    reads: std::sync::Arc<BTreeSet<(u32, u32)>>,
     excluded: BTreeSet<u32>,
 }
 
@@ -127,13 +131,50 @@ impl StringIndex {
         self.excluded.contains(&id)
     }
 
+    /// True for a candidate that must not establish a structural relationship.
+    pub fn is_excluded(&self, id: u32) -> bool {
+        self.excluded(id)
+    }
+
+    /// Normalised, deduplicated strings referenced directly by this entry.
+    pub fn referenced_strings(&self, id: u32) -> impl Iterator<Item = &str> + '_ {
+        self.strings
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// Distinct direct callees, excluding self calls and incoming edges.
+    pub fn callees(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        self.calls
+            .range((id, 0)..=(id, u32::MAX))
+            .map(|&(_, target)| target)
+    }
+
+    /// Fixed addresses read but never written by this entry. Other functions
+    /// can still write them, so this is not a guarantee of immutable storage.
+    pub fn read_globals(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        self.reads
+            .range((id, 0)..=(id, u32::MAX))
+            .map(|&(_, address)| address)
+    }
+
     /// One vote per function at a fixed data address. A write subsumes a read.
     pub fn global_access(&mut self, function: u32, address: u32, write: bool) {
-        *std::sync::Arc::make_mut(&mut self.globals)
+        let writes = std::sync::Arc::make_mut(&mut self.globals)
             .entry(address)
             .or_default()
             .entry(function)
-            .or_default() |= write;
+            .or_default();
+        *writes |= write;
+        // Reverse lookup avoids rescanning every global for each callback.
+        let reads = std::sync::Arc::make_mut(&mut self.reads);
+        if *writes {
+            reads.remove(&(function, address));
+        } else {
+            reads.insert((function, address));
+        }
     }
 
     pub fn call(&mut self, caller: u32, callee: u32) {
@@ -251,9 +292,9 @@ impl StringIndex {
         self.order = order.into_iter().collect();
     }
 
-    /// Record one contiguous function-pointer table. Repeated slots
-    /// represent one callback. The physical order of entries is supplied
-    /// separately via `function_order`.
+    /// Record a contiguous function-pointer table for topic ranking, where
+    /// repeated slots represent one callback. Use `callback_table_at` when
+    /// the slot addresses are available.
     pub fn callback_table(&mut self, entries: &[u32]) {
         if (3..=128).contains(&entries.len()) {
             let mut ids = entries.to_vec();
@@ -263,6 +304,32 @@ impl StringIndex {
                 self.tables.push(ids);
             }
         }
+    }
+
+    /// Supply the first slot's guest address and the targets in data order.
+    /// Slots are four bytes wide. Reject runs that wrap the address space.
+    /// Topic ranking still uses the original table length and distinct IDs.
+    pub fn callback_table_at(&mut self, base: u32, entries: &[u32]) {
+        if entries.len() as u64 > ((1u64 << 32) - u64::from(base)) / 4 {
+            return;
+        }
+        self.callback_table(entries);
+        let slots = std::sync::Arc::make_mut(&mut self.slots);
+        for (i, &target) in entries.iter().enumerate() {
+            let address = base + 4 * i as u32;
+            let known = slots.entry(address).or_insert(Some(target));
+            if *known != Some(target) {
+                *known = None;
+            }
+        }
+    }
+
+    /// Unambiguous (data address, target) pairs in address order. Repeated
+    /// targets remain distinct. Gaps are significant, even within a section.
+    pub fn callback_slots(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.slots
+            .iter()
+            .filter_map(|(&address, &target)| target.map(|value| (address, value)))
     }
 
     pub(super) fn table_candidates(

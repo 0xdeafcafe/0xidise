@@ -632,6 +632,11 @@ fn block(
     let cases = flow::cases(body, plan);
     let summary = interval::recognise(body, plan);
     let cleanups = cleanup::actions(body, plan, outer.len());
+    let indices = if plan.structure {
+        handles::actions(body, plan, outer.len())
+    } else {
+        Default::default()
+    };
     let mut scope = outer.to_vec();
     let last_access = body.ops.iter().rposition(|op| op.has_effect());
     let addresses: std::collections::BTreeMap<_, _> = plan
@@ -733,6 +738,31 @@ fn block(
                     .unwrap_or_else(|| site.field_name()),
             )
         });
+        if let Some(transfer) = &plan.transfer
+            && transfer.hidden.contains(&index)
+        {
+            if index == transfer.first {
+                let Access::Memory(memory) = access else {
+                    unreachable!()
+                };
+                let (view, _) = field.expect("validated field projection");
+                let destinations = transfer
+                    .addresses
+                    .iter()
+                    .map(|&v| resolve(v, &scope).text)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(
+                    out,
+                    "{indent}{view}.copy_fields_to({memory}, [{destinations}])?;"
+                )
+                .unwrap();
+            }
+            if op.produces_value() {
+                scope.push(None);
+            }
+            continue;
+        }
         if let Op::CheckTarget { actual, expected } = op {
             let actual = resolve(actual, &scope).text;
             writeln!(out, "{indent}if {actual} != {expected:#010x}u32 {{").unwrap();
@@ -789,7 +819,10 @@ fn block(
             continue;
         }
         let cleanup = cleanups.get(&i);
-        if matches!(cleanup, Some(cleanup::Action::Hide)) {
+        let handle = indices.get(&i);
+        if matches!(cleanup, Some(cleanup::Action::Hide))
+            || matches!(handle, Some(handles::Action::Hide))
+        {
             scope.push(None);
             continue;
         }
@@ -875,7 +908,27 @@ fn block(
             return;
         }
         let mut reduction_name = None;
-        let mut expr = if let Some(cleanup::Action::Reduce {
+        let mut expr = if let Some(&handles::Action::Index {
+            handle,
+            mask,
+            stride,
+        }) = handle
+        {
+            reduction_name = Some("entry_offset");
+            let input = resolve(handle, &scope);
+            Expr {
+                text: format!(
+                    "GuestHandle::<{mask:#x}, {stride}>::from_raw({}).byte_offset()",
+                    input.text
+                ),
+                ty,
+                atomic: true,
+                float: None,
+                signed: None,
+                inverse: None,
+                view: None,
+            }
+        } else if let Some(cleanup::Action::Reduce {
             name,
             method,
             left,
