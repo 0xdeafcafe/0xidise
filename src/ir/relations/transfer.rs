@@ -14,6 +14,7 @@ pub(crate) struct Transfer {
     pub first: usize,
     pub hidden: BTreeSet<usize>,
     pub addresses: Vec<Value>,
+    pub destination: Option<Value>,
 }
 
 fn inspect(f: &Function, p: &Plan, view: &str) -> Option<(Vec<Field>, Transfer)> {
@@ -33,6 +34,7 @@ fn inspect(f: &Function, p: &Plan, view: &str) -> Option<(Vec<Field>, Transfer)>
         first,
         hidden: BTreeSet::new(),
         addresses: Vec::new(),
+        destination: None,
     };
     let ops = &f.body.ops;
     let mut slot = f.inputs.len() + ops[..first].iter().filter(|op| op.produces_value()).count();
@@ -98,10 +100,58 @@ fn inspect(f: &Function, p: &Plan, view: &str) -> Option<(Vec<Field>, Transfer)>
     Some((fields, group))
 }
 
-fn method(fields: &[Field]) -> String {
+// Trace only constant displacements. Even two loads from the same
+// address introduce different roots because memory reads are observable.
+fn relative(inputs: usize, ops: &[Op], addresses: &[Value]) -> Option<(Value, Vec<u32>)> {
+    use Binary::{Add, Sub};
+    use Value::{Literal, Slot};
+    let mut roots: Vec<_> = (0..inputs).map(|i| (i, 0u32)).collect();
+    for &op in ops.iter().filter(|op| op.produces_value()) {
+        let root = match op {
+            Op::Binary(Add, Slot(i), Literal(Type::U32, n))
+            | Op::Binary(Add, Literal(Type::U32, n), Slot(i)) => {
+                let (base, offset) = roots[i];
+                (base, offset.wrapping_add(n as u32))
+            }
+            Op::Binary(Sub, Slot(i), Literal(Type::U32, n)) => {
+                let (base, offset) = roots[i];
+                (base, offset.wrapping_sub(n as u32))
+            }
+            _ => (roots.len(), 0),
+        };
+        roots.push(root);
+    }
+    let Slot(first) = *addresses.first()? else {
+        return None;
+    };
+    let (base, initial) = roots[first];
+    let mut offsets = Vec::with_capacity(addresses.len());
+    for &address in addresses {
+        let Slot(i) = address else { return None };
+        let (source, offset) = roots[i];
+        if source != base {
+            return None;
+        }
+        offsets.push(offset.wrapping_sub(initial));
+    }
+    // Choose an existing live address even if the stores are out of
+    // order or the first displacement straddles the u32 wrap point.
+    let anchor = (0..offsets.len()).min_by_key(|&i| offsets[i] as i32)?;
+    let start = offsets[anchor];
+    for offset in &mut offsets {
+        *offset = offset.wrapping_sub(start);
+    }
+    Some((addresses[anchor], offsets))
+}
+
+fn method(fields: &[Field], offsets: Option<&[u32]>) -> String {
+    let parameter = if offsets.is_some() {
+        "destination: u32".to_owned()
+    } else {
+        format!("destinations: [u32; {}]", fields.len())
+    };
     let mut code = format!(
-        "    fn copy_fields_to<E>(self, memory: &mut impl Memory<Error = E>, destinations: [u32; {}]) -> Result<(), E> {{\n",
-        fields.len()
+        "    fn copy_fields_to<E>(self, memory: &mut impl Memory<Error = E>, {parameter}) -> Result<(), E> {{\n"
     );
     for (i, f) in fields.iter().enumerate() {
         let bits = f.ty.bits();
@@ -111,7 +161,12 @@ fn method(fields: &[Field]) -> String {
             (_, 32) => String::new(),
             _ => " as u32".into(),
         };
-        writeln!(code,"        let value = self.{}(memory)?{cast};\n        memory.write(destinations[{i}], {width}, value)?;",f.name).unwrap();
+        let address = match offsets.map(|v| v[i]) {
+            Some(0) => "destination".to_owned(),
+            Some(n) => format!("destination.wrapping_add({n})"),
+            None => format!("destinations[{i}]"),
+        };
+        writeln!(code,"        let value = self.{}(memory)?{cast};\n        memory.write({address}, {width}, value)?;",f.name).unwrap();
     }
     code.push_str("        Ok(())\n    }\n}");
     code
@@ -145,10 +200,62 @@ pub(super) fn factor(graph: &mut LinkedGraph, bodies: &mut [(u32, Function, Plan
         if rows.iter().any(|(fields, _)| *fields != rows[0].0) {
             continue;
         }
+        let destinations = v
+            .functions
+            .iter()
+            .zip(&rows)
+            .map(|(id, (_, t))| {
+                let f = &bodies[ids[id]].1;
+                relative(f.inputs.len(), &f.body.ops[..t.first], &t.addresses)
+            })
+            .collect::<Option<Vec<_>>>();
+        let offsets = if let Some(destinations) = &destinations
+            && let Some((_, layout)) = destinations.first()
+            && destinations.iter().all(|(_, other)| other == layout)
+        {
+            for ((_, t), (address, _)) in rows.iter_mut().zip(destinations) {
+                t.destination = Some(*address);
+            }
+            Some(layout.as_slice())
+        } else {
+            None
+        };
         v.source.pop();
-        v.source.push_str(&method(&rows[0].0));
+        v.source.push_str(&method(&rows[0].0, offsets));
         for (id, (_, transfer)) in v.functions.iter().zip(rows.drain(..)) {
             bodies[ids[id]].2.transfer = Some(Box::new(transfer));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Binary::{Add, Sub};
+    use Value::Slot;
+
+    #[test]
+    fn offsets_follow_store_order_across_wrap_and_repeated_writes() {
+        let ops = [
+            Op::Binary(Sub, Slot(0), 4u32.into()),
+            Op::StoreFence,
+            Op::Binary(Add, 12u32.into(), Slot(1)),
+            Op::Binary(Add, Slot(0), 4u32.into()),
+        ];
+        let addresses = [Slot(0), Slot(1), Slot(3), Slot(2), Slot(0)];
+        assert_eq!(
+            relative(1, &ops, &addresses),
+            Some((Slot(1), vec![4, 0, 8, 12, 4]))
+        );
+    }
+
+    #[test]
+    fn never_coalesce_independent_reads_or_distinct_arguments() {
+        let load = Op::Load {
+            address: Slot(0),
+            ty: Type::U32,
+        };
+        assert_eq!(relative(1, &[load, load], &[Slot(1), Slot(2)]), None);
+        assert_eq!(relative(2, &[], &[Slot(1), Slot(0)]), None);
     }
 }

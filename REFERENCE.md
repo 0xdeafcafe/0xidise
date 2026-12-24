@@ -307,7 +307,11 @@ Pass `--recover-structure` on a binary or use `Linker::with_structural_recovery(
 
 [Shared views](src/ir/relations.rs) require matching field methods and access order. Each pair needs at least two clues from matching displacements after label callbacks, shared global reads, strings and direct callees. Repeated callbacks lose their position evidence. The [pair model](TRAINING.md#training-shared-views) must score every pair in the group at least 0.95. A match suggests a useful common interface. It doesn't establish the original class or its lifetime.
 
-A `GuestHandle<MASK, STRIDE>` keeps all 32 bits and computes only the masked, wrapping byte offset. Guest addresses can alias. Reads and writes still borrow the memory adapter for each operation. Shared copy methods preserve the order of every access, including the first one that faults. The name `copy_fields` applies to the whole function only when the copy covers all effects and the function returns a destination address. Standalone emitters can use `RustFunction::uses_handle()` and include `HANDLE_SOURCE` once.
+When at least two functions use the same [table layout](src/ir/tables.rs), the exporter moves its mask, stride and offsets into a shared descriptor. Each lookup rereads the root pointer, optional base and entry in order. A store, fence or unrelated read between those loads prevents folding. One-off index calculations stay inline. Multiplication wraps unless the mask proves it fits.
+
+The descriptor stores no guest values. Changes are visible on the [next lookup](tests/tables.rs), including after a write through an alias. Each CLI invocation analyses its input and profile afresh and requires a new output directory. Model weights are embedded at build time. Rebuild after changing weights. When using the IR API, start a new `Linker` for each changed program. Within one program a linker deliberately reuses registered dependencies.
+
+Shared copies take one destination when the relative offsets match across all callers. Independent addresses keep the array form. Consecutive word clears become loops, including every repeated pass. Reads and writes can alias and any one can fault. The enclosing function gets the name `write_record` only when it clears and fills one returned record and performs no other writes or calls.
 
 ## Learned cleanup
 

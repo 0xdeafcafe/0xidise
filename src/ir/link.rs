@@ -378,6 +378,7 @@ impl Linker {
             if style == Style::Named {
                 if let Some(context) = &self.structure {
                     relations::recover(&mut graph, &mut bodies, &pending.symbols, context);
+                    tables::recover(&mut bodies, &pending.symbols);
                 }
                 let mut used: BTreeSet<_> =
                     self.definitions.values().map(Signature::name).collect();
@@ -389,7 +390,9 @@ impl Linker {
                     let symbol = match path {
                         Some(path) if used.insert(path.clone()) => path,
                         Some(path)
-                            if plan.transfer.is_some() && path.ends_with("::copy_fields") =>
+                            if plan.transfer.is_some()
+                                && (path.ends_with("::copy_fields")
+                                    || path.ends_with("::write_record")) =>
                         {
                             let mut unique = format!("{path}_{id:08x}");
                             while !used.insert(unique.clone()) {

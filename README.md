@@ -181,6 +181,14 @@ let length_squared = Float32::length_squared([x, y]);
 
 With [`--recover-structure`](REFERENCE.md#structural-recovery), three Halo 2 callbacks share one `copy_fields_to` method. Each sits `0x64` bytes after a label callback (`projectile`, `turret` or `weapon`), reads the same global and copies the same four fields in order. `relations.tsv` shows why the [network](TRAINING.md#training-shared-views) grouped them.
 
+Here's the lookup in `weapon::write_record`. The table holds the layout. It reads through the current pointer every time, even if the last call used the same handle.
+
+```rust
+let handle = memory.read(stack.wrapping_add(4), 4)?;
+let source = SharedProjectileTurretWeaponFields(TABLE_004E0300.lookup(memory, handle)?);
+source.copy_fields_to(memory, destination)?;
+```
+
 [Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.
 
 ## What if I don't have the DLL?

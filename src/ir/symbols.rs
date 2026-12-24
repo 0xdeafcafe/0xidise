@@ -146,6 +146,29 @@ impl Symbols {
         {
             return Some(format!("{topic}::copy_fields"));
         }
+        // Name the enclosing operation only when the entire write set is
+        // a clear of the returned record followed by a copy into that record.
+        if prefix == "sub"
+            && let Some(copy) = &plan.transfer
+            && let Some(base) = copy.destination
+            && matches!(f.body.exit,Exit::Return(v) | Exit::ReturnWithStack{value:v,..} if v==base)
+            && let Some(topic) = self.modules.get(&id).filter(|m| module_name(m))
+        {
+            let clears = zero_runs::runs(&f.body, plan, f.inputs.len());
+            if !clears.is_empty()
+                && clears
+                    .iter()
+                    .all(|run| run.base == base && *run.stores.last().unwrap() < copy.first)
+                && f.body.ops.iter().enumerate().all(|(i, op)| {
+                    !op.has_effect()
+                        || matches!(op, Op::Load { .. })
+                        || copy.hidden.contains(&i)
+                        || clears.iter().any(|r| r.stores.contains(&i))
+                })
+            {
+                return Some(format!("{topic}::write_record"));
+            }
+        }
         if !plan.calls
             && plan.writes
             && let Some(path) = field_initializer(&f.body, plan)
@@ -201,6 +224,7 @@ impl LinkedGraph {
     pub fn source(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
+        tables::emit(self, &mut out);
         if self.functions.values().any(|f| f.divides) {
             out.push_str(DIVISION_SOURCE);
         }
@@ -228,6 +252,7 @@ impl LinkedGraph {
             writeln!(out, "pub mod {module} {{").unwrap();
             let mut imports = std::collections::BTreeSet::new();
             for &(id, f) in &functions {
+                imports.extend(f.tables.keys().map(String::as_str));
                 if f.checks_target {
                     imports.insert("TargetError");
                 }

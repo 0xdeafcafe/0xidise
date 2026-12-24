@@ -220,6 +220,7 @@ impl LinkedGraph {
         let mut files = Files::default();
         let host = self.functions.values().any(|f| f.calls_host);
         let mut runtime = MEMORY_SOURCE.to_string();
+        super::tables::emit(self, &mut runtime);
         if self.functions.values().any(|f| f.divides) {
             runtime.push_str(super::DIVISION_SOURCE);
         }
@@ -473,6 +474,7 @@ impl Unit<'_> {
                 || f.writes_memory
                 || f.uses_wide_memory
                 || f.calls_host
+                || !f.tables.is_empty()
                 || f.uses_handle()
                 || f.uses_float32()
                 || f.uses_extended()
@@ -574,6 +576,7 @@ impl Unit<'_> {
                 let path = format!("{dir}/src/{file}");
                 let mut uses = BTreeSet::new();
                 for &(id, f) in part {
+                    uses.extend(f.tables.keys().map(|name| format!("::ox_runtime::{name}")));
                     if f.checks_target {
                         uses.insert("::ox_runtime::TargetError".to_owned());
                     }

@@ -20,6 +20,9 @@ pub use float32::Float32;
 mod flow;
 mod guest_handle;
 mod handles;
+mod tables;
+pub use tables::RecoveredTable;
+mod zero_runs;
 pub use guest_handle::GuestHandle;
 pub const HANDLE_SOURCE: &str = include_str!("ir/guest_handle.rs");
 mod relations;
@@ -488,6 +491,8 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub struct RustFunction {
+    /// Global table descriptors required by the emitted function.
+    pub tables: std::collections::BTreeMap<String, RecoveredTable>,
     /// Path from the generated root module. See [LinkedGraph::source].
     pub symbol: String,
     pub source: String,

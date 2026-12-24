@@ -607,6 +607,92 @@ fn join(
     }
 }
 
+// The replaced stores no longer need one temporary address per field.
+// Keep any address that is still live outside the group, including child arms.
+#[derive(Default)]
+struct Compact {
+    clears: std::collections::BTreeMap<usize, Option<(Value, usize, usize)>>,
+    hidden: std::collections::BTreeSet<usize>,
+    handles: std::collections::BTreeSet<usize>,
+}
+fn compact(
+    body: &Block,
+    plan: &Plan,
+    outer: usize,
+    indices: &std::collections::BTreeMap<usize, handles::Action>,
+) -> Compact {
+    let mut result = Compact::default();
+    if !plan.structure {
+        return result;
+    }
+    for l in plan.lookups.values() {
+        result.hidden.extend(&l.hidden);
+    }
+    for action in indices.values() {
+        if let handles::Action::Index {
+            handle: Value::Slot(i),
+            ..
+        } = action
+        {
+            result.handles.insert(*i);
+        }
+    }
+    let mut removed = std::collections::BTreeMap::<usize, usize>::new();
+    let mut discard = |address: Value| {
+        if let Value::Slot(i) = address {
+            *removed.entry(i).or_default() += 1;
+        }
+    };
+    let mut previous: Option<(usize, usize)> = None;
+    for run in zero_runs::runs(body, plan, outer) {
+        let start = run.stores[0];
+        let last = *run.stores.last().unwrap();
+        // Keep the number of passes. The second clear can fault independently.
+        if let Some((head, end)) = previous
+            && !body.ops[end + 1..start].iter().any(|op| op.has_effect())
+            && let Some(Some((base, count, passes))) = result.clears.get_mut(&head)
+            && *base == run.base
+            && *count == run.stores.len()
+        {
+            *passes += 1;
+            result.clears.insert(start, None);
+            previous = Some((head, last));
+        } else {
+            result
+                .clears
+                .insert(start, Some((run.base, run.stores.len(), 1)));
+            previous = Some((start, last));
+        }
+        for &i in &run.stores[1..] {
+            let Op::Store { address, .. } = body.ops[i] else {
+                unreachable!()
+            };
+            result.clears.insert(i, None);
+            discard(address);
+        }
+    }
+    if let Some(t) = &plan.transfer
+        && let Some(base) = t.destination
+    {
+        for &v in &t.addresses {
+            if v != base {
+                discard(v);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        for (i, op) in body.ops.iter().filter(|op| op.produces_value()).enumerate() {
+            let slot = outer + i;
+            if removed.get(&slot) == Some(&plan.uses[slot])
+                && matches!(op, Op::Binary(Binary::Add | Binary::Sub, ..))
+            {
+                result.hidden.insert(slot);
+            }
+        }
+    }
+    result
+}
+
 fn block(
     body: &Block,
     plan: &Plan,
@@ -637,6 +723,7 @@ fn block(
     } else {
         Default::default()
     };
+    let compact = compact(body, plan, outer.len(), &indices);
     let mut scope = outer.to_vec();
     let last_access = body.ops.iter().rposition(|op| op.has_effect());
     let addresses: std::collections::BTreeMap<_, _> = plan
@@ -714,6 +801,41 @@ fn block(
             }
             continue;
         }
+        if op.produces_value() && compact.hidden.contains(&scope.len()) {
+            scope.push(None);
+            continue;
+        }
+        if let Some(clear) = compact.clears.get(&index) {
+            if let Some((base, count, passes)) = clear {
+                let Access::Memory(memory) = access else {
+                    unreachable!()
+                };
+                let base = resolve(*base, &scope).atom();
+                let offset = fresh_name("offset", &scope);
+                let bytes = count * 4;
+                let pad = if *passes > 1 {
+                    writeln!(out, "{indent}for _ in 0..{passes} {{").unwrap();
+                    "    "
+                } else {
+                    ""
+                };
+                writeln!(
+                    out,
+                    "{indent}{pad}for {offset} in (0..{bytes}u32).step_by(4) {{"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}{pad}    {memory}.write({base}.wrapping_add({offset}), 4, 0)?;"
+                )
+                .unwrap();
+                writeln!(out, "{indent}{pad}}}").unwrap();
+                if *passes > 1 {
+                    writeln!(out, "{indent}}}").unwrap();
+                }
+            }
+            continue;
+        }
         let label = plan.labels.get(&index);
         let field = plan.fields.get(&index).map(|site| {
             let base = resolve(Value::Slot(site.slot), &scope);
@@ -746,15 +868,20 @@ fn block(
                     unreachable!()
                 };
                 let (view, _) = field.expect("validated field projection");
-                let destinations = transfer
-                    .addresses
-                    .iter()
-                    .map(|&v| resolve(v, &scope).text)
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let destinations = if let Some(destination) = transfer.destination {
+                    resolve(destination, &scope).text
+                } else {
+                    let values = transfer
+                        .addresses
+                        .iter()
+                        .map(|&v| resolve(v, &scope).text)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("[{values}]")
+                };
                 writeln!(
                     out,
-                    "{indent}{view}.copy_fields_to({memory}, [{destinations}])?;"
+                    "{indent}{view}.copy_fields_to({memory}, {destinations})?;"
                 )
                 .unwrap();
             }
@@ -875,11 +1002,21 @@ fn block(
         // guest address (including null checks and calls) use its word.
         let nested = load && plan.fields.get(&index).is_some_and(|s| s.typed_pointer);
         let suffix = if nested { "_view" } else { "" };
-        let getter = field.as_ref().map(|(view, field)| match access {
-            Access::Reader => format!("{view}.read_{field}{suffix}(&mut read)"),
-            Access::Memory(name) => format!("{view}.{field}{suffix}({name})"),
-            Access::Pure | Access::Arithmetic => unreachable!(),
-        });
+        let getter = if let Some(lookup) = plan.lookups.get(&index) {
+            let handle = resolve(lookup.handle, &scope).text;
+            let name = &lookup.name;
+            Some(match access {
+                Access::Memory(memory) => format!("{name}.lookup({memory}, {handle})"),
+                Access::Reader => format!("{name}.lookup_with(&mut read, {handle})"),
+                _ => unreachable!(),
+            })
+        } else {
+            field.as_ref().map(|(view, field)| match access {
+                Access::Reader => format!("{view}.read_{field}{suffix}(&mut read)"),
+                Access::Memory(name) => format!("{view}.{field}{suffix}({name})"),
+                Access::Pure | Access::Arithmetic => unreachable!(),
+            })
+        };
         if nested {
             let name = fresh_name(&format!("{}_record", field.as_ref().unwrap().1), &scope);
             writeln!(out, "{indent}let {name} = {}?;", getter.unwrap()).unwrap();
@@ -917,12 +1054,13 @@ fn block(
             reduction_name = Some("entry_offset");
             let input = resolve(handle, &scope);
             Expr {
-                text: format!(
-                    "GuestHandle::<{mask:#x}, {stride}>::from_raw({}).byte_offset()",
-                    input.text
-                ),
+                text: if mask.checked_mul(stride).is_some() {
+                    format!("({} & {mask:#x}) * {stride}", input.atom())
+                } else {
+                    format!("({} & {mask:#x}).wrapping_mul({stride})", input.atom())
+                },
                 ty,
-                atomic: true,
+                atomic: mask.checked_mul(stride).is_none(),
                 float: None,
                 signed: None,
                 inverse: None,
@@ -970,6 +1108,18 @@ fn block(
         } else {
             expression(op, ty, access, |v| resolve(v, &scope))
         };
+        if load
+            && let Some(transfer) = &plan.transfer
+            && plan.fields[&transfer.first].slot == i
+            && let Some(owner) = plan.labels[&transfer.first].owner.as_deref()
+        {
+            let name = fresh_name("source", &scope);
+            writeln!(out, "{indent}let {name} = {owner}({});", expr.text).unwrap();
+            expr.text = format!("{name}.0");
+            expr.view = Some(name);
+            scope.push(Some(expr));
+            continue;
+        }
         if load && plan.uses[i] == 0 {
             writeln!(out, "{indent}let _ = {};", expr.text).unwrap();
             scope.push(None);
@@ -984,12 +1134,14 @@ fn block(
         if load
             || plan.uses[i] > 1
             || (!returned
-                && (reduction_name.is_some() || location.is_some() || expr.text.len() > 56))
+                && (reduction_name.is_some()
+                    || (!plan.structure && location.is_some())
+                    || expr.text.len() > 56))
         {
-            let prefix = plan
-                .argument_roles
-                .get(&index)
-                .map(|role| role.name())
+            let prefix = (load && compact.handles.contains(&i))
+                .then_some("handle")
+                .or_else(|| plan.argument_roles.get(&index).map(|role| role.name()))
+                .or_else(|| plan.lookups.contains_key(&index).then_some("entry"))
                 .or(location.as_deref())
                 .or_else(|| addresses.get(&i).map(String::as_str))
                 .or_else(|| label.and_then(|l| l.field.as_deref()))
@@ -1627,7 +1779,24 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     }
     let mut linked_targets = Vec::new();
     collect(plan, &mut linked_targets);
+    fn collect_tables(
+        plan: &Plan,
+        source: &str,
+        out: &mut std::collections::BTreeMap<String, RecoveredTable>,
+    ) {
+        for l in plan.lookups.values() {
+            if source.contains(&format!("{}.lookup", l.name)) {
+                out.insert(l.name.clone(), l.table);
+            }
+        }
+        for child in &plan.children {
+            collect_tables(child, source, out);
+        }
+    }
+    let mut tables = Default::default();
+    collect_tables(plan, &source, &mut tables);
     RustFunction {
+        tables,
         symbol: symbol.to_owned(),
         source,
         used_inputs,

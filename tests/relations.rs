@@ -247,7 +247,10 @@ fn compiled_index_preserves_wrapping_addresses_and_read_errors() {
     };
     assert!(!link(Linker::default()).source().contains("GuestHandle"));
     let source = link(Linker::default().with_structural_recovery(&StringIndex::default())).source();
-    assert!(source.contains("GuestHandle::<"), "{source}");
+    assert!(
+        source.contains("(raw & 0xffff).wrapping_mul(65538)"),
+        "{source}"
+    );
     let driver = r#"
 fn main(){
     for raw in [0u32,1,0x1234_5678,0xffff_ffff] {
@@ -264,4 +267,36 @@ fn main(){
 }
 "#;
     common::compile_and_run("structural-index", &format!("{source}\n{driver}"));
+}
+
+#[test]
+fn cleared_record_uses_one_destination_and_a_scoped_name() {
+    let graph = callbacks(|_, defs, _| {
+        for id in [0x101, 0x201, 0x301] {
+            let f = defs.get_mut(&id).unwrap();
+            // The three independent inputs become offsets on d0. Keep slot
+            // numbers stable by defining those three addresses at entry.
+            f.inputs.truncate(2);
+            let mut prefix = vec![];
+            for offset in [4u32, 8, 12] {
+                prefix.push(Op::Binary(Binary::Add, Slot(1), offset.into()));
+            }
+            for address in [1, 2, 3, 4, 1, 2, 3, 4] {
+                prefix.push(Op::Store {
+                    address: Slot(address),
+                    value: 0u32.into(),
+                });
+            }
+            f.body.ops.splice(..0, prefix);
+        }
+    });
+    let f = &graph.functions[&0x201];
+    assert_eq!(f.symbol, "pump::write_record", "{}", f.source);
+    assert!(f.source.contains("for _ in 0..2"));
+    assert!(
+        f.source.contains(".copy_fields_to(memory, d0)?;"),
+        "{}",
+        f.source
+    );
+    assert!(!graph.source().contains("destinations: ["));
 }
