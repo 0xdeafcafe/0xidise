@@ -1,8 +1,8 @@
 # Training the models
 
-The binary frontend and the IR API share four weight files. Each trainer generates its own labelled examples in Rust. No game files, symbol maps, GPU or model service required.
+The binary frontend and the IR API share five weight files. Each trainer generates its own labelled examples in Rust. No game files, symbol maps, GPU or model service required.
 
-The networks suggest names, layouts and operations. The [emitter](src/ir/emit.rs) writes Rust. A high score alone can't justify a rewrite. For example, [interval analysis](src/ir/interval.rs) checks what a suspected clamp actually returns.
+The networks suggest names, layouts, operations and groups of related functions. The [emitter](src/ir/emit.rs) writes Rust. A high score alone can't justify a rewrite. For example, [interval analysis](src/ir/interval.rs) checks what a suspected clamp actually returns.
 
 ## Where to make a change
 
@@ -12,8 +12,25 @@ The networks suggest names, layouts and operations. The [emitter](src/ir/emit.rs
 | `concepts.bin` | [concepts](examples/train_concepts.rs) generates 50,000 typed functions for contains, min, max, clamp, counter and unknown. Near misses change the compared operand, signedness or store. | [20 relationships](src/ir/concepts/features.rs) → 24 hidden → 6 classes | [concepts](tests/concepts.rs) |
 | `topics.bin` | [topics](examples/train_topics.rs) invents subsystems, strings, calls and callback tables. The generator knows which group owns each function. | [Five binary classifiers](src/ir/topics/features.rs) rank candidate module names | [symbols](tests/symbols.rs) |
 | `layouts.bin` | [layouts](examples/train_layouts.rs) generates 96,000 table and callback pairs. Shared callbacks, missing fields and mismatched offsets supply negative examples. | [16 table and access facts](src/ir/layouts/features.rs) → 16 hidden → 2 classes | [binary fixtures](tests/binary.rs) |
+| `islands.bin` | [islands](examples/train_islands.rs) generates modules, private resources and shared services. A pair is positive if both functions come from the same module. | [12 shared-use features](src/ir/islands/features.rs) → 12 hidden → 2 classes | [island tests](tests/island_model.rs) |
 
 For example, if log messages keep turning into module names, start with `train_evidence` in the topic trainer. Use the same word in a label and in unrelated prose. Add a test with a different word. The network sees patterns in how a term is used. It doesn't learn a list of game-specific names.
+
+## Training the island model
+
+```sh
+out=$(mktemp -d)
+cargo run --quiet --release --offline --example train_islands > "$out/islands.bin" 2> "$out/scores.tsv" &&
+    cmp models/islands.bin "$out/islands.bin"
+```
+
+The trainer fits 500 candidates. Each starts with fresh weights and gets four ordinary graphs, four with extra shared services and 8,192 SGD updates. The initial weights and sampling use a different counter stream from either set of graphs. The high 32 bits identify the stream. The low 32 bits count draws.
+
+All candidates see the same 48 validation graphs at scoring time. Keep the highest F0.5 with at least 97% precision there. An exact tie goes to the first model. If none qualify, training fails. The exporter only loads the 728-byte winner.
+
+The last four rows compare the eligibility filter alone with the selected model on two fresh sets of 48 graphs. `stress` has more shared services. Precision counts same-module pairs among accepted pairs. Recall counts matches among same-module pairs that share at least one retained observation. These are synthetic pair scores. They don't measure final crate accuracy.
+
+If a test result informs a change, reserve new test seeds before the next evaluation. Check the same images with `learned_islands` on and off. Compare function bodies, names, ordered calls and cross-crate dependencies. Inspect `islands.tsv` for misleading joins and check that unrelated files stayed put.
 
 ## Retrain one
 
@@ -26,7 +43,7 @@ cargo run --release --offline --example train_topics > "$out/topics.bin" &&
     cmp models/topics.bin "$out/topics.bin"
 ```
 
-With unchanged sources and the same toolchain and platform, expect a byte match. A different math library can change floating-point results. To [check all four](REFERENCE.md#rebuilding-the-models), run the loop in the reference.
+With unchanged sources and the same toolchain and platform, expect a byte match. A different math library can change floating-point results. To [check all five](REFERENCE.md#rebuilding-the-models), run the loop in the reference.
 
 After changing a trainer, inspect the candidate before replacing the tracked file. An interrupted redirect straight into `models/` would truncate the current weights. For a change that keeps the same architecture, check the byte count first.
 
@@ -46,7 +63,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses a fixed xorshift seed per trainer, one ReLU hidden layer, softmax cross-entropy and single-example SGD at 0.015. Each run starts from fresh weights. Only binary weights go to stdout. Log diagnostics to stderr.
+[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer, softmax cross-entropy and single-example SGD at 0.015. All trainers except islands use fixed xorshift seeds. Each run starts from fresh weights. Only binary weights go to stdout. Log diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 
@@ -67,4 +84,4 @@ The [topic reader](src/ir/topics.rs) expects these networks concatenated in **fi
 | Callback table | 5 → 8 → 2 | 264 |
 | Local string evidence | 16 → 12 → 2 | 920 |
 
-The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these four files.
+The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these five files.

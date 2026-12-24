@@ -20,6 +20,8 @@ pub struct Project {
 struct Unit<'a> {
     functions: BTreeMap<u32, &'a RustFunction>,
     views: Vec<&'a RecoveredStruct>,
+    // Original page in a fallback crate, or the head of a small island.
+    pages: BTreeMap<u32, u32>,
 }
 
 #[derive(Default)]
@@ -36,10 +38,24 @@ impl LinkedGraph {
     /// Every directly linked definition must be present. Unresolved host
     /// boundaries use the shared guest interface and keep their error paths.
     pub fn write_project(&self, dir: &Path) -> io::Result<Project> {
-        self.write_workspace(dir, None, &[])
+        self.write_workspace(dir, None, &[], None)
     }
 
-    fn packages(&self) -> io::Result<BTreeMap<String, Unit<'_>>> {
+    /// Use the same grouping evidence as a binary export. Existing symbols,
+    /// dependencies and function bodies remain authoritative.
+    pub fn write_project_with_index(
+        &self,
+        dir: &Path,
+        index: &super::StringIndex,
+    ) -> io::Result<Project> {
+        self.write_workspace(dir, None, &[], Some(index))
+    }
+
+    fn packages(
+        &self,
+        index: Option<&super::StringIndex>,
+        report: &mut String,
+    ) -> io::Result<BTreeMap<String, Unit<'_>>> {
         let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
         for (&id, f) in &self.functions {
             for &target in &f.linked_targets {
@@ -84,8 +100,58 @@ impl LinkedGraph {
             name.clone()
         };
         let mut units = BTreeMap::<String, Unit>::new();
-        for island in self.partition(Some(&shared)) {
+        let islands = self.partition(Some(&shared));
+        // Allocate fallback names and pages before lifting groups out.
+        // Otherwise removing one writer can rename thousands of later files.
+        let mut fallback = BTreeMap::new();
+        let mut layout = BTreeMap::<String, BTreeSet<u32>>::new();
+        for island in &islands {
             let (&id, first) = island.functions.first_key_value().unwrap();
+            let size = island.functions.len();
+            if shared.contains(&id)
+                || size >= 8
+                || island.functions.values().any(|f| f.symbol.contains("::"))
+            {
+                continue;
+            }
+            let role = if size > 1 || !first.linked_targets.is_empty() {
+                "linked"
+            } else if first.calls_host {
+                "external"
+            } else if first.writes_memory {
+                "writers"
+            } else if first.reads_memory {
+                "readers"
+            } else {
+                "pure"
+            };
+            let name = bucket(role, size, id);
+            layout
+                .entry(name.clone())
+                .or_default()
+                .extend(island.functions.keys().copied());
+            fallback.insert(id, name);
+        }
+        let mut pages = BTreeMap::new();
+        for ids in layout.values() {
+            let (mut page, mut count, mut bytes) = (0, 0, 0);
+            for &id in ids {
+                if count == 0 || full(count, bytes) {
+                    page = id;
+                    count = 0;
+                    bytes = 0;
+                }
+                pages.insert(id, page);
+                count += 1;
+                bytes += self.functions[&id].source.len();
+            }
+        }
+        let grouped = match index {
+            Some(index) => super::islands::group::combine(islands, index, &shared, report),
+            None => islands.into_iter().map(|i| (i, false)).collect(),
+        };
+        for (island, learned) in grouped {
+            let id = *island.functions.first_key_value().unwrap().0;
             let topics: BTreeSet<_> = island
                 .functions
                 .values()
@@ -102,24 +168,32 @@ impl LinkedGraph {
                 if topics.len() == 1 {
                     format!("topic_{topic}")
                 } else if topics.len() <= 3 && topics.iter().map(|s| s.len()).sum::<usize>() <= 60 {
-                    format!("group_{}", topics.into_iter().collect::<Vec<_>>().join("_"))
+                    format!(
+                        "group_{}",
+                        topics.iter().copied().collect::<Vec<_>>().join("_")
+                    )
                 } else {
                     format!("group_{id:08x}")
                 }
-            } else if island.functions.len() >= 8 {
+            } else if learned && island.functions.len() < 4 {
+                bucket("related", island.functions.len(), id)
+            } else if learned || island.functions.len() >= 8 {
                 format!("group_{id:08x}")
-            } else if island.functions.len() > 1 || !first.linked_targets.is_empty() {
-                bucket("linked", island.functions.len(), id)
-            } else if first.calls_host {
-                bucket("external", 1, id)
-            } else if first.writes_memory {
-                bucket("writers", 1, id)
-            } else if first.reads_memory {
-                bucket("readers", 1, id)
             } else {
-                bucket("pure", 1, id)
+                fallback
+                    .remove(&id)
+                    .expect("fallback assigned before grouping")
             };
             let unit = units.entry(name).or_default();
+            if learned && topics.is_empty() && island.functions.len() < 4 {
+                unit.pages.extend(island.functions.keys().map(|&f| (f, id)));
+            } else if !learned && topics.is_empty() {
+                for &f in island.functions.keys() {
+                    if let Some(&page) = pages.get(&f) {
+                        unit.pages.insert(f, page);
+                    }
+                }
+            }
             unit.functions.extend(island.functions);
             unit.views.extend(island.structs);
         }
@@ -131,11 +205,13 @@ impl LinkedGraph {
         dir: &Path,
         hooks: Option<&str>,
         reports: &[(&str, String)],
+        context: Option<&super::StringIndex>,
     ) -> io::Result<Project> {
         if self.functions.is_empty() {
             return Err(invalid("no supported functions"));
         }
-        let units = self.packages()?;
+        let mut grouping = String::new();
+        let units = self.packages(context, &mut grouping)?;
         let mut project = Project {
             crates: units.len(),
             functions: self.functions.len(),
@@ -301,11 +377,19 @@ impl LinkedGraph {
             writeln!(readme, "\n[{file}]({file})").unwrap();
             files.add(file, text.clone());
         }
+        if context.is_some() {
+            readme.push_str("\n[Island evidence](islands.tsv) lists grouping hints accepted by the workspace writer.\n");
+            files.add("islands.tsv", grouping);
+        }
         files.add("README.md", readme);
         files.add(".gitignore", "/target/\n".into());
         files.save(dir)?;
         Ok(project)
     }
+}
+
+fn full(functions: usize, bytes: usize) -> bool {
+    functions >= 32 || bytes >= 48 * 1024
 }
 
 fn manifest(name: &str) -> String {
@@ -411,23 +495,31 @@ impl Unit<'_> {
             }
             files.add(&format!("{dir}/src/views/mod.rs"), views);
         }
-        let mut groups = BTreeMap::<Option<&str>, Vec<(u32, &RustFunction)>>::new();
+        let mut groups = BTreeMap::<(Option<&str>, Option<u32>), Vec<(u32, &RustFunction)>>::new();
         for (&id, &f) in &self.functions {
             let topic = f.symbol.split_once("::").map(|p| p.0);
-            groups.entry(topic).or_default().push((id, f));
+            groups
+                .entry((topic, self.pages.get(&id).copied()))
+                .or_default()
+                .push((id, f));
         }
-        for (topic, functions) in groups {
+        for ((topic, reserved), functions) in groups {
             let mut start = 0;
             let mut pages = Vec::new();
             while start < functions.len() {
                 let mut end = start;
                 let mut size = 0;
-                while end < functions.len() && end - start < 32 && size < 48 * 1024 {
+                while end < functions.len() && !full(end - start, size) {
                     size += functions[end].1.source.len();
                     end += 1;
                 }
                 let part = &functions[start..end];
-                let page = format!("part_{:08x}", part[0].0);
+                let head = if start == 0 {
+                    reserved.unwrap_or(part[0].0)
+                } else {
+                    part[0].0
+                };
+                let page = format!("part_{head:08x}");
                 let file = if let Some(topic) = topic {
                     if start == 0 && end == functions.len() {
                         let file = format!("modules/{topic}.rs");

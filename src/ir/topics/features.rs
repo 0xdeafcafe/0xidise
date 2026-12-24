@@ -31,8 +31,10 @@ pub struct StringIndex {
     order: Vec<u32>,
     pub(super) strings: BTreeMap<u32, BTreeSet<String>>,
     neighbours: BTreeMap<u32, BTreeSet<u32>>,
-    calls: BTreeSet<(u32, u32)>,
-    tables: Vec<Vec<u32>>,
+    pub(super) calls: BTreeSet<(u32, u32)>,
+    pub(super) tables: Vec<Vec<u32>>,
+    pub(super) globals: std::sync::Arc<BTreeMap<u32, BTreeMap<u32, bool>>>,
+    excluded: BTreeSet<u32>,
 }
 
 #[derive(Default)]
@@ -113,6 +115,25 @@ impl StringIndex {
                 .or_default()
                 .insert(split_case(text));
         }
+    }
+
+    /// Uncertain function boundaries still count towards fanout but cannot
+    /// establish a learned group or supply a shared call witness.
+    pub fn exclude_from_grouping(&mut self, id: u32) {
+        self.excluded.insert(id);
+    }
+
+    pub(crate) fn excluded(&self, id: u32) -> bool {
+        self.excluded.contains(&id)
+    }
+
+    /// One vote per function at a fixed data address. A write subsumes a read.
+    pub fn global_access(&mut self, function: u32, address: u32, write: bool) {
+        *std::sync::Arc::make_mut(&mut self.globals)
+            .entry(address)
+            .or_default()
+            .entry(function)
+            .or_default() |= write;
     }
 
     pub fn call(&mut self, caller: u32, callee: u32) {

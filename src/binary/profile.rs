@@ -53,6 +53,8 @@ pub struct Analysis {
     pub nested_joins: bool,
     /// Retry cycles with control-flow based loop exit discovery.
     pub shared_loop_exits: bool,
+    /// Group related functions using the bundled island classifier.
+    pub learned_islands: bool,
     /// Recover bounded indirect branches with a runtime destination check.
     pub jump_tables: bool,
     /// Inline frame setup, teardown and stack probes that move the return address.
@@ -79,6 +81,7 @@ impl Default for Analysis {
             branch_joins: true,
             nested_joins: true,
             shared_loop_exits: true,
+            learned_islands: true,
             jump_tables: true,
             stack_helpers: true,
             runtime_stack_checks: true,

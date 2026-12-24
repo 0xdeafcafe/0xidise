@@ -1,5 +1,7 @@
 //! Partition the emitted Rust by static dependencies. These groups describe
 //! what can be compiled together, not ownership of the guest's memory.
+pub(super) mod features;
+pub(super) mod group;
 use super::{HostBoundary, LinkedGraph, RecoveredStruct, RustFunction};
 use std::collections::{BTreeMap, BTreeSet};
 

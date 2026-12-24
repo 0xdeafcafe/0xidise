@@ -62,6 +62,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.branch_joins` | [Share code after branches](#control-flow) and count flat continuations separately from nesting. On by default. |
 | `analysis.nested_joins` | Follow nested conditions when looking for a shared tail. Requires `branch_joins`. On by default. |
 | `analysis.shared_loop_exits` | Retry unresolved cycles using control flow to distinguish the loop body from its exits. On by default. |
+| `analysis.learned_islands` | Group related [workspace components](#splitting-the-output) and write `islands.tsv`. On by default. |
 | `analysis.jump_tables` | Lift [bounded jump tables](#jump-tables) into Rust. On by default. |
 | `analysis.stack_helpers` | Inline [frame helpers and stack probes](#image-and-calling-constraints) at direct calls. On by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
@@ -329,6 +330,14 @@ The [exporter](src/ir/project.rs) writes a library called `oxidised`. Import it 
 * Direct calls elsewhere, shared views and common module names keep functions together. Named groups and groups with at least eight functions get their own crates. Smaller groups share crates by behaviour, up to 1,024 functions each.
 * `ox_runtime` supplies the common memory and host interfaces. Two independent crates can still touch the same guest memory.
 
+The [island model](src/ir/islands/group.rs) looks for relationships between those components. A witness is a distinct common caller, callee, callback roster, string or fixed data address. Callers can contribute even when they fail to lift. A witness with more than 16 users is ignored. Repeated sites count once, and a read-only constant pool alone can't join functions. Above 131,072 distinct candidate pairs the exporter discards every hint and falls back to the dependency groups.
+
+The strongest eligible pair between two components must score at least 0.95. Groups merge in score order. Every pair of original components in the result needs its own supporting edge. The combined size is capped at 32 functions. Shared helpers, conflicting topics and the generic `labels` namespace stay out. An entry that overlaps a preceding instruction cannot contribute a shared caller or callee, and its component stays out of learned groups. IR adapters can mark such entries with `StringIndex::exclude_from_grouping`. This only changes placement. The emitted functions keep their symbols, bodies and calls.
+
+A learned group inherits an existing topic when available. Otherwise four or more functions get a crate. Pairs and triples get separate source pages in `related` crates. Reserving the original page boundaries keeps unrelated files stable. `islands.tsv` lists the root, supporting pair, score and witness counts. Scores are [trained on synthetic examples](TRAINING.md#training-the-island-model).
+
+For an IR adapter, supply the same evidence with `StringIndex::call`, `reference`, `callback_table` and `global_access(function, address, write)`. Pass the index to `graph.write_project_with_index(dir, &index)`. Plain `write_project` on a linked graph uses only the original grouping rules.
+
 Use [`graph.islands()`](src/ir/islands.rs) to inspect raw groups by direct calls and shared views before packaging.
 
 ```rust
@@ -443,11 +452,11 @@ Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::
 
 [Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)
 
-Run `git lfs pull` first. Compare all four bundled files with clean training runs.
+Run `git lfs pull` first. Compare all five bundled files with clean training runs.
 
 ```sh
 out=$(mktemp -d) || exit 1
-for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts; do
+for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands; do
     cargo run --release --offline --example "train_${pair%:*}" > "$out/weights.bin" || exit 1
     cmp "models/${pair#*:}.bin" "$out/weights.bin" || exit 1
 done

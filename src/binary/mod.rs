@@ -35,6 +35,7 @@ pub struct BlockedCall {
 }
 
 pub struct Translation {
+    context: crate::ir::StringIndex,
     evidence: BTreeMap<u32, discover::Evidence>,
     slots: externals::Slots,
     pub profile: Profile,
@@ -84,8 +85,15 @@ impl Translation {
             reports.push(("cleanup.tsv", self.cleanup_report()));
             reports.push(("bridge_targets.tsv", self.bridge_target_report()));
         }
-        self.graph
-            .write_workspace(dir, runtime.as_deref(), &reports)
+        self.graph.write_workspace(
+            dir,
+            runtime.as_deref(),
+            &reports,
+            self.profile
+                .analysis
+                .learned_islands
+                .then_some(&self.context),
+        )
     }
 
     /// List linked direct host edges and lifted indirect sites before branch folding.
@@ -495,6 +503,7 @@ pub fn translate_with_externals(
         .collect();
     bridges.retain(|id, _| reached.contains(id));
     Ok(Translation {
+        context: discovery.index,
         indirect_sites,
         cleanup_sources,
         evidence: discovery.evidence,

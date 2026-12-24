@@ -11,7 +11,7 @@ Wish I'd thought of this before rewriting Halo 2 the hard way.
 
 ## Give it a go
 
-You'll need Rust and [Git LFS](https://git-lfs.com/). The four model files get compiled into the binary. [How to train them](TRAINING.md).
+You'll need Rust and [Git LFS](https://git-lfs.com/). The five model files get compiled into the binary. [How to train them](TRAINING.md).
 
 ```sh
 git lfs pull
@@ -59,7 +59,7 @@ The [recogniser](src/ir/transforms.rs) found one such routine across the three g
 
 ## Where does it go?
 
-The Halo 2 export has 5,060 functions in 39 implementation crates, with 1,131 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 5,060 functions in 44 implementation crates, with 1,131 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -75,6 +75,7 @@ halo2-rust/
 │       ├── unit.rs
 │       └── weapon.rs
 ├── index.tsv                          address → crate, file, line and calls
+├── islands.tsv                        why two groups ended up together
 ├── entries.tsv                        what got through and what didn't
 ├── candidates.tsv                     why each address looks like a function
 ├── boundaries.tsv                     calls, branch targets and overlapping code
@@ -97,6 +98,8 @@ use ::ox_shared::compose_transform_00142a60;
 // ...
 let result = self::compose_transform_00142a60(local_104_addr, local_52_addr, local_176_addr, memory)?;
 ```
+
+In Halo 2, `000167a0` and `0001bd50` never call each other, but they touch ten of the same globals. The [island model](TRAINING.md#training-the-island-model) puts them and two neighbours in `group_000167a0`. `islands.tsv` shows why.
 
 Open the generated README to jump to the most used shared functions. Each crate links to its definitions and calls. The shared crate links back to the callers.
 
@@ -149,6 +152,7 @@ flowchart TD
     P --> I[Linked crates and source index]
     R -. external calls .-> T[Your host or generated hooks]
     N -. suggest names .-> R
+    N -. group related functions .-> P
 ```
 
 | Stage | What happens |
@@ -160,7 +164,7 @@ flowchart TD
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Recover `contains`, `min`, `max` and `clamp`. Trace floating-point products back to [matrices and transforms](src/ir/transforms.rs). |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings, calls and neighbouring callbacks. |
 | 7. [Emit Rust](src/ir/emit.rs) | Emit [shared branch tails](REFERENCE.md#control-flow) once. Recover [loops](src/binary/lift/loops.rs), early returns, short-circuit conditions and `match` arms from [jump tables](REFERENCE.md#jump-tables). |
-| 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together, pull out common helpers and link crates with Cargo path dependencies. |
+| 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together. A [neural net](TRAINING.md#training-the-island-model) groups functions that share callers, callbacks, strings or globals. Cargo path dependencies link the crates. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
 [Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.

@@ -308,3 +308,44 @@ impl StringIndex {
         result
     }
 }
+
+impl StringIndex {
+    pub(super) fn pairs(&self, keep: impl Fn(u32) -> bool) -> super::islands::features::Pairs {
+        use super::islands::features::{Kind, Pairs};
+        let mut pairs = Pairs::default();
+        let mut callers = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut callees = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for &(from, to) in &self.calls {
+            if !self.excluded(from) {
+                callers.entry(from).or_default().insert(to, false);
+            }
+            if !self.excluded(to) {
+                callees.entry(to).or_default().insert(from, false);
+            }
+        }
+        let mut strings = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for (&id, texts) in &self.strings {
+            for text in texts {
+                strings.entry(text).or_default().insert(id, false);
+            }
+        }
+        for users in callers.values() {
+            pairs.witness(Kind::Caller, users, &keep);
+        }
+        for users in callees.values() {
+            pairs.witness(Kind::Callee, users, &keep);
+        }
+        for users in strings.values() {
+            pairs.witness(Kind::Text, users, &keep);
+        }
+        for users in self.globals.values() {
+            pairs.witness(Kind::Global, users, &keep);
+        }
+        let unique: std::collections::BTreeSet<_> = self.tables.iter().collect();
+        for table in unique {
+            let users = table.iter().map(|&id| (id, false)).collect();
+            pairs.witness(Kind::Table, &users, &keep);
+        }
+        pairs
+    }
+}

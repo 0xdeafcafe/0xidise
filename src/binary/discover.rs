@@ -5,7 +5,10 @@ mod callbacks;
 use super::{image::Image, profile::Analysis};
 use crate::ir::StringIndex;
 pub use boundary::{Boundary, BoundaryKind};
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory,
+    InstructionInfoOptions, Mnemonic, OpAccess, OpKind, Register,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
@@ -25,6 +28,38 @@ pub(super) struct Discovery {
     pub code: BTreeMap<u32, Instruction>,
     pub strings: BTreeMap<u32, String>,
     pub index: StringIndex,
+}
+
+// Absolute data addresses may point into zero-filled storage outside the
+// file. Exclude import/dispatch slots and bit strings with a dynamic offset.
+fn global_write(
+    ins: &Instruction,
+    operand: u32,
+    info: &mut InstructionInfoFactory,
+) -> Option<bool> {
+    if ins.op_kind(operand) != OpKind::Memory
+        || ins.memory_base() != Register::None
+        || ins.memory_index() != Register::None
+        || ins.memory_displ_size() != 4
+        || ins.memory_displacement32() == 0
+        || ins.has_segment_prefix()
+        || ins.flow_control() != FlowControl::Next
+        || (matches!(
+            ins.mnemonic(),
+            Mnemonic::Bt | Mnemonic::Btc | Mnemonic::Btr | Mnemonic::Bts
+        ) && ins.op1_kind() == OpKind::Register)
+    {
+        return None;
+    }
+    let options =
+        InstructionInfoOptions::NO_MEMORY_USAGE | InstructionInfoOptions::NO_REGISTER_USAGE;
+    match info.info_options(ins, options).op_access(operand) {
+        OpAccess::Read | OpAccess::CondRead => Some(false),
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+            Some(true)
+        }
+        _ => None, // LEA, prefetch and other address-only operands
+    }
 }
 
 impl Image<'_> {
@@ -176,6 +211,7 @@ impl Image<'_> {
         // Attribute references along each entry's own control flow. A shared
         // tail may belong to several callers. Bound overlap on hostile input.
         let mut fuel = code.len().saturating_mul(8);
+        let mut info = InstructionInfoFactory::new();
         for &entry in &entries {
             let mut work = vec![entry];
             let mut seen = BTreeSet::new();
@@ -194,7 +230,13 @@ impl Image<'_> {
                             if ins.memory_base() == Register::None
                                 && ins.memory_index() == Register::None =>
                         {
-                            ins.memory_displacement32()
+                            let address = ins.memory_displacement32();
+                            if analysis.learned_islands
+                                && let Some(write) = global_write(ins, i, &mut info)
+                            {
+                                index.global_access(entry, address, write);
+                            }
+                            address
                         }
                         _ => continue,
                     };
@@ -232,6 +274,13 @@ impl Image<'_> {
             }
         }
         boundary::classify(self, &code, &mut evidence);
+        if analysis.learned_islands {
+            for (&id, source) in &evidence {
+                if !source.inside.is_empty() {
+                    index.exclude_from_grouping(id);
+                }
+            }
+        }
         Ok(Discovery {
             evidence,
             entries,
@@ -239,5 +288,37 @@ impl Image<'_> {
             strings,
             index,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_data_access_uses_operand_direction_and_rejects_address_only_uses() {
+        let mut info = InstructionInfoFactory::new();
+        let mut access = |bytes: &[u8]| {
+            let ins = Decoder::new(32, bytes, DecoderOptions::NONE).decode();
+            assert!(!ins.is_invalid());
+            (0..ins.op_count()).find_map(|i| global_write(&ins, i, &mut info))
+        };
+        assert_eq!(access(&[0xa1, 0, 0x40, 0, 0]), Some(false)); // load
+        assert_eq!(access(&[0xa3, 0, 0x40, 0, 0]), Some(true)); // store
+        assert_eq!(access(&[0x39, 5, 0, 0x40, 0, 0]), Some(false)); // cmp [addr],eax
+        assert_eq!(access(&[0xff, 5, 0, 0x40, 0, 0]), Some(true)); // inc [addr]
+        assert_eq!(access(&[0x0f, 0xb1, 5, 0, 0x40, 0, 0]), Some(true)); // cmpxchg
+        for bytes in [
+            &[0x8d, 5, 0, 0x40, 0, 0][..],   // lea
+            &[0x0f, 0x18, 5, 0, 0x40, 0, 0], // prefetch
+            &[0x64, 0xa1, 0, 0x40, 0, 0],    // fs
+            &[0x67, 0xa1, 0, 0x40],          // 16-bit address
+            &[0x8b, 4, 0x85, 0, 0x40, 0, 0], // indexed load
+            &[0x0f, 0xa3, 5, 0, 0x40, 0, 0], // bt [addr],eax
+            &[0xff, 0x15, 0, 0x40, 0, 0],    // indirect call
+            &[0xb8, 0, 0x40, 0, 0],          // immediate
+        ] {
+            assert_eq!(access(bytes), None, "{bytes:02x?}");
+        }
     }
 }
