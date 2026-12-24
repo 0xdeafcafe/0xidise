@@ -7,6 +7,18 @@ pub enum HookError<E> {
     Host(E),
     Missing(&'static str),
     InvalidCall(u32),
+    MissingGuest(GuestCall),
+    CleanupMismatch {
+        target: u32,
+        expected: u16,
+        actual: u16,
+    },
+    PreservedRegister {
+        target: u32,
+        mask: u32,
+    },
+    ZeroDivisor,
+    QuotientOverflow,
     Frame(FrameError),
     Target(TargetError),
 }
@@ -32,6 +44,8 @@ pub struct Hook<M: Memory, A, R> {
     pub fallback: Option<R>,
 }
 
+// A guest-only workspace has no typed import slots to use new and call.
+#[allow(dead_code)]
 impl<M: Memory, A, R: Copy> Hook<M, A, R> {
     fn new() -> Self {
         Self {
@@ -112,5 +126,169 @@ impl<M: WideMemory, L: std::io::Write> WideMemory for Hooks<M, L> {
 impl<M: Memory> Hooks<M, std::io::Stderr> {
     pub fn new(memory: M) -> Self {
         Self::with_log(memory, std::io::stderr())
+    }
+}
+
+/// Guest registers returned by an x86 replacement. ESP follows the
+/// registered cleanup contract and cannot be changed by a replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestRegisters {
+    pub eax: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub ebx: u32,
+    pub ebp: u32,
+    pub esi: u32,
+    pub edi: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestCall {
+    pub target: u32,
+    pub site: Option<u32>,
+    pub registers: GuestRegisters,
+    pub esp: u32,
+    pub return_address: u32,
+    pub cleanup_bytes: u16,
+}
+
+impl GuestCall {
+    /// Read one stack word, indexed from zero just after the return address.
+    /// No implicit stack arguments are fetched for register-based conventions.
+    pub fn argument<M: Memory>(&self, memory: &mut M, index: u16) -> Result<u32, M::Error> {
+        memory.read(self.esp.wrapping_add(4 * (1 + u32::from(index))), 4)
+    }
+
+    pub fn returning(self, eax: u32) -> GuestRegisters {
+        GuestRegisters {
+            eax,
+            ..self.registers
+        }
+    }
+}
+
+struct GuestBinding<M: Memory> {
+    cleanup: u16,
+    action: GuestAction<M>,
+}
+
+enum GuestAction<M: Memory> {
+    Handler(Box<Handler<M, GuestCall, GuestRegisters>>),
+    Fallback(u32),
+}
+
+impl<M: Memory, L: std::io::Write> Hooks<M, L> {
+    /// Bind one replacement by actual guest address. A later binding replaces it.
+    pub fn bind_guest(
+        &mut self,
+        target: u32,
+        cleanup_bytes: u16,
+        handler: impl FnMut(&mut M, GuestCall) -> Result<GuestRegisters, M::Error> + 'static,
+    ) {
+        self.guest.insert(
+            target,
+            GuestBinding {
+                cleanup: cleanup_bytes,
+                action: GuestAction::Handler(Box::new(handler)),
+            },
+        );
+    }
+
+    /// Explicitly replace this address with a logged, EAX-only result.
+    pub fn fallback_guest(&mut self, target: u32, cleanup_bytes: u16, eax: u32) {
+        self.guest.insert(
+            target,
+            GuestBinding {
+                cleanup: cleanup_bytes,
+                action: GuestAction::Fallback(eax),
+            },
+        );
+    }
+
+    pub fn unbind_guest(&mut self, target: u32) {
+        self.guest.remove(&target);
+    }
+}
+
+impl<M: Memory, L: std::io::Write> WordHost for Hooks<M, L> {
+    fn dispatch_words<const N: usize>(
+        &mut self,
+        target: u32,
+        args: &[u32],
+    ) -> Result<[u32; N], Self::Error> {
+        let &[
+            eax,
+            ecx,
+            edx,
+            ebx,
+            esp,
+            ebp,
+            esi,
+            edi,
+            return_address,
+            cleanup,
+            ref tail @ ..,
+        ] = args
+        else {
+            return Err(HookError::InvalidCall(target));
+        };
+        let mask = tail.first().copied().unwrap_or(0);
+        if N != 7 || tail.len() > 2 || mask & !(1 << 5) != 0 || cleanup > u16::MAX as u32 {
+            return Err(HookError::InvalidCall(target));
+        }
+        let call = GuestCall {
+            target,
+            site: tail.get(1).copied(),
+            esp,
+            return_address,
+            registers: GuestRegisters {
+                eax,
+                ecx,
+                edx,
+                ebx,
+                ebp,
+                esi,
+                edi,
+            },
+            cleanup_bytes: cleanup as u16,
+        };
+        let Some(binding) = self.guest.get_mut(&target) else {
+            let _ = writeln!(self.log, "missing guest {target:#010x} args={args:08x?}");
+            return Err(HookError::MissingGuest(call));
+        };
+        if binding.cleanup != call.cleanup_bytes {
+            return Err(HookError::CleanupMismatch {
+                target,
+                expected: call.cleanup_bytes,
+                actual: binding.cleanup,
+            });
+        }
+        let result = match &mut binding.action {
+            GuestAction::Handler(f) => f(&mut self.memory, call).map_err(HookError::Host)?,
+            GuestAction::Fallback(value) => {
+                let _ = writeln!(
+                    self.log,
+                    "fallback guest {target:#010x} args={args:08x?} eax={value:#010x}"
+                );
+                call.returning(*value)
+            }
+        };
+        if mask != 0 && result.ebp != ebp {
+            return Err(HookError::PreservedRegister { target, mask });
+        }
+        // A handler may have written through an argument aliasing the saved PC.
+        let actual = self.read(esp, 4)?;
+        if actual != return_address {
+            return Err(TargetError {
+                expected: return_address,
+                actual,
+            }
+            .into());
+        }
+        let r = result;
+        [r.eax, r.ecx, r.edx, r.ebx, r.ebp, r.esi, r.edi]
+            .as_slice()
+            .try_into()
+            .map_err(|_| HookError::InvalidCall(target))
     }
 }

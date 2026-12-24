@@ -257,6 +257,28 @@ impl LinkedGraph {
             {
                 writeln!(readme, "\n[Guest targets](bridge_targets.tsv) ranks missing functions by how many entries have no other host dependency. [Call sites](bridges.tsv) lists callers and return cleanup.").unwrap();
             }
+            if hooks.is_some() {
+                readme.push_str(
+                    r#"
+With `Hooks`, bind an implementation by the **actual guest destination**.
+Pass the callee's cleanup in bytes. Use the same host for typed imports.
+
+```rust
+let mut host = Hooks::new(memory);
+host.bind_guest(target, 4, |mem, call| {
+    let output = call.argument(mem, 0)?;
+    mem.write(output, 4, 42)?;
+    Ok(call.returning(0))
+});
+```
+
+This example assumes one stack argument and a four-byte callee cleanup.
+Missing targets log the register words and stop with `HookError::MissingGuest`.
+`host.fallback_guest(target, 4, error_code)` opts one address into a logged
+EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
+"#,
+                );
+            }
             readme.push('\n');
         }
         let mut shared_uses = BTreeMap::<u32, SharedUses>::new();

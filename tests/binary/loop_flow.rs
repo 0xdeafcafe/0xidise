@@ -62,6 +62,87 @@ fn main() {
 }
 
 #[test]
+fn cleanup_after_a_repeat_uses_the_exit_once_and_preserves_every_fault() {
+    // rep movsd; push 42; call eax; ret
+    let code = [0xf3, 0xa5, 0x6a, 42, 0xff, 0xd0, 0xc3];
+    let t = profiled(GUEST, &code, &[]);
+    let entry = &t.graph.functions[&0x1000];
+    assert!(entry.calls_word_host);
+    assert_eq!(t.indirect_sites[&(0x1000, 0x1004)], 4);
+    assert!(t.cleanup_report().contains("00001000\t00001004\t4\tpaths"));
+    for profile in [
+        "",
+        CDECL,
+        "[analysis]\nbridge_calls=true\nmulti_call_cleanup='off'",
+    ] {
+        assert!(profiled(profile, &code, &[]).skipped.contains_key(&0x1000));
+    }
+    // One arm removes the argument itself. No contract satisfies both.
+    let conflict = [
+        0xf3, 0xa5, 0x6a, 42, 0xff, 0xd0, 0x85, 0xc0, 0x74, 3, 0x83, 0xc4, 4, 0xc3,
+    ];
+    assert!(
+        profiled(GUEST, &conflict, &[])
+            .skipped
+            .contains_key(&0x1000)
+    );
+    let test = r#"
+struct Bus { step: usize, stop: usize, count: usize }
+impl Bus {
+    fn event(&mut self) -> Result<(), usize> {
+        self.step += 1;
+        if self.step == self.stop { Err(self.step) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, usize> {
+        assert!(self.step < 2*self.count);
+        assert_eq!((self.step % 2, a, w), (0, 0x200 + 2*self.step as u32, 4));
+        self.event()?;
+        Ok(a)
+    }
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), usize> {
+        assert_eq!(w, 4);
+        if self.step < 2*self.count {
+            let offset = 4*(self.step/2) as u32;
+            assert_eq!((self.step % 2, a, v), (1, 0x300 + offset, 0x200 + offset));
+        } else {
+            assert_eq!((a,v), [(0xffc,42),(0xff8,0x1006)][self.step-2*self.count]);
+        }
+        self.event()
+    }
+}
+impl Host for Bus {
+    fn dispatch(&mut self, _: Transfer, _: u32, _: &[u32]) -> Result<u32, usize> { unreachable!() }
+}
+impl WordHost for Bus {
+    fn dispatch_words<const N: usize>(&mut self, target: u32, args: &[u32]) -> Result<[u32;N], usize> {
+        assert_eq!((target, self.step), (1, 2*self.count+2));
+        let n = 4*self.count as u32;
+        assert_eq!(args, [1,0,3,4,0xff8,6,0x200+n,0x300+n,0x1006,4,0,0x1004]);
+        self.event()?;
+        Ok([9,0,3,4,6,7,8].as_slice().try_into().unwrap())
+    }
+}
+fn main() {
+    for count in [0, 1, 3] {
+        let steps = 2*count+3;
+        for stop in 1..=steps+1 {
+            let mut bus = Bus { step:0, stop, count };
+            let got = ROOT(1,count as u32,3,4,0x1000,6,0x200,0x300,&mut bus);
+            assert_eq!(got, if stop<=steps {Err(stop)} else {Ok(9)});
+            assert_eq!(bus.step,stop.min(steps));
+        }
+    }
+}"#;
+    common::compile_and_run(
+        "cleanup-after-repeat",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+}
+
+#[test]
 fn a_loop_backedge_can_determine_one_indirect_cleanup() {
     let code = [
         0x53, 0x52, 0xff, 0xd0, // push ebx; push edx; call eax

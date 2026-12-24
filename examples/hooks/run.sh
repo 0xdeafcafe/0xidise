@@ -23,6 +23,6 @@ if [ "$#" -eq 0 ]; then
 fi
 "$@" binary client.dll --stdout \
     --externals "$here/externals.toml" --hooks > generated.rs
-cp "$here/host.rs" .
+cp "$here/host.rs" "$here/ram.rs" .
 rustc --edition 2024 host.rs -o host
 exec ./host

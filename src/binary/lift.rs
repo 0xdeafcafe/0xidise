@@ -1239,9 +1239,11 @@ impl Builder {
                 let value = self.operand(i, 0)?;
                 self.push_word(value);
             }
-            M::Pop if i.code() == Code::Pop_r32 => {
-                let dst = self.place(i, 0)?;
+            M::Pop if matches!(i.code(), Code::Pop_r32 | Code::Pop_rm32) => {
+                // POP [esp + n] addresses its destination after advancing
+                // ESP. Even an alias of the source must perform the store.
                 let value = self.pop(self.state.regs[4]);
+                let dst = self.place(i, 0)?;
                 self.write(dst, value);
             }
             M::Leave if i.code() == Code::Leaved => {

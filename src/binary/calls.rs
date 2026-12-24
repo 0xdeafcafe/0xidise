@@ -73,14 +73,23 @@ pub(super) fn lower(
     let mut retry_sites = BTreeSet::new();
     let mut guarded = BTreeSet::new();
     let mut host_frames = BTreeSet::new();
-    let mut without_helpers = *profile;
-    without_helpers.analysis.stack_helpers = false;
-    let settings = |host_frame| {
-        if host_frame {
-            &without_helpers
-        } else {
-            profile
-        }
+    // A longer search can choose different loop headers. Keep successful
+    // short walks, and replay the same limits during signature compaction.
+    let mut small = *profile;
+    small.analysis.max_expanded_instructions = small.analysis.max_expanded_instructions.min(2048);
+    small.analysis.max_branch_depth = small.analysis.max_branch_depth.min(24);
+    let mut expanded = BTreeSet::new();
+    let no_helpers = |mut p: Profile| {
+        p.analysis.stack_helpers = false;
+        p
+    };
+    let small_host = no_helpers(small);
+    let large_host = no_helpers(*profile);
+    let settings = |host_frame, large| match (host_frame, large) {
+        (false, false) => &small,
+        (true, false) => &small_host,
+        (false, true) => profile,
+        (true, true) => &large_host,
     };
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();
@@ -98,6 +107,7 @@ pub(super) fn lower(
                 batch.skipped.remove(id);
             }
             batch.blocked_by.clear();
+            expanded.retain(|id| abis.contains_key(id));
         }
         // Suspend on the first unknown target and retry after resolving it.
         // Keep guest recursion off the compiler stack. Each retry resolves
@@ -112,7 +122,11 @@ pub(super) fn lower(
                     continue;
                 }
                 active.insert(id);
-                let mut cx = Context::new(&abis, [true; 7], settings(host_frames.contains(&id)));
+                let mut cx = Context::new(
+                    &abis,
+                    [true; 7],
+                    settings(host_frames.contains(&id), expanded.contains(&id)),
+                );
                 cx.image = Some(image);
                 cx.host_sites = sites.get(&id);
                 cx.indirect = bridge;
@@ -165,6 +179,19 @@ pub(super) fn lower(
                         batch.cleanup_sources.insert((id, pc), source);
                         sites.entry(id).or_default().insert(pc, n);
                     }
+                    continue;
+                }
+                if small != *profile
+                    && matches!(
+                        result,
+                        Err("expanded instruction limit"
+                            | "cycle"
+                            | "branch nesting limit"
+                            | "unknown XMM input")
+                    )
+                    && cx.missing_lanes.is_none()
+                    && expanded.insert(id)
+                {
                     continue;
                 }
                 // An entry can reach a shared teardown without establishing
@@ -333,7 +360,11 @@ pub(super) fn lower(
         }
     }
     for (id, f) in &mut batch.functions {
-        let mut cx = Context::new(&abis, needed[id], settings(host_frames.contains(id)));
+        let mut cx = Context::new(
+            &abis,
+            needed[id],
+            settings(host_frames.contains(id), expanded.contains(id)),
+        );
         cx.host_sites = sites.get(id);
         cx.image = Some(image);
         cx.indirect = profile.analysis.bridge_calls;
@@ -411,12 +442,21 @@ fn infer_cleanup(
         (args.len() == 12 && cx.indirect_sites.get(&pc) == Some(&0)).then_some(pc)
     };
     let mut unresolved = Vec::new();
-    let delta = ir::return_displacement(f, STACK, e, |args| unresolved.extend(site(args)))?;
-    if let [pc] = unresolved.as_slice() {
-        let bytes = u16::try_from(delta.checked_neg()?).ok()?;
-        return (bytes != 0).then_some((BTreeMap::from([(*pc, bytes)]), "return"));
+    if let Some(delta) = ir::return_displacement(f, STACK, e, |args| unresolved.extend(site(args)))
+    {
+        if let [pc] = unresolved.as_slice() {
+            let bytes = u16::try_from(delta.checked_neg()?).ok()?;
+            return (bytes != 0).then_some((BTreeMap::from([(*pc, bytes)]), "return"));
+        }
+        if unresolved.is_empty() {
+            return None;
+        }
     }
-    if unresolved.is_empty() || mode == MultiCallCleanup::Off {
+    // The single-path walker stops at loops. Try the bounded all-exits
+    // pass even if the failed return is beyond a loop such as REP MOVS.
+    if mode == MultiCallCleanup::Off
+        || e.message != "cannot establish entry stack pointer at return"
+    {
         return None;
     }
     let mut rows = ir::return_paths(f, STACK, site)?;

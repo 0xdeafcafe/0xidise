@@ -151,9 +151,23 @@ impl Externals {
     }
 }
 
-pub(super) fn runtime(slots: &Slots) -> String {
+pub(super) fn runtime(slots: &Slots, divides: bool) -> String {
     let mut out = String::from(include_str!("hooks.rs"));
-    out.push_str("\npub struct Hooks<M: Memory, L: std::io::Write = std::io::Stderr> {\n    pub memory: M,\n    pub log: L,\n");
+    if divides {
+        out.push_str(
+            r#"
+impl<E> From<DivideError> for HookError<E> {
+    fn from(error: DivideError) -> Self {
+        match error {
+            DivideError::ZeroDivisor => Self::ZeroDivisor,
+            DivideError::QuotientOverflow => Self::QuotientOverflow,
+        }
+    }
+}
+"#,
+        );
+    }
+    out.push_str("\npub struct Hooks<M: Memory, L: std::io::Write = std::io::Stderr> {\n    pub memory: M,\n    pub log: L,\n    guest: std::collections::BTreeMap<u32, GuestBinding<M>>,\n");
     for sig in slots.values() {
         let types = sig
             .args
@@ -169,7 +183,7 @@ pub(super) fn runtime(slots: &Slots) -> String {
         )
         .unwrap();
     }
-    out.push_str("}\nimpl<M: Memory, L: std::io::Write> Hooks<M, L> {\n    pub fn with_log(memory: M, log: L) -> Self {\n        Self {\n            memory, log,\n");
+    out.push_str("}\nimpl<M: Memory, L: std::io::Write> Hooks<M, L> {\n    pub fn with_log(memory: M, log: L) -> Self {\n        Self {\n            memory, log,\n            guest: std::collections::BTreeMap::new(),\n");
     for sig in slots.values() {
         writeln!(out, "            on_{}: Hook::new(),", sig.name).unwrap();
     }

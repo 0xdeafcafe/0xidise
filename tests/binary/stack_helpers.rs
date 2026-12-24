@@ -111,3 +111,57 @@ fn a_backward_jump_into_a_shared_teardown_is_not_a_loop() {
     let f = &t.graph.functions[&0x1000];
     assert!(f.checks_target && !f.calls_host);
 }
+
+#[test]
+fn memory_pop_uses_advanced_esp_and_keeps_aliasing_faults() {
+    // push 7; pop [esp+4]; push 9; pop [esp-4]; mov eax, 1; ret
+    let bytes = [
+        0x6a, 7, 0x8f, 0x44, 0x24, 4, 0x6a, 9, 0x8f, 0x44, 0x24, 0xfc, 0xb8, 1, 0, 0, 0, 0xc3,
+    ];
+    let t = translate(&caller(&bytes, &[])).unwrap();
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!(f.used_inputs, [4]);
+    let test = r#"
+struct Bus { step: usize, fault: usize }
+impl Bus {
+    fn access(&mut self, a: u32, w: u8, v: Option<u32>) -> Result<(), usize> {
+        let events = [
+            (0xfffffffc, 4, Some(7)), (0xfffffffc, 4, None), (4, 4, Some(17)),
+            (0xfffffffc, 4, Some(9)), (0xfffffffc, 4, None), (0xfffffffc, 4, Some(19)),
+        ];
+        assert_eq!((a, w, v), events[self.step]);
+        self.step += 1;
+        if self.fault == self.step { Err(self.step) } else { Ok(()) }
+    }
+}
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, usize> {
+        self.access(a, w, None)?;
+        Ok(if self.step == 2 { 17 } else { 19 })
+    }
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), usize> {
+        self.access(a, w, Some(v))
+    }
+}
+fn main() {
+    for fault in 1..=7 {
+        let mut bus = Bus { step: 0, fault };
+        assert_eq!(ROOT(0, &mut bus), if fault <= 6 { Err(fault) } else { Ok(1) });
+        assert_eq!(bus.step, fault.min(6));
+    }
+}
+"#;
+    common::compile_and_run(
+        "pop-memory",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+    // A word-sized memory pop cannot consume a four-byte push.
+    let narrow = [0x6a, 7, 0x66, 0x8f, 0x04, 0x24, 0xc3];
+    assert!(
+        translate(&caller(&narrow, &[]))
+            .unwrap()
+            .skipped
+            .contains_key(&0x1000)
+    );
+}

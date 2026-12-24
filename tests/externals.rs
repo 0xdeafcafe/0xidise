@@ -323,6 +323,25 @@ fn binary_defaults_to_a_project_and_keeps_stdout_explicit() {
     );
     assert!(run(&["--out", "other"]).status.success());
     assert!(dir.join("other/Cargo.toml").is_file());
+    fs::write(dir.join("guest.dll"), pe(&[0xff, 0xd0, 0xc3])).unwrap();
+    let guest = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_oxidise"))
+            .current_dir(&dir)
+            .args(["binary", "guest.dll", "--hooks"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!guest(&[]).status.success());
+    let result = guest(&["--bridge-calls"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let runtime = fs::read_to_string(dir.join("guest-rust/crates/runtime/src/lib.rs")).unwrap();
+    assert!(runtime.contains("pub fn bind_guest"));
+    assert!(runtime.contains("impl<M: Memory, L: std::io::Write> WordHost for Hooks"));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -333,4 +352,36 @@ fn declared_import_requirement_propagates_through_linked_callers() {
     assert!(t.report().contains("00401000\texternal\t"));
     assert!(t.report().contains("00401006\texternal\t"));
     assert!(t.coverage_report().contains("image\t2\t0\t0\t0\t2\n"));
+}
+
+#[test]
+fn guest_and_typed_calls_share_memory_but_not_bindings() {
+    // Call through EAX, then call a declared import via its IAT slot.
+    let code = [&[0xff, 0xd0][..], CALL, &[0x40, 0xc3]].concat();
+    let mut profile = Profile::default();
+    profile.analysis.bridge_calls = true;
+    let t = translate_with_externals(&pe(&code), &profile, &Externals::from_toml(CONFIG).unwrap())
+        .unwrap();
+    let entry = &t.graph.functions[&0x401000];
+    assert!(entry.calls_word_host);
+    let check = r#"
+fn main() {
+    let mut h = Hooks::with_log(Ram::default(), Vec::new());
+    // Use the same number for the guest target and the import slot.
+    let run = |h: &mut Hooks<Ram, Vec<u8>>| GUEST(0x402050, 0, 0, 0, 100, 0, 0, 0, h);
+    h.on_query.bind(|mem, (GuestPtr(ptr), delta)| Ok(mem.read(ptr, 4)? as i32 + delta));
+    assert!(matches!(run(&mut h), Err(HookError::MissingGuest(_))));
+    h.bind_guest(0x402050, 0, |mem, call| {
+        assert_eq!(call.site, Some(0x401000));
+        mem.write(32, 4, 17)?;
+        Ok(call.returning(0))
+    });
+    assert_eq!(run(&mut h), Ok(17));
+    h.on_query.unbind();
+    assert_eq!(run(&mut h), Err(HookError::Missing("test.dll!Query")));
+}
+"#
+    .replace("GUEST", &entry.symbol);
+    let source = t.source_with_hooks() + include_str!("../examples/hooks/ram.rs") + &check;
+    common::compile_and_run("mixed-hooks", &source);
 }

@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE [--hooks]] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -56,17 +56,20 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE [--hooks]] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--hooks] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
-    let (mut external, mut hooks) = (None, false);
+    let (mut external, mut hooks, mut bridge) = (None, false, false);
     while let Some(flag) = args.next() {
         let slot = if flag == "--stdout" && !stdout {
             stdout = true;
             continue;
         } else if flag == "--out" {
             &mut output
+        } else if flag == "--bridge-calls" && !bridge {
+            bridge = true;
+            continue;
         } else if flag == "--hooks" && !hooks {
             hooks = true;
             continue;
@@ -88,7 +91,7 @@ fn binary() -> Result<(), String> {
     if stdout && output.is_some() {
         return Err("choose --out DIR or --stdout".into());
     }
-    let profile = if let Some(file) = config {
+    let mut profile = if let Some(file) = config {
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         oxidise::binary::Profile::from_toml(&text)
@@ -96,14 +99,15 @@ fn binary() -> Result<(), String> {
     } else {
         oxidise::binary::Profile::default()
     };
+    profile.analysis.bridge_calls |= bridge;
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let external = if let Some(file) = external {
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         oxidise::binary::Externals::from_toml(&text)
             .map_err(|e| format!("{}: {e}", file.display()))?
-    } else if hooks {
-        return Err("--hooks requires --externals FILE".into());
+    } else if hooks && !profile.analysis.bridge_calls {
+        return Err("--hooks requires --externals FILE or bridge calls".into());
     } else {
         oxidise::binary::Externals::default()
     };

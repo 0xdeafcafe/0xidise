@@ -68,8 +68,12 @@ impl Translation {
         dir: &std::path::Path,
         hooks: bool,
     ) -> std::io::Result<crate::ir::Project> {
-        let runtime =
-            (hooks && !self.graph.boundaries.is_empty()).then(|| externals::runtime(&self.slots));
+        let runtime = (hooks && !self.graph.boundaries.is_empty()).then(|| {
+            externals::runtime(
+                &self.slots,
+                self.graph.functions.values().any(|f| f.divides),
+            )
+        });
         let mut reports = vec![
             ("entries.tsv", self.report()),
             ("candidates.tsv", self.candidate_report()),
@@ -224,7 +228,10 @@ impl Translation {
         if host {
             out.push_str(crate::ir::HOST_SOURCE);
             if hooks {
-                out.push_str(&externals::runtime(&self.slots));
+                out.push_str(&externals::runtime(
+                    &self.slots,
+                    self.graph.functions.values().any(|f| f.divides),
+                ));
             }
         }
         out.push_str(&self.graph.source());

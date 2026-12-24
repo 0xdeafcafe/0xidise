@@ -662,7 +662,7 @@ pub(super) fn discover(
             Code::Pushad => Some(-32),
             Code::Popad => Some(32),
             Code::Push_r32 | Code::Push_rm32 | Code::Pushd_imm32 | Code::Pushd_imm8 => Some(-4),
-            Code::Pop_r32 if i.op0_register() != Register::ESP => Some(4),
+            Code::Pop_r32 | Code::Pop_rm32 if i.op0_register() != Register::ESP => Some(4),
             Code::Add_rm32_imm8
             | Code::Add_rm32_imm32
             | Code::Sub_rm32_imm8

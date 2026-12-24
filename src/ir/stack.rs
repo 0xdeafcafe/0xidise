@@ -144,9 +144,9 @@ impl Frame {
     }
 }
 
-/// Collect the call sites on each straight or branching path to a
-/// concrete return. An unresolved frame or loop needs separate analysis.
-/// Calls cannot occur inside a Join's yield-only arms.
+/// Collect the call sites on each path to a concrete return. A loop's
+/// parameters have unknown offsets. A back edge is safe to omit only if
+/// repeating it adds no unknown call cleanup to the return equation.
 pub(crate) fn return_paths(
     f: &super::Function,
     layout: StackLayout,
@@ -154,10 +154,11 @@ pub(crate) fn return_paths(
 ) -> Option<Vec<(Vec<u32>, i32)>> {
     let inputs = f.inputs.iter().map(|(_, t)| *t).collect::<Vec<_>>();
     let frame = Frame::new(layout, &inputs).ok()?;
-    let mut work = vec![(&f.body, frame, Vec::new())];
+    let mut work = vec![(&f.body, frame, Vec::new(), None)];
     let mut paths = Vec::new();
     let mut fuel = 65536usize;
-    while let Some((mut block, mut frame, mut sites)) = work.pop() {
+    let mut forks = 255usize;
+    while let Some((mut block, mut frame, mut sites, mut loop_start)) = work.pop() {
         loop {
             fuel = fuel.checked_sub(block.ops.len() + 1)?;
             for &op in &block.ops {
@@ -171,13 +172,18 @@ pub(crate) fn return_paths(
             block = match &block.exit {
                 Exit::Branch { yes, no, .. } => {
                     // Bound both the number of paths and the cost of cloning prefixes.
-                    if work.len() + paths.len() >= 255 {
-                        return None;
-                    }
+                    forks = forks.checked_sub(1)?;
                     fuel = fuel.checked_sub(frame.offsets.len() + sites.len())?;
-                    work.push((no, frame.clone(), sites.clone()));
+                    work.push((no, frame.clone(), sites.clone(), loop_start));
                     yes
                 }
+                Exit::Loop { body, .. } => {
+                    loop_start = Some(sites.len());
+                    body
+                }
+                // Calls before the header execute once. A site reached
+                // again on the latch needs the lifter's loop analysis.
+                Exit::Continue(_) if loop_start == Some(sites.len()) => break,
                 Exit::Call { next, .. } | Exit::Join { next, .. } => next,
                 Exit::CallMany {
                     arguments, next, ..

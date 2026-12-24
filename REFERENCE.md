@@ -112,6 +112,8 @@ The [x86 lift](src/binary/lift.rs) assumes flat, little-endian 32-bit memory and
 
 The 32-bit `PUSHAD` saves all eight registers, including the original ESP. `POPAD` reads seven words in reverse order, skipping the saved ESP without touching memory. Reads and writes remain visible to the memory implementation, including faults.
 
+For a 32-bit `pop` into memory, the lifter reads the old top of the stack and computes the destination with the advanced ESP. The store can fault even when both addresses are the same.
+
 Some compilers call a helper to set up or tear down a frame. The helper moves its own return address, so it has no fixed stack delta. The [lifter](src/binary/lift/stack_helper.rs) follows the load back to the slot written by `call` and emits the helper's instructions inside the caller. A [stack probe](src/binary/lift/probe.rs) also needs a known allocation size. The decoded loop supplies the page stride. Each executed instruction counts against the expansion budget, including repeated page touches.
 
 Both paths keep the actual memory accesses. If the moved address differs from the continuation, the caller stops with `TargetError` before it resumes. This sets `checks_target`, just like a [jump table](#jump-tables). If an entry reaches a shared teardown without an established frame, host mode can retry through the usual [guest call](#guest-calls) checks.
@@ -150,7 +152,7 @@ Legacy `cmpss` and `cmpps` select one of eight predicates with the low three imm
 
 `fst` rounds the stored copy to binary32 or binary64. The original stays on the stack. For example, adding one to 2⁵³, storing and subtracting 2⁵³ still gives one. `fist` and `fistp` store signed integers using nearest-even rounding or truncation under the selected mode. `fistp` also supports 64-bit destinations. `fisttp` always truncates. Invalid conversions produce the signed minimum for that width.
 
-By default, undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. Branches and call continuations can normally nest 24 levels per function, direct chains can span 24 edges and the lifter allows 2,048 expanded instructions per function. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
+By default, undeclared indirect calls, missing targets and recursion skip the caller. So do other cycles, uses of unknown flags (including across calls) and unsupported instructions. Direct chains can span 24 edges. The first walk uses up to 24 nesting levels and 2,048 expanded instructions per function. For a cycle, exhausted instruction or nesting budget, or unknown XMM input, the lifter can retry up to the profile limits (32 levels and 8,192 instructions by default). Smaller configured limits apply on both walks. A successful short walk keeps its original limits during relinking. The report includes the address and decoded instruction where lifting stopped when available. See [executable examples](tests/binary.rs).
 
 The emitted Rust compiles as a library. To run it, pass the registers it uses and supply a read closure or implement the emitted `Memory` trait for guest memory. Functions marked `uses_wide_memory` also need `WideMemory`, even for reads. The command doesn't execute the image or supply its external APIs.
 
@@ -196,6 +198,8 @@ Unsupported instructions, indirect transfers and exceeded limits can leave an in
 
 ### Guest calls
 
+Pass `--bridge-calls` or set the profile option below. Add `--hooks` to generate a registry for the guest addresses. You can combine it with typed imports.
+
 ```toml
 [analysis]
 bridge_calls = true
@@ -205,9 +209,9 @@ bridge_calls = true
 
 For `call r/m32`, declared imports take priority. Otherwise Rust evaluates the target before pushing the continuation and passes the target to the host. A zero cleanup is tried first. In `auto` mode, a fixed stack deficit at a return, loop join or back edge can determine the cleanup for one unresolved indirect call. The lifter retries the whole function and checks the stack on every path. The host must verify the inferred cleanup on each call. The full signature remains unknown.
 
-A direct call through a [forwarding stub](tests/binary/thunks.rs) pushes the continuation **before** reading the destination. The stub sees the callee's ESP. The caller supplies the stack evidence and the host checks the original return. A direct call found inside a private switch case can use a host contract if its target passes the same return analysis.
+A direct call through a [forwarding stub](tests/binary/thunks.rs) pushes the continuation **before** reading the destination. The stub sees the callee's ESP. The lifter preserves a receiver load, a constant adjustment or pointer lookup, and a write back to the same stack argument when present. It can follow one direct jump to the final indirect transfer. The caller supplies the stack evidence and the host checks the original return. A direct call found inside a private switch case can use a host contract if its target passes the same return analysis.
 
-When several calls share a deficit, each concrete return gives an equation. If one path needs `a + b = 12` and another needs `a = 4`, the [solver](src/binary/calls/equations.rs) can assign 4 and 8 bytes. It requires a unique nonnegative whole-byte solution within the x86 return range. It bounds work at 32 sites, 256 paths and 4,096 call occurrences. Loops use their own checks.
+When several calls share a deficit, each concrete return gives an equation. If one path needs `a + b = 12` and another needs `a = 4`, the [solver](src/binary/calls/equations.rs) can assign 4 and 8 bytes. It requires a unique nonnegative whole-byte solution within the x86 return range. It bounds work at 32 sites, 256 paths and 4,096 call occurrences. A loop exit can contribute an equation if no unresolved cleanup crosses a back edge. The lifter retries with the inferred sizes and checks stack balance again.
 
 With `multi_call_cleanup = "pushes"`, an underdetermined system can also use separate groups of pushes. Every unresolved site must have a nonempty group and the proposed sizes must satisfy every return equation. This is a calling convention hypothesis. A push could save a register. The [host](src/ir/host.rs) must reject any actual return that violates the contract.
 
@@ -228,7 +232,22 @@ A recursive call, a call over the configured depth limit or a call with an unava
 | `arguments[11]`, when present | Address of the indirect call instruction. Resolve the actual target or fail. |
 | `Ok([..])` | EAX, ECX, EDX, EBX, EBP, ESI, EDI after the return |
 
-The host must reject a different continuation, a final ESP other than `input_esp + 4 + cleanup` modulo 2³², backward direction, an unbalanced x87 stack or incompatible floating-point controls. The generated caller trusts the host. `--hooks` only covers declared external APIs.
+The host must reject a different continuation, a final ESP other than `input_esp + 4 + cleanup` modulo 2³², backward direction, an unbalanced x87 stack or incompatible floating-point controls. The generated caller trusts the host. With `--hooks`, handlers replace a call at a fixed cleanup size. They return seven registers. The adapter checks the saved continuation after the handler succeeds and the caller advances ESP. It does not emulate a service or execute a guest routine.
+
+```rust
+let mut host = Hooks::new(memory);
+host.bind_guest(target, 4, |memory, call| {
+    let output = call.argument(memory, 0)?;
+    memory.write(output, 4, 42)?;
+    Ok(call.returning(0))
+});
+```
+
+Run [the guest example](examples/hooks/guest.sh) with Rust, clang and lld-link. The [handler](examples/hooks/guest.rs) uses the same host for a missing call, a fallback and a replacement.
+
+* Bind the actual guest target. For indirect calls, `call.site` identifies where the target was selected. `call.argument(memory, 0)` reads the word at ESP + 4. Register arguments are in `call.registers`. Cleanup is in bytes and does not imply an argument count.
+* `returning` changes EAX and preserves the other registers. Return a modified `GuestRegisters` for other results. The adapter rejects a mismatched cleanup before calling the handler, checks required EBP preservation and propagates memory and handler errors.
+* An unbound target logs the raw dispatch words and returns `HookError::MissingGuest`. `host.fallback_guest(target, 4, error_code)` opts that address into a logged EAX result without writing any output buffers. Neither path guesses stack arguments. Rebind to replace it, or use `host.unbind_guest(target)` to restore the error. `Hooks::with_log(memory, writer)` redirects both logs.
 
 `bridge_targets.tsv` counts each entry once, even if several paths reach the same target. `sole_dependency_for` includes transitive callers and excludes entries with another host call target. It measures the current graph. Translating a missing body may expose further dependencies.
 

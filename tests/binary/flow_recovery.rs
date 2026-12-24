@@ -379,3 +379,25 @@ fn main() {
         &(t.source() + &test.replace("ROOT", &f.symbol)),
     );
 }
+
+#[test]
+fn retry_long_straight_line_body_respects_the_configured_cap() {
+    // A linked caller and an unrolled leaf larger than the first pass.
+    let mut image = fixture(&[]);
+    let size = 0x20 + 2051;
+    image.resize(0x100 + size, 0x90);
+    image[0x100..].fill(0x90);
+    put(&mut image, 44, 1);
+    put(&mut image, 52 + 16, size as u32);
+    put(&mut image, 52 + 20, size as u32);
+    image[0x100..0x106].copy_from_slice(&[0xe8, 27, 0, 0, 0, 0xc3]);
+    image[0x120 + 2049..].copy_from_slice(&[0x40, 0xc3]);
+    let t = translate(&image).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.graph.functions[&0x1000].linked_targets, [0x1020]);
+    let mut profile = oxidise::binary::Profile::default();
+    profile.analysis.max_expanded_instructions = 2050;
+    let limited = oxidise::binary::translate_with_profile(&image, &profile).unwrap();
+    assert_eq!(limited.skipped[&0x1020], "expanded instruction limit");
+    assert_eq!(limited.skipped[&0x1000], "unsupported callee");
+}
