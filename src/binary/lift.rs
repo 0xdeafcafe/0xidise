@@ -34,6 +34,7 @@ pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, 
 pub(super) struct Abi {
     // Replay the same lowering when compacting the signature.
     leaf_outputs: bool,
+    pub(super) fp_contract: (u8, u8),
     volatile: u8,
     xmm_preserved: u32,
     // None uses the original eight-word signature. Otherwise bits select
@@ -49,6 +50,7 @@ pub(super) struct Abi {
 pub(super) struct Context<'a> {
     pub image: Option<&'a super::image::Image<'a>>,
     pub frame_bytes: u32,
+    pub fp_contract: (u8, u8),
     pub loop_cleanup: Option<(u32, u16)>,
     in_case: bool,
     continuations: usize,
@@ -81,6 +83,7 @@ impl<'a> Context<'a> {
             image: None,
             loop_cleanup: None,
             frame_bytes: 0,
+            fp_contract: (0, 0),
             in_case: false,
             continuations: 0,
             loop_exits: false,
@@ -124,7 +127,7 @@ impl<'a> Context<'a> {
             .copied()
     }
 
-    fn finish(&mut self, state: State, cleanup: u16) -> Exit {
+    fn finish(&mut self, state: State, cleanup: u16, fp: Vec<Value>) -> Exit {
         self.abi.volatile |= state.volatile;
         self.abi.cleanup = if self.saw_return {
             self.abi.cleanup.filter(|&n| n == cleanup)
@@ -145,6 +148,7 @@ impl<'a> Context<'a> {
                 values.push(value);
             }
         }
+        values.extend(fp);
         let pointer = state.regs[4];
         if values.len() == 1 {
             Exit::ReturnWithStack {
@@ -205,6 +209,57 @@ pub(super) fn lift(
     result
 }
 
+// The network chooses one interface. Reconstruct its body from the
+// instructions and reject it unless all exits agree. Never search for a
+// different contract here. A smaller trial can only disqualify an answer.
+pub(super) fn check_proposal(
+    entry: u32,
+    code: &BTreeMap<u32, Instruction>,
+    cx: &mut Context<'_>,
+    contract: (u8, u8),
+) -> Result<Function> {
+    let (incoming, outgoing) = contract;
+    if contract == (0, 0) || incoming > 2 || outgoing > 2 {
+        return Err("invalid x87 proposal");
+    }
+    let trial = |shape| {
+        let mut next = Context::new(cx.callees, cx.abi.outputs, cx.profile);
+        next.fp_contract = shape;
+        next.image = cx.image;
+        next.slots = cx.slots;
+        next.headers = cx.headers;
+        next.bridges = cx.bridges;
+        next.indirect = cx.indirect;
+        next.host_sites = cx.host_sites;
+        let result = lift(entry, code, &mut next);
+        (result, next)
+    };
+    let (result, mut next) = trial(contract);
+    let f = match result {
+        Ok(f) if next.saw_return => f,
+        Ok(_) => return Err("no returning path"),
+        Err(reason) => {
+            // A proposed input can expose a dependency the empty-stack
+            // walk never reached. Resolve it in the normal worklist.
+            if next.missing.is_some() {
+                *cx = next;
+            }
+            return Err(reason);
+        }
+    };
+    if incoming > 0 && outgoing > 0 {
+        match trial((incoming - 1, outgoing - 1)).0 {
+            Err("unknown x87 input") => {}
+            Ok(_) => return Err("redundant x87 input"),
+            Err(_) => return Err("unproven x87 input"),
+        }
+    }
+    let uses = crate::ir::checked_inputs(&f, super::STACK).map_err(|e| e.message)?;
+    next.abi.record_inputs(&uses);
+    *cx = next;
+    Ok(f)
+}
+
 fn with_inputs(
     entry: u32,
     code: &BTreeMap<u32, Instruction>,
@@ -232,6 +287,7 @@ impl Context<'_> {
         *self = Context {
             image: self.image,
             frame_bytes: self.frame_bytes,
+            fp_contract: self.fp_contract,
             slots: self.slots,
             headers: self.headers,
             bridges: self.bridges,
@@ -252,7 +308,7 @@ impl Abi {
 
     pub(super) fn record_inputs(&mut self, uses: &[usize]) {
         if let Some(mask) = &mut self.extra_inputs {
-            for (lane, &n) in uses[INPUTS.len()..].iter().enumerate() {
+            for (lane, &n) in uses[INPUTS.len()..].iter().take(34).enumerate() {
                 if n != 0 {
                     *mask |= 1 << lane;
                 }
@@ -311,13 +367,18 @@ fn lower(
             inputs.push((name.into(), Type::U32));
         }
     }
+    cx.abi.fp_contract = cx.fp_contract;
+    let fp = x87::Stack::entry(inputs.len(), cx.fp_contract.0)?;
+    for n in 0..cx.fp_contract.0 {
+        inputs.push((format!("st{n}"), Type::F80));
+    }
     let mut state = State {
         segment_bases,
         volatile: 0,
         regs: std::array::from_fn(Value::Slot),
         direction: cx.profile.target.direction,
         xmm,
-        fp: x87::Stack::default(),
+        fp,
         status_ax: None,
         region: None,
         next: inputs.len(),
@@ -529,13 +590,13 @@ impl State {
                 if cleanup != 0 && cx.profile.target.abi == profile::Abi::Cdecl {
                     return Err("callee cleanup conflicts with cdecl");
                 }
-                b.state.fp.balanced()?;
+                let fp = b.state.fp.results(cx.fp_contract.1)?;
                 if b.state.volatile & 4 != 0
                     && cx.profile.target.result == profile::ResultRegisters::EaxEdx
                 {
                     return Err("unavailable EDX result after external call");
                 }
-                break cx.finish(b.state, cleanup);
+                break cx.finish(b.state, cleanup, fp);
             }
             if i.mnemonic() == M::Call {
                 if b.state.status_ax.is_some() {
@@ -615,6 +676,14 @@ impl State {
                     cx.bridge(pc, target)
                 };
                 if let Some(cleanup) = cleanup {
+                    if !indirect
+                        && cx
+                            .callees
+                            .get(&target)
+                            .is_some_and(|abi| abi.fp_contract != (0, 0))
+                    {
+                        return Err("guest bridge cannot carry x87 values");
+                    }
                     // The host gets the actual register file at callee entry,
                     // the continuation and the checked stack delta. It must
                     // reject a different return address, stack or control mode.
@@ -705,6 +774,10 @@ impl State {
                     cx.missing = Some(target);
                     return Err("unavailable callee");
                 };
+                // Word calls cannot supply a missing extended input.
+                if callee.fp_contract.0 != 0 {
+                    return Err("unavailable x87 argument");
+                }
                 // The linked callee was compiled under the same entry assumptions.
                 let expected = cx.profile.target.direction;
                 if expected != Direction::Unknown && b.state.direction != expected {
@@ -748,6 +821,14 @@ impl State {
                         b.state.next += 1;
                         results.push(Type::U32);
                     }
+                }
+                if callee.fp_contract.1 != 0 {
+                    b.state.fp = x87::Stack::entry(b.state.next, callee.fp_contract.1)?;
+                    b.state.next += usize::from(callee.fp_contract.1);
+                    results.extend(std::iter::repeat_n(
+                        Type::F80,
+                        usize::from(callee.fp_contract.1),
+                    ));
                 }
                 let next = Box::new(b.state.continuation(code, i.next_ip32(), path, depth, cx)?);
                 let target = target.into();

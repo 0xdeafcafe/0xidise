@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Batch {
     pub functions: BTreeMap<u32, Function>,
+    pub proposals: BTreeMap<u32, super::Proposal>,
     pub frame_blocks: BTreeMap<u32, (u32, u32)>,
     pub bridges: BTreeMap<u32, u16>,
     pub indirect_sites: BTreeMap<(u32, u32), u16>,
@@ -31,6 +32,9 @@ pub(super) struct Batch {
 // eight- or forty-two-word signatures of direct x86 calls.
 pub(super) fn linker(profile: &Profile, reasons: &BTreeMap<(u32, u32), &'static str>) -> Linker {
     let mut links = Linker::default();
+    if profile.analysis.learned_reconstruction {
+        links.allow_extended_roots();
+    }
     if profile.analysis.bridge_calls {
         links = links.with_word_calls();
         links.reserve_host_arity(12);
@@ -136,7 +140,7 @@ pub(super) fn lower(
                 cx.bridges = Some(&bridges);
                 cx.headers = Some(&headers);
                 let mut retry = None;
-                let result = lift::lift(id, &d.code, &mut cx).and_then(|mut f| {
+                let mut result = lift::lift(id, &d.code, &mut cx).and_then(|mut f| {
                     let mut checked = ir::checked_inputs(&f, STACK);
                     if profile.analysis.runtime_stack_checks
                         && let Err(e) = &checked
@@ -166,6 +170,30 @@ pub(super) fn lower(
                         }
                     }
                 });
+                if profile.analysis.learned_reconstruction
+                    && matches!(
+                        result,
+                        Err("unknown x87 input" | "live x87 stack at boundary")
+                    )
+                    && cx.missing.is_none()
+                {
+                    let proposal = batch
+                        .proposals
+                        .entry(id)
+                        .or_insert_with(|| super::Proposal {
+                            contract: super::proposals::propose(id, &d.code),
+                            verdict: "abstained",
+                        });
+                    if let Some(contract) = proposal.contract {
+                        match lift::check_proposal(id, &d.code, &mut cx, contract) {
+                            Ok(f) => {
+                                proposal.verdict = "accepted";
+                                result = Ok(f);
+                            }
+                            Err(reason) => proposal.verdict = reason,
+                        }
+                    }
+                }
                 if result.is_err()
                     && cx.missing.is_none()
                     && cx.missing_lanes.is_none()
@@ -397,6 +425,11 @@ pub(super) fn lower(
                     STACK,
                     &outputs,
                     |callee, index| {
+                        // Extended outputs follow the ordinary registers and
+                        // are always retained, including in compact signatures.
+                        if index >= lift::RESULTS.len() {
+                            return;
+                        }
                         let slot = &mut needed.get_mut(&callee).unwrap()[index];
                         changed |= !*slot;
                         *slot = true;
@@ -415,13 +448,16 @@ pub(super) fn lower(
         if let Some(abi) = abis.get_mut(&id) {
             abi.outputs = *outputs;
         }
-        let extra: Vec<_> = lift::RESULTS
+        let mut extra: Vec<_> = lift::RESULTS
             .iter()
             .enumerate()
             .skip(1)
             .filter(|(i, _)| outputs[*i])
             .map(|(_, &r)| lift::INPUTS[r])
             .collect();
+        if let Some(abi) = abis.get(&id) {
+            extra.extend_from_slice(&["st0", "st1"][..usize::from(abi.fp_contract.1)]);
+        }
         if !extra.is_empty() {
             batch.extra_registers.insert(id, extra);
         }
@@ -433,6 +469,9 @@ pub(super) fn lower(
             settings(host_frames.contains(id), expanded.contains(id)),
         );
         cx.host_sites = sites.get(id);
+        if let Some(abi) = abis.get(id) {
+            cx.fp_contract = abi.fp_contract;
+        }
         cx.frame_bytes = batch.frame_blocks.get(id).map_or(0, |&(_, depth)| depth);
         cx.image = Some(image);
         cx.indirect = profile.analysis.bridge_calls;

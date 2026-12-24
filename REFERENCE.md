@@ -14,6 +14,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
 | `boundaries.tsv` | [Classify each start](#candidates) and show the instructions that support each interpretation. |
 | `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. `checks_frame` and `checks_target` include checks in linked callees. |
+| `proposals.tsv` | With `--learned-reconstruction`, the proposed x87 input and output counts, abstentions and rejection reasons. Join `entry` to `entries.tsv` for the final export status. |
 | `frame_blocks.tsv` | With `--frame-blocks`, the enclosing entry, stack depth and host requirements for each [continuation](#candidates). |
 | `blockers.tsv` | First blockers ranked by affected callers, with direct callers and maximum depth. A fix can expose another blocker. |
 | `bridges.tsv` | With [guest calls](#guest-calls) enabled, linked direct host edges and lifted indirect sites with the expected stack cleanup. Indirect sites are listed before branch folding. |
@@ -67,6 +68,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.learned_islands` | Group related [workspace components](#splitting-the-output) and write `islands.tsv`. On by default. |
 | `analysis.jump_tables` | Lift [bounded jump tables](#jump-tables) into Rust. On by default. |
 | `analysis.stack_helpers` | Inline [frame helpers and stack probes](#image-and-calling-constraints) at direct calls. On by default. |
+| `analysis.learned_reconstruction` | `--learned-reconstruction` enables [experimental x87 signature recovery](#learned-reconstruction). Off by default. |
 | `analysis.frame_blocks` | `--frame-blocks` also exports [continuations](#candidates) with a known stack depth. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
@@ -296,6 +298,14 @@ Each command calls the same generated function, which returns `Query(32, -1) + 1
 
 Use `hooks.on_query.unbind()` to remove a handler and `hooks.on_query.fallback = None` to remove the fallback. The host writes missing-call arguments to stderr only when using a fallback. Pass a different writer to `Hooks::with_log(memory, writer)` to redirect or discard them. Logging is best effort. A fallback cannot initialise output buffers, produce resources or guarantee the caller can continue. [Faults and handler errors](tests/externals.rs) always propagate.
 
+## Learned reconstruction
+
+When a function reads an unknown x87 input or returns with live x87 values, the [network](src/binary/proposals.rs) gets one guess per address. It can abstain. A guess specifies up to two inputs and two outputs, with ST(0) first. For example, a function ending in `fld1; ret` can return one extended value.
+
+The [lifter](src/binary/lift.rs) retries with that signature. It requires a returning path, matching depths at every recovered return and valid IR. If both counts are positive, removing one input and output must cause an input underflow. The smaller signature is never substituted. Passing these checks establishes consistency on the recovered paths. The original calling convention and behaviour on unobserved paths remain unproven.
+
+A linked producer can pass extended results directly to its caller. A word-only call cannot supply x87 inputs, and `WordHost` cannot carry extended results. An incompatible caller can therefore stay unresolved even when its callee exports.
+
 ## From a lift
 
 The crate is called `oxidise`. Supply typed operations directly if you already have them.
@@ -476,11 +486,11 @@ Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::
 
 [Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)
 
-Run `git lfs pull` first. Compare the five models trained from scratch with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
+Run `git lfs pull` first. Compare the six models trained from scratch with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
 
 ```sh
 out=$(mktemp -d) || exit 1
-for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands; do
+for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands proposals:proposals; do
     cargo run --release --offline --example "train_${pair%:*}" > "$out/weights.bin" || exit 1
     cmp "models/${pair#*:}.bin" "$out/weights.bin" || exit 1
 done

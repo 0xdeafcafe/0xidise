@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
 pub struct Linker {
     tail_loops: bool,
+    extended_roots: bool,
     host_signatures: BTreeSet<(u32, usize)>,
     host_arity: Option<usize>,
     pub(super) word_calls: bool,
@@ -127,6 +128,11 @@ enum Style {
 }
 
 impl Linker {
+    /// Accept typed x87 inputs on roots. Word calls still cannot supply them.
+    pub(crate) fn allow_extended_roots(&mut self) {
+        self.extended_roots = true;
+    }
+
     /// A frontend can use a separate host ABI for individual calls to a
     /// translated target. Ordinary calls to that address still link.
     pub(crate) fn host_signature(&mut self, target: u32, arity: usize) {
@@ -420,10 +426,9 @@ impl Linker {
             flow::tail_loops(&body.body, &mut plan, target, body.inputs.len())?;
         }
         if plan.outputs[0] != Type::U32
-            || body
-                .inputs
-                .iter()
-                .any(|(_, ty)| !matches!(ty, Type::Bool | Type::U32))
+            || body.inputs.iter().any(|(_, ty)| {
+                !(matches!(ty, Type::Bool | Type::U32) || self.extended_roots && *ty == Type::F80)
+            })
         {
             return Err(error(
                 "linked functions require bool or u32 inputs and a u32 result",
@@ -520,6 +525,9 @@ impl Linker {
         let signature = self.definitions.get(&(n as u32));
         if signature.is_some_and(|s| s.arity != arity) {
             return Err("linked call argument count differs from callee inputs");
+        }
+        if signature.is_some_and(|s| s.parameters.iter().any(|&(_, ty)| ty == Type::F80)) {
+            return Err("word call cannot supply extended inputs");
         }
         Ok(signature)
     }

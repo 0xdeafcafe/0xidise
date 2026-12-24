@@ -1559,6 +1559,8 @@ mod joins;
 mod jump_table;
 #[path = "binary/loop_flow.rs"]
 mod loop_flow;
+#[path = "binary/proposals.rs"]
+mod proposals;
 #[path = "binary/stack_contracts.rs"]
 mod stack_contracts;
 #[path = "binary/stack_helpers.rs"]

@@ -21,7 +21,10 @@ pub(super) fn inline(
     }
     let live = b.state.fp.balanced().is_err();
     let target = call.near_branch32();
-    let linked = cx.callees.contains_key(&target);
+    let linked = cx
+        .callees
+        .get(&target)
+        .is_some_and(|abi| abi.fp_contract == (0, 0));
     let expected = cx.profile.target.direction;
     let recover = !live
         && linked

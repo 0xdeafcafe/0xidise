@@ -41,6 +41,8 @@ pub struct Analysis {
     pub bridge_calls: bool,
     /// Export control-flow blocks with a known incoming frame separately.
     pub frame_blocks: bool,
+    /// Try a single learned floating-point boundary after ordinary lifting fails.
+    pub learned_reconstruction: bool,
     /// Seed speculative callback addresses passed at decoded calls.
     pub callback_immediates: bool,
     /// Seed isolated data pointers with independent code boundary evidence.
@@ -79,6 +81,7 @@ impl Default for Analysis {
         Self {
             bridge_calls: false,
             frame_blocks: false,
+            learned_reconstruction: false,
             callback_immediates: false,
             isolated_pointers: false,
             exclude_instruction_interiors: false,

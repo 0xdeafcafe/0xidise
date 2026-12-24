@@ -11,7 +11,7 @@ Wish I'd thought of this before rewriting Halo 2 the hard way.
 
 ## Give it a go
 
-You'll need Rust and [Git LFS](https://git-lfs.com/). The six model files get compiled into the binary. [How to train them](TRAINING.md).
+You'll need Rust and [Git LFS](https://git-lfs.com/). The seven model files get compiled into the binary. [How to train them](TRAINING.md).
 
 ```sh
 git lfs pull
@@ -166,6 +166,8 @@ flowchart TD
 | 7. [Emit Rust](src/ir/emit.rs) | Emit [shared branch tails](REFERENCE.md#control-flow) once. Recover [loops](src/binary/lift/loops.rs), early returns, short-circuit conditions and `match` arms from [jump tables](REFERENCE.md#jump-tables). |
 | 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together. One [network](TRAINING.md#training-the-island-model) scores pairs using calls, callbacks, strings and globals. A [second](TRAINING.md#training-file-placement) checks how much evidence connects the groups. Cargo path dependencies link the crates. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
+
+Experimental `--learned-reconstruction` lets a network suggest how many values a function takes and returns on the x87 stack. The lifter [checks the suggestion](REFERENCE.md#learned-reconstruction) before using it. See `proposals.tsv` for the ones it rejected.
 
 [Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.
 

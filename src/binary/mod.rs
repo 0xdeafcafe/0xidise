@@ -10,6 +10,7 @@ pub use externals::Externals;
 mod image;
 mod lift;
 pub mod profile;
+mod proposals;
 use profile::ControlChange;
 pub use profile::Profile;
 
@@ -34,6 +35,13 @@ pub struct BlockedCall {
     pub depth: usize,
 }
 
+/// One network decision, including rejected hypotheses and abstentions.
+#[derive(Clone, Copy, Debug)]
+pub struct Proposal {
+    pub contract: Option<(u8, u8)>,
+    pub verdict: &'static str,
+}
+
 pub struct Translation {
     context: crate::ir::StringIndex,
     evidence: BTreeMap<u32, discover::Evidence>,
@@ -51,6 +59,8 @@ pub struct Translation {
     pub entry: u32,
     pub instructions: usize,
     pub graph: LinkedGraph,
+    /// Per-entry predictions and the outcome of checking each hypothesis.
+    pub proposals: BTreeMap<u32, Proposal>,
     /// Continuations only. Entry maps to (owner, bytes below its return slot).
     pub frame_blocks: BTreeMap<u32, (u32, u32)>,
     /// Address and decoded instruction where lifting stopped.
@@ -86,6 +96,16 @@ impl Translation {
             ("controls.tsv", self.control_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
         ];
+        if self.profile.analysis.learned_reconstruction {
+            let mut rows = String::from("entry\tx87_in\tx87_out\tverdict\n");
+            for (&id, proposal) in &self.proposals {
+                let counts = proposal
+                    .contract
+                    .map_or_else(|| "\t".into(), |(a, b)| format!("{a}\t{b}"));
+                writeln!(rows, "{id:08x}\t{counts}\t{}", proposal.verdict).unwrap();
+            }
+            reports.push(("proposals.tsv", rows));
+        }
         if self.profile.analysis.frame_blocks {
             let mut rows = String::from("entry\towner\tdepth_bytes\thost\tsymbol\n");
             for (&id, &(owner, depth)) in &self.frame_blocks {
@@ -477,6 +497,7 @@ pub fn translate_with_externals(
     let calls::Batch {
         mut functions,
         frame_blocks,
+        proposals,
         mut bridges,
         indirect_sites,
         cleanup_sources,
@@ -549,6 +570,7 @@ pub fn translate_with_externals(
         instructions: discovery.code.len(),
         graph,
         frame_blocks,
+        proposals,
         blocked_at,
         blocked_by,
         extra_registers,

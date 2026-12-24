@@ -35,8 +35,51 @@ pub(super) fn status_mask(i: &Instruction) -> Option<u8> {
 }
 
 impl Stack {
+    // The projected ABI exposes at most two live values in ST order.
+    // Intermediate instructions can still use all eight physical slots.
+    const MAX_BOUNDARY: u8 = 2;
+
+    /// The caller reserves `count` consecutive Type::F80 input slots.
+    /// An unknown input has no narrower format guarantee.
+    pub(super) fn entry(first_slot: usize, count: u8) -> Result<Self> {
+        if count > Self::MAX_BOUNDARY {
+            return Err("unsupported x87 input count");
+        }
+        let end = first_slot
+            .checked_add(usize::from(count))
+            .ok_or("x87 input slot overflow")?;
+        let mut stack = Self::default();
+        for (slot, input) in stack.slots.iter_mut().zip(first_slot..end) {
+            *slot = Some(Slot {
+                value: Value::Slot(input),
+                format: Format::Extended,
+            });
+        }
+        Ok(stack)
+    }
+
+    /// Require exactly ST(0)..ST(count-1) at this return. Never pad a
+    /// missing result, discard an extra live slot or round a returned value.
+    pub(super) fn results(self, count: u8) -> Result<Vec<Value>> {
+        if count == 0 {
+            self.balanced()?;
+            return Ok(Vec::new());
+        }
+        if count > Self::MAX_BOUNDARY {
+            return Err("unsupported x87 result count");
+        }
+        let n = usize::from(count);
+        if self.slots[n..].iter().any(Option::is_some) {
+            return Err("unexpected live x87 result");
+        }
+        self.slots[..n]
+            .iter()
+            .map(|slot| slot.map(|s| s.value).ok_or("missing x87 result"))
+            .collect()
+    }
+
     pub(super) fn balanced(self) -> Result<()> {
-        if self.slots[0].is_some() {
+        if self.slots.iter().any(Option::is_some) {
             Err("live x87 stack at boundary")
         } else {
             Ok(())
@@ -44,7 +87,11 @@ impl Stack {
     }
 
     fn slot(&self, n: usize) -> Result<Slot> {
-        self.slots[n].ok_or("unknown x87 input")
+        self.slots
+            .get(n)
+            .copied()
+            .flatten()
+            .ok_or("unknown x87 input")
     }
 
     fn get(&self, n: usize) -> Result<Value> {
@@ -390,6 +437,62 @@ mod tests {
     use iced_x86::{Decoder, DecoderOptions};
 
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/mod.rs"));
+
+    #[test]
+    fn boundary_requires_exact_depth_and_keeps_st_order() {
+        for count in 0..=2 {
+            let stack = Stack::entry(42, count).unwrap();
+            for n in 0..usize::from(count) {
+                assert!(stack.slot(n).unwrap().format == Format::Extended);
+            }
+            assert!(stack.get(usize::from(count)).is_err());
+            for proposed in 0..=2 {
+                assert_eq!(stack.results(proposed).is_ok(), proposed == count);
+            }
+        }
+        let mut stack = Stack::entry(42, 2).unwrap();
+        assert_eq!(
+            stack.results(2).unwrap(),
+            [Value::Slot(42), Value::Slot(43)]
+        );
+        stack.pop();
+        assert_eq!(stack.results(1).unwrap(), [Value::Slot(43)]);
+        assert_eq!(stack.results(0).unwrap_err(), "live x87 stack at boundary");
+        stack.pop();
+        assert!(stack.results(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_hole_or_a_value_below_the_declared_results_invalidates_the_return() {
+        let mut stack = Stack::entry(8, 2).unwrap();
+        stack.slots[0] = None;
+        for count in 0..=2 {
+            assert!(stack.results(count).is_err());
+        }
+        let mut stack = Stack::entry(8, 2).unwrap();
+        stack.slots.swap(1, 7);
+        assert!(stack.results(1).is_err());
+        assert!(stack.results(2).is_err());
+    }
+
+    #[test]
+    fn contract_limits_do_not_cut_down_scratch_capacity() {
+        let mut stack = Stack::entry(8, 2).unwrap();
+        let top = stack.slot(0).unwrap();
+        for _ in 2..8 {
+            stack.push(top).unwrap();
+        }
+        assert_eq!(stack.push(top).unwrap_err(), "x87 stack overflow");
+        for count in [3, 8, 9, u8::MAX] {
+            assert!(Stack::entry(8, count).is_err());
+            assert!(stack.results(count).is_err());
+        }
+        assert!(Stack::entry(usize::MAX, 1).is_err());
+        for _ in 2..8 {
+            stack.pop();
+        }
+        assert_eq!(stack.results(2).unwrap(), [Value::Slot(8), Value::Slot(9)]);
+    }
 
     fn lower(bytes: &[u8], profile: &Profile) -> Result<Function> {
         let code = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE)
