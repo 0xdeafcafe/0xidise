@@ -31,6 +31,20 @@ pub trait Memory {
     fn read(&mut self, address: u32, width: u8) -> Result<u32, Self::Error>;
     fn write(&mut self, address: u32, width: u8, value: u32) -> Result<(), Self::Error>;
 
+    /// Read one stack word, counting arguments from one after the return address.
+    /// Overrides must preserve the single read and its side effects and faults.
+    fn read_arg(&mut self, stack: u32, position: u32) -> Result<u32, Self::Error> {
+        self.read(stack.wrapping_add(position.wrapping_mul(4)), 4)
+    }
+
+    /// Clear consecutive words in order, preserving each write and the first fault.
+    fn clear_words(&mut self, start: u32, count: u32) -> Result<(), Self::Error> {
+        for i in 0..count {
+            self.write(start.wrapping_add(i.wrapping_mul(4)), 4, 0)?;
+        }
+        Ok(())
+    }
+
     /// Order guest stores. Ordinary RAM uses a conservative host fence.
     /// Adapters with buffered or device writes must implement their own ordering.
     fn store_fence(&mut self) -> Result<(), Self::Error> {

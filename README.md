@@ -179,15 +179,19 @@ let sum = Float32::add(Float32::mul(x, x), Float32::mul(y, y));
 let length_squared = Float32::length_squared([x, y]);
 ```
 
-With [`--recover-structure`](REFERENCE.md#structural-recovery), three Halo 2 callbacks share one `copy_fields_to` method. Each sits `0x64` bytes after a label callback (`projectile`, `turret` or `weapon`), reads the same global and copies the same four fields in order. `relations.tsv` shows why the [network](TRAINING.md#training-shared-views) grouped them.
-
-Here's the lookup in `weapon::write_record`. The table holds the layout. It reads through the current pointer every time, even if the last call used the same handle.
+Three Halo 2 callbacks copy the same four fields. With [`--recover-structure`](REFERENCE.md#structural-recovery) they share one implementation. Here's the body of `weapon::write_record`.
 
 ```rust
-let handle = memory.read(stack.wrapping_add(4), 4)?;
-let source = SharedProjectileTurretWeaponFields(TABLE_004E0300.lookup(memory, handle)?);
-source.copy_fields_to(memory, destination)?;
+let destination = memory.read_arg(stack, 3)?;
+for _ in 0..2 {
+    memory.clear_words(destination, 4)?;
+}
+let handle = memory.read_arg(stack, 1)?;
+RecordFields::copy_from(memory, RECORDS, handle, destination)?;
+Ok(destination)
 ```
+
+Yes, it clears the same four words twice. Either pass can fault. The [network](TRAINING.md#training-shared-views) spots the family. The [exporter](src/ir/tables.rs) checks which reads and writes can move into the helper. `relations.tsv` shows the evidence.
 
 [Target profiles](REFERENCE.md#target-profiles) set the ABI, floating-point assumptions and analysis limits. Start with [x86.toml](examples/x86.toml) and pass it with `--profile`.
 

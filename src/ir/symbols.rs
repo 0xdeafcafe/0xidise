@@ -218,7 +218,43 @@ impl Symbols {
     }
 }
 
+impl RustFunction {
+    pub(super) fn uses_view(&self, name: &str) -> bool {
+        self.source.contains(&format!("{name}(")) || self.source.contains(&format!("{name}::"))
+    }
+}
+
 impl LinkedGraph {
+    // A copy helper can absorb every setter on a destination. Retain the
+    // analysis and grouping evidence, but don't emit an unused wrapper.
+    pub(super) fn folded_destinations(&self) -> std::collections::BTreeSet<&str> {
+        let mut folded = std::collections::BTreeSet::new();
+        if self.relations.is_empty() {
+            return folded;
+        }
+        for v in &self.structs {
+            if v.fields.iter().all(|f| f.reads == 0)
+                && v.functions.iter().all(|id| {
+                    self.functions
+                        .get(id)
+                        .is_some_and(|f| !f.uses_view(&v.name))
+                })
+            {
+                folded.insert(v.name.as_str());
+            }
+        }
+        // A parent getter may construct the view for another function.
+        for child in self
+            .structs
+            .iter()
+            .flat_map(|v| &v.fields)
+            .filter_map(|f| f.pointee.as_deref())
+        {
+            folded.remove(child);
+        }
+        folded
+    }
+
     /// Render once, alongside the adapter's Memory and Host definitions.
     /// The original guest address remains the key in `functions`.
     pub fn source(&self) -> String {
@@ -237,8 +273,11 @@ impl LinkedGraph {
         if self.functions.values().any(RustFunction::uses_extended) {
             out.push_str(EXTENDED_SOURCE);
         }
+        let folded = self.folded_destinations();
         for view in &self.structs {
-            writeln!(out, "{}", view.source).unwrap();
+            if !folded.contains(view.name.as_str()) {
+                writeln!(out, "{}", view.source).unwrap();
+            }
         }
         let mut modules = BTreeMap::<_, Vec<_>>::new();
         for (&id, f) in &self.functions {
@@ -287,7 +326,7 @@ impl LinkedGraph {
                     imports.insert("Memory");
                 }
                 for view in &self.structs {
-                    if view.functions.binary_search(&id).is_ok() {
+                    if view.functions.binary_search(&id).is_ok() && f.uses_view(&view.name) {
                         imports.insert(view.name.as_str());
                     }
                 }

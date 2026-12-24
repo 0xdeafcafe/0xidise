@@ -101,6 +101,7 @@ impl LinkedGraph {
         };
         let mut units = BTreeMap::<String, Unit>::new();
         let islands = self.partition(Some(&shared));
+        let folded = self.folded_destinations();
         // Allocate fallback names and pages before lifting groups out.
         // Otherwise removing one writer can rename thousands of later files.
         let mut fallback = BTreeMap::new();
@@ -195,7 +196,12 @@ impl LinkedGraph {
                 }
             }
             unit.functions.extend(island.functions);
-            unit.views.extend(island.structs);
+            unit.views.extend(
+                island
+                    .structs
+                    .into_iter()
+                    .filter(|v| !folded.contains(v.name.as_str())),
+            );
         }
         Ok(units)
     }
@@ -503,6 +509,9 @@ impl Unit<'_> {
                 if chunk.iter().any(|v| v.source.contains("impl Memory")) {
                     source.push_str("use ::ox_runtime::Memory;\n");
                 }
+                if chunk.iter().any(|v| v.source.contains("table: GuestTable")) {
+                    source.push_str("use ::ox_runtime::GuestTable;\n");
+                }
                 let children = chunk
                     .iter()
                     .flat_map(|v| v.fields.iter().filter_map(|f| f.pointee.as_deref()))
@@ -614,7 +623,7 @@ impl Unit<'_> {
                         uses.insert("::ox_runtime::Memory".to_owned());
                     }
                     for v in owners.get(&id).into_iter().flatten() {
-                        if f.source.contains(&format!("{v}(")) {
+                        if f.uses_view(v) {
                             uses.insert(format!("crate::__views::{v}"));
                         }
                     }

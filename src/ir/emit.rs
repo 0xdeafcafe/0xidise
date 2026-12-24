@@ -614,6 +614,7 @@ struct Compact {
     clears: std::collections::BTreeMap<usize, Option<(Value, usize, usize)>>,
     hidden: std::collections::BTreeSet<usize>,
     handles: std::collections::BTreeSet<usize>,
+    table_slots: std::collections::BTreeMap<usize, Option<String>>,
 }
 fn compact(
     body: &Block,
@@ -627,6 +628,11 @@ fn compact(
     }
     for l in plan.lookups.values() {
         result.hidden.extend(&l.hidden);
+        if let Some(Value::Slot(slot)) = l.saved {
+            result
+                .table_slots
+                .insert(slot, l.read_slot.then(|| l.name.clone()));
+        }
     }
     for action in indices.values() {
         if let handles::Action::Index {
@@ -811,62 +817,76 @@ fn block(
                     unreachable!()
                 };
                 let base = resolve(*base, &scope).atom();
-                let offset = fresh_name("offset", &scope);
-                let bytes = count * 4;
+
                 let pad = if *passes > 1 {
                     writeln!(out, "{indent}for _ in 0..{passes} {{").unwrap();
                     "    "
                 } else {
                     ""
                 };
-                writeln!(
-                    out,
-                    "{indent}{pad}for {offset} in (0..{bytes}u32).step_by(4) {{"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "{indent}{pad}    {memory}.write({base}.wrapping_add({offset}), 4, 0)?;"
-                )
-                .unwrap();
-                writeln!(out, "{indent}{pad}}}").unwrap();
+                writeln!(out, "{indent}{pad}{memory}.clear_words({base}, {count})?;").unwrap();
                 if *passes > 1 {
                     writeln!(out, "{indent}}}").unwrap();
                 }
             }
             continue;
         }
+        let transfer = plan.transfer.as_ref().filter(|t| t.hidden.contains(&index));
+        if transfer.is_some_and(|t| index != t.first) {
+            if op.produces_value() {
+                scope.push(None);
+            }
+            continue;
+        }
+        let lookup = transfer.and_then(|t| t.lookup).map(|i| &plan.lookups[&i]);
         let label = plan.labels.get(&index);
-        let field = plan.fields.get(&index).map(|site| {
-            let base = resolve(Value::Slot(site.slot), &scope);
-            let name = if let Some(name) = base.view {
-                name
-            } else {
-                let base = base.text;
-                let name = fresh_name(&format!("{base}_view"), &scope);
-                let ty = label
-                    .and_then(|l| l.owner.clone())
-                    .unwrap_or_else(|| site.name());
-                writeln!(out, "{indent}let {name} = {ty}({base});").unwrap();
-                // Reserve the binding alongside its base so later locals
-                // cannot shadow a view still needed by this or a child block.
-                scope[site.slot].as_mut().unwrap().view = Some(name.clone());
-                name
-            };
-            (
-                name,
-                label
-                    .and_then(|l| l.field.clone())
-                    .unwrap_or_else(|| site.field_name()),
-            )
-        });
-        if let Some(transfer) = &plan.transfer
-            && transfer.hidden.contains(&index)
-        {
-            if index == transfer.first {
-                let Access::Memory(memory) = access else {
-                    unreachable!()
+        let field = plan
+            .fields
+            .get(&index)
+            .filter(|_| lookup.is_none())
+            .map(|site| {
+                let base = resolve(Value::Slot(site.slot), &scope);
+                let name = if let Some(name) = base.view {
+                    name
+                } else {
+                    let base = base.text;
+                    let name = fresh_name(&format!("{base}_view"), &scope);
+                    let ty = label
+                        .and_then(|l| l.owner.clone())
+                        .unwrap_or_else(|| site.name());
+                    writeln!(out, "{indent}let {name} = {ty}({base});").unwrap();
+                    // Reserve the binding alongside its base so later locals
+                    // cannot shadow a view still needed by this or a child block.
+                    scope[site.slot].as_mut().unwrap().view = Some(name.clone());
+                    name
                 };
+                (
+                    name,
+                    label
+                        .and_then(|l| l.field.clone())
+                        .unwrap_or_else(|| site.field_name()),
+                )
+            });
+        if let Some(transfer) = transfer {
+            let Access::Memory(memory) = access else {
+                unreachable!()
+            };
+            if let Some(lookup) = lookup {
+                let view = plan.labels[&index].owner.as_deref().unwrap();
+                let table = &lookup.name;
+                let handle = resolve(lookup.handle, &scope).text;
+                let destination = resolve(transfer.destination.unwrap(), &scope).text;
+                if let Some(slot) = lookup.saved {
+                    let slot = resolve(slot, &scope).text;
+                    writeln!(out, "{indent}{view}::copy_from_slot({memory}, {table}, {slot}, {handle}, {destination})?;").unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "{indent}{view}::copy_from({memory}, {table}, {handle}, {destination})?;"
+                    )
+                    .unwrap();
+                }
+            } else {
                 let (view, _) = field.expect("validated field projection");
                 let destinations = if let Some(destination) = transfer.destination {
                     resolve(destination, &scope).text
@@ -885,9 +905,7 @@ fn block(
                 )
                 .unwrap();
             }
-            if op.produces_value() {
-                scope.push(None);
-            }
+            scope.push(None); // first field load
             continue;
         }
         if let Op::CheckTarget { actual, expected } = op {
@@ -1005,11 +1023,38 @@ fn block(
         let getter = if let Some(lookup) = plan.lookups.get(&index) {
             let handle = resolve(lookup.handle, &scope).text;
             let name = &lookup.name;
+            let (method, slot) = lookup.saved.map_or(("lookup", String::new()), |slot| {
+                (
+                    "lookup_from_slot",
+                    format!("{}, ", resolve(slot, &scope).text),
+                )
+            });
             Some(match access {
-                Access::Memory(memory) => format!("{name}.lookup({memory}, {handle})"),
-                Access::Reader => format!("{name}.lookup_with(&mut read, {handle})"),
+                Access::Memory(memory) => format!("{name}.{method}({memory}, {slot}{handle})"),
+                Access::Reader => format!("{name}.{method}_with(&mut read, {slot}{handle})"),
                 _ => unreachable!(),
             })
+        } else if let Some(Some(name)) = compact.table_slots.get(&i) {
+            Some(match access {
+                Access::Memory(memory) => format!("{name}.slot_address({memory})"),
+                Access::Reader => format!("{name}.slot_address_with(&mut read)"),
+                _ => unreachable!(),
+            })
+        } else if plan.structure
+            && field.is_none()
+            && let Access::Memory(memory) = access
+            && let Op::Load {
+                address: Value::Slot(addr),
+                ty: Type::U32,
+            } = op
+            && plan.uses[addr] == 1
+            && let Some((base, n)) = plan
+                .frame
+                .as_ref()
+                .and_then(|f| f.word_argument(Value::Slot(addr)))
+            && let Some(stack) = scope[base].as_ref()
+        {
+            Some(format!("{memory}.read_arg({}, {n})", stack.text))
         } else {
             field.as_ref().map(|(view, field)| match access {
                 Access::Reader => format!("{view}.read_{field}{suffix}(&mut read)"),
@@ -1140,6 +1185,7 @@ fn block(
         {
             let prefix = (load && compact.handles.contains(&i))
                 .then_some("handle")
+                .or_else(|| compact.table_slots.contains_key(&i).then_some("table_slot"))
                 .or_else(|| plan.argument_roles.get(&index).map(|role| role.name()))
                 .or_else(|| plan.lookups.contains_key(&index).then_some("entry"))
                 .or(location.as_deref())
@@ -1784,8 +1830,11 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         source: &str,
         out: &mut std::collections::BTreeMap<String, RecoveredTable>,
     ) {
-        for l in plan.lookups.values() {
-            if source.contains(&format!("{}.lookup", l.name)) {
+        for (&i, l) in &plan.lookups {
+            if plan.transfer.as_ref().is_some_and(|t| t.lookup == Some(i))
+                || source.contains(&format!("{}.lookup", l.name))
+                || (l.read_slot && source.contains(&format!("{}.slot_address", l.name)))
+            {
                 out.insert(l.name.clone(), l.table);
             }
         }

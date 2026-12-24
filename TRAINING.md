@@ -22,6 +22,8 @@ For example, if log messages keep turning into module names, start with `train_e
 
 ## Training shared views
 
+The [relation model](src/ir/relations/features.rs) scores pairs. The [topic](src/ir/topics.rs) and [role](src/ir/naming.rs) models supply hints for [table names](src/ir/tables/names.rs) and [view names](src/ir/relations.rs). The exporter checks the [lookup and copy](tests/relations.rs) against the IR independently. New naming rules can reuse the shipped weights.
+
 The [trainer](examples/train_relations.rs) generates 2,400 graphs of pools, services, listeners and registries. It labels pairs by the record each function uses. The network gets counts and flags about fields, access order, callback positions and shared references. It never sees the addresses or the words in a string.
 
 ```sh

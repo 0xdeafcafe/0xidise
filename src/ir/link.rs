@@ -378,7 +378,7 @@ impl Linker {
             if style == Style::Named {
                 if let Some(context) = &self.structure {
                     relations::recover(&mut graph, &mut bodies, &pending.symbols, context);
-                    tables::recover(&mut bodies, &pending.symbols);
+                    tables::recover(&mut graph, &mut bodies, &pending.symbols);
                 }
                 let mut used: BTreeSet<_> =
                     self.definitions.values().map(Signature::name).collect();

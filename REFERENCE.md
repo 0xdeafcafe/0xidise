@@ -307,11 +307,15 @@ Pass `--recover-structure` on a binary or use `Linker::with_structural_recovery(
 
 [Shared views](src/ir/relations.rs) require matching field methods and access order. Each pair needs at least two clues from matching displacements after label callbacks, shared global reads, strings and direct callees. Repeated callbacks lose their position evidence. The [pair model](TRAINING.md#training-shared-views) must score every pair in the group at least 0.95. A match suggests a useful common interface. It doesn't establish the original class or its lifetime.
 
-When at least two functions use the same [table layout](src/ir/tables.rs), the exporter moves its mask, stride and offsets into a shared descriptor. Each lookup rereads the root pointer, optional base and entry in order. A store, fence or unrelated read between those loads prevents folding. One-off index calculations stay inline. Multiplication wraps unless the mask proves it fits.
+When at least two functions use the same [table layout](src/ir/tables.rs), the exporter shares a descriptor containing the root address, mask, stride and offsets. `lookup` rereads the root pointer, optional base and entry in order. `lookup_from_slot` uses a slot address already computed by the guest and rereads the pointer there. Neither form folds across an intervening effect. Multiplication wraps unless the mask proves it fits.
+
+[Table names](src/ir/tables/names.rs) use inferred module and result roles. At least two functions and a strict majority of users must agree, with no competing hint. A lookup feeding a shared field copy supports `RECORDS`. Weak evidence leaves a structural name or the address. Shared views take a topic only when all members agree. A name never selects a layout.
 
 The descriptor stores no guest values. Changes are visible on the [next lookup](tests/tables.rs), including after a write through an alias. Each CLI invocation analyses its input and profile afresh and requires a new output directory. Model weights are embedded at build time. Rebuild after changing weights. When using the IR API, start a new `Linker` for each changed program. Within one program a linker deliberately reuses registered dependencies.
 
-Shared copies take one destination when the relative offsets match across all callers. Independent addresses keep the array form. Consecutive word clears become loops, including every repeated pass. Reads and writes can alias and any one can fault. The enclosing function gets the name `write_record` only when it clears and fills one returned record and performs no other writes or calls.
+A [shared field copy](src/ir/relations/transfer.rs) takes a single destination when all members agree on the offsets. Independent addresses keep the array form. The exporter folds a lookup into the copy only if the copy alone consumes the result and no effect separates them. Aliased fields still read and write in the original order. Only a function that clears and fills one returned record with no other writes or calls qualifies as `write_record`.
+
+[`Memory::read_arg(stack, position)`](src/ir/memory.rs) counts from one for a 32-bit stack with a four-byte return address and four-byte slots. Other layouts keep explicit byte offsets. `clear_words` writes consecutive four-byte zeros and stops at the first fault. Repeated passes remain visible. Adapters overriding either default must preserve the same ordered accesses and errors.
 
 ## Learned cleanup
 

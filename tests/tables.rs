@@ -187,3 +187,62 @@ fn main(){
         &format!("{MEMORY_SOURCE}\n{source}\n{driver}"),
     );
 }
+
+#[test]
+fn shared_index_and_slot_keep_every_reload_and_any_other_live_use() {
+    let mut symbols = Symbols::default();
+    symbols.functions.insert(1, ("pool".into(), "entry".into()));
+    symbols
+        .functions
+        .insert(2, ("pool".into(), "offset".into()));
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .with_structural_recovery(&StringIndex::default())
+        .link_named([1, 2], |id| {
+            let load = |address| Op::Load { address, ty: U32 };
+            let ops = vec![
+                load(0x100u32.into()), // 1
+                Op::Binary(Add, Slot(1), 16u32.into()),
+                Op::Binary(And, Slot(0), 0xffu32.into()),
+                Op::Binary(Mul, Slot(3), 12u32.into()), // 4
+                load(Slot(2)),
+                Op::Binary(Add, Slot(5), Slot(4)),
+                load(Slot(6)),
+                load(Slot(2)),
+                Op::Binary(Add, Slot(8), Slot(4)),
+                load(Slot(9)),
+            ];
+            Ok(Some((
+                Function {
+                    inputs: vec![("handle".into(), U32)],
+                    body: Block {
+                        ops,
+                        exit: Exit::Return(Slot(if id == 1 { 10 } else { 4 })),
+                    },
+                },
+                None,
+            )))
+        })
+        .unwrap();
+    let src = graph.source();
+    assert_eq!(src.matches(".slot_address_with(").count(), 2, "{src}");
+    assert_eq!(src.matches(".lookup_from_slot_with(").count(), 4, "{src}");
+    assert!(!graph.functions[&1].source.contains("entry_offset"));
+    assert!(graph.functions[&2].source.contains("entry_offset"));
+    let driver = r#"
+fn main() {
+    for offset in [false,true] {
+        let mut trace=vec![];
+        let read=|addr,width|{
+            assert_eq!(width,4);
+            trace.push(addr);
+            Ok::<u32,()>([0x200,0x300,17,0x400,42][trace.len()-1])
+        };
+        let result=if offset {pool::offset(0xff02,read)} else {pool::entry(0xff02,read)};
+        assert_eq!(trace,[0x100,0x210,0x318,0x210,0x418]);
+        assert_eq!(result,Ok(if offset {24} else {42}));
+    }
+}
+"#;
+    common::compile_and_run("slot-reload", &format!("{src}\n{driver}"));
+}

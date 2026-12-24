@@ -110,7 +110,8 @@ fn forwarding_argument_write_back_stays_observable() {
     let mut stub = [0x8b, 0x44, 0x24, 4, 0x89, 0x44, 0x24, 4, 0xff, 0x60, 28];
     let t = profiled(HOST, &code, &stub);
     assert_eq!(t.indirect_sites.get(&(0x1000, 0x1002)), Some(&4));
-    let source = t.source();
+    // Count actual translated stores, excluding the adapter's default methods.
+    let source = t.graph.source();
     assert_eq!(source.matches(".write(").count(), 3);
     stub[7] = 0; // A store to the continuation cannot be ignored.
     assert!(profiled(HOST, &code, &stub).skipped.contains_key(&0x1000));

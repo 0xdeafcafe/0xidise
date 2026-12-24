@@ -12,9 +12,11 @@ struct Field {
 
 pub(crate) struct Transfer {
     pub first: usize,
+    pub lookup: Option<usize>,
     pub hidden: BTreeSet<usize>,
     pub addresses: Vec<Value>,
     pub destination: Option<Value>,
+    projected: Vec<u32>,
 }
 
 fn inspect(f: &Function, p: &Plan, view: &str) -> Option<(Vec<Field>, Transfer)> {
@@ -32,9 +34,11 @@ fn inspect(f: &Function, p: &Plan, view: &str) -> Option<(Vec<Field>, Transfer)>
     let (&first, start) = sites[0];
     let mut group = Transfer {
         first,
+        lookup: None,
         hidden: BTreeSet::new(),
         addresses: Vec::new(),
         destination: None,
+        projected: Vec::new(),
     };
     let ops = &f.body.ops;
     let mut slot = f.inputs.len() + ops[..first].iter().filter(|op| op.produces_value()).count();
@@ -84,18 +88,37 @@ fn inspect(f: &Function, p: &Plan, view: &str) -> Option<(Vec<Field>, Transfer)>
         let Op::Store { address, value } = ops[i] else {
             return None;
         };
-        if value != prev || p.fields.contains_key(&i) || matches!(address,Value::Slot(j) if j>=base)
-        {
+        if value != prev {
             return None;
         }
+        // Projected stores keep only the view base live. Use that exact slot
+        // and its recorded displacements, never resurrect dead address math.
+        if let Some(dst) = p.fields.get(&i) {
+            if dst.slot >= base
+                || dst.slot == start.slot
+                || dst.record.is_some()
+                || group.addresses.iter().any(|&a| a != Value::Slot(dst.slot))
+            {
+                return None;
+            }
+            group.projected.push(dst.offset);
+            group.addresses.push(Value::Slot(dst.slot));
+        } else {
+            if matches!(address,Value::Slot(j) if j>=base) {
+                return None;
+            }
+            group.addresses.push(address);
+        }
         group.hidden.insert(i);
-        group.addresses.push(address);
         fields.push(Field {
             name: site.field_name(),
             ty,
             extend,
         });
         i += 1;
+    }
+    if !group.projected.is_empty() && group.projected.len() != fields.len() {
+        return None;
     }
     Some((fields, group))
 }
@@ -205,6 +228,9 @@ pub(super) fn factor(graph: &mut LinkedGraph, bodies: &mut [(u32, Function, Plan
             .iter()
             .zip(&rows)
             .map(|(id, (_, t))| {
+                if !t.projected.is_empty() {
+                    return Some((t.addresses[0], t.projected.clone()));
+                }
                 let f = &bodies[ids[id]].1;
                 relative(f.inputs.len(), &f.body.ops[..t.first], &t.addresses)
             })
@@ -217,6 +243,9 @@ pub(super) fn factor(graph: &mut LinkedGraph, bodies: &mut [(u32, Function, Plan
                 t.destination = Some(*address);
             }
             Some(layout.as_slice())
+        } else if rows.iter().any(|(_, t)| !t.projected.is_empty()) {
+            // The address-array fallback needs live, independent addresses.
+            continue;
         } else {
             None
         };

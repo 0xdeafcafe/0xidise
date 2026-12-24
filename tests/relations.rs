@@ -300,3 +300,144 @@ fn cleared_record_uses_one_destination_and_a_scoped_name() {
     );
     assert!(!graph.source().contains("destinations: ["));
 }
+
+// Three unrelated modules share a handle table. The first reads the root
+// once, the second keeps a slot address across a write, the last has a fence.
+fn record_copies(also_return_source: bool, mixed_layout: bool) -> LinkedGraph {
+    callbacks(|_, defs, _| {
+        for id in [0x101, 0x201, 0x301] {
+            let f = defs.get_mut(&id).unwrap();
+            f.inputs = vec![("handle".into(), U32), ("destination".into(), U32)];
+            let load = |address| Op::Load { address, ty: U32 };
+            let add = |a, b: u32| Op::Binary(Binary::Add, Slot(a), b.into());
+            let mut ops = vec![
+                load(0x1234u32.into()), // 2 root
+                add(2, 16),             // 3 slot
+            ];
+            if id == 0x201 {
+                ops.push(Op::Store {
+                    address: Slot(3),
+                    value: 0x200u32.into(),
+                });
+            }
+            ops.extend([
+                load(Slot(3)), // 4 entries
+                Op::Binary(Binary::And, Slot(0), 0xffu32.into()),
+                Op::Binary(Binary::Mul, Slot(5), 12u32.into()),
+                Op::Binary(Binary::Add, Slot(4), Slot(6)),
+                add(7, 4),
+                load(Slot(8)), // 9 source
+                add(1, 4),
+                add(1, 8),
+                add(1, if mixed_layout && id == 0x301 { 16 } else { 12 }),
+            ]);
+            if id == 0x301 {
+                ops.push(Op::StoreFence);
+            }
+            for (lane, dst) in [1, 10, 11, 12].into_iter().enumerate() {
+                ops.push(add(9, lane as u32 * 4));
+                ops.push(load(Slot(13 + lane * 2)));
+                ops.push(Op::Store {
+                    address: Slot(dst),
+                    value: Slot(14 + lane * 2),
+                });
+            }
+            f.body.ops = ops;
+            f.body.exit = Exit::Return(Slot(if also_return_source { 9 } else { 1 }));
+        }
+    })
+}
+
+#[test]
+fn lookup_copy_preserves_reload_order_overlapping_fields_and_faults() {
+    let graph = record_copies(false, false);
+    let src = graph.source();
+    assert!(!src.contains("struct RecordView(") && !src.contains("use super::RecordView;"));
+    assert!(
+        graph.functions[&0x101]
+            .source
+            .contains("RecordFields::copy_from(memory, RECORDS, handle, destination)?;"),
+        "{src}"
+    );
+    let saved = &graph.functions[&0x201].source;
+    assert!(
+        saved.contains("let table_slot = RECORDS.slot_address(memory)?;"),
+        "{saved}"
+    );
+    assert!(saved.contains("RecordFields::copy_from_slot("), "{saved}");
+    let fenced = &graph.functions[&0x301].source;
+    assert!(
+        fenced.contains(".lookup(memory, handle)?") && fenced.contains(".copy_fields_to("),
+        "{fenced}"
+    );
+    let test = r#"
+#[derive(Clone,Debug,PartialEq)]
+struct Ram { words:std::collections::BTreeMap<u32,u32>, events:Vec<(u32,Option<u32>)>, stop:usize }
+impl Memory for Ram {
+    type Error=usize;
+    fn read(&mut self,addr:u32,w:u8)->Result<u32,usize>{
+        assert_eq!(w,4);
+        self.events.push((addr,None));
+        if self.events.len()==self.stop{return Err(self.stop);}
+        Ok(self.words.get(&addr).copied().unwrap_or(addr))
+    }
+    fn write(&mut self,addr:u32,w:u8,v:u32)->Result<(),usize>{
+        assert_eq!(w,4);
+        self.events.push((addr,Some(v)));
+        if self.events.len()==self.stop{return Err(self.stop);}
+        self.words.insert(addr,v);Ok(())
+    }
+}
+fn reference(m:&mut Ram, save:bool)->Result<u32,usize>{
+    let slot=m.read(0x1234,4)?.wrapping_add(16);
+    if save {m.write(slot,4,0x200)?;}
+    let base=m.read(slot,4)?;
+    let source=m.read(base.wrapping_add(28),4)?;
+    for off in [0,4,8,12] {
+        let v=m.read(source.wrapping_add(off),4)?;
+        m.write(4+off,4,v)?;
+    }
+    Ok(4)
+}
+fn main(){
+    for saved in [false,true] {
+        for stop in 0..=12 {
+            let mut a=Ram{words:[(0x1234,u32::MAX-7),(8,0x100),(0x11c,0),(0x21c,0),(0,777)].into(),events:vec![],stop};
+            let mut b=a.clone();
+            let result=if saved { pump::PUMP(0xff02,4,&mut a) } else { engine::ENGINE(0xff02,4,&mut a) };
+            assert_eq!(result,reference(&mut b,saved));
+            assert_eq!(a,b);
+        }
+    }
+}
+"#.replace("PUMP",graph.functions[&0x201].symbol.split_once("::").unwrap().1)
+.replace("ENGINE",graph.functions[&0x101].symbol.split_once("::").unwrap().1);
+    common::compile_and_run("record-copy", &format!("{MEMORY_SOURCE}\n{src}\n{test}"));
+}
+
+#[test]
+fn live_lookup_result_prevents_copy_fusion() {
+    let graph = record_copies(true, false);
+    assert!(
+        !graph.source().contains("::copy_from"),
+        "{}",
+        graph.source()
+    );
+    assert_eq!(graph.source().matches(".copy_fields_to(").count(), 3);
+}
+
+#[test]
+fn different_projected_destinations_keep_independent_stores() {
+    let graph = record_copies(false, true);
+    let source = graph.source();
+    assert!(!graph.relations.is_empty());
+    assert!(!source.contains("copy_fields_to"), "{source}");
+    assert!(
+        graph.functions[&0x301].source.contains("set_field_10("),
+        "{source}"
+    );
+    common::compile_and_run(
+        "separate-stores",
+        &format!("{MEMORY_SOURCE}\n{source}\nfn main() {{}}"),
+    );
+}

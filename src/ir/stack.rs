@@ -136,6 +136,15 @@ impl Frame {
         self.argument(address, bytes).map(|n| format!("arg_{n}"))
     }
 
+    /// Entry slot and one-based position for a four-byte stack read.
+    /// Other layouts retain their adapter-specific byte addressing.
+    pub(super) fn word_argument(&self, address: Value) -> Option<(usize, u32)> {
+        if self.layout.first_argument != 4 || self.layout.argument_stride != 4 {
+            return None;
+        }
+        Some((self.layout.pointer, self.argument(address, 4)?))
+    }
+
     pub(super) fn argument(&self, address: Value, bytes: u32) -> Option<u32> {
         let offset = u32::try_from(self.offset(address)?).ok()?;
         let pos = offset.checked_sub(self.layout.first_argument)?;
@@ -519,6 +528,67 @@ mod tests {
             address,
             ty: Type::U32,
         }
+    }
+
+    #[test]
+    fn word_arguments_need_an_exact_aligned_entry_offset_and_standard_layout() {
+        let mut frame = Frame::new(
+            StackLayout {
+                pointer: 1,
+                ..LAYOUT
+            },
+            &[Type::U32; 2],
+        )
+        .unwrap();
+        frame.push(Op::Binary(Add, Slot(1), 4u32.into()));
+        frame.push(Op::Binary(Add, Slot(2), Slot(0)));
+        frame.push(Op::Binary(Add, Slot(3), 8u32.into()));
+        frame.push(Op::Binary(Sub, Slot(4), Slot(0)));
+        assert_eq!(frame.word_argument(Slot(2)), Some((1, 1)));
+        assert_eq!(frame.word_argument(Slot(4)), None);
+        assert_eq!(frame.word_argument(Slot(5)), Some((1, 3)));
+        assert_eq!(frame.word_argument(4u32.into()), None);
+        for offset in [0u32, 2, 5, (-4i32) as u32, 0x8000_0000] {
+            let mut f = Frame::new(LAYOUT, &[Type::U32]).unwrap();
+            f.push(Op::Binary(Add, Slot(0), offset.into()));
+            assert_eq!(f.word_argument(Slot(1)), None);
+        }
+        for layout in [
+            StackLayout {
+                first_argument: 8,
+                ..LAYOUT
+            },
+            StackLayout {
+                argument_stride: 8,
+                ..LAYOUT
+            },
+        ] {
+            let mut f = Frame::new(layout, &[Type::U32]).unwrap();
+            f.push(Op::Binary(Add, Slot(0), layout.first_argument.into()));
+            assert_eq!(f.argument(Slot(1), 4), Some(1));
+            assert_eq!(f.word_argument(Slot(1)), None);
+        }
+    }
+
+    #[test]
+    fn reading_an_argument_wraps_and_forwards_each_access_including_faults() {
+        use crate::ir::Memory;
+        struct Port(u32);
+        impl Memory for Port {
+            type Error = u32;
+            fn read(&mut self, address: u32, width: u8) -> Result<u32, u32> {
+                assert_eq!((address, width), (4, 4));
+                self.0 += 1;
+                if self.0 == 1 { Ok(42) } else { Err(self.0) }
+            }
+            fn write(&mut self, _: u32, _: u8, _: u32) -> Result<(), u32> {
+                unreachable!()
+            }
+        }
+        let mut port = Port(0);
+        assert_eq!(port.read_arg(0xffff_fff8, 3), Ok(42));
+        assert_eq!(port.read_arg(0xffff_fff8, 3), Err(2));
+        assert_eq!(port.read_arg(0, 0x4000_0001), Err(3));
     }
 
     fn spilled() -> Function {

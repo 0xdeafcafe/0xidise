@@ -155,25 +155,65 @@ fn rename(body: &Block, plan: &mut Plan, names: &BTreeMap<String, String>) {
     views::children(body, plan, |b, p| rename(b, p, names));
 }
 
-fn type_name(topics: &BTreeSet<&str>, id: u32, taken: &mut BTreeSet<String>) -> String {
-    let mut name = String::from("Shared");
-    if topics.len() <= 3 && topics.iter().map(|t| t.len()).sum::<usize>() <= 48 {
-        for t in topics {
-            for word in t.split('_').filter(|w| !w.is_empty()) {
-                name.push_str(&word[..1].to_ascii_uppercase());
-                name.push_str(&word[1..]);
+fn type_name<'a>(mut topics: impl Iterator<Item = Option<&'a str>>, read_only: bool) -> String {
+    // Sharing a layout doesn't imply sharing a domain. Only use a short
+    // module hint when every member carries the same hint.
+    let mut name = String::new();
+    if let Some(Some(topic)) = topics.next()
+        && topic.len() <= 24
+        && topics.next() == Some(Some(topic))
+        && topics.all(|other| other == Some(topic))
+    {
+        for word in topic.split('_').filter(|w| !w.is_empty()) {
+            name.push_str(&word[..1].to_ascii_uppercase());
+            name.push_str(&word[1..]);
+        }
+    }
+    if matches!(name.as_str(), "" | "View" | "Fields") {
+        name = "Record".into();
+    }
+    let suffix = if read_only { "Fields" } else { "View" };
+    if !name.ends_with(suffix) {
+        name.push_str(suffix);
+    }
+    name
+}
+
+struct TypeNames {
+    taken: BTreeSet<String>,
+    next: BTreeMap<String, usize>,
+}
+
+impl TypeNames {
+    fn new(symbols: &Symbols, views: &[RecoveredStruct]) -> Self {
+        let mut taken: BTreeSet<_> = symbols
+            .records
+            .values()
+            .map(|r| r.name.to_owned())
+            .collect();
+        for view in views {
+            taken.insert(view.name.clone());
+            taken.extend(view.fields.iter().filter_map(|f| f.pointee.clone()));
+        }
+        Self {
+            taken,
+            next: BTreeMap::new(),
+        }
+    }
+
+    fn claim(&mut self, base: String) -> String {
+        if self.taken.insert(base.clone()) {
+            return base;
+        }
+        let n = self.next.entry(base.clone()).or_insert(2);
+        loop {
+            let candidate = format!("{base}{n}");
+            *n += 1;
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
             }
         }
     }
-    name.push_str("Fields");
-    if !topics.is_empty() && name != "SharedFields" && taken.insert(name.clone()) {
-        return name;
-    }
-    let mut candidate = format!("{name}{id:08x}");
-    while !taken.insert(candidate.clone()) {
-        candidate.push('X');
-    }
-    candidate
 }
 
 pub(super) fn recover(
@@ -210,12 +250,8 @@ pub(super) fn recover(
             },
         );
     }
-    let mut taken = BTreeSet::new();
+    let mut type_names = TypeNames::new(symbols, &graph.structs);
     let mut groups = BTreeMap::<String, Vec<usize>>::new();
-    for view in &graph.structs {
-        taken.insert(view.name.clone());
-        taken.extend(view.fields.iter().filter_map(|f| f.pointee.clone()));
-    }
     let targets: BTreeSet<_> = graph
         .structs
         .iter()
@@ -285,11 +321,9 @@ pub(super) fn recover(
         for family in families.into_iter().filter(|f| f.len() > 1) {
             let first = family[0];
             let entry = |i: usize| graph.structs[i].functions[0];
-            let topics = family
-                .iter()
-                .filter_map(|&i| nodes[&entry(i)].topic)
-                .collect();
-            let name = type_name(&topics, entry(first), &mut taken);
+            let topics = family.iter().map(|&i| nodes[&entry(i)].topic);
+            let read_only = graph.structs[first].fields.iter().all(|f| f.writes == 0);
+            let name = type_names.claim(type_name(topics, read_only));
             for (n, &i) in family.iter().enumerate() {
                 names.insert(graph.structs[i].name.clone(), name.clone());
                 for &j in &family[n + 1..] {
@@ -332,4 +366,57 @@ pub(super) fn recover(
         rename(&f.body, p, &names);
     }
     transfer::factor(graph, bodies);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_unanimous_topics_name_the_view() {
+        let topics = [Some("audio_buffer"); 3];
+        assert_eq!(type_name(topics.into_iter(), true), "AudioBufferFields");
+        assert_eq!(type_name(topics.into_iter(), false), "AudioBufferView");
+        assert_eq!(
+            type_name([Some("audio_fields"); 2].into_iter(), true),
+            "AudioFields"
+        );
+    }
+
+    #[test]
+    fn weak_or_conflicting_hints_only_name_the_access_role() {
+        for topics in [
+            [Some("reader"), Some("reader"), Some("stream")],
+            [Some("reader"), None, Some("reader")],
+            [None; 3],
+            [Some("an_excessively_long_module_hint"); 3],
+        ] {
+            assert_eq!(type_name(topics.into_iter(), true), "RecordFields");
+            assert_eq!(type_name(topics.into_iter(), false), "RecordView");
+        }
+    }
+
+    #[test]
+    fn suffixes_skip_explicit_and_previously_claimed_names() {
+        let mut symbols = Symbols::default();
+        symbols.records.insert(
+            (1, 0),
+            Record {
+                name: "RecordFields",
+                fields: &[],
+            },
+        );
+        let view = RecoveredStruct {
+            name: "RecordFields3".into(),
+            inference: None,
+            functions: vec![2],
+            fields: vec![],
+            source: String::new(),
+        };
+        let mut names = TypeNames::new(&symbols, &[view]);
+        assert_eq!(names.claim("RecordFields".into()), "RecordFields2");
+        assert_eq!(names.claim("RecordFields".into()), "RecordFields4");
+        assert_eq!(names.claim("AudioView".into()), "AudioView");
+        assert_eq!(names.claim("AudioView".into()), "AudioView2");
+    }
 }
