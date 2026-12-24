@@ -457,6 +457,54 @@ fn shared_sites_use_constraints_from_other_returns() {
 const TWO_GROUPS: &[u8] = &[0x6a, 1, 0xff, 0xd0, 0x6a, 2, 0x6a, 3, 0xff, 0xd1, 0xc3];
 
 #[test]
+fn restored_registers_stay_out_of_indirect_argument_groups() {
+    for trailing_call in [false, true] {
+        let mut code = vec![0x56, 0x57]; // save esi, edi
+        code.extend_from_slice(&TWO_GROUPS[..10]);
+        if trailing_call {
+            code.extend([0x8b, 0xcf, 0xff, 0x52, 0x10]); // mov ecx,edi; call [edx+16]
+        }
+        code.extend([0x5f, 0x5e, 0xc3]); // restore edi, esi
+        let t = profiled(OPT_IN, &code, &[]);
+        assert_eq!(t.indirect_sites[&(0x1000, 0x1004)], 4);
+        assert_eq!(t.indirect_sites[&(0x1000, 0x100a)], 8);
+        if trailing_call {
+            assert_eq!(t.indirect_sites[&(0x1000, 0x100e)], 0);
+        }
+        let paths = profiled(&format!("{OPT_IN}\nmulti_call_cleanup='paths'"), &code, &[]);
+        assert!(paths.skipped.contains_key(&0x1000));
+    }
+}
+
+#[test]
+fn nested_register_saves_only_affect_the_branch_with_calls() {
+    let mut code = vec![0x53, 0x85, 0xc0, 0x74, 14, 0x56, 0x57]; // save ebx; test; jz; save esi,edi
+    code.extend_from_slice(&TWO_GROUPS[..10]);
+    code.extend([0x5f, 0x5e, 0x5b, 0xc3]); // restore edi,esi; shared pop ebx; ret
+    let t = profiled(OPT_IN, &code, &[]);
+    assert_eq!(t.indirect_sites[&(0x1000, 0x1009)], 4);
+    assert_eq!(t.indirect_sites[&(0x1000, 0x100f)], 8);
+}
+
+#[test]
+fn matching_depth_alone_cannot_identify_saved_registers() {
+    for tail in [
+        &[0x5e, 0x5f, 0xc3][..],         // same order as the pushes
+        &[0x5f, 0x5b, 0xc3],             // different register
+        &[0x83, 0xc4, 8, 0xc3],          // caller cleanup
+        &[0x5f, 0x83, 0xc4, 4, 0xc3],    // mixed
+        &[0xff, 0xd2, 0x5f, 0x5e, 0xc3], // ungrounded zero
+    ] {
+        let mut code = vec![0x56, 0x57];
+        code.extend_from_slice(&TWO_GROUPS[..10]);
+        code.extend_from_slice(tail);
+        let t = profiled(OPT_IN, &code, &[]);
+        assert!(t.skipped.contains_key(&0x1000), "{tail:x?}");
+        assert!(t.indirect_sites.is_empty());
+    }
+}
+
+#[test]
 fn two_argument_groups_keep_separate_guest_contracts_and_fault_order() {
     let t = profiled(OPT_IN, TWO_GROUPS, &[]);
     assert_eq!(t.indirect_sites[&(0x1000, 0x1002)], 4);
@@ -529,4 +577,15 @@ fn incomplete_or_contradictory_push_evidence_stays_skipped() {
     let t = profiled(OPT_IN, &conflicting, &[]);
     assert!(t.skipped.contains_key(&0x1000));
     assert!(t.indirect_sites.is_empty());
+}
+
+#[test]
+fn empty_argument_group_needs_adjacent_receiver_evidence() {
+    // mov ecx,eax; call [edx+4]; push 1; call eax; ret
+    let mut code = vec![0x89, 0xc1, 0xff, 0x52, 4, 0x6a, 1, 0xff, 0xd0, 0xc3];
+    let t = profiled(OPT_IN, &code, &[]);
+    assert_eq!(t.indirect_sites[&(0x1000, 0x1002)], 0);
+    assert_eq!(t.indirect_sites[&(0x1000, 0x1007)], 4);
+    code.insert(2, 0x90);
+    assert!(profiled(OPT_IN, &code, &[]).skipped.contains_key(&0x1000));
 }

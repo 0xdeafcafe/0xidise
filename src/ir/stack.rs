@@ -208,49 +208,69 @@ pub(crate) fn return_paths(
     Some(paths)
 }
 
-// Both keys and values are fixed byte offsets from the entry pointer.
-// A matching store is evidence for trying a check, never a forwarded load.
-type Saves = BTreeMap<i32, i32>;
+// The base is the entry pointer or an SSA slot (e.g. an aligned ESP).
+// Only the saved value must be a fixed offset from the entry pointer.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Address {
+    base: usize,
+    bytes: i32,
+}
+
+type Saves = BTreeMap<Address, i32>;
 
 #[derive(Clone)]
 struct Trial {
     frame: Frame,
     saves: Saves,
+    aliases: BTreeMap<usize, Address>,
 }
 
 impl Trial {
-    fn invalidate(&mut self, address: Value, width: u32) -> Option<i32> {
-        let Some(at) = self.frame.offset(address) else {
-            self.saves.clear();
+    fn address(&self, value: Value) -> Option<Address> {
+        let Slot(slot) = value else { return None };
+        Some(if let Some(bytes) = self.frame.offset(value) {
+            Address {
+                base: self.frame.layout.pointer,
+                bytes,
+            }
+        } else {
+            self.aliases.get(&slot).copied().unwrap_or(Address {
+                base: slot,
+                bytes: 0,
+            })
+        })
+    }
+
+    fn invalidate(&mut self, address: Value, width: u32) -> Option<Address> {
+        let Some(at) = self.address(address) else {
+            self.saves
+                .retain(|a, _| a.base != self.frame.layout.pointer);
             return None;
         };
-        // Either range can straddle the wrapping address boundary.
-        self.saves.retain(|&start, _| {
-            start.wrapping_sub(at) as u32 >= width && at.wrapping_sub(start) as u32 >= 4
+        // A different base may alias an aligned spill, just like a call.
+        // Keep it only as a candidate for a checked reload. For a known
+        // overlap drop the candidate, even across address wraparound.
+        self.saves.retain(|start, _| {
+            if start.base != at.base {
+                return start.base != self.frame.layout.pointer;
+            }
+            start.bytes.wrapping_sub(at.bytes) as u32 >= width
+                && at.bytes.wrapping_sub(start.bytes) as u32 >= 4
         });
         Some(at)
     }
 
-    // After dynamic alignment, a push address need not have an entry
-    // offset. Within one block the same SSA address can still identify a
-    // possible reload. Aliases may change its contents, so this evidence
-    // only proposes a final ESP check. Never substitute the stored value.
+    // A matching store only proposes a final ESP check. The original guest
+    // load still runs, even if the spill and reload are in different blocks.
     fn observe_block(&mut self, ops: &[Op]) {
-        let mut dynamic = BTreeMap::new();
         for &op in ops {
             match op {
                 Op::Store { address, value } => {
                     let delta = self.frame.offset(value);
-                    if let Some(at) = self.invalidate(address, 4) {
-                        if let Some(delta) = delta {
-                            self.saves.insert(at, delta);
-                        }
-                    } else if let Slot(at) = address {
-                        if let Some(delta) = delta {
-                            dynamic.insert(at, delta);
-                        } else {
-                            dynamic.remove(&at);
-                        }
+                    if let Some(at) = self.invalidate(address, 4)
+                        && let Some(delta) = delta
+                    {
+                        self.saves.insert(at, delta);
                     }
                 }
                 Op::Wide {
@@ -260,30 +280,41 @@ impl Trial {
                     lane: 0,
                 } => {
                     self.invalidate(address, width.words() as u32 * 4);
-                    if let Slot(at) = address {
-                        dynamic.remove(&at);
-                    }
                 }
                 Op::Load {
                     address,
                     ty: Type::U32,
                 } => {
-                    let saved = match (self.frame.offset(address), address) {
-                        (Some(at), _) => self.saves.get(&at),
-                        (None, Slot(at)) => dynamic.get(&at),
-                        _ => None,
-                    };
+                    let saved = self.address(address).and_then(|at| self.saves.get(&at));
                     self.frame
                         .offsets
                         .push(saved.copied().map_or(Offset::Unknown, Offset::Fixed));
                 }
-                _ if op.produces_value() => self.frame.push(op),
+                _ if op.produces_value() => {
+                    let slot = self.frame.offsets.len();
+                    self.frame.push(op);
+                    if self.frame.offset(Slot(slot)).is_some() {
+                        continue;
+                    }
+                    let (base, delta) = match op {
+                        Op::Binary(Binary::Add, v, Literal(Type::U32, n))
+                        | Op::Binary(Binary::Add, Literal(Type::U32, n), v) => (v, n as i32),
+                        Op::Binary(Binary::Sub, v, Literal(Type::U32, n)) => {
+                            (v, (n as i32).wrapping_neg())
+                        }
+                        _ => continue,
+                    };
+                    if let Some(mut at) = self.address(base) {
+                        at.bytes = at.bytes.wrapping_add(delta);
+                        self.aliases.insert(slot, at);
+                    }
+                }
                 _ => {}
             }
         }
     }
 
-    fn arm(mut self, mut block: &Block) -> (Vec<Option<i32>>, Saves) {
+    fn arm(mut self, mut block: &Block) -> (Vec<Option<Address>>, Saves) {
         loop {
             self.observe_block(&block.ops);
             match &block.exit {
@@ -293,7 +324,7 @@ impl Trial {
                 }
                 Exit::Yield(values) => {
                     return (
-                        values.iter().map(|&v| self.frame.offset(v)).collect(),
+                        values.iter().map(|&v| self.address(v)).collect(),
                         self.saves,
                     );
                 }
@@ -305,14 +336,23 @@ impl Trial {
     fn join(&mut self, yes: &Block, no: &Block) {
         let (left, mut saves) = self.clone().arm(yes);
         let (right, other) = self.clone().arm(no);
-        saves.retain(|at, delta| other.get(at) == Some(&*delta));
+        // Private slot numbers can be reused by the other arm and by
+        // the join results. Only bases defined before the fork dominate.
+        let start = self.frame.offsets.len();
+        saves.retain(|at, delta| at.base < start && other.get(at) == Some(&*delta));
         self.saves = saves;
-        // Equal private slot numbers in sibling arms do not prove equality.
-        for (i, delta) in left.into_iter().enumerate() {
-            self.frame.offsets.push(match delta {
-                Some(n) if right.get(i) == Some(&Some(n)) => Offset::Fixed(n),
-                _ => Offset::Unknown,
-            });
+        for (i, value) in left.into_iter().enumerate() {
+            self.frame.push_unknown();
+            if let Some(at) = value
+                && at.base < start
+                && right.get(i) == Some(&Some(at))
+            {
+                if at.base == self.frame.layout.pointer {
+                    self.frame.offsets[start + i] = Offset::Fixed(at.bytes);
+                } else {
+                    self.aliases.insert(start + i, at);
+                }
+            }
         }
     }
 }
@@ -455,6 +495,7 @@ pub(crate) fn guard_returns(
     let trial = Trial {
         frame: frame.clone(),
         saves: Saves::new(),
+        aliases: BTreeMap::new(),
     };
     walk(&mut f.body, frame, trial, &preserved)
 }
@@ -587,6 +628,7 @@ fn main() {
             let mut trial = Trial {
                 frame: Frame::new(LAYOUT, &[Type::U32]).unwrap(),
                 saves: Saves::new(),
+                aliases: BTreeMap::new(),
             };
             trial.observe_block(&[Op::Binary(Add, Slot(0), (i32::MIN as u32).into())]);
             trial.observe_block(&[Op::Binary(Sub, Slot(1), distance.into())]);
@@ -660,6 +702,106 @@ fn main() {
             assert_eq!(guard_returns(&mut f, LAYOUT, |_, _, _| None), matches);
             assert_eq!(f.compile_with_stack(LAYOUT).is_ok(), matches);
         }
+    }
+
+    #[test]
+    fn aligned_spills_cross_joins_with_runtime_checks_unless_known_overwritten() {
+        let aligned = |ops| Function {
+            inputs: vec![("sp".into(), Type::U32), ("flag".into(), Type::Bool)],
+            body: Block {
+                ops: vec![
+                    Op::Binary(Binary::And, Slot(0), (!15u32).into()),
+                    Op::Binary(Sub, Slot(2), 4u32.into()),
+                    Op::Store {
+                        address: Slot(3),
+                        value: Slot(0),
+                    },
+                ],
+                exit: Exit::Join {
+                    condition: Slot(1),
+                    yes: Box::new(Block {
+                        ops,
+                        exit: Exit::Yield(vec![Slot(3)]),
+                    }),
+                    no: Box::new(Block {
+                        ops: vec![Op::Binary(Sub, Slot(2), 4u32.into())],
+                        exit: Exit::Yield(vec![Slot(4)]),
+                    }),
+                    next: Box::new(Block {
+                        ops: vec![load(Slot(4))],
+                        exit: Exit::ReturnWithStack {
+                            value: 42u32.into(),
+                            pointer: Slot(5),
+                        },
+                    }),
+                },
+            },
+        };
+        let write = |address| Op::Store {
+            address,
+            value: 1u32.into(),
+        };
+        for (ops, intact) in [
+            (vec![], true),
+            (
+                vec![Op::Binary(Sub, Slot(3), 4u32.into()), write(Slot(4))],
+                true,
+            ),
+            (
+                vec![Op::Binary(Sub, Slot(3), 3u32.into()), write(Slot(4))],
+                false,
+            ),
+            (vec![write(Slot(3))], false),
+            // An unrelated base might alias. The actual reload must pass
+            // the same runtime check as it does after a guest call.
+            (vec![write(0x1000u32.into())], true),
+            (vec![write(Slot(0))], true),
+        ] {
+            let mut f = aligned(ops);
+            assert!(f.compile_with_stack(LAYOUT).is_err());
+            assert_eq!(guard_returns(&mut f, LAYOUT, |_, _, _| None), intact);
+            if intact {
+                let code = f.compile_with_stack(LAYOUT).unwrap();
+                assert!(code.reads_memory && code.checks_frame);
+            } else {
+                assert!(f.compile_with_stack(LAYOUT).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn private_spills_cannot_alias_the_join_result_with_the_same_slot_number() {
+        let arm = |mask: u32| {
+            Box::new(Block {
+                ops: vec![
+                    Op::Binary(Binary::And, Slot(0), mask.into()),
+                    Op::Store {
+                        address: Slot(2),
+                        value: Slot(0),
+                    },
+                ],
+                exit: Exit::Yield(vec![0x1000u32.into()]),
+            })
+        };
+        let mut f = Function {
+            inputs: vec![("sp".into(), Type::U32), ("flag".into(), Type::Bool)],
+            body: Block {
+                ops: vec![],
+                exit: Exit::Join {
+                    condition: Slot(1),
+                    yes: arm(!15),
+                    no: arm(!31),
+                    next: Box::new(Block {
+                        ops: vec![load(Slot(2))],
+                        exit: Exit::ReturnWithStack {
+                            value: 0u32.into(),
+                            pointer: Slot(3),
+                        },
+                    }),
+                },
+            },
+        };
+        assert!(!guard_returns(&mut f, LAYOUT, |_, _, _| None));
     }
 
     #[test]

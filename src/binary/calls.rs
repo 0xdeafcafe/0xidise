@@ -1,5 +1,6 @@
 //! Close the direct call graph before handing it to the IR linker.
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
+mod depths;
 mod equations;
 pub(super) mod switch;
 use super::image::Image;
@@ -15,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Batch {
     pub functions: BTreeMap<u32, Function>,
+    pub frame_blocks: BTreeMap<u32, (u32, u32)>,
     pub bridges: BTreeMap<u32, u16>,
     pub indirect_sites: BTreeMap<(u32, u32), u16>,
     pub cleanup_sources: BTreeMap<(u32, u32), &'static str>,
@@ -303,6 +305,13 @@ pub(super) fn lower(
                 match result {
                     Ok(f) => {
                         batch.blocked_at.remove(&id);
+                        if profile.analysis.frame_blocks {
+                            // Include zero-byte contracts from accepted host
+                            // calls, even when no inference was necessary.
+                            batch
+                                .indirect_sites
+                                .extend(cx.indirect_sites.into_iter().map(|(pc, n)| ((id, pc), n)));
+                        }
                         batch.functions.insert(id, f);
                         order.push(id);
                         abis.insert(id, cx.abi);
@@ -312,6 +321,62 @@ pub(super) fn lower(
                     }
                 }
             }
+        }
+    }
+
+    if profile.analysis.frame_blocks {
+        // Freeze ordinary call signatures. A continuation must never become
+        // a callee or change whether another candidate can be translated.
+        let known_sites = sites
+            .iter()
+            .filter(|(id, _)| abis.contains_key(id))
+            .flat_map(|(&id, row)| row.iter().map(move |(&pc, &bytes)| ((id, pc), bytes)))
+            .chain(batch.indirect_sites.iter().map(|(&site, &n)| (site, n)))
+            .collect();
+        batch.indirect_sites.clear();
+        let incoming = depths::incoming(d, &abis, &bridges, &known_sites);
+        for (&id, evidence) in &d.evidence {
+            if evidence.boundary.tier() != super::BoundaryTier::ControlFlow
+                || evidence.call_site.is_some()
+                || evidence.callback_site.is_some()
+                || bridges.contains_key(&id)
+                || batch.bridges.contains_key(&id)
+                || batch.skipped.get(&id).copied()
+                    != Some("cannot establish entry stack pointer at return")
+            {
+                continue;
+            }
+            let Some(&(owner, depth)) = incoming.get(&id) else {
+                continue;
+            };
+            let mut cx = Context::new(
+                &abis,
+                [true; 7],
+                settings(host_frames.contains(&id), expanded.contains(&id)),
+            );
+            cx.image = Some(image);
+            cx.frame_bytes = depth;
+            cx.indirect = profile.analysis.bridge_calls;
+            cx.slots = Some(slots);
+            cx.headers = Some(&headers);
+            cx.bridges = Some(&bridges);
+            // Do not reuse cleanup inferred under the rejected entry ABI.
+            let Ok(f) = lift::lift(id, &d.code, &mut cx) else {
+                continue;
+            };
+            if ir::checked_inputs(&f, STACK).is_err() {
+                continue;
+            }
+            sites.remove(&id);
+            for &pc in cx.indirect_sites.keys() {
+                batch.cleanup_sources.remove(&(id, pc));
+            }
+            guarded.remove(&id);
+            batch.frame_blocks.insert(id, (owner, depth));
+            batch.skipped.remove(&id);
+            batch.blocked_at.remove(&id);
+            batch.functions.insert(id, f);
+            order.push(id);
         }
     }
 
@@ -346,13 +411,15 @@ pub(super) fn lower(
 
     // Rebuild with compact result slots. No dead register plumbing and no
     // assumption that a non-EAX register is preserved by a calling convention.
-    for (&id, abi) in &mut abis {
-        abi.outputs = needed[&id];
+    for (&id, outputs) in &needed {
+        if let Some(abi) = abis.get_mut(&id) {
+            abi.outputs = *outputs;
+        }
         let extra: Vec<_> = lift::RESULTS
             .iter()
             .enumerate()
             .skip(1)
-            .filter(|(i, _)| abi.outputs[*i])
+            .filter(|(i, _)| outputs[*i])
             .map(|(_, &r)| lift::INPUTS[r])
             .collect();
         if !extra.is_empty() {
@@ -366,6 +433,7 @@ pub(super) fn lower(
             settings(host_frames.contains(id), expanded.contains(id)),
         );
         cx.host_sites = sites.get(id);
+        cx.frame_bytes = batch.frame_blocks.get(id).map_or(0, |&(_, depth)| depth);
         cx.image = Some(image);
         cx.indirect = profile.analysis.bridge_calls;
         cx.slots = Some(slots);
@@ -469,21 +537,7 @@ fn infer_cleanup(
         if mode != MultiCallCleanup::Pushes {
             return None;
         }
-        // Every contributing call must have its own nonempty group, and
-        // their exact sizes must satisfy every path. Never divide a residue
-        // or propagate a signature based on the address of a mutable slot.
-        let mut groups = BTreeMap::new();
-        for (sites, _) in &rows {
-            for &pc in sites {
-                let bytes = *cx.pushed.get(&pc)?;
-                if bytes == 0 || bytes == u16::MAX {
-                    return None;
-                }
-                groups.insert(pc, bytes);
-            }
-        }
-        rows.extend(groups.into_iter().map(|(pc, n)| (vec![pc], i32::from(n))));
-        (equations::solve(&rows)?, "pushes")
+        (equations::grouped(&rows, cx)?, "pushes")
     };
     contracts.retain(|_, bytes| *bytes != 0);
     (!contracts.is_empty()).then_some((contracts, source))

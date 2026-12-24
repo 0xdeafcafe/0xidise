@@ -6,6 +6,101 @@ const MAX_PATHS: usize = 256;
 const MAX_SITES: usize = 32;
 const MAX_OCCURRENCES: usize = 4096;
 
+/// Argument grouping is secondary evidence. Keep the return equations in
+/// the system so a caller-side adjustment cannot silently change the split.
+pub(super) fn grouped(
+    rows: &[(Vec<u32>, i32)],
+    cx: &super::Context<'_>,
+) -> Option<BTreeMap<u32, u16>> {
+    if rows.len() > MAX_PATHS {
+        return None;
+    }
+    let mut budget = MAX_OCCURRENCES;
+    let mut groups = BTreeMap::new();
+    for (sites, total) in rows {
+        budget = budget.checked_sub(sites.len())?;
+        let pushed = sites.iter().try_fold(0i32, |sum, pc| {
+            let n = *cx.pushed.get(pc)?;
+            (n != u16::MAX).then_some(sum + i32::from(n))
+        })?;
+        let excess = pushed.checked_sub(*total)?;
+        if excess != 0 {
+            saved_prefix(cx, sites, excess)?;
+        }
+        for (index, &pc) in sites.iter().enumerate() {
+            let mut bytes = cx.pushed[&pc];
+            if index == 0 {
+                bytes = bytes.checked_sub(u16::try_from(excess).ok()?)?;
+            }
+            // An empty group must have receiver evidence from the lifter
+            // and another group accounting for positive cleanup on this path.
+            if bytes == 0 && (*total <= 0 || cx.pushed[&pc] != 0) {
+                return None;
+            }
+            if groups.insert(pc, bytes).is_some_and(|old| old != bytes) || groups.len() > MAX_SITES
+            {
+                return None;
+            }
+        }
+    }
+    let mut augmented = rows.to_vec();
+    augmented.extend(groups.into_iter().map(|(pc, n)| (vec![pc], i32::from(n))));
+    solve(&augmented)
+}
+
+// For a single straight-line frame, match the leading saved registers to
+// trailing POPs in reverse order. Refuse other ESP adjustments or hidden calls.
+fn saved_prefix(cx: &super::Context<'_>, sites: &[u32], excess: i32) -> Option<()> {
+    use Register::{EBP, EBX, EDI, ESI, ESP};
+    use iced_x86::{Code, FlowControl, InstructionInfoFactory, Mnemonic, OpAccess, Register};
+    if !(4..=16).contains(&excess) || excess % 4 != 0 {
+        return None;
+    }
+    let mut pc = (*cx.push_starts.get(sites.first()?)?)?;
+    let image = cx.image?;
+    let mut calls = sites.iter();
+    let mut saved = Vec::new();
+    let mut pushes = 0;
+    let mut info = InstructionInfoFactory::new();
+    for _ in 0..256 {
+        let i = super::switch::decode(image, pc)?;
+        match i.code() {
+            Code::Pop_r32 => {
+                if calls.len() != 0 || pushes != 0 || saved.pop()? != i.op0_register() {
+                    return None;
+                }
+                if saved.is_empty() {
+                    return Some(());
+                }
+            }
+            _ if i.mnemonic() == Mnemonic::Push => {
+                if calls.len() == sites.len() && pushes < excess {
+                    let r = i.op0_register();
+                    if !matches!(r, EBX | EBP | ESI | EDI) || saved.contains(&r) {
+                        return None;
+                    }
+                    saved.push(r);
+                }
+                pushes += 4;
+            }
+            _ if i.mnemonic() == Mnemonic::Call => {
+                if pc != *calls.next()? || pushes != i32::from(*cx.pushed.get(&pc)?) {
+                    return None;
+                }
+                pushes = 0;
+            }
+            _ if i.flow_control() == FlowControl::Next
+                && !info.info(&i).used_registers().iter().any(|r| {
+                    r.register().full_register32() == ESP
+                        && !matches!(r.access(), OpAccess::Read | OpAccess::CondRead)
+                }) => {}
+            _ => return None,
+        }
+        pc = i.next_ip32();
+    }
+    None
+}
+
 fn exact(n: i128, d: i128) -> Option<i128> {
     if n.checked_rem(d)? != 0 {
         return None;

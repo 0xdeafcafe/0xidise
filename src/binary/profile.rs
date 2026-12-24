@@ -39,6 +39,8 @@ impl Profile {
 pub struct Analysis {
     /// Allow checked host calls to rejected callees and indirect targets.
     pub bridge_calls: bool,
+    /// Export control-flow blocks with a known incoming frame separately.
+    pub frame_blocks: bool,
     /// Seed speculative callback addresses passed at decoded calls.
     pub callback_immediates: bool,
     /// Seed isolated data pointers with independent code boundary evidence.
@@ -76,6 +78,7 @@ impl Default for Analysis {
     fn default() -> Self {
         Self {
             bridge_calls: false,
+            frame_blocks: false,
             callback_immediates: false,
             isolated_pointers: false,
             exclude_instruction_interiors: false,

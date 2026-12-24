@@ -165,3 +165,48 @@ fn main() {
             .contains_key(&0x1000)
     );
 }
+
+#[test]
+fn resume_with_owners_stack_only_after_proving_both_directions() {
+    // A data table points into a live frame. The suffix consumes the
+    // word pushed by its owner and cannot be called as a guest function.
+    let mut image = fixture(&[0x1000, 0x1001]);
+    image[0x100..0x103].copy_from_slice(&[0x51, 0x58, 0xc3]);
+    let strict = translate(&image).unwrap();
+    assert!(strict.skipped.contains_key(&0x1001));
+    let profile = Profile::from_toml("[analysis]\nframe_blocks=true").unwrap();
+    let t = translate_with_profile(&image, &profile).unwrap();
+    assert_eq!(t.frame_blocks.get(&0x1001), Some(&(0x1000, 4)));
+    assert!(t.report().contains("00001001\tframe_block\t"));
+    assert!(
+        t.coverage_report()
+            .contains("control_flow\t1\t0\t0\t0\t0\t1\n")
+    );
+    let f = &t.graph.functions[&0x1001];
+    assert_eq!(f.used_inputs, [4]);
+    let test = r#"
+fn main(){
+    let read = |a:u32,w:u8| {
+        assert_eq!(w,4);
+        if a==0xffc { Ok(42u32) } else { Err(a) }
+    };
+    assert_eq!(BLOCK(0x1000,read),Ok(42));
+    assert_eq!(BLOCK(0,read),Err(0xffff_fffc));
+}"#;
+    common::compile_and_run(
+        "resume-frame",
+        &(t.source() + &test.replace("BLOCK", &f.symbol)),
+    );
+
+    let paired =
+        Profile::from_toml("[analysis]\nframe_blocks=true\n[target]\nresult='eax-edx'").unwrap();
+    let pair = translate_with_profile(&image, &paired).unwrap();
+    assert_eq!(pair.extra_registers[&0x1001], ["edx"]);
+
+    // A second POP disagrees with the incoming depth. The continuation
+    // must not change its initial stack to make that exit balance.
+    image[0x102..0x104].copy_from_slice(&[0x5b, 0xc3]);
+    let t = translate_with_profile(&image, &profile).unwrap();
+    assert!(t.frame_blocks.is_empty());
+    assert!(t.skipped.contains_key(&0x1001));
+}

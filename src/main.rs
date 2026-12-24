@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -56,10 +56,11 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--hooks] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--hooks] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
+    let mut frames = false;
     let (mut external, mut hooks, mut bridge) = (None, false, false);
     while let Some(flag) = args.next() {
         let slot = if flag == "--stdout" && !stdout {
@@ -67,6 +68,9 @@ fn binary() -> Result<(), String> {
             continue;
         } else if flag == "--out" {
             &mut output
+        } else if flag == "--frame-blocks" && !frames {
+            frames = true;
+            continue;
         } else if flag == "--bridge-calls" && !bridge {
             bridge = true;
             continue;
@@ -100,6 +104,7 @@ fn binary() -> Result<(), String> {
         oxidise::binary::Profile::default()
     };
     profile.analysis.bridge_calls |= bridge;
+    profile.analysis.frame_blocks |= frames;
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let external = if let Some(file) = external {
         let text =
@@ -142,22 +147,28 @@ fn binary() -> Result<(), String> {
     if targets != 0 {
         eprintln!("{targets} entries check control-flow targets, including checks in callees");
     }
+    let blocks = result.frame_blocks.len();
+    if blocks != 0 {
+        eprintln!("{blocks} of these are continuations requiring a live frame");
+    }
     let external = result
         .graph
         .functions
-        .values()
-        .filter(|f| f.calls_host && !f.calls_word_host)
+        .iter()
+        .filter(|(id, f)| {
+            !result.frame_blocks.contains_key(*id) && f.calls_host && !f.calls_word_host
+        })
         .count();
     if profile.analysis.bridge_calls || external != 0 {
         let bridged = result
             .graph
             .functions
-            .values()
-            .filter(|f| f.calls_word_host)
+            .iter()
+            .filter(|(id, f)| !result.frame_blocks.contains_key(*id) && f.calls_word_host)
             .count();
         eprintln!(
             "{} host-free, {external} require only Host, {bridged} require WordHost for {} direct targets and {} indirect sites",
-            count - bridged - external,
+            count - bridged - external - blocks,
             result.bridges.len(),
             result.indirect_sites.len()
         );

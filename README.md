@@ -214,25 +214,29 @@ I run the same build against four original Xbox executables. Each candidate addr
 
 | Original XBE | Candidates | Standalone | Needs guest host | Skipped |
 |---|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,741 | 2,427 | 3,752 |
-| Halo 2 | 15,354 | 5,096 | 5,613 | 4,645 |
-| Burnout 3 | 21,268 | 16,110 | 3,000 | 2,158 |
-| Black | 6,754 | 2,509 | 2,798 | 1,447 |
-| **Total** | **51,296** | **25,456** | **13,838** | **12,002** |
+| Halo 1 | 7,920 | 1,741 | 2,429 | 3,750 |
+| Halo 2 | 15,354 | 5,096 | 5,627 | 4,631 |
+| Burnout 3 | 21,268 | 16,117 | 3,009 | 2,142 |
+| Black | 6,754 | 2,509 | 2,804 | 1,441 |
+| **Total** | **51,296** | **25,463** | **13,869** | **11,964** |
 
 Standalone is the default. You supply memory. An entry that needs a declared external is marked `external` in `entries.tsv` and excluded from the standalone count. Pass `--bridge-calls` to get the extra functions in **Needs guest host**. Use `--hooks` or implement [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
 The table leaves [speculative discovery](REFERENCE.md#candidates) off. In a separate run on Halo 1, Halo 2 and Burnout 3, enabling both `callback_immediates` and `isolated_pointers` added 1,974 candidates. The 652 extra standalone entries matched on 28,219 completed calls and 342,818 injected faults.
 
-How many are actually functions? With the host enabled, 37 of the 231 starts supplied by the image or reached by direct calls from those seeds still skip. Include calls in disconnected code and it's 3,456 of 18,558. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
+How many are actually functions? With the host enabled, 37 of the 231 starts supplied by the image or reached by direct calls from those seeds still skip. Include calls in disconnected code and it's 3,434 of 18,558. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
+
+393 of those skips can resume inside a live stack frame. Add [`--frame-blocks`](REFERENCE.md#candidates) to export them separately. They don't count as standalone functions.
 
 Some compilers call a helper to build a stack frame, move the return address and jump back. 0xidise [lifts the helper into the caller](REFERENCE.md#image-and-calling-constraints) and checks where it returns. A wrong address gives you a `TargetError`.
 
-465 standalone entries also check the stack pointer at runtime. If it comes back in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof of stack balance.
+472 standalone entries also check the stack pointer at runtime. If it comes back in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof of stack balance.
 
 I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. I compare EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops. For long traces I sample the fault positions.
 
-The 102 extra standalone entries since `7d36b8d` matched on 3,091 completed calls and 19,695 sampled faults. Five had just one completed input. Three needed follow-up runs with targeted inputs or a reference that follows a moved return address.
+The seven new standalone entries from aligned stack recovery matched on 185 completed calls and 1,339 injected faults. Three callers didn't take their linked paths in those tests.
+
+The 102 extra standalone entries between `7d36b8d` and `ad76865` matched on 3,091 completed calls and 19,695 sampled faults. Five had just one completed input. Three needed follow-up runs with targeted inputs or a reference that follows a moved return address.
 
 In the Black replay at `7d36b8d`, 2,472 of 2,487 standalone entries matched on at least one input. That's 97,157 completed calls and 1,414,493 injected faults. The reference couldn't complete a case for the other 15.
 

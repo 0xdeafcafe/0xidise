@@ -51,6 +51,8 @@ pub struct Translation {
     pub entry: u32,
     pub instructions: usize,
     pub graph: LinkedGraph,
+    /// Continuations only. Entry maps to (owner, bytes below its return slot).
+    pub frame_blocks: BTreeMap<u32, (u32, u32)>,
     /// Address and decoded instruction where lifting stopped.
     pub blocked_at: BTreeMap<u32, (u32, String)>,
     pub blocked_by: BTreeMap<u32, BlockedCall>,
@@ -84,6 +86,21 @@ impl Translation {
             ("controls.tsv", self.control_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
         ];
+        if self.profile.analysis.frame_blocks {
+            let mut rows = String::from("entry\towner\tdepth_bytes\thost\tsymbol\n");
+            for (&id, &(owner, depth)) in &self.frame_blocks {
+                let f = &self.graph.functions[&id];
+                let host = if f.calls_word_host {
+                    "WordHost"
+                } else if f.calls_host {
+                    "Host"
+                } else {
+                    "none"
+                };
+                writeln!(rows, "{id:08x}\t{owner:08x}\t{depth}\t{host}\t{}", f.symbol).unwrap();
+            }
+            reports.push(("frame_blocks.tsv", rows));
+        }
         if self.profile.analysis.bridge_calls {
             reports.push(("bridges.tsv", self.bridge_report()));
             reports.push(("cleanup.tsv", self.cleanup_report()));
@@ -368,7 +385,9 @@ impl Translation {
                 writeln!(
                     out,
                     "{id:08x}\t{}\t{}\t{names}\t{evidence}\t{}\t{targets}\t{extra}\t\t\t\t\t\t{}\t{}",
-                    if f.calls_word_host {
+                    if self.frame_blocks.contains_key(id) {
+                        "frame_block"
+                    } else if f.calls_word_host {
                         "bridged"
                     } else if f.calls_host {
                         "external"
@@ -457,6 +476,7 @@ pub fn translate_with_externals(
     let discovery = image.discover(&profile.analysis)?;
     let calls::Batch {
         mut functions,
+        frame_blocks,
         mut bridges,
         indirect_sites,
         cleanup_sources,
@@ -492,6 +512,11 @@ pub fn translate_with_externals(
             .layouts
             .scan(base, &words, &discovery.entries, &symbols.strings);
     }
+    for &id in frame_blocks.keys() {
+        symbols
+            .functions
+            .insert(id, ("frame_blocks".into(), format!("resume_{id:08x}")));
+    }
     let roots = functions.keys().copied().collect::<Vec<_>>();
     let linker = calls::linker(profile, &host_reasons);
     let graph = linker
@@ -523,6 +548,7 @@ pub fn translate_with_externals(
         entry: image.entry,
         instructions: discovery.code.len(),
         graph,
+        frame_blocks,
         blocked_at,
         blocked_by,
         extra_registers,

@@ -23,7 +23,11 @@ fn parse(text: &str) -> Result<Entries<'_>, String> {
             u32::from_str_radix(cols.next().ok_or_else(invalid)?, 16).map_err(|_| invalid())?;
         let status = cols.next().ok_or_else(invalid)?;
         let detail = cols.next().ok_or_else(invalid)?;
-        if !matches!(status, "skipped" | "bridged" | "external" | "emitted") || detail.is_empty() {
+        if !matches!(
+            status,
+            "skipped" | "bridged" | "external" | "emitted" | "frame_block"
+        ) || detail.is_empty()
+        {
             return Err(invalid());
         }
         if entries.insert(id, (status, detail)).is_some() {
@@ -122,6 +126,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     const HEADER: &str = "entry\tstatus\tname_or_reason\tmore\n";
+
+    #[test]
+    fn continuations_are_distinct_from_standalone_functions() {
+        let text = format!("{HEADER}1\tframe_block\tframe_blocks::resume_00000001\n");
+        assert_eq!(parse(&text).unwrap()[&1].0, "frame_block");
+    }
 
     #[test]
     fn accept_host_only_entries() {

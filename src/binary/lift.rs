@@ -48,6 +48,7 @@ pub(super) struct Abi {
 
 pub(super) struct Context<'a> {
     pub image: Option<&'a super::image::Image<'a>>,
+    pub frame_bytes: u32,
     pub loop_cleanup: Option<(u32, u16)>,
     in_case: bool,
     continuations: usize,
@@ -63,6 +64,7 @@ pub(super) struct Context<'a> {
     pub indirect: bool,
     pub indirect_sites: BTreeMap<u32, u16>,
     pub pushed: BTreeMap<u32, u16>,
+    pub push_starts: BTreeMap<u32, Option<u32>>,
     pub host_sites: Option<&'a BTreeMap<u32, u16>>,
     pub bridges: Option<&'a BTreeMap<u32, u16>>,
     pub pc: u32,
@@ -78,6 +80,7 @@ impl<'a> Context<'a> {
         Self {
             image: None,
             loop_cleanup: None,
+            frame_bytes: 0,
             in_case: false,
             continuations: 0,
             loop_exits: false,
@@ -92,6 +95,7 @@ impl<'a> Context<'a> {
             indirect: false,
             indirect_sites: BTreeMap::new(),
             pushed: BTreeMap::new(),
+            push_starts: BTreeMap::new(),
             host_sites: None,
             bridges: None,
             pc: 0,
@@ -227,6 +231,7 @@ impl Context<'_> {
         let leaf_outputs = self.abi.leaf_outputs;
         *self = Context {
             image: self.image,
+            frame_bytes: self.frame_bytes,
             slots: self.slots,
             headers: self.headers,
             bridges: self.bridges,
@@ -241,6 +246,10 @@ impl Context<'_> {
 }
 
 impl Abi {
+    pub(super) fn cleanup(&self) -> Option<u16> {
+        self.cleanup
+    }
+
     pub(super) fn record_inputs(&mut self, uses: &[usize]) {
         if let Some(mask) = &mut self.extra_inputs {
             for (lane, &n) in uses[INPUTS.len()..].iter().enumerate() {
@@ -302,7 +311,7 @@ fn lower(
             inputs.push((name.into(), Type::U32));
         }
     }
-    let state = State {
+    let mut state = State {
         segment_bases,
         volatile: 0,
         regs: std::array::from_fn(Value::Slot),
@@ -314,7 +323,18 @@ fn lower(
         next: inputs.len(),
         flags: None,
     };
-    let body = state.block(code, entry, BTreeSet::new(), 0, cx)?;
+    // Keep slot 4 anchored at the owner's return slot. The ordinary
+    // return validator must prove that every exit gets back there.
+    if cx.frame_bytes != 0 {
+        inputs[4].0 = "return_slot".into();
+        state.regs[4] = Value::Slot(state.next);
+        state.next += 1;
+    }
+    let mut body = state.block(code, entry, BTreeSet::new(), 0, cx)?;
+    if cx.frame_bytes != 0 {
+        body.ops
+            .insert(0, Op::Binary(B::Sub, Value::Slot(4), cx.frame_bytes.into()));
+    }
     cx.abi.xmm_preserved = xmm_input::preserved(entry, code, cx);
     Ok(Function { inputs, body })
 }
@@ -408,6 +428,8 @@ impl State {
         // Only count pushes in the same straight-line fragment. A join,
         // call or other stack adjustment ends the argument group.
         let mut pushed = 0u16;
+        let mut push_start = 0;
+        let mut receiver_at = None;
         let exit = loop {
             cx.pc = pc;
             if let Some(region) = b.state.region {
@@ -603,11 +625,36 @@ impl State {
                     // In particular CALL [esp] reads the old top of stack.
                     let destination = if indirect {
                         cx.indirect_sites.insert(pc, cleanup);
+                        if pushed > 0 {
+                            cx.push_starts
+                                .entry(pc)
+                                .and_modify(|start| {
+                                    if *start != Some(push_start) {
+                                        *start = None;
+                                    }
+                                })
+                                .or_insert(Some(push_start));
+                        }
+                        // Zero pushes alone can mean we entered after the
+                        // arguments were pushed. Require adjacent receiver
+                        // setup on every visit to a memory-indirect call.
+                        let pushed = if pushed == 0
+                            && !(receiver_at == Some(pc)
+                                && i.code() == Code::Call_rm32
+                                && i.op0_kind() == OpKind::Memory
+                                && i.memory_base().is_gpr32()
+                                && i.memory_base() != Register::ESP)
+                        {
+                            u16::MAX
+                        } else {
+                            pushed
+                        };
                         cx.pushed
                             .entry(pc)
                             .and_modify(|n| {
                                 if *n != pushed {
-                                    *n = 0;
+                                    // A conflicting group is never evidence of a zero-argument call.
+                                    *n = u16::MAX;
                                 }
                             })
                             .or_insert(pushed);
@@ -778,7 +825,14 @@ impl State {
             }
             let before = b.state.regs[4];
             b.instruction(i, &cx.profile.target)?;
+            receiver_at = (matches!(i.mnemonic(), M::Mov | M::Lea)
+                && i.op0_register() == Register::ECX
+                && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory))
+            .then(|| i.next_ip32());
             if i.mnemonic() == M::Push {
+                if pushed == 0 {
+                    push_start = pc;
+                }
                 pushed = pushed.saturating_add(4);
             } else if b.state.regs[4] != before {
                 pushed = 0;

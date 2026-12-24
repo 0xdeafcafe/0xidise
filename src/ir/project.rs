@@ -241,6 +241,11 @@ impl LinkedGraph {
         let mut readme = String::from(
             "# Recovered Rust\n\nRun `cargo check --workspace --offline`. The root library re-exports every recovered function. [Index](index.tsv) maps guest addresses to source files and calls.\n\n[Guest interfaces](crates/runtime/src/lib.rs) define memory and external calls. Isolated crates can still access the same guest memory.\n\n",
         );
+        if let Some((_, rows)) = reports.iter().find(|(name, _)| *name == "frame_blocks.tsv")
+            && rows.lines().nth(1).is_some()
+        {
+            readme.push_str("[Frame blocks](frame_blocks.tsv) resume inside an existing function. Pass the owner's return slot address and the live machine state at the block. Do not call them as fresh functions.\n\n");
+        }
         let bridged = self
             .functions
             .values()

@@ -74,6 +74,7 @@ struct Counts {
     external: usize,
     bridged: usize,
     skipped: usize,
+    blocks: usize,
 }
 
 impl Translation {
@@ -83,27 +84,38 @@ impl Translation {
         for (id, source) in &self.evidence {
             let counts = tiers.entry(source.boundary.tier()).or_default();
             match self.graph.functions.get(id) {
+                Some(_) if self.frame_blocks.contains_key(id) => counts.blocks += 1,
                 Some(f) if f.calls_word_host => counts.bridged += 1,
                 Some(f) if f.calls_host => counts.external += 1,
                 Some(_) => counts.emitted += 1,
                 None => counts.skipped += 1,
             }
         }
-        let mut out = String::from("tier\tcandidates\temitted\tbridged\tskipped\texternal\n");
+        let mut out = String::from("tier\tcandidates\temitted\tbridged\tskipped\texternal");
+        let frames = self.profile.analysis.frame_blocks;
+        if frames {
+            out.push_str("\tframe_block");
+        }
+        out.push('\n');
         for (tier, counts) in tiers {
             let Counts {
                 emitted,
                 external,
                 bridged,
                 skipped,
+                blocks,
             } = counts;
-            let candidates = emitted + bridged + skipped + external;
-            writeln!(
+            let candidates = emitted + bridged + skipped + external + blocks;
+            write!(
                 out,
                 "{}\t{candidates}\t{emitted}\t{bridged}\t{skipped}\t{external}",
                 tier.as_str()
             )
             .unwrap();
+            if frames {
+                write!(out, "\t{blocks}").unwrap();
+            }
+            out.push('\n');
         }
         out
     }
