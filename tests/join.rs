@@ -387,3 +387,137 @@ fn main() {
         }
     }
 }
+
+#[test]
+fn constant_joins_splice_only_live_effects_and_renumber_the_continuation() {
+    for take in [false, true] {
+        let f = Function {
+            inputs: vec![("base".into(), U32)],
+            body: Block {
+                ops: vec![read(12)],
+                exit: Exit::Join {
+                    condition: Value::Literal(Bool, take as u64),
+                    yes: arm(vec![read(16), read(20), read(24)], vec![Slot(4), Slot(2)]),
+                    no: arm(vec![read(32)], vec![Slot(2), Slot(0)]),
+                    next: Box::new(Block {
+                        ops: vec![
+                            read(48),
+                            Op::Binary(Sub, Slot(2), Slot(3)),
+                            Op::Binary(Add, Slot(4), Slot(5)),
+                        ],
+                        exit: Exit::Return(Slot(6)),
+                    }),
+                },
+            },
+        }
+        .compile()
+        .unwrap();
+        assert!(!f.source.contains("if "), "{}", f.source);
+        let (arg, trace, result) = if take {
+            ("", "12,16,20,24,48", 56)
+        } else {
+            ("1,", "12,32,48", 79)
+        };
+        common::compile_and_run(
+            "constant-join",
+            &format!(
+                r#"{}
+fn main(){{
+    let path=[{trace}];
+    for stop in 0..=path.len() {{
+        let mut seen=Vec::new();
+        let value=candidate({arg}|a,_|{{seen.push(a);if seen.len()==stop{{Err(a)}}else{{Ok(a)}}}});
+        assert_eq!(value,if stop==0{{Ok({result})}}else{{Err(path[stop-1])}});
+        assert_eq!(seen, path[..if stop==0{{path.len()}}else{{stop}}]);
+    }}
+}}"#,
+                f.source
+            ),
+        );
+    }
+}
+
+#[test]
+fn known_outer_arm_keeps_the_inner_choice_and_rebases_a_loop_after_it() {
+    let code = Function {
+        inputs: vec![("take".into(), Bool)],
+        body: Block {
+            ops: vec![],
+            exit: Exit::Join {
+                condition: Value::Literal(Bool, 0),
+                yes: arm(vec![read(99)], vec![Slot(1)]),
+                no: Box::new(Block {
+                    ops: vec![read(4)],
+                    exit: Exit::Join {
+                        condition: Slot(0),
+                        yes: arm(vec![read(8)], vec![Slot(2), Slot(1)]),
+                        no: arm(vec![read(12)], vec![Slot(1), Slot(2)]),
+                        next: arm(vec![Op::Binary(Add, Slot(2), Slot(3))], vec![Slot(4)]),
+                    },
+                }),
+                next: Box::new(Block {
+                    ops: vec![read(16)],
+                    exit: Exit::Loop {
+                        initial: vec![Slot(1)],
+                        body: Box::new(Block {
+                            ops: vec![Op::Binary(Add, Slot(3), Slot(2))],
+                            exit: Exit::Return(Slot(4)),
+                        }),
+                    },
+                }),
+            },
+        },
+    }
+    .compile()
+    .unwrap();
+    assert!(
+        !code.source.contains("99u32") && !code.source.contains("if false"),
+        "{}",
+        code.source
+    );
+    common::compile_and_run(
+        "join-constant-nested",
+        &(code.source
+            + r#"
+fn main(){
+    for (take,path,want) in [(true,[4,8,16],28),(false,[4,12,16],32)] {
+        let mut reads=vec![];
+        assert_eq!(candidate(take,|a,_|{reads.push(a);Ok::<_,()>(a)}),Ok(want));
+        assert_eq!(reads,path);
+    }
+}"#),
+    );
+}
+
+#[test]
+fn splicing_two_deep_join_chains_never_exceeds_the_validation_limit() {
+    let chain = |mut tail: Box<Block>| {
+        for _ in 0..33 {
+            tail = Box::new(Block {
+                ops: vec![],
+                exit: Exit::Join {
+                    condition: Slot(0),
+                    yes: arm(vec![read(4)], vec![]),
+                    no: arm(vec![], vec![]),
+                    next: tail,
+                },
+            });
+        }
+        tail
+    };
+    let code = Function {
+        inputs: vec![("take".into(), Bool)],
+        body: Block {
+            ops: vec![],
+            exit: Exit::Join {
+                condition: Value::Literal(Bool, 1),
+                yes: chain(arm(vec![], vec![])),
+                no: arm(vec![], vec![]),
+                next: chain(Box::new(Block::returning(7u32.into()))),
+            },
+        },
+    }
+    .compile()
+    .unwrap();
+    assert_eq!(code.source.matches("read(4u32, 4)").count(), 66);
+}

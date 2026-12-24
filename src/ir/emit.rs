@@ -32,6 +32,9 @@ struct Expr {
     // Same bits interpreted as the signed integer of this width.
     // Only inline casts carry this. A binding always reads its own value.
     signed: Option<String>,
+    // Only inline integer comparisons carry their exact complement. A
+    // negated ordered float comparison must still accept unordered inputs.
+    inverse: Option<String>,
     view: Option<String>,
 }
 impl Expr {
@@ -42,6 +45,7 @@ impl Expr {
             atomic: true,
             float: Some(value),
             signed: None,
+            inverse: None,
             view: None,
         }
     }
@@ -50,6 +54,11 @@ impl Expr {
         self.float
             .clone()
             .unwrap_or_else(|| format!("f32::from_bits({})", self.text))
+    }
+    fn negated(&self) -> String {
+        self.inverse
+            .clone()
+            .unwrap_or_else(|| format!("!{}", self.atom()))
     }
     fn as_signed(&self) -> String {
         self.signed
@@ -79,6 +88,7 @@ fn literal(t: Type, n: u64) -> Expr {
         atomic: true,
         float: None,
         signed: None,
+        inverse: None,
         view: None,
     }
 }
@@ -105,6 +115,20 @@ impl Access {
 fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
     use Binary::*;
     let mut signed = None;
+    let mut inverse = None;
+    let mut comparison = |lhs: &str, cmp: &str, rhs: &str| {
+        let opposite = match cmp {
+            "==" => "!=",
+            "!=" => "==",
+            "<" => ">=",
+            ">" => "<=",
+            "<=" => ">",
+            ">=" => "<",
+            _ => unreachable!(),
+        };
+        inverse = Some(format!("{lhs} {opposite} {rhs}"));
+        (format!("{lhs} {cmp} {rhs}"), false)
+    };
     let (text, atomic) = match op {
         Op::CheckTarget { .. }
         | Op::CheckFrame { .. }
@@ -165,7 +189,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Unary::F80ToF32 => (format!("{x}.to_f32()"), true),
                 Unary::F80TruncToI32 => (format!("{x}.trunc_i32()"), true),
                 Unary::F80RoundToI32 => (format!("{x}.round_i32()"), true),
-                Unary::Not => (format!("!{x}"), false),
+                Unary::Not => (v.negated(), false),
                 Unary::Neg => (format!("{x}.wrapping_neg()"), true),
                 Unary::SwapBytes => (format!("{x}.swap_bytes()"), true),
                 Unary::CountOnes => count("count_ones"),
@@ -344,7 +368,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                         }
                         _ => format!("({})", right.as_signed()),
                     };
-                    (format!("({lhs}) {cmp} {rhs}"), false)
+                    comparison(&format!("({lhs})"), cmp, &rhs)
                 }
                 And | Or | Xor | Eq | Ne | Ult | Ule => {
                     let symbol = match op {
@@ -357,7 +381,18 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                         Ule => "<=",
                         _ => unreachable!(),
                     };
-                    (format!("{x} {symbol} {y}"), false)
+                    match op {
+                        And | Or | Xor => (format!("{x} {symbol} {y}"), false),
+                        _ if matches!((a, b), (Value::Literal(..), Value::Slot(_))) => {
+                            let reversed = match op {
+                                Ult => ">",
+                                Ule => ">=",
+                                _ => symbol,
+                            };
+                            comparison(&y, reversed, &x)
+                        }
+                        _ => comparison(&x, symbol, &y),
+                    }
                 }
             }
         }
@@ -368,6 +403,7 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
         atomic,
         float: None,
         signed,
+        inverse,
         view: None,
     }
 }
@@ -465,42 +501,21 @@ fn inline_condition(
     header: &Block,
     plan: &Plan,
     condition: Value,
-    mut negate: bool,
+    negate: bool,
     scope: &mut Vec<Option<Expr>>,
     access: &Access,
 ) -> String {
-    use Binary::*;
     for &op in &header.ops {
         let i = scope.len();
         if plan.uses[i] == 0 {
             scope.push(None);
             continue;
         }
-        let mut op = op;
-        if negate
-            && condition == Value::Slot(i)
-            && let Op::Binary(cmp @ (Eq | Ne | Slt | Sle | Ult | Ule), a, b) = op
-        {
-            op = match cmp {
-                Eq => Op::Binary(Ne, a, b),
-                Ne => Op::Binary(Eq, a, b),
-                Slt => Op::Binary(Sle, b, a),
-                Sle => Op::Binary(Slt, b, a),
-                Ult => Op::Binary(Ule, b, a),
-                Ule => Op::Binary(Ult, b, a),
-                _ => unreachable!(),
-            };
-            negate = false;
-        }
         let expr = expression(op, plan.types[i], access, |v| resolve(v, scope));
         scope.push(Some(expr));
     }
     let test = resolve(condition, scope);
-    if negate {
-        format!("!{}", test.atom())
-    } else {
-        test.text
-    }
+    if negate { test.negated() } else { test.text }
 }
 
 // A nested if can supply the enclosing arm's value directly. Compare only
@@ -567,12 +582,13 @@ fn join(
                 atomic: true,
                 float: None,
                 signed: None,
+                inverse: None,
                 view: None,
             }));
         }
     }
     if left.is_empty() {
-        writeln!(out, "{indent}if !{} {{\n{right}{indent}}}", test.atom()).unwrap();
+        writeln!(out, "{indent}if {} {{\n{right}{indent}}}", test.negated()).unwrap();
     } else if right.is_empty() {
         writeln!(out, "{indent}if {} {{\n{left}{indent}}}", test.text).unwrap();
     } else {
@@ -617,7 +633,6 @@ fn block(
     let summary = interval::recognise(body, plan);
     let mut scope = outer.to_vec();
     let last_access = body.ops.iter().rposition(|op| op.has_effect());
-    let mut views = std::collections::BTreeMap::new();
     let addresses: std::collections::BTreeMap<_, _> = plan
         .labels
         .iter()
@@ -679,6 +694,7 @@ fn block(
                             atomic: true,
                             float: None,
                             signed: None,
+                            inverse: None,
                             view: None,
                         }));
                     }
@@ -694,21 +710,23 @@ fn block(
         }
         let label = plan.labels.get(&index);
         let field = plan.fields.get(&index).map(|site| {
-            let name = views.entry(site.slot).or_insert_with(|| {
-                let base = resolve(Value::Slot(site.slot), &scope);
-                if let Some(name) = base.view {
-                    return name;
-                }
+            let base = resolve(Value::Slot(site.slot), &scope);
+            let name = if let Some(name) = base.view {
+                name
+            } else {
                 let base = base.text;
                 let name = fresh_name(&format!("{base}_view"), &scope);
                 let ty = label
                     .and_then(|l| l.owner.clone())
                     .unwrap_or_else(|| site.name());
                 writeln!(out, "{indent}let {name} = {ty}({base});").unwrap();
+                // Reserve the binding alongside its base so later locals
+                // cannot shadow a view still needed by this or a child block.
+                scope[site.slot].as_mut().unwrap().view = Some(name.clone());
                 name
-            });
+            };
             (
-                name.as_str(),
+                name,
                 label
                     .and_then(|l| l.field.clone())
                     .unwrap_or_else(|| site.field_name()),
@@ -796,6 +814,7 @@ fn block(
                     atomic: true,
                     float: None,
                     signed: None,
+                    inverse: None,
                     view: None,
                 }));
             }
@@ -831,6 +850,7 @@ fn block(
                 atomic: true,
                 float: None,
                 signed: None,
+                inverse: None,
                 view: Some(name),
             }));
             continue;
@@ -855,6 +875,7 @@ fn block(
                 atomic: true,
                 float: None,
                 signed: None,
+                inverse: None,
                 view: None,
             }
         } else {
@@ -896,6 +917,7 @@ fn block(
                 atomic: true,
                 float: None,
                 signed: None,
+                inverse: None,
                 view: None,
             };
         }
@@ -995,6 +1017,7 @@ fn block(
                     atomic: true,
                     float: None,
                     signed: None,
+                    inverse: None,
                     view: None,
                 }));
             }
@@ -1174,6 +1197,7 @@ fn block(
                         atomic: true,
                         float: None,
                         signed: None,
+                        inverse: None,
                         view: None,
                     }));
                     names.push(name);
@@ -1283,7 +1307,7 @@ fn block(
                 // Otherwise stop at the first matching guard.
                 let all = chain.predicate.is_some() && matches!(chain.value, Value::Literal(_, 0));
                 let first = if chain.stop_on_true == all {
-                    format!("!{}", test.atom())
+                    test.negated()
                 } else {
                     test.text
                 };
@@ -1338,7 +1362,7 @@ fn block(
             let (left, right) = (flow::has_branch(a), flow::has_branch(b));
             if left != right || matches!(yes.exit, Exit::Continue(_)) {
                 let (guard, g, rest, r, check) = if left {
-                    (no, b, yes, a, format!("!{}", test.atom()))
+                    (no, b, yes, a, test.negated())
                 } else {
                     (yes, a, no, b, test.text)
                 };
@@ -1378,6 +1402,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             atomic: true,
             float: None,
             signed: None,
+            inverse: None,
             view: None,
         }));
     }

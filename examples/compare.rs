@@ -39,7 +39,8 @@ fn compare(
     details: bool,
     mut out: impl Write,
     mut summary: impl Write,
-) -> io::Result<()> {
+) -> io::Result<usize> {
+    let mut lost = 0;
     let mut changes = BTreeMap::<_, usize>::new();
     let (mut renamed, mut reasons) = (0, 0);
     let addresses: BTreeSet<_> = old.keys().chain(new.keys()).collect();
@@ -51,6 +52,7 @@ fn compare(
         let &(before, a) = old.get(id).unwrap_or(&("absent", ""));
         let &(after, b) = new.get(id).unwrap_or(&("absent", ""));
         if before != after {
+            lost += usize::from(before == "emitted");
             *changes.entry((before, after)).or_default() += 1;
         } else if details && a != b {
             if before == "skipped" {
@@ -76,31 +78,43 @@ fn compare(
             "Same status · {renamed} renamed, {reasons} changed skip reason"
         )?;
     }
-    out.flush()
+    out.flush()?;
+    Ok(lost)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (details, old, new) = match args.as_slice() {
-        [old, new] => (false, old, new),
-        [flag, old, new] if flag == "--details" => (true, old, new),
-        _ => {
-            return Err("usage: cargo run --example compare -- [--details] OLD_DIR NEW_DIR".into());
-        }
+    const USAGE: &str =
+        "usage: cargo run --example compare -- [--details] [--fail-on-loss] OLD_DIR NEW_DIR";
+    let [flags @ .., old, new] = args.as_slice() else {
+        return Err(USAGE.into());
     };
+    let (mut details, mut fail_on_loss) = (false, false);
+    for flag in flags {
+        if flag == "--details" && !details {
+            details = true;
+        } else if flag == "--fail-on-loss" && !fail_on_loss {
+            fail_on_loss = true;
+        } else {
+            return Err(USAGE.into());
+        }
+    }
     let files = [old, new].map(|arg| Path::new(arg).join("entries.tsv"));
     let [a, b] = files
         .each_ref()
         .map(|file| std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display())));
     let (a, b) = (a?, b?);
     let read = |i: usize, err: String| format!("{}: {err}", files[i].display());
-    compare(
+    let lost = compare(
         &parse(&a).map_err(|e| read(0, e))?,
         &parse(&b).map_err(|e| read(1, e))?,
         details,
         io::BufWriter::new(io::stdout().lock()),
         io::stderr().lock(),
     )?;
+    if fail_on_loss && lost != 0 {
+        return Err(format!("{lost} previously standalone entries lost").into());
+    }
     Ok(())
 }
 
@@ -177,6 +191,27 @@ mod tests {
         let summary = String::from_utf8(summary).unwrap();
         assert!(summary.contains("skipped → emitted  1"));
         assert!(summary.contains("1 renamed, 1 changed skip reason"));
+    }
+
+    #[test]
+    fn new_addresses_cannot_hide_a_lost_standalone_entry() {
+        let a = format!(
+            "{HEADER}1\temitted\ta\n2\temitted\tb\n3\temitted\tc\n4\temitted\td\n5\temitted\te\n"
+        );
+        let b = format!(
+            "{HEADER}1\tbridged\ta\n2\texternal\tb\n3\tskipped\tcycle\n5\temitted\tnew_name\n6\temitted\tf\n7\temitted\tg\n8\temitted\th\n9\temitted\ti\n"
+        );
+        let (old, new) = (parse(&a).unwrap(), parse(&b).unwrap());
+        for details in [false, true] {
+            assert_eq!(
+                compare(&old, &new, details, io::sink(), io::sink()).unwrap(),
+                4
+            );
+            assert_eq!(
+                compare(&old, &old, details, io::sink(), io::sink()).unwrap(),
+                0
+            );
+        }
     }
 
     #[test]

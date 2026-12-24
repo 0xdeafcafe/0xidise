@@ -335,6 +335,120 @@ fn main(){
 }
 
 #[test]
+fn narrow_and_rebased_selectors_check_the_live_target_at_the_actual_address() {
+    let mut image = switch(DIRECT);
+    // movsx ecx, ax. A negative case accesses memory before the table.
+    image[0x100..0x105].copy_from_slice(&[0x0f, 0xbf, 0xc8, 0x90, 0x90]);
+    let t = translate(&image).unwrap();
+    let entry = &t.graph.functions[&0x1000];
+    assert!(entry.checks_target);
+    assert_eq!(entry.used_inputs, [0]);
+    let test = r#"
+#[derive(Debug,PartialEq)]
+enum Fault { Access, Target(u32) }
+impl From<TargetError> for Fault {
+    fn from(e:TargetError)->Self { Self::Target(e.actual) }
+}
+struct Bus { read_at:Option<u32>, word:Option<u32> }
+impl Memory for Bus {
+    type Error=Fault;
+    fn read(&mut self,a:u32,w:u8)->Result<u32,Fault>{
+        assert_eq!(w,4);
+        assert!(self.read_at.replace(a).is_none());
+        self.word.ok_or(Fault::Access)
+    }
+    fn write(&mut self,_:u32,_:u8,_:u32)->Result<(),Fault>{unreachable!()}
+}
+fn main(){
+    for (input,word,expected) in [
+        (0x1234_0001,Some(0x1040),Ok(11)),
+        (0xffff,Some(0x1050),Ok(22)),
+        (0x8000,Some(0x1060),Err(Fault::Target(0x1060))),
+        (0x7fff,None,Err(Fault::Access)),
+    ] {
+        let mut bus=Bus{read_at:None,word};
+        assert_eq!(ROOT(input,&mut bus),expected);
+        let offset = (input as i16 as i32) * 4;
+        assert_eq!(bus.read_at,Some(0x10c0u32.wrapping_add_signed(offset)));
+    }
+}"#;
+    common::compile_and_run(
+        "narrow-switch",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+    for selector in [
+        [0x0f, 0xb7, 0x08, 0x90, 0x90], // movzx ecx,word [eax]
+        [0x0f, 0xbe, 0xc8, 0x90, 0x90], // movsx ecx,al
+        [0x83, 0xe9, 3, 0x90, 0x90],    // sub ecx,3
+        [0x49, 0x90, 0x90, 0x90, 0x90], // dec ecx
+    ] {
+        image[0x100..0x105].copy_from_slice(&selector);
+        assert!(translate(&image).unwrap().graph.functions[&0x1000].checks_target);
+    }
+    // A partial overwrite invalidates the narrow selector.
+    image[0x100..0x105].copy_from_slice(&[0x0f, 0xbf, 0xc8, 0xb5, 1]);
+    assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
+}
+
+#[test]
+fn scheduled_scalar_moves_keep_their_side_of_the_switch_guard() {
+    let mut image = switch(DIRECT);
+    image[0x103..0x10d].copy_from_slice(&[
+        0xf3, 0x0f, 0x10, 0x00, // movss xmm0,[eax]
+        0x77, 0x17, // ja default
+        0xf3, 0x0f, 0x11, 0x02, // movss [edx],xmm0
+    ]);
+    image[0x10d..0x114].copy_from_slice(DIRECT);
+    let t = translate(&image).unwrap();
+    let entry = &t.graph.functions[&0x1000];
+    assert!(entry.checks_target);
+    assert_eq!(entry.used_inputs, [0, 1, 2]);
+    let test = r#"
+struct Bus { step:usize, fault:usize }
+impl Bus {
+    fn access(&mut self, a:u32, w:u8, value:Option<u32>)->Result<(),()> {
+        let expected = [(3,None),(7,Some(0x7fc01234)),(0x10c4,None)];
+        assert_eq!(w,4);
+        assert_eq!((a,value),expected[self.step]);
+        self.step+=1;
+        if self.step==self.fault {Err(())} else {Ok(())}
+    }
+}
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()> {
+        self.access(a,w,None)?;
+        Ok(if a==3 {0x7fc01234} else {0x1050})
+    }
+    fn write(&mut self,a:u32,w:u8,v:u32)->Result<(),()>{self.access(a,w,Some(v))}
+}
+fn main(){
+    for index in [1,3] {
+        let steps=if index==1 {3} else {1};
+        for fault in 1..=4 {
+            let mut bus=Bus{step:0,fault};
+            let result=ROOT(3,index,7,&mut bus);
+            assert_eq!(result,if fault<=steps {Err(())} else if index==1 {Ok(22)} else {Ok(99)});
+            assert_eq!(bus.step,steps.min(fault));
+        }
+    }
+}"#;
+    common::compile_and_run(
+        "scheduled-sse-switch",
+        &(t.source() + &test.replace("ROOT", &entry.symbol)),
+    );
+
+    // Saving a register before CMP and restoring it before JA keeps
+    // the comparison live, provided POP does not replace the selector.
+    let mut image = switch(DIRECT);
+    image[0x100..0x107].copy_from_slice(&[0x53, 0x83, 0xf9, 2, 0x5b, 0x77, 0x19]);
+    image[0x107..0x10e].copy_from_slice(DIRECT);
+    assert!(translate(&image).unwrap().graph.functions[&0x1000].checks_target);
+    image[0x104] = 0x59; // pop ecx
+    assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
+}
+
+#[test]
 fn masked_switch_requires_every_slot_and_respects_the_budget() {
     let mut image = switch(DIRECT);
     image[0x100..0x105].copy_from_slice(&[0x83, 0xe1, 3, 0x90, 0x90]); // and ecx,3

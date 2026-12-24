@@ -13,7 +13,7 @@ pub(super) fn run(input: &Function, plan: &Plan) -> Function {
         guards: HashMap::new(),
     };
     let mut output = input.clone();
-    scope.block(&mut output.body, plan, true);
+    scope.block(&mut output.body, plan, true, 0);
     output
 }
 
@@ -49,7 +49,7 @@ impl Scope {
     // Every loop needs a syntactic return path to establish its output
     // types. Report whether one survived, so a sibling can freely reduce
     // to a continue once another arm supplies the return.
-    fn block(&mut self, block: &mut Block, plan: &Plan, need_return: bool) -> bool {
+    fn block(&mut self, block: &mut Block, plan: &Plan, need_return: bool, depth: usize) -> bool {
         let mut returns = !plan.outputs.is_empty();
         let start = self.aliases.len();
         for op in &mut block.ops {
@@ -151,7 +151,7 @@ impl Scope {
                     self.aliases.push(Slot(self.aliases.len()));
                     self.definitions.push(None);
                 }
-                self.block(body, &plan.children[0], true);
+                self.block(body, &plan.children[0], true, depth + 1);
             }
             Exit::Join {
                 condition,
@@ -162,13 +162,23 @@ impl Scope {
                 *condition = self.resolve(*condition);
                 // Each arm owns its temporary slots. Only yielded values
                 // become visible after the join, in fresh slots.
-                self.block(yes, &plan.children[0], false);
-                self.block(no, &plan.children[1], false);
+                self.block(yes, &plan.children[0], false, depth + 1);
+                self.block(no, &plan.children[1], false, depth + 1);
                 for _ in 0..result_count {
                     self.aliases.push(Slot(self.aliases.len()));
                     self.definitions.push(None);
                 }
-                returns = self.block(next, &plan.children[2], need_return);
+                returns = self.block(next, &plan.children[2], need_return, depth + 1);
+                // Fold only after simplifying each scope with its original
+                // slot numbering. Keep every effect in the selected arm.
+                if let Literal(Type::Bool, flag) = *condition {
+                    let arm = if flag == 0 { no } else { yes };
+                    let start = self.aliases.len() - result_count;
+                    if suffix::splice_yield(start, arm, next, depth) {
+                        block.ops.append(&mut arm.ops);
+                        block.exit = std::mem::replace(&mut arm.exit, Exit::Return(*condition));
+                    }
+                }
             }
             Exit::Continue(values) | Exit::Yield(values) => {
                 for v in values {
@@ -194,7 +204,7 @@ impl Scope {
                     self.aliases.push(Slot(self.aliases.len()));
                     self.definitions.push(None);
                 }
-                returns = self.block(next, &plan.children[0], need_return);
+                returns = self.block(next, &plan.children[0], need_return, depth + 1);
             }
             Exit::TailCall {
                 target,
@@ -239,7 +249,7 @@ impl Scope {
                 if let Some(flag) = prune {
                     // A child starts at the same slot as the next parent op.
                     let (child, path) = if flag { (yes, a) } else { (no, b) };
-                    returns = self.block(child, path, need_return);
+                    returns = self.block(child, path, need_return, depth + 1);
                     block.ops.append(&mut child.ops);
                     block.exit = std::mem::replace(&mut child.exit, Exit::Return(*condition));
                 } else {
@@ -254,11 +264,11 @@ impl Scope {
                     if let Some(i) = guard {
                         self.guards.insert(i, true);
                     }
-                    let left = self.block(yes, a, need_return && b.outputs.is_empty());
+                    let left = self.block(yes, a, need_return && b.outputs.is_empty(), depth + 1);
                     if let Some(i) = guard {
                         self.guards.insert(i, false);
                     }
-                    let right = self.block(no, b, need_return && !left);
+                    let right = self.block(no, b, need_return && !left, depth + 1);
                     if let Some(i) = guard {
                         self.guards.remove(&i);
                     }
@@ -353,6 +363,12 @@ impl Scope {
                 And | Or => Alias(a),
                 _ => Keep(op),
             },
+            // The sign bit by itself is the smallest signed value.
+            // Compare at the operand width, not the boolean result width.
+            Op::Binary(Slt, _, Literal(t, n)) if n == 1u64 << (t.bits() - 1) => Alias(zero),
+            Op::Binary(Sle, Literal(t, n), _) if n == 1u64 << (t.bits() - 1) => Alias(one),
+            Op::Binary(Slt, Literal(t, n), _) if n == t.mask() >> 1 => Alias(zero),
+            Op::Binary(Sle, _, Literal(t, n)) if n == t.mask() >> 1 => Alias(one),
             // Unsigned operands lie in [0, possible]. This includes the
             // carry tests against zero emitted by common flag lowerings.
             Op::Binary(Ult, _, Literal(_, 0)) => Alias(zero),

@@ -42,10 +42,24 @@ fn plain(i: &Instruction) -> bool {
 fn independent(i: &Instruction, index: Register) -> bool {
     use Mnemonic::*;
     plain(i)
-        && matches!(
+        && (matches!(
             i.mnemonic(),
-            Push | Mov | Movsx | Movzx | Lea | Nop | Xor | Xorps
-        )
+            Push | Mov
+                | Movsx
+                | Movzx
+                | Lea
+                | Nop
+                | Xor
+                | Xorps
+                | Movss
+                | Movups
+                | Movaps
+                | Addss
+                | Subss
+                | Mulss
+                | Divss
+                | Sqrtss
+        ) || (i.code() == Code::Pop_r32 && i.op0_register() != Register::ESP))
         && !InstructionInfoFactory::new()
             .info(i)
             .used_registers()
@@ -146,9 +160,9 @@ pub(in crate::binary) fn table(
     })
 }
 
-// For a masked index, require every slot. For a byte map or a dispatcher
+// For a masked index, require every slot. For a narrow selector or a dispatcher
 // without a local bound, scan up to 256 slots. The IR still loads the actual
-// destination and reject anything outside the collected set. This partial
+// destination and rejects anything outside the collected set. This partial
 // set is never evidence for a callee's return cleanup or for new entries.
 pub(in crate::binary) fn indexed_cases(
     image: &Image<'_>,

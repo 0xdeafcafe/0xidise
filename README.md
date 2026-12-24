@@ -55,11 +55,11 @@ write_vec3(memory, output.wrapping_add(28), axis_z)?;
 
 Why the `u32`s? They're the bits of each float. [Float32](src/ir/float32.rs) keeps the NaN payloads. Even the order of the adds matters.
 
-The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Thirteen functions call it directly at 52 sites. Another 55 reach it through those callers.
+The [recogniser](src/ir/transforms.rs) found one such routine across the three games below. Thirteen functions call it directly at 52 sites. Another 56 reach it through those callers.
 
 ## Where does it go?
 
-The Halo 2 export has 5,045 functions in 38 implementation crates, with 1,127 calls across crate boundaries. Here's a slice of it.
+The Halo 2 export has 5,060 functions in 39 implementation crates, with 1,131 calls across crate boundaries. Here's a slice of it.
 
 ```text
 halo2-rust/
@@ -106,7 +106,7 @@ Copy the rest of a function into both sides of an `if`. Do that a few times and 
 
 [0xidise follows nested branches](src/binary/lift/join.rs) to find where they meet. Each arm does its own reads and hands back the values the rest of the function needs. If two ways out of a loop have the same cleanup, Rust can `break` and do it once.
 
-In Halo 2, `0x00121280` takes 2,048 lines with [nested joins and shared loop exits](REFERENCE.md#control-flow) disabled. With both on it takes 128. Across the 22,399 standalone functions both settings recovered, that's 13% fewer lines.
+In Halo 2, `0x00121280` takes 1,950 lines with [nested joins and shared loop exits](REFERENCE.md#control-flow) disabled. With both on it takes 117. Across the 22,433 standalone functions both settings recovered, that's 13% fewer lines.
 
 ## Where do the names come from?
 
@@ -186,30 +186,30 @@ The [demo](examples/hooks/run.sh) lets you try both without a rebuild. A fallbac
 
 I run the same build against all three original Xbox executables. Each address counts once. Burnout 3 alone has 8,352 functions that copy one word between fixed addresses and return the incoming EAX.
 
-| Original XBE | Candidates | Standalone | Needs guest host | Skipped | Replayed | Complete calls | Injected faults |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Halo 1 | 7,920 | 1,720 | 2,364 | 3,836 | 1,714 | 69,980 | 1,294,351 |
-| Halo 2 | 15,354 | 5,045 | 5,364 | 4,945 | 5,020 | 203,724 | 3,658,313 |
-| Burnout 3 | 21,268 | 16,030 | 2,879 | 2,359 | 16,010 | 744,107 | 3,396,139 |
-| **Total** | **44,542** | **22,795** | **10,607** | **11,140** | **22,744** | **1,017,811** | **8,348,803** |
-
-The replay columns combine the baseline at `9f8404a` with 16 more entries recovered through x87 integer arithmetic. Those 16 matched on 659 calls and 24,805 injected faults. I keep reruns of existing addresses out of the totals.
+| Original XBE | Candidates | Standalone | Needs guest host | Skipped |
+|---|---:|---:|---:|---:|
+| Halo 1 | 7,920 | 1,722 | 2,369 | 3,829 |
+| Halo 2 | 15,354 | 5,060 | 5,404 | 4,890 |
+| Burnout 3 | 21,268 | 16,036 | 2,898 | 2,334 |
+| **Total** | **44,542** | **22,818** | **10,671** | **11,053** |
 
 Standalone is the default. You supply memory. An entry that needs a declared external is marked `external` in `entries.tsv` and excluded from the standalone count. Set `bridge_calls = true` under `[analysis]` to get the extra functions in **Needs guest host**. You implement the missing calls through [WordHost](REFERENCE.md#guest-calls). **Skipped** is what's left with that enabled.
 
-The table leaves [speculative discovery](REFERENCE.md#candidates) off. Under `[analysis]`, `callback_immediates = true` finds 74 extra standalone entries and `isolated_pointers = true` finds 578. Together they add 652 and lose none on these three images. Those entries matched on 28,219 completed calls and 342,818 injected faults. Finding more candidates leaves the original skips in place.
+The table leaves [speculative discovery](REFERENCE.md#candidates) off. Under `[analysis]`, `callback_immediates = true` finds 74 extra standalone entries and `isolated_pointers = true` finds 578. Together they add 1,974 candidates. 652 are standalone and 1,322 skip. Every original address keeps its status. In the discovery benchmark those 652 matched on 28,219 completed calls and 342,818 injected faults.
 
-How many are actually functions? Of the 158 starts supplied by the image or reached by direct calls from those seeds, 37 skip. Include calls in disconnected code and it's 3,383 of 15,648. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
+How many are actually functions? Of the 158 starts supplied by the image or reached by direct calls from those seeds, 37 skip. Include calls in disconnected code and it's 3,322 of 15,648. [`coverage.tsv`](REFERENCE.md#candidates) breaks that down by evidence. `coverage_blockers.tsv` shows why.
 
 Some compilers call a helper to build a stack frame, move the return address and jump back. 0xidise [lifts the helper into the caller](REFERENCE.md#image-and-calling-constraints) and checks where it returns. A wrong address gives you a `TargetError`.
 
-248 standalone functions also check the stack pointer at runtime. If it comes back in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof of stack balance.
+249 standalone functions also check the stack pointer at runtime. If it comes back in the wrong place, you get a `FrameError`. Set `runtime_stack_checks = false` under `[analysis]` to require static proof of stack balance.
 
-I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. For each completed call I check EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops.
+I start with 48 inputs per standalone function and check the Rust against a separate x86 lifter and interpreter. I compare EAX, the memory trace and the bytes written. Then I fail each access in turn and check where the Rust stops. For long traces I sample the fault positions.
 
-22,744 entries matched on every call I could compare. Of the 51 that didn't return within the [main replay limits](REFERENCE.md#replay-limits), 15 finished on longer runs, six with specific inputs and one with its jump table loaded from the image. That leaves 29 unchecked.
+The replay baseline at `7bd0ba0` covered 22,744 of 22,795 standalone entries across 1,017,811 completed calls and 8,348,803 injected faults. Of the 51 that didn't return within the [main replay limits](REFERENCE.md#replay-limits), 15 finished on longer runs, six with specific inputs and one with its jump table loaded from the image. That left 29 unchecked in the baseline.
 
-Of the standalone entries [found only through data pointers](REFERENCE.md#candidates), 123 start inside another decoded instruction. **121 still passed replay.** Matching the bytes from an address doesn't prove a function starts there. [boundaries.tsv](REFERENCE.md#candidates) shows what else reaches it.
+With both discovery options on, I also checked every returned register for 4,438 new or changed functions and 1,023 more callers. All matched on at least one completed input. For 220 of them the comparison covers just one input.
+
+In the original replay baseline, 123 standalone entries [found only through data pointers](REFERENCE.md#candidates) start inside another decoded instruction. **121 still passed replay.** Matching the bytes from an address doesn't prove a function starts there. [boundaries.tsv](REFERENCE.md#candidates) shows what else reaches it.
 
 | Other checks | Result |
 |---|---|
@@ -217,6 +217,7 @@ Of the standalone entries [found only through data pointers](REFERENCE.md#candid
 | [Stack helpers](tests/binary/stack_helpers.rs) | 19 standalone entries in the table above matched on 606 calls and 29,354 injected faults |
 | [Guest calls](REFERENCE.md#guest-calls) | Four callers ran against a scripted host. 81 complete runs, 1,302 injected failures and 84 incorrect stack returns rejected by the host. |
 | [Long loops](tests/binary/loop_flow.rs) | Fifteen more returns matched with higher limits, including a trace of 101,709 memory accesses. Faults sampled at 244 points. |
+| [Narrow and rebased switches](tests/binary/jump_table.rs) | 16 dispatchers and 7 callers recovered. With both discovery options enabled, all 23 matched across 993 completed calls and 41,174 injected faults. A separate pass took each entry through a switch, including the ones that returned early in the first run. |
 | [Jump tables](tests/binary/jump_table.rs) | 5,996 calls matched across 801 distinct jumps from table to case, plus 222,483 injected faults |
 | [Integer division](tests/binary/divide.rs) | 645 divide faults across 76 entries matched through the last memory access, plus 12,365 injected faults |
 | [x87](src/binary/lift/x87.rs) | 511,664 operand pairs matched an independent implementation for add, subtract, multiply, divide, square root, comparison and conversion to binary32, binary64 and signed 32- and 64-bit integers |
@@ -231,12 +232,12 @@ Of the standalone entries [found only through data pointers](REFERENCE.md#candid
 
 If two indirect calls leave 12 bytes on the stack, how many should each one have popped? 0xidise [compares return paths](REFERENCE.md#guest-calls) and counts pushes before each call. `cleanup.tsv` shows the contract your host has to verify.
 
-All three standalone workspaces build with both discovery options enabled. In Halo 2, `blockers.tsv` lists one recursive call as the first blocker for 388 callers. Fix it and you can hit another blocker. `bridge_targets.tsv` finds 811 callers with a single missing host target.
+All three standalone workspaces build with both discovery options enabled. In Halo 2, `blockers.tsv` lists one recursive call as the first blocker for 388 callers. Fix it and you can hit another blocker. `bridge_targets.tsv` finds 799 callers with a single missing host target.
 
-[Compare two exports](REFERENCE.md#compare-exports) of the same binary by address. Add `--details` before the two directories to see renames and changed skip reasons too.
+[Compare two exports](REFERENCE.md#compare-exports) of the same binary by address. `--details` includes renames and changed skip reasons. `--fail-on-loss` fails if even one standalone address drops out, however many you gained.
 
 ```sh
-cargo run --example compare -- before/ after/ > changes.tsv
+cargo run --example compare -- --details --fail-on-loss before/ after/ > changes.tsv
 ```
 
 A function can match every input we try and still have a terrible name.

@@ -107,6 +107,8 @@ struct Links<'a> {
     join_arm: bool,
 }
 
+pub(super) const MAX_DEPTH: usize = 64;
+
 pub(super) fn analyse(
     f: &Function,
     layout: Option<StackLayout>,
@@ -350,7 +352,7 @@ fn block(
         operation,
         message,
     };
-    if depth > 64 {
+    if depth > MAX_DEPTH {
         return Err(error(None, "control flow nesting exceeds 64"));
     }
     match (&body.exit, links.join_arm) {

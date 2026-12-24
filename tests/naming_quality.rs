@@ -360,17 +360,21 @@ fn name_output_pointers_from_actual_accesses_and_require_a_complete_transfer() {
     assert!(both.source.contains("let pointer ="));
     assert_eq!(both.symbol, "sub_00000001");
     assert!(!both.source.contains("let source ="));
-    let masked = compile(
-        vec![
-            Op::Binary(And, Slot(2), (!3u32).into()),
-            load(Slot(5)),
-            copy,
-        ],
-        Slot(2),
-    );
-    assert!(masked.source.contains("let pointer ="));
-    assert!(!masked.source.contains("let destination ="));
-    assert_eq!(masked.symbol, "sub_00000001");
+    for (op, mask) in [
+        (And, !3u32),
+        (And, !2u32),
+        (And, 255u32),
+        (Xor, 1u32),
+        (Or, 2u32),
+    ] {
+        let masked = compile(
+            vec![Op::Binary(op, Slot(2), mask.into()), load(Slot(5)), copy],
+            Slot(2),
+        );
+        assert!(masked.source.contains("let pointer ="));
+        assert!(!masked.source.contains("let destination ="));
+        assert_eq!(masked.symbol, "sub_00000001");
+    }
 }
 
 #[test]
@@ -394,4 +398,54 @@ fn name_a_pointer_getter_only_when_it_returns_the_second_load() {
         getter.source
     );
     assert_eq!(compile(Slot(2)).symbol, "sub_00000001");
+}
+
+#[test]
+fn trivial_return_names_require_the_entire_leaf_to_be_pure() {
+    assert_eq!(symbol(leaf(vec![], Slot(0))), "return_input_00000001");
+    assert_eq!(symbol(leaf(vec![], 0u32.into())), "return_zero_00000001");
+    assert_eq!(
+        symbol(leaf(vec![], 0x4100u32.into())),
+        "return_constant_00000001"
+    );
+    assert_eq!(
+        symbol(leaf(vec![Op::Binary(And, Slot(0), 255u32.into())], Slot(1))),
+        "mask_u32_00000001"
+    );
+    for op in [load(Slot(0)), Op::StoreFence] {
+        assert_eq!(symbol(leaf(vec![op], Slot(0))), "sub_00000001");
+    }
+}
+
+#[test]
+fn name_direct_and_indirect_reads_only_when_the_result_and_base_match() {
+    let displaced = Op::Binary(Add, Slot(0), 12u32.into());
+    assert_eq!(
+        symbol(leaf(vec![displaced, load(Slot(1))], Slot(2))),
+        "read_u32_00000001"
+    );
+    let pair = vec![
+        load(Slot(0)),
+        Op::Binary(Add, Slot(1), 4u32.into()),
+        load(Slot(2)),
+    ];
+    assert_eq!(
+        symbol(leaf(pair.clone(), Slot(3))),
+        "read_indirect_u32_00000001"
+    );
+    assert!(!symbol(leaf(pair, Slot(1))).contains("read_indirect"));
+    assert!(!symbol(leaf(vec![load(Slot(0)), load(32u32)], Slot(2))).contains("read_indirect"));
+    assert_eq!(
+        symbol(leaf(
+            vec![
+                displaced,
+                Op::Store {
+                    address: Slot(1),
+                    value: 7u32.into()
+                }
+            ],
+            Slot(0)
+        )),
+        "write_u32_00000001"
+    );
 }

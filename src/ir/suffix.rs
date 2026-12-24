@@ -125,6 +125,76 @@ pub(super) fn same_cleanup(after: &Block, start: usize, arm: &Block, scope: usiz
 // reference, including those in deeper scopes. Leave calls and nested
 // loops alone, as they introduce their own parameters and linking rules.
 fn remap(block: &mut Block, map: &impl Fn(Value) -> Value) -> Option<()> {
+    renumber(block, map, false)
+}
+
+// Only a nested arm can push the continuation deeper than it was in
+// the validated input. Check before changing any of its slot references.
+fn fits(block: &Block, depth: usize) -> bool {
+    if depth > validate::MAX_DEPTH {
+        return false;
+    }
+    let child = |b: &Block| fits(b, depth + 1);
+    match &block.exit {
+        Exit::Join { yes, no, next, .. } => child(yes) && child(no) && child(next),
+        Exit::Branch { yes, no, .. } => child(yes) && child(no),
+        Exit::Call { next, .. } | Exit::CallMany { next, .. } | Exit::Loop { body: next, .. } => {
+            child(next)
+        }
+        Exit::TailCall { .. }
+        | Exit::Return(_)
+        | Exit::ReturnMany { .. }
+        | Exit::ReturnWithStack { .. }
+        | Exit::Yield(_)
+        | Exit::Continue(_) => true,
+    }
+}
+
+// After choosing a constant join, its arm temporaries replace the yield
+// slots. Everything defined by the continuation shifts by the same delta,
+// including nested loop parameters and call results.
+pub(super) fn splice_yield(start: usize, arm: &mut Block, next: &mut Block, depth: usize) -> bool {
+    // Nested joins introduce slots on their continuation only. Follow
+    // that chain to the single yield shared by every selected path.
+    let mut tail = arm;
+    let mut end = start;
+    let mut nested = 0;
+    loop {
+        end += tail.ops.iter().filter(|op| op.produces_value()).count();
+        if !matches!(tail.exit, Exit::Join { .. }) {
+            break;
+        }
+        nested += 1;
+        end += tail.exit.child_slots();
+        let Exit::Join { next, .. } = &mut tail.exit else {
+            unreachable!()
+        };
+        tail = next;
+    }
+    if nested > 1 && !fits(next, depth + nested) {
+        return false;
+    }
+    let Exit::Yield(values) = &tail.exit else {
+        return false;
+    };
+    let map = |v| match v {
+        Slot(i) if i >= start => {
+            let n = i - start;
+            if n < values.len() {
+                values[n]
+            } else {
+                Slot(end + (n - values.len()))
+            }
+        }
+        _ => v,
+    };
+    renumber(next, &map, true).expect("all continuation slots can be shifted");
+    tail.ops.append(&mut next.ops);
+    std::mem::swap(&mut tail.exit, &mut next.exit);
+    true
+}
+
+fn renumber(block: &mut Block, map: &impl Fn(Value) -> Value, continuation: bool) -> Option<()> {
     let replace = |v: &mut Value| *v = map(*v);
     for op in &mut block.ops {
         match op {
@@ -185,14 +255,44 @@ fn remap(block: &mut Block, map: &impl Fn(Value) -> Value) -> Option<()> {
             next,
         } => {
             replace(condition);
-            remap(yes, map)?;
-            remap(no, map)?;
-            remap(next, map)?;
+            renumber(yes, map, continuation)?;
+            renumber(no, map, continuation)?;
+            renumber(next, map, continuation)?;
         }
         Exit::Branch { condition, yes, no } => {
             replace(condition);
-            remap(yes, map)?;
-            remap(no, map)?;
+            renumber(yes, map, continuation)?;
+            renumber(no, map, continuation)?;
+        }
+        Exit::Call {
+            target,
+            arguments,
+            next,
+        }
+        | Exit::CallMany {
+            target,
+            arguments,
+            next,
+            ..
+        } if continuation => {
+            replace(target);
+            arguments.iter_mut().for_each(replace);
+            renumber(next, map, continuation)?;
+        }
+        Exit::TailCall {
+            target,
+            arguments,
+            pointer,
+        } if continuation => {
+            replace(target);
+            arguments.iter_mut().for_each(replace);
+            if let Some(ptr) = pointer {
+                replace(ptr);
+            }
+        }
+        Exit::Loop { initial, body } if continuation => {
+            initial.iter_mut().for_each(replace);
+            renumber(body, map, continuation)?;
         }
         Exit::Call { .. } | Exit::CallMany { .. } | Exit::TailCall { .. } | Exit::Loop { .. } => {
             return None;

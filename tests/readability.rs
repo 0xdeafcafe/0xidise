@@ -351,3 +351,89 @@ fn main() {
 "#),
     );
 }
+
+#[test]
+fn integer_complements_are_direct_but_ordered_floats_keep_unordered_inputs() {
+    use oxidise::ir::Unary::Not;
+    let mut src = String::new();
+    for (op, name, cmp) in [
+        (Eq, "neq", "!="),
+        (Ne, "equal", "=="),
+        (Ult, "at_least", ">="),
+        (Ule, "greater", ">"),
+        (Slt, "signed_at_least", "<="),
+        (Sle, "signed_greater", "<"),
+        (F32Lt, "not_less", "!("),
+    ] {
+        let code = emit(
+            &[("x", U32), ("y", U32)],
+            vec![Op::Binary(op, Slot(0), Slot(1)), Op::Unary(Not, Slot(2))],
+            name,
+        );
+        assert!(code.contains(cmp), "{code}");
+        src.push_str(&code);
+    }
+    common::compile_and_run(
+        "integer-complements",
+        &(src
+            + r#"
+fn main() {
+    let values = [0,1,2,0x80000000,0xffffffff,0x7fc00000,0x7f800000];
+    for x in values { for y in values {
+        assert_eq!(neq(x,y),x!=y);
+        assert_eq!(equal(x,y),x==y);
+        assert_eq!(at_least(x,y),x>=y);
+        assert_eq!(greater(x,y),x>y);
+        assert_eq!(signed_at_least(x,y),(x as i32)>=(y as i32));
+        assert_eq!(signed_greater(x,y),(x as i32)>(y as i32));
+        assert_eq!(not_less(x,y),!(f32::from_bits(x)<f32::from_bits(y)));
+    }}
+}
+"#),
+    );
+}
+
+#[test]
+fn signed_extrema_use_the_operand_width_and_keep_a_fallible_read() {
+    for ty in [U8, U16, U32, U64] {
+        let sign = 1u64 << (ty.bits() - 1);
+        let min = Literal(ty, sign);
+        let max = Literal(ty, sign - 1);
+        for (lhs, rhs) in [(max, Slot(0)), (Slot(0), min)] {
+            for (op, text) in [
+                (Op::Binary(Slt, lhs, rhs), "false"),
+                (Op::Binary(Sle, rhs, lhs), "true"),
+            ] {
+                let src = emit(&[("x", ty)], vec![op], "check");
+                assert!(src.contains("check()") && src.contains(text), "{src}");
+            }
+        }
+        let src = emit(
+            &[("x", ty)],
+            vec![Op::Binary(Slt, Slot(0), max)],
+            "below_max",
+        );
+        assert!(src.contains("x:"), "{src}");
+    }
+    let code = emit(
+        &[("p", U32)],
+        vec![
+            Op::Load {
+                address: Slot(0),
+                ty: U8,
+            },
+            Op::Binary(Sle, Slot(1), Literal(U8, 127)),
+        ],
+        "check",
+    );
+    common::compile_and_run(
+        "signed-limit-read",
+        &(code
+            + r#"
+fn main(){
+    for x in 0..=255 {assert_eq!(check(7, |_,_| Ok::<_,()>(x)),Ok(true));}
+    assert_eq!(check(7, |a,_| Err(a)), Err(7));
+}
+"#),
+    );
+}

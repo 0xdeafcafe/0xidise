@@ -127,6 +127,65 @@ fn main(){{
 }
 
 #[test]
+fn a_named_global_cannot_shadow_a_live_numbered_view() {
+    let load = |address| Op::Load { address, ty: U32 };
+    let f = Function {
+        inputs: vec![("stack".into(), U32), ("source_view".into(), U32)],
+        body: Block {
+            ops: vec![
+                Op::Binary(Add, Slot(0), 4u32.into()),
+                load(Slot(2)),
+                load(Slot(3)),
+                load(0x2000u32.into()),
+                Op::Binary(Add, Slot(3), 4u32.into()),
+                load(Slot(6)),
+                Op::Binary(Add, Slot(4), Slot(5)),
+                Op::Binary(Add, Slot(8), Slot(7)),
+                Op::Binary(Add, Slot(9), Slot(1)),
+            ],
+            exit: Exit::ReturnWithStack {
+                value: Slot(10),
+                pointer: Slot(0),
+            },
+        },
+    };
+    let stack = oxidise::ir::StackLayout {
+        pointer: 0,
+        first_argument: 4,
+        argument_stride: 4,
+    };
+    // The second input already owns source_view. The pointer view needs
+    // source_view_2, which the intervening global also requests.
+    let mut symbols = Symbols::default();
+    symbols
+        .globals
+        .insert(0x2000, (U32, "data", "source_view_2"));
+    let g = Linker::default()
+        .with_symbols(symbols)
+        .link_named([1], |_| Ok(Some((f.clone(), Some(stack)))))
+        .unwrap();
+    let src = g.source();
+    assert_eq!(src.matches("let source_view_2 =").count(), 1, "{src}");
+    assert_eq!(src.matches("source_view_2.read_").count(), 2, "{src}");
+    common::compile_and_run(
+        "numbered-view",
+        &format!(
+            "{src}
+fn main() {{
+    let mut events = vec![];
+    let result = {}(32, 7, |a, w| {{
+        events.push((a, w));
+        Ok::<_, ()>(match a {{ 36 => 256, 256 => 2, 0x2000 => 3, 260 => 5, _ => unreachable!() }})
+    }});
+    assert_eq!(result, Ok(17));
+    assert_eq!(events, [(36, 4), (256, 4), (0x2000, 4), (260, 4)]);
+}}",
+            g.functions[&1].symbol
+        ),
+    );
+}
+
+#[test]
 fn bad_hints_are_discarded() {
     let mut symbols = Symbols::default();
     symbols

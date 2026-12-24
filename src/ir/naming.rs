@@ -81,6 +81,7 @@ enum Origin {
     Step(usize),
     Bits(usize),
     Masked(usize),
+    Tagged(usize),
 }
 
 // Direction describes actual dereferences of this value. Never infer it
@@ -171,10 +172,11 @@ fn binary(loads: &mut [LoadUse], op: Binary, a: Value, b: Value, x: Origin, y: O
             _ => {}
         }
     }
-    if let Masked(i) = origin {
+    if let Masked(i) | Bits(i) | Tagged(i) = origin {
         match op {
-            Eq | Ne if n == 0 => loads[i].uses.mark(MaskTest),
-            Add | Sub => return origin,
+            Eq | Ne if n == 0 && matches!(origin, Masked(_)) => loads[i].uses.mark(MaskTest),
+            Add | Sub if matches!(origin, Masked(_)) => return origin,
+            Add | Sub | And | Or | Xor => return Tagged(i),
             _ => {}
         }
     }
@@ -182,7 +184,10 @@ fn binary(loads: &mut [LoadUse], op: Binary, a: Value, b: Value, x: Origin, y: O
     let features = &mut loads[i].uses;
     match op {
         Eq | Ne => features.compare(n),
-        And if n.is_power_of_two() => features.mark(BitTest),
+        And if n.is_power_of_two() => {
+            features.mark(BitTest);
+            return Tagged(i);
+        }
         Or | Xor if n.is_power_of_two() => return Bits(i),
         And if (ty.mask() ^ n).is_power_of_two() && n & 1 != 0 => return Bits(i),
         And if n != 0 && (ty.mask() ^ n).wrapping_add(1).is_power_of_two() => {
@@ -193,6 +198,7 @@ fn binary(loads: &mut [LoadUse], op: Binary, a: Value, b: Value, x: Origin, y: O
             features.mark(SparseMask);
             return Masked(i);
         }
+        And | Or | Xor => return Tagged(i),
         Add | Sub if n == 1 || n == ty.mask() => {
             features.mark(if (op == Add) == (n == 1) {
                 Increment
@@ -238,12 +244,19 @@ fn collect(
         // address slot. Use the surviving base for displaced field accesses.
         let observe_address = |loads: &mut [LoadUse], address, write: bool| {
             let origin = field.map_or_else(|| get(address, &scope), |site| scope[site.slot]);
-            if let Load(i) | Offset(i) | Step(i) | Element(_, Some(i)) | Masked(i) = origin {
+            if let Load(i)
+            | Offset(i)
+            | Step(i)
+            | Element(_, Some(i))
+            | Masked(i)
+            | Bits(i)
+            | Tagged(i) = origin
+            {
                 use ArgumentRole::*;
                 // A masked address may also carry a tag. Avoid claiming a
                 // direction, especially if other uses bypass the mask.
                 let seen = match origin {
-                    Masked(_) => Pointer,
+                    Masked(_) | Bits(_) | Tagged(_) => Pointer,
                     _ if write => Destination,
                     _ => Source,
                 };
@@ -569,6 +582,26 @@ fn cross_product(f: &Function, plan: &mut Plan) -> Option<&'static str> {
     Some("cross_product")
 }
 
+// The root must be a register or a load, possibly with constant
+// displacement. Do not lose data dependencies through masks or indexing.
+fn address_root(f: &Function, mut address: Value) -> Option<Value> {
+    use Value::{Literal, Slot};
+    loop {
+        let Slot(slot) = address else {
+            return Some(address);
+        };
+        let Some(index) = slot.checked_sub(f.inputs.len()) else {
+            return Some(address);
+        };
+        match *f.body.ops.get(index)? {
+            Op::Load { .. } => return Some(address),
+            Op::Binary(Binary::Add | Binary::Sub, base, Literal(..))
+            | Op::Binary(Binary::Add, Literal(..), base) => address = base,
+            _ => return None,
+        }
+    }
+}
+
 // A scalar transfer may return either the source or destination pointer.
 // Account for every access, including the argument loads.
 // The final store is the only slotless operation in accepted sequences.
@@ -613,6 +646,12 @@ fn output_leaf(f: &Function, plan: &Plan, result: Value) -> Option<&'static str>
         // Reserve copy names for a separate, non-frame data read.
         let frame = plan.frame.as_ref()?;
         let by_value = frame.argument(address, ty.bits() / 8).is_some();
+        if !by_value {
+            let base = address_root(f, address)?;
+            if base == destination || (result != destination && result != base) {
+                return None;
+            }
+        }
         if (!by_value && frame.offset(address).is_some())
             || value != Slot(f.inputs.len() + i)
             || payload.replace((ty, by_value)).is_some()
@@ -633,6 +672,37 @@ fn output_leaf(f: &Function, plan: &Plan, result: Value) -> Option<&'static str>
         (Some((Type::U8, true)), _) | (None, Literal(Type::U8, _)) => Some("write_u8"),
         (Some((Type::U16, true)), _) | (None, Literal(Type::U16, _)) => Some("write_u16"),
         (Some((Type::U32, true)), _) | (None, Literal(Type::U32, _)) => Some("write_u32"),
+        _ => None,
+    }
+}
+
+// A leaf describes the value exposed by the translated signature. An
+// unchanged result register does not establish that the guest did nothing.
+fn scalar_leaf(f: &Function, plan: &Plan) -> Option<&'static str> {
+    use Value::{Literal, Slot};
+    let (Exit::Return(value) | Exit::ReturnWithStack { value, .. }) = f.body.exit else {
+        return None;
+    };
+    if f.body.ops.iter().any(|op| op.has_effect()) {
+        return None;
+    }
+    match value {
+        Literal(Type::U32, 0) => Some("return_zero"),
+        Literal(Type::U32, _) => Some("return_constant"),
+        Slot(i) if i < f.inputs.len() => Some("return_input"),
+        Slot(i) => {
+            // A partial register update is a mask only when the entire
+            // returned value is the masked input.
+            let Op::Binary(Binary::And, Slot(x), Literal(Type::U32, mask)) =
+                *f.body.ops.get(i - f.inputs.len())?
+            else {
+                return None;
+            };
+            if x >= f.inputs.len() || plan.types[x] != Type::U32 || mask == 0 {
+                return None;
+            }
+            Some("mask_u32")
+        }
         _ => None,
     }
 }
@@ -732,15 +802,49 @@ fn memory_leaf(f: &Function, plan: &mut Plan) -> Option<&'static str> {
         ) if result == slot(i) && plan.argument_roles.get(&base) == Some(&ArgumentRole::Source) => {
             Some("read_u32")
         }
+        (
+            (i, Op::Load { ty: Type::U32, .. }),
+            Some((
+                j,
+                Op::Load {
+                    address,
+                    ty: Type::U32,
+                },
+            )),
+            None,
+        ) if result == slot(j) && address_root(f, address) == Some(slot(i)) => {
+            Some("read_indirect_u32")
+        }
         ((i, Op::Load { address, ty }), None, None) if result == slot(i) => {
             if absolute(address) && ty == Type::U32 {
                 return Some("read_u32");
             }
-            let field = plan.fields.get(&i)?;
+            let generic = || {
+                if plan
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.offset(address).is_some())
+                    || !input(address_root(f, address)?)
+                {
+                    return None;
+                }
+                match ty {
+                    Type::U8 => Some("read_u8"),
+                    Type::U16 => Some("read_u16"),
+                    Type::U32 => Some("read_u32"),
+                    _ => None,
+                }
+            };
+            let Some(field) = plan.fields.get(&i) else {
+                return generic();
+            };
             if field.record.is_some() || field.repeated {
                 return None;
             }
-            match field.role? {
+            let Some(role) = field.role else {
+                return generic();
+            };
+            match role {
                 "pointer" => Some("read_pointer"),
                 "index" => Some("read_index"),
                 "flags" => Some("read_flags"),
@@ -753,7 +857,14 @@ fn memory_leaf(f: &Function, plan: &mut Plan) -> Option<&'static str> {
             }
         }
         ((_, Op::Store { address, value }), None, None)
-            if absolute(address) && (input(result) || result == value) =>
+            if (input(result) || result == value)
+                && (absolute(address)
+                    || (input(address_root(f, address)?)
+                        && plan
+                            .frame
+                            .as_ref()
+                            .is_none_or(|frame| frame.offset(address).is_none())
+                        && !plan.fields.contains_key(&first.0))) =>
         {
             match value {
                 Literal(Type::U32, 0) => Some("clear_u32"),
@@ -891,6 +1002,9 @@ pub(super) fn function(
             (Concept::Clamp, Clamp(..)) => return "clamp",
             _ => {}
         }
+    }
+    if let Some(name) = scalar_leaf(function, plan) {
+        return name;
     }
     if let Some(name) = memory_leaf(function, plan) {
         return name;

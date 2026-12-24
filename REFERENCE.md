@@ -37,6 +37,8 @@ cargo run --example compare -- before/ after/ > changes.tsv
 
 The [comparison](examples/compare.rs) joins both `entries.tsv` files by guest address. Use the same image and load address. It prints counts to stderr and writes one row per status change to stdout. `absent` means discovery missed the address entirely. `skipped` means it found a candidate but couldn't translate it. `emitted` means the linked function needs no host calls. `external` requires `Host` only. `bridged` requires `WordHost`, even when the function also needs `Host`. These statuses include transitive dependencies. They say nothing about compilation or replay. Add `--details` before the two directories to include entries whose status stayed the same but whose name or first skip reason changed. Those counts stay separate from status changes. The command doesn't compare function bodies.
 
+For repeated runs, add `--fail-on-loss`. The command writes the full comparison and exits with an error if any previously standalone address disappears, needs a host or becomes skipped. New standalone addresses can't offset a loss.
+
 ### Target profiles
 
 ```sh
@@ -160,9 +162,9 @@ ja  default
 jmp dword ptr [ecx*4 + table]
 ```
 
-`jae` gives an exclusive bound. The index can pass through a byte map. Independent instructions around the guard keep their original order. A path that bypasses the comparison gets no bound. Each slot costs one unit of the instruction budget.
+`jae` gives an exclusive bound. The index can pass through a byte map. Independent instructions around the guard keep their original order, including supported SSE moves, scalar arithmetic and pops into non-stack registers. An instruction that overwrites the selector invalidates the bound. So does changing flags before the conditional jump. A path that bypasses the comparison gets no bound. Each slot costs one unit of the instruction budget.
 
-A masked index needs an executable destination in every slot up to the mask. For a byte map, a rebased index or a jump at function entry, the decoder can instead collect up to 256 slots. Null holes add no destination. The first other non-code pointer stops the scan. These partial tables never establish a callee's stack cleanup.
+A masked index needs an executable destination in every slot up to the mask. For a signed or unsigned byte or word selector, an index rebased by `lea`, `sub` or `dec`, or a jump at function entry, the decoder can instead collect up to 256 slots. Null holes add no destination. The first other non-code pointer stops the scan. A negative signed index can read a slot before the table. If its destination isn't in the collected set, the call returns `TargetError`. These partial tables never establish a callee's stack cleanup.
 
 [Generated Rust](src/binary/lift/dispatch.rs) reads the live target once. It can follow any case found in the image for this table, even if a slot changed. An unknown destination returns `TargetError` before any case runs. A taken default branch skips the table read. Large tables split into balanced groups. Case blocks don't become function candidates just because a table points at them.
 
@@ -348,7 +350,7 @@ one arm finishes            → early return
 direct self tail call       → loop, if the adapter opts in
 ```
 
-For a conditional with a shared tail, use `Exit::Join { condition, yes, no, next }`. Each arm can contain more joins. Follow its continuations to `Exit::Yield(values)`. Both arms must yield the same number and types of values. Only the chosen arm runs. The shared block sees the outer slots followed by the yielded values. Private slots stay in their own arm. Unused values disappear, but reads and writes keep their order and can still fail. [IR examples](tests/join.rs).
+For a conditional with a shared tail, use `Exit::Join { condition, yes, no, next }`. Each arm can contain more joins. Follow its continuations to `Exit::Yield(values)`. Both arms must yield the same number and types of values. Only the chosen arm runs. The shared block sees the outer slots followed by the yielded values. Private slots stay in their own arm. When the condition is known, the compiler folds the chosen arm into the shared block if the result fits the IR's 64-level nesting limit. Unused values disappear, but reads and writes keep their order and can still fail. [IR examples](tests/join.rs).
 
 The [x86 lifter](src/binary/lift/join.rs) first looks up to 32 instructions down each straight path. At a nested conditional it can search a graph of up to 128 instructions. For each instruction it tracks which blocks every path must visit. The first block common to both arms becomes the shared tail. Calls, loop headers and unknown edges stop the search.
 
@@ -399,9 +401,11 @@ For each contiguous table of 3–128 function pointers, `callback_table` records
 
 [Operation names](src/ir/naming.rs) come from the data flow. A fixed-address word copy can become `copy_u32`. Two loads and a store can become `store_f32_difference` if the subtraction uses those exact loads and supplies the stored result. A getter can borrow the model's field role when it returns the field directly. For a three-factor product, each input must come from a distinct load. Names follow the operands, even when the loads run in a different order. The two multiplies retain their original grouping.
 
-A stack argument used for reads gets the local name `source`. Writes suggest `destination`. Mixed or masked accesses get `pointer`. These names describe observed uses and don't imply ownership or disjoint memory. The original argument slot stays visible in `arg_1_addr` and similar names. A function that writes a scalar argument through an output pointer can become `write_u32`. A `copy_u32` needs a separate data read.
+A stack argument used for reads gets the local name `source`. Writes suggest `destination`. Mixed or masked accesses get `pointer`. These names describe observed uses and don't imply ownership or disjoint memory. Tagged addresses keep the neutral name even when one access uses an unmodified pointer. The original argument slot stays visible in `arg_1_addr` and similar names. A function that writes a scalar argument through an output pointer can become `write_u32`. A `copy_u32` needs a separate data read.
 
-The [emitter](src/ir/emit.rs) prints negative wrapping offsets as subtraction when that shortens the magnitude. A truncation followed by a signed interpretation can use one cast. Both changes preserve the original arithmetic width.
+The [emitter](src/ir/emit.rs) prints negative wrapping offsets as subtraction when that shortens the magnitude. A truncation followed by a signed interpretation can use one cast. Both changes preserve the original arithmetic width. Comparisons against the signed minimum or maximum can fold to a constant at the operand's width. Conditions can use the complementary integer comparison directly. A negated ordered floating-point comparison keeps the negation because either input can be NaN.
+
+Simple leaves can describe a direct or indirect load, an input mask, a constant return or an unchanged input. `return_input` describes the translated return value. It makes no claim about unused registers or the original function's purpose.
 
 [Known names](src/ir/symbols.rs) take priority. Supply `symbols.functions` by address, `globals` by address and width, or a `Record` at a function and input index. A layout must agree with the accessed offsets and widths. [Executable examples](tests/symbols.rs).
 

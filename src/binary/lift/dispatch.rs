@@ -154,20 +154,33 @@ impl Builder {
         let input = self.state.regs[index(reg)?];
         let mask = match self.local_definition(input) {
             Some(Op::Binary(B::And, _, Value::Literal(Type::U32, mask))) => Some(mask as u32),
-            Some(Op::Cast(Cast::ZeroExtend, src, Type::U32))
+            // A narrow switch selector may be signed and may come from
+            // a register. This identifies a dispatch, not a range proof.
+            // Negative indices still use the original wrapping address.
+            Some(Op::Cast(Cast::ZeroExtend | Cast::SignExtend, src, Type::U32))
                 if matches!(
                     self.local_definition(src),
-                    Some(Op::Load { ty: Type::U8, .. })
+                    Some(
+                        Op::Load {
+                            ty: Type::U8 | Type::U16,
+                            ..
+                        } | Op::Cast(Cast::Truncate, _, Type::U8 | Type::U16)
+                    )
                 ) =>
             {
                 None
             }
-            // A dispatcher can itself be the entry point, or LEA may
-            // rebase a nonzero first case. These forms have no local
+            // A dispatcher can itself be the entry point. LEA, SUB or
+            // DEC can rebase a nonzero first case. These forms have no local
             // range guard. Only the checked destination is authoritative.
             _ if path.len() == 1 => None,
             Some(Op::Binary(B::Add, _, Value::Literal(Type::U32, offset)))
                 if (offset as i32) < 0 =>
+            {
+                None
+            }
+            Some(Op::Binary(B::Sub, _, Value::Literal(Type::U32, offset)))
+                if (offset as i32) > 0 =>
             {
                 None
             }
