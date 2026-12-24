@@ -48,3 +48,8 @@ test = true
 [[example]]
 name = "train_roles"
 test = true
+
+[[example]]
+name = "train_groups"
+required-features = ["domain-training"]
+test = true

@@ -198,6 +198,33 @@ cargo run --locked --release --example train_domains --features domain-training 
 
 Run `cargo test --locked --features domain-training --example train_domains -- --include-ignored` with Clang's i386 ELF target to include the relocation fixture.
 
+## Recovering module boundaries
+
+The [group benchmark](examples/train_groups/main.rs) asks whether two functions came from the same object file. An object is a proxy for a source module. Inlining and templates blur the boundary. The experiment leaves the exporter and its bundled weights alone.
+
+Continue with `$work` from [the domain run](#guessing-a-domain-from-machine-code). The [link script](examples/train_groups/link.sh) needs `ld.lld`. It builds stripped i386 analysis fixtures and separate linker maps. **Never run these fixtures.** They have no startup code and unresolved external calls.
+
+```sh
+sh examples/train_groups/link.sh "$work/archives" "$work/elf"
+cargo build --locked --release --example train_groups --features domain-training
+groups="${CARGO_TARGET_DIR:-target}/release/examples/train_groups"
+"$groups" train "$work/elf" "$work/groups"
+"$groups" test "$work/elf" "$work/groups" "$work/run/$(cat "$work/run/selected.txt").bin"
+```
+
+- [Read the stripped ELF](examples/train_groups/stripped.rs). Unwind records supply candidate ranges. This tests grouping on decodable bodies with unwind information. It doesn't measure function discovery.
+- [Build edges](examples/train_groups/graph.rs) from direct calls, common callers and callees, and observed data accesses. Suppress hubs above 16 users. Addresses serve as keys. The reader rejects symbol tables. Only the evaluator and training labels use maps.
+- Sample a same-object or different-object edge with equal probability, then sample a project and edge uniformly within that class. Train a 16 → 24 → 2 network for 400,000 updates with a learning rate of `0.015 / (1 + step / 80000)`.
+- Merge mutually preferred neighbours when their combined edge weight exceeds the expectation from their weighted degrees. Validate every 100,000 steps. Choose the checkpoint, resolution and score exponent with the highest mean pairwise F1 on multi-object validation projects. Tune the equal-weight baseline separately. `selected.txt` records those four values in order.
+
+| Output | What to check |
+|---|---|
+| `validation.tsv` | Power zero gives every edge equal weight. |
+| `test.tsv` | Pair counts include disconnected functions. Compare uncut components, equal weights and 50 edge-score shuffles. The last columns count domain votes and writer evidence. A pure group contains only functions from the object's defining file. |
+| `mixed.tsv` | Each fixture combines four held-out libraries and shuffles code sections. Compare individual domain votes with group votes, equal-weight grouping and 50 shuffles of eligible group assignments. These are the same test projects in a second layout. |
+
+To inspect an existing export, run `"$groups" report "$work/groups" path/to/workspace "$work/review"`. The [report reader](examples/train_groups/reports.rs) uses only entry IDs, calls and complete fixed-address observations. `groups.tsv` lists members. `links.tsv` lists distinct calls across groups. `owners.tsv` proposes a group when all observed writers agree and lists read-only consumers. These are hypotheses. Aliases, indirect writes and missing callers can change the answer. The report never edits the workspace.
+
 ## Retrain one
 
 Run from the repo root. Pull the existing files first because the library embeds them at compile time. Cargo needs its dependencies cached for `--offline`.
@@ -229,7 +256,7 @@ Rebuild before comparing exports. Run the same images and profiles to fresh outp
 
 ## Weight format
 
-[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD. The base rate is 0.015 unless specified above. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study and domain experiment write checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
+[The shared CPU trainer](src/mlp.rs) uses one ReLU hidden layer. Placement uses paired weight perturbations. The other trainers use softmax cross-entropy with single-example SGD. The base rate is 0.015 unless specified above. The island and placement trainers use disjoint counter streams. The other trainers use fixed xorshift seeds. Only placement starts from saved weights. The proposal study, domain experiment and group benchmark write checkpoints and reports to a new directory. The other trainers write weights to stdout and diagnostics to stderr.
 
 Each network stores row-major little-endian `f32` values in this order.
 
