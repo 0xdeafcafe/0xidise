@@ -5,17 +5,19 @@ export LC_ALL=C
 seed=8161
 target=2
 case ${3:-sources} in
+    train-o1) manifest="$(cd "$(dirname "$0")" && pwd)/sources.tsv"; seed=37199; target=1 ;;
     fresh-size) manifest="$(cd "$(dirname "$0")" && pwd)/fresh.tsv"; seed=23497; target=s ;;
     sources|fresh) manifest="$(cd "$(dirname "$0")" && pwd)/${3:-sources}.tsv" ;;
-    *) echo "Expected sources, fresh or fresh-size" >&2; exit 1 ;;
+    *) echo "Expected sources, train-o1, fresh or fresh-size" >&2; exit 1 ;;
 esac
-mkdir "${1:?usage: corpus.sh NEW_DIR [ARCHIVE_CACHE] [sources|fresh|fresh-size]}"
+mkdir "${1:?usage: corpus.sh NEW_DIR [ARCHIVE_CACHE] [sources|train-o1|fresh|fresh-size]}"
 root=$(cd "$1" && pwd)
 cache=${2:-"$root/downloads"}
 mkdir -p "$cache" "$root/src" "$root/obj" "$root/images"
 inc=${MUSL_HEADERS:-$(zig env | awk -F'"' '/[.]lib_dir = /{print $2;exit}')/libc/include}
 test -d "$inc/x86-linux-musl"
 while IFS=$'\t' read -r part name uri hash files options; do
+    if [[ ${3:-sources} == train-o1 && $part != train ]]; then continue; fi
     archive="$cache/$name.tar"
     if ! test -s "$archive"; then
         curl -fsSL --retry 2 "https://deb.debian.org/debian/$uri" -o "$archive" </dev/null
@@ -43,8 +45,10 @@ HEADER
 else
 cp libpng1.6/scripts/pnglibconf.h.prebuilt libpng1.6/pnglibconf.h
 touch libharu/include/hpdf_config.h
-mkdir -p yajl/build/yajl
-cp yajl/src/api/*.h yajl/build/yajl/
+if [[ -d yajl ]]; then
+    mkdir -p yajl/build/yajl
+    cp yajl/src/api/*.h yajl/build/yajl/
+fi
 cat > libogg/include/ogg/config_types.h <<'EOF'
 #include <stdint.h>
 typedef int16_t ogg_int16_t;
@@ -57,6 +61,7 @@ EOF
 fi
 
 while IFS=$'\t' read -r part name uri hash files options; do
+    if [[ ${3:-sources} == train-o1 && $part != train ]]; then continue; fi
     echo "$part $name"
     cd "$root/src/$name"
     read -ra flags <<< "$options"

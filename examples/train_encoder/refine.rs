@@ -108,8 +108,20 @@ impl Query {
             .map(|(j, s)| (j, s * (1. - second)))
     }
 }
-fn queries(enc: &Encoder, a: &Graph, left: &[Body], b: &Graph, right: &[Body]) -> Vec<Query> {
+fn queries(
+    enc: &Encoder,
+    a: &Graph,
+    left: &[Body],
+    b: &Graph,
+    right: &[Body],
+    wide: bool,
+) -> Vec<Query> {
     let search = Search::new(enc, left, right);
+    let index = wide.then(|| crate::structure::Index::new(left, right));
+    let targets: Vec<_> = right
+        .iter()
+        .map(|b| (wide && data::eligible(b)).then(|| (enc.vector(b, true), enc.vector(b, false))))
+        .collect();
     let l = adjacency(a);
     let r = adjacency(b);
     let nl = left.iter().filter(|v| data::eligible(v)).count();
@@ -124,7 +136,32 @@ fn queries(enc: &Encoder, a: &Graph, left: &[Body], b: &Graph, right: &[Body]) -
         }
         let mut choices = vec![];
         let v = enc.vector(&left[i], false);
-        for (&j, &cos) in t.ids.iter().zip(&t.scores) {
+        let mut candidates: Vec<_> = t
+            .ids
+            .iter()
+            .copied()
+            .zip(t.scores)
+            .filter(|(id, _)| *id != usize::MAX)
+            .collect();
+        let hits = index.as_ref().map(|idx| idx.lookup(&left[i]));
+        if let Some(hits) = &hits {
+            let mut local = Top::default();
+            let graph = enc.vector(&left[i], true);
+            for (j, pair) in targets.iter().enumerate() {
+                if let Some((_, body)) = pair {
+                    local.offer(j, dot(&v, body));
+                }
+            }
+            // Keep the original prefix intact for the margin control.
+            for j in hits.extra().chain(local.ids) {
+                if let Some(Some((vec, _))) = targets.get(j)
+                    && !candidates.iter().any(|&(id, _)| id == j)
+                {
+                    candidates.push((j, dot(&graph, vec)));
+                }
+            }
+        }
+        for (j, cos) in candidates {
             let Some(body) = right.get(j) else { continue };
             let back = search.reverse[j];
             let mut x = common(&left[i], body, cos);
@@ -143,7 +180,10 @@ fn queries(enc: &Encoder, a: &Graph, left: &[Body], b: &Graph, right: &[Body]) -
                 1.,
                 lead(t, j),
                 lead(back, i),
-                dot(&v, &enc.vector(body, false)),
+                targets[j].as_ref().map_or_else(
+                    || dot(&v, &enc.vector(body, false)),
+                    |(_, local)| dot(&v, local),
+                ),
                 lf,
                 ls,
                 rf,
@@ -159,6 +199,11 @@ fn queries(enc: &Encoder, a: &Graph, left: &[Body], b: &Graph, right: &[Body]) -
                 f32::from(t.ids[0] == j),
                 f32::from(back.ids[0] == i),
             ]);
+            // The group task uses these slots for edge features. Match
+            // rows and group rows have distinct task indicators.
+            if let Some(hits) = &hits {
+                x[6..22].copy_from_slice(&hits.features(j, &left[i], body));
+            }
             choices.push((j, x));
         }
         rows.push(Query {
@@ -175,12 +220,13 @@ struct Rows {
     other: Vec<Query>,
     links: Vec<X>,
 }
-fn prepare(enc: &Encoder, projects: &[Project]) -> Vec<Rows> {
+fn prepare(enc: &Encoder, projects: &[Project], wide: bool) -> Vec<Rows> {
     projects
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let search = |q: &Project| queries(enc, &p.left_graph, &p.left, &q.graph, &q.right);
+            let search =
+                |q: &Project| queries(enc, &p.left_graph, &p.left, &q.graph, &q.right, wide);
             Rows {
                 same: search(p),
                 other: search(&projects[(i + 1) % projects.len()]),
@@ -296,6 +342,32 @@ fn trials(p: &Project, r: &Rows, net: Option<&Net>) -> Vec<Trial> {
         })
         .collect()
 }
+// Pool all validation queries and one unrelated target per query.
+// Each true counterpart contributes at most once. A missing prediction
+// contributes zero. Equal scores enter together, independent of file order.
+fn average_precision(ts: &[Trial]) -> f64 {
+    let mut ranked = Vec::new();
+    let mut positives = 0;
+    for t in ts {
+        positives += usize::from(t.truth.is_some());
+        if let Some((id, s)) = t.same {
+            ranked.push((s, t.truth == Some(id)))
+        }
+        if let Some((_, s)) = t.other {
+            ranked.push((s, false))
+        }
+    }
+    ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut n, mut hits, mut sum) = (0, 0, 0.);
+    for tied in ranked.chunk_by(|a, b| a.0 == b.0) {
+        let correct = tied.iter().filter(|(_, ok)| *ok).count();
+        n += tied.len();
+        hits += correct;
+        sum += correct as f64 * hits as f64 / n as f64;
+    }
+    sum / positives.max(1) as f64
+}
+
 fn measure(ts: &[Trial], threshold: f32) -> Stats {
     let mut s = Stats::default();
     for t in ts {
@@ -358,8 +430,8 @@ fn tune(
         .ok_or_else(|| "empty resolution search".into())
 }
 
-fn encode(net: &mut Net) -> Vec<u8> {
-    b"OXPAIR01"
+fn encode(net: &mut Net, wide: bool) -> Vec<u8> {
+    (if wide { b"OXPAIR02" } else { b"OXPAIR01" })
         .iter()
         .copied()
         .chain(net.parameters().flat_map(|x| x.to_le_bytes()))
@@ -367,7 +439,9 @@ fn encode(net: &mut Net) -> Vec<u8> {
 }
 fn decode(bytes: &[u8]) -> Result<Net, String> {
     let mut net = Net::default();
-    if !bytes.starts_with(b"OXPAIR01") || bytes.len() != 8 + 4 * net.parameters().count() {
+    if !(bytes.starts_with(b"OXPAIR01") || bytes.starts_with(b"OXPAIR02"))
+        || bytes.len() != 8 + 4 * net.parameters().count()
+    {
         return Err("bad pair model".into());
     }
     for (w, b) in net.parameters().zip(bytes[8..].as_chunks::<4>().0) {
@@ -386,14 +460,28 @@ fn encoder(run: &Path) -> Result<Encoder, String> {
 fn save(out: &Path, name: &str, bytes: impl AsRef<[u8]>) -> Result<(), String> {
     fs::write(out.join(name), bytes).map_err(|e| e.to_string())
 }
-pub fn train(root: &Path, base: &Path, out: &Path, steps: usize) -> Result<(), String> {
+pub fn train(
+    root: &Path,
+    base: &Path,
+    out: &Path,
+    steps: usize,
+    wide: bool,
+    extra: Option<&Path>,
+) -> Result<(), String> {
     let mut enc = encoder(base)?;
     let gap = super::cutoff(base)?;
     let mut seen = data::Seen::new();
     let training = data::load(root, "train", &mut seen)?;
     let valid = data::load(root, "valid", &mut seen)?;
-    let pool = samples(&training, &prepare(&enc, &training));
-    let rows = prepare(&enc, &valid);
+    let mut pool = samples(&training, &prepare(&enc, &training, wide));
+    if let Some(extra) = extra {
+        let more = data::load(extra, "train", &mut data::Seen::new())?;
+        let extra_pool = samples(&more, &prepare(&enc, &more, wide));
+        for (dst, src) in pool.iter_mut().zip(extra_pool) {
+            dst.extend(src)
+        }
+    }
+    let rows = prepare(&enc, &valid, wide);
     let check = samples(&valid, &rows);
     if pool.iter().chain(&check).any(Vec::is_empty) {
         return Err("empty task class".into());
@@ -403,7 +491,12 @@ pub fn train(root: &Path, base: &Path, out: &Path, steps: usize) -> Result<(), S
     save(out, "margin.txt", format!("{gap}\n"))?;
     let mut rng = mlp::generator(0x58ab917);
     let mut net = Net::new(&mut rng);
-    let mut log = "step\tbalanced_validation_loss\n".to_string();
+    let mut log = if wide {
+        "step\tbalanced_validation_loss\taverage_precision\tflags\tcorrect\tunrelated\n"
+    } else {
+        "step\tbalanced_validation_loss\n"
+    }
+    .to_string();
     let mut best = (f64::INFINITY, 0, vec![]);
     eprintln!(
         "train {:?}, valid {:?}",
@@ -423,10 +516,29 @@ pub fn train(root: &Path, base: &Path, out: &Path, steps: usize) -> Result<(), S
             if !loss.is_finite() {
                 return Err("unstable pair training".into());
             }
-            writeln!(log, "{step}\t{loss:.8}").unwrap();
+            let objective = if wide {
+                let ts: Vec<_> = valid
+                    .iter()
+                    .zip(&rows)
+                    .flat_map(|(p, r)| trials(p, r, Some(&net)))
+                    .collect();
+                let ap = average_precision(&ts);
+                let stats = measure(&ts, threshold(&ts));
+                writeln!(
+                    log,
+                    "{step}\t{loss:.8}\t{ap:.8}\t{}\t{}\t{}",
+                    stats.flagged, stats.correct, stats.unrelated
+                )
+                .unwrap();
+                // Prefer checkpoints with a qualifying review threshold.
+                f64::from(stats.flagged == 0) - ap
+            } else {
+                writeln!(log, "{step}\t{loss:.8}").unwrap();
+                loss
+            };
             eprintln!("{step} validation loss {loss:.5}");
-            if loss < best.0 {
-                best = (loss, step, encode(&mut net))
+            if objective < best.0 {
+                best = (objective, step, encode(&mut net, wide))
             }
         }
     }
@@ -438,7 +550,7 @@ pub fn train(root: &Path, base: &Path, out: &Path, steps: usize) -> Result<(), S
     fs::create_dir(&last).map_err(|e| e.to_string())?;
     save(&last, "encoder.bin", enc.encode())?;
     save(&last, "margin.txt", format!("{gap}\n"))?;
-    write_checkpoint(&last, &enc, &valid, &rows, steps, &encode(&mut net))
+    write_checkpoint(&last, &enc, &valid, &rows, steps, &encode(&mut net, wide))
 }
 fn write_checkpoint(
     out: &Path,
@@ -500,6 +612,7 @@ fn write_checkpoint(
     save(out, "pair-settings.txt", config)
 }
 struct Model {
+    wide: bool,
     enc: Encoder,
     net: Net,
     cutoff: f32,
@@ -507,7 +620,9 @@ struct Model {
 }
 impl Model {
     fn read(run: &Path) -> Result<Self, String> {
-        let net = decode(&fs::read(run.join("pair.bin")).map_err(|e| e.to_string())?)?;
+        let bytes = fs::read(run.join("pair.bin")).map_err(|e| e.to_string())?;
+        let wide = bytes.starts_with(b"OXPAIR02");
+        let net = decode(&bytes)?;
         let settings =
             fs::read_to_string(run.join("pair-settings.txt")).map_err(|e| e.to_string())?;
         let mut args = settings.split_whitespace();
@@ -540,6 +655,7 @@ impl Model {
             return Err("trailing settings".into());
         }
         Ok(Self {
+            wide,
             enc: encoder(run)?,
             net,
             cutoff,
@@ -557,7 +673,7 @@ pub fn review(run: &Path, from: &Path, to: &Path) -> Result<(), String> {
     let m = Model::read(run)?;
     let (a, left) = data::image(from)?;
     let (b, right) = data::image(to)?;
-    let qs = queries(&m.enc, &a, &left, &b, &right);
+    let qs = queries(&m.enc, &a, &left, &b, &right, m.wide);
     println!("entry\tpriority\ttarget\tscore");
     for (q, choice) in qs.iter().zip(rank(&qs, &m.net)) {
         let addr = a.ids[q.i];
@@ -588,11 +704,15 @@ pub fn group(run: &Path, path: &Path) -> Result<(), String> {
 
 // The audit path does no selection. Both controls and learned settings are
 // fixed on the original validation split and compared on identical queries.
-pub fn audit(root: &Path, run: &Path) -> Result<(), String> {
+pub fn audit(root: &Path, run: &Path, original: bool) -> Result<(), String> {
     let m = Model::read(run)?;
     let gap = super::cutoff(run)?;
-    let projects = data::load(root, "fresh", &mut data::Seen::new())?;
-    let rows = prepare(&m.enc, &projects);
+    let projects = data::load(
+        root,
+        if original { "test" } else { "fresh" },
+        &mut data::Seen::new(),
+    )?;
+    let rows = prepare(&m.enc, &projects, m.wide);
     let mut ranked = vec![];
     let mut table =
         String::from("project\tmethod\tqueries\tpaired\tflagged\tcorrect\tmissing\tunrelated\n");
@@ -699,10 +819,35 @@ mod tests {
         );
     }
     #[test]
+    fn average_precision_penalises_unrelated_hits_and_abstentions() {
+        let ts = [
+            Trial {
+                truth: Some(1),
+                same: Some((1, 0.8)),
+                other: Some((0, 0.8)),
+            },
+            Trial {
+                truth: Some(2),
+                same: None,
+                other: None,
+            },
+        ];
+        assert_eq!(average_precision(&ts), 0.25);
+        assert_eq!(average_precision(&[]), 0.);
+    }
+    #[test]
+    fn both_checkpoint_versions_round_trip() {
+        let mut net = Net::new(&mut mlp::generator(11));
+        let mut bytes = encode(&mut net, true);
+        assert_eq!(encode(&mut decode(&bytes).unwrap(), true), bytes);
+        bytes[7] = b'3';
+        assert!(decode(&bytes).is_err());
+    }
+    #[test]
     fn invalid_models_are_rejected() {
         let mut net = Net::new(&mut mlp::generator(2));
-        let mut bytes = encode(&mut net);
-        assert_eq!(encode(&mut decode(&bytes).unwrap()), bytes);
+        let mut bytes = encode(&mut net, false);
+        assert_eq!(encode(&mut decode(&bytes).unwrap(), false), bytes);
         assert!(decode(&bytes[1..]).is_err());
         bytes[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(decode(&bytes).is_err());

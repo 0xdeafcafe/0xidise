@@ -118,6 +118,7 @@ mod tests {
     #[test]
     fn distinct_cue_families_do_not_collide() {
         let b = Body {
+            signature: Default::default(),
             cues: [Set::from([2048]), Set::from([2048])],
             local: vec![(2048, 1.)],
             peers: vec![],

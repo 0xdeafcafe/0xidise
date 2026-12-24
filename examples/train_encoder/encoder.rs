@@ -138,6 +138,7 @@ mod tests {
     use super::*;
     fn sample() -> [Body; BATCH * 2] {
         array::from_fn(|i| Body {
+            signature: Default::default(),
             cues: Default::default(),
             local: vec![(i as u16, 0.8), ((i % BATCH + 20) as u16, 0.6)],
             peers: vec![((i % BATCH + 30) as u16, 1.)],

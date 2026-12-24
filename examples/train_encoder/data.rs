@@ -11,6 +11,7 @@ use std::{
 pub const VOCAB: usize = 8192;
 pub type Bag = Vec<(u16, f32)>;
 pub struct Body {
+    pub signature: crate::structure::Signature,
     pub local: Bag,
     pub cues: [Set<u16>; 2],
     pub peers: Bag,
@@ -101,14 +102,17 @@ struct View {
 
 pub fn image(path: &Path) -> Result<(Graph, Vec<Body>), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let strings = crate::structure::Strings::from(&bytes)?;
     let mut bags = Map::new();
     let input = stripped::read_with(&bytes, |addr, code| {
-        bags.insert(addr, (tokens(code), cues(code)));
+        let cues = cues(code);
+        let signature = crate::structure::Signature::read(code, &strings, &cues);
+        bags.insert(addr, (tokens(code), cues, signature));
     })?;
     let graph = Graph::from(&input.nodes)?;
     let mut bodies = Vec::new();
     for id in &graph.ids {
-        let (local, cues) = bags.remove(id).unwrap();
+        let (local, cues, signature) = bags.remove(id).unwrap();
         let histogram = normalise(
             local
                 .iter()
@@ -126,6 +130,7 @@ pub fn image(path: &Path) -> Result<(Graph, Vec<Body>), String> {
             *x /= length;
         }
         bodies.push(Body {
+            signature,
             cues,
             local,
             peers: vec![],

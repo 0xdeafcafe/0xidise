@@ -15,6 +15,7 @@ mod score;
 #[path = "../train_groups/stripped.rs"]
 #[allow(dead_code)]
 mod stripped;
+mod structure;
 
 use encoder::{BATCH, Encoder};
 use std::{fmt::Write as _, fs, path::Path};
@@ -90,6 +91,24 @@ fn main() -> Result<(), String> {
     {
         return refine::review(Path::new(run), Path::new(from), Path::new(to));
     }
+    if let [cmd, root, base, out, steps, extra @ ..] = &args[..]
+        && cmd == "refine-wide"
+        && extra.len() <= 1
+    {
+        let updates = steps
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .ok_or("expected a positive update count")?;
+        return refine::train(
+            Path::new(root),
+            Path::new(base),
+            Path::new(out),
+            updates,
+            true,
+            extra.first().map(Path::new),
+        );
+    }
     if let [cmd, root, base, out, budget @ ..] = &args[..]
         && cmd == "refine"
     {
@@ -102,7 +121,14 @@ fn main() -> Result<(), String> {
                 .ok_or("expected a positive update count")?,
             _ => return Err("refine IMAGES BASE NEW_RUN [UPDATES]".into()),
         };
-        return refine::train(Path::new(root), Path::new(base), Path::new(out), steps);
+        return refine::train(
+            Path::new(root),
+            Path::new(base),
+            Path::new(out),
+            steps,
+            false,
+            None,
+        );
     }
     if let [cmd, run, from, to] = &args[..]
         && cmd == "match"
@@ -110,18 +136,18 @@ fn main() -> Result<(), String> {
         return matcher::report(Path::new(run), Path::new(from), Path::new(to));
     }
     let [cmd, root, out] = &args[..] else {
-        return Err("train_encoder train|test|audit IMAGES RUN, refine IMAGES BASE NEW_RUN [UPDATES], match|review RUN LEFT.elf RIGHT.elf, or group RUN INPUT.elf".into());
+        return Err("train_encoder train|test|audit|audit-test IMAGES RUN, refine IMAGES BASE NEW_RUN [UPDATES], refine-wide IMAGES BASE NEW_RUN UPDATES [EXTRA_IMAGES], match|review RUN LEFT.elf RIGHT.elf, or group RUN INPUT.elf".into());
     };
     let (root, out) = (Path::new(root), Path::new(out));
     if cmd == "group" {
         refine::group(root, out)
-    } else if cmd == "audit" {
-        refine::audit(root, out)
+    } else if cmd == "audit" || cmd == "audit-test" {
+        refine::audit(root, out, cmd == "audit-test")
     } else if cmd == "train" {
         train(root, out)
     } else if cmd == "test" {
         score::evaluate(root, out)
     } else {
-        Err("expected train, test, group or audit".into())
+        Err("expected train, test, group, audit or audit-test".into())
     }
 }

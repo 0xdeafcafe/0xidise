@@ -230,7 +230,24 @@ The optional final argument sets the number of classifier updates (default 200,0
 
 [The independent manifest](examples/train_encoder/fresh.tsv) pins 126 translation units from nine other projects. `audit.tsv` compares both matchers over all eligible queries. `audit-ranking.tsv` counts correct suggestions at equal review budgets before applying the cutoff. It reports tied scores together. `audit-queries.tsv` records errors and the correct candidate's original rank (zero for absent or outside the shortlist). `audit-groups.tsv` counts all labelled optimised functions on multi-file projects, including those with no unoptimised counterpart. Compare correct and false pairs as well as F1.
 
-Run the same projects at `-Os` with another section shuffle using `fresh-size` in place of `fresh`. The output still uses the `.2` target slot. Copy the run directory before calling `audit` again to keep both sets of reports. Only training and auditing read maps. Keep `encoder.bin`, `margin.txt`, `pair.bin` and `pair-settings.txt` together. The pair file starts with `OXPAIR01` and stores little-endian floats in [MLP parameter order](src/mlp.rs). Retrain if features, the encoder or graph construction change.
+Run the same projects at `-Os` with another section shuffle using `fresh-size` in place of `fresh`. The output still uses the `.2` target slot. Copy the run directory before calling `audit` again to keep both sets of reports. Only training and auditing read maps. Keep `encoder.bin`, `margin.txt`, `pair.bin` and `pair-settings.txt` together. The `refine` pair file starts with `OXPAIR01` and stores little-endian floats in [MLP parameter order](src/mlp.rs). Retrain if features, the encoder or graph construction change.
+
+### Expanding the shortlist
+
+```sh
+bash examples/train_encoder/corpus.sh "$work/extra" "$work/downloads" train-o1
+"$enc" refine-wide "$images" "$work/run" "$work/wide" 300000 "$work/extra/images"
+"$enc" audit "$held" "$work/wide"
+"$enc" review "$work/wide" "$held/libuv1.0.elf" "$held/libuv1.2.elf"
+```
+
+[Structural search](examples/train_encoder/structure.rs) keeps the original five graph candidates, appends up to twelve matches from rare shared features, then adds up to five body-only neighbours. Each target appears once. The index counts features in the two stripped images. It compares operand shapes, small constants, field widths and offsets, index scales and fingerprints of printable strings referenced in `.rodata`. The classifier also compares instruction, branch, call and field access counts. The 16 edge inputs double as structural inputs on match rows. Task indicators distinguish the two uses.
+
+`train-o1` compiles just the 17 training projects at `-O0` and `-O1` with another section shuffle. The optional last directory adds those examples to training. Omit it for the original compiler mix. Validation stays on the five original `-O0` / `-O2` project pairs.
+
+`refine-wide` checks every 10,000 updates and at the final step. It picks the highest validation average precision among checkpoints with a qualifying cutoff. The ranking pools the unrelated searches with the real ones, counts tied scores together and gives zero credit for missed counterparts. If no checkpoint qualifies, the highest average precision wins and the model abstains on every query. `pair-validation.tsv` logs both loss and ranking metrics.
+
+The `OXPAIR02` header selects this search automatically in `review`, `audit` and `audit-test`. In `audit-queries.tsv`, ranks above five identify candidates added by the wider search. Use `audit-test "$images" RUN` for the eight original test libraries. Each audit writes the same report names, so use separate copies of the checkpoint directory. No model in this experiment changes exported Rust.
 
 ## Guessing a domain from machine code
 
