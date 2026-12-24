@@ -208,6 +208,28 @@ images="$work/corpus/images"
 
 `encoder.bin` contains 8,192 rows of 32 little-endian floats followed by the message matrix in row order. Each of the three token families has 2,048 slots. The last 2,048 rows are unused. Keep `margin.txt` with the weights. Changes to token IDs, normalisation or graph rules require retraining.
 
+### When to suggest a match
+
+[Refine](examples/train_encoder/refine.rs) freezes the selected encoder. One 48 → 32 → 2 classifier learns two questions. Does this candidate match the query? Do two linked functions come from the same translation unit? Both outputs are for inspection. The exporter never reads this checkpoint.
+
+```sh
+"$enc" refine "$images" "$work/run" "$work/pairs"
+bash examples/train_encoder/corpus.sh "$work/holdout" "$work/downloads" fresh
+held="$work/holdout/images"
+"$enc" audit "$held" "$work/pairs"
+"$enc" review "$work/pairs" "$held/libuv1.0.elf" "$held/libuv1.2.elf"
+"$enc" group "$work/pairs" "$held/libuv1.2.elf"
+```
+
+- **Inputs.** Compare instruction shapes, graph neighbours, small immediates and possible field offsets. Score up to five encoder candidates per query using forward and reverse margins and neighbourhood agreement. The group task uses the same body comparisons plus call and data relationships.
+- **Training.** Keep all eligible queries, including repeated bodies and queries missing a counterpart. Label candidates by exact object and section. Add the best match from the next unrelated training project as a negative. Sample uniformly across task and class for 200,000 SGD updates at `0.012 / (1 + step / 60000)`. Keep the earliest minimum balanced validation log loss, checked every 10,000 updates.
+- **Review.** Rank by the positive class score. Multiply the winner's score by one minus the runner-up's. Abstain on ties and singletons. Only the unique highest scoring query can claim each target. Pick the lowest 0.001-spaced cutoff giving at least 30 flags, 90% observed precision and at most 1% unrelated flags on validation. Otherwise abstain everywhere. The score is a ranking signal. It offers no guarantee on a new binary.
+- **Groups.** Tune resolution and edge power on validation by mean same-file pair F1. `learned_group` reweights existing edges. [`extended_group`](examples/train_encoder/affinity.rs) separately adds up to six mutual neighbours per function across disconnected components using rare shared features. Both are experimental. A group ID is a representative address. It carries no ownership guarantee.
+
+[The independent manifest](examples/train_encoder/fresh.tsv) pins 126 translation units from nine other projects. `audit.tsv` compares both matchers over all eligible queries. `audit-queries.tsv` records errors and the correct candidate's original rank (zero for absent or outside the shortlist). `audit-groups.tsv` counts all labelled optimised functions on multi-file projects, including those with no unoptimised counterpart. Compare correct and false pairs as well as F1.
+
+Run the same projects at `-Os` with another section shuffle using `fresh-size` in place of `fresh`. The output still uses the `.2` target slot. Copy the run directory before calling `audit` again to keep both sets of reports. Only training and auditing read maps. Keep `encoder.bin`, `margin.txt`, `pair.bin` and `pair-settings.txt` together. The pair file starts with `OXPAIR01` and stores little-endian floats in [MLP parameter order](src/mlp.rs). Retrain if features, the encoder or graph construction change.
+
 ## Guessing a domain from machine code
 
 The [domain experiment](examples/train_domains/main.rs) runs offline. Its four labels describe whole libraries. A memory allocator in a codec inherits the codec's label. The exporter never loads these weights.

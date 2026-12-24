@@ -2,8 +2,14 @@
 # Static analysis fixtures only. No library build scripts or guest code run.
 set -euo pipefail
 export LC_ALL=C
-manifest="$(cd "$(dirname "$0")" && pwd)/sources.tsv"
-mkdir "${1:?usage: corpus.sh NEW_DIR [ARCHIVE_CACHE]}"
+seed=8161
+target=2
+case ${3:-sources} in
+    fresh-size) manifest="$(cd "$(dirname "$0")" && pwd)/fresh.tsv"; seed=23497; target=s ;;
+    sources|fresh) manifest="$(cd "$(dirname "$0")" && pwd)/${3:-sources}.tsv" ;;
+    *) echo "Expected sources, fresh or fresh-size" >&2; exit 1 ;;
+esac
+mkdir "${1:?usage: corpus.sh NEW_DIR [ARCHIVE_CACHE] [sources|fresh|fresh-size]}"
 root=$(cd "$1" && pwd)
 cache=${2:-"$root/downloads"}
 mkdir -p "$cache" "$root/src" "$root/obj" "$root/images"
@@ -21,6 +27,20 @@ while IFS=$'\t' read -r part name uri hash files options; do
 done < "$manifest"
 
 cd "$root/src"
+if [[ ${3:-sources} == fresh* ]]; then
+touch libaec/config.h libsixel/config.h
+cp libsixel/include/sixel.h.in libsixel/include/sixel.h
+echo '#define CBOR_EXPORT' >libcbor/src/cbor/cbor_export.h
+cat >libcbor/src/cbor/configuration.h <<'HEADER'
+#define CBOR_MAJOR_VERSION 0
+#define CBOR_MINOR_VERSION 8
+#define CBOR_PATCH_VERSION 0
+#define CBOR_BUFFER_GROWTH 2
+#define CBOR_MAX_STACK_SIZE 2048
+#define CBOR_RESTRICT_SPECIFIER restrict
+#define CBOR_INLINE_SPECIFIER inline
+HEADER
+else
 cp libpng1.6/scripts/pnglibconf.h.prebuilt libpng1.6/pnglibconf.h
 touch libharu/include/hpdf_config.h
 mkdir -p yajl/build/yajl
@@ -34,6 +54,7 @@ typedef uint32_t ogg_uint32_t;
 typedef int64_t ogg_int64_t;
 typedef uint64_t ogg_uint64_t;
 EOF
+fi
 
 while IFS=$'\t' read -r part name uri hash files options; do
     echo "$part $name"
@@ -43,7 +64,7 @@ while IFS=$'\t' read -r part name uri hash files options; do
         for opt in 0 2; do
             clang -target i386-linux-musl -nostdlibinc -isystem "$inc/x86-linux-musl" \
                 -isystem "$inc/generic-musl" -std=gnu11 -w -fno-stack-protector \
-                -fno-pic -ffunction-sections -funwind-tables -O"$opt" -I. -Iinclude -Isrc \
+                -fno-pic -ffunction-sections -funwind-tables -O"${opt/2/$target}" -I. -Iinclude -Isrc \
                 ${flags[@]+"${flags[@]}"} -c "$src" -o "$root/obj/$name/${src//\//_}.$opt.o"
         done
     done
@@ -51,7 +72,7 @@ while IFS=$'\t' read -r part name uri hash files options; do
     for opt in 0 2; do
         prefix="$root/images/$name.$opt"
         ld.lld -m elf_i386 -static --no-relax --eh-frame-hdr --unresolved-symbols=ignore-all \
-            --entry=0 -s "--shuffle-sections=.text*=$((8161+opt))" --Map="$prefix.map" \
+            --entry=0 -s "--shuffle-sections=.text*=$((seed+opt))" --Map="$prefix.map" \
             *."$opt".o -o "$prefix.elf"
     done
 done < "$manifest"

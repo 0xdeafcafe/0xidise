@@ -45,7 +45,7 @@ use super::{
 };
 use std::{collections::BTreeMap, fmt::Write as _, fs};
 
-fn sparse_dot(a: &Bag, b: &Bag) -> f32 {
+pub(super) fn sparse_dot(a: &Bag, b: &Bag) -> f32 {
     let (mut j, mut result) = (0, 0.);
     for &(k, v) in a {
         while j < b.len() && b[j].0 < k {
@@ -61,15 +61,28 @@ fn sparse_dot(a: &Bag, b: &Bag) -> f32 {
 // Score every labelled pair, even functions with no graph connection.
 // Avoid rewarding a trivial all-in-one answer on single-file projects.
 fn module_f1(p: &Project, groups: &[usize]) -> Option<f64> {
+    pair_f1(p.pairs.iter().map(|p| (p.right, p.unit)), groups)
+}
+pub(super) fn pair_f1(
+    labels: impl Iterator<Item = (usize, usize)>,
+    groups: &[usize],
+) -> Option<f64> {
+    let (hits, guess, truth, n) = pair_counts(labels, groups);
+    (n > 1 && truth > 0).then(|| 2. * hits as f64 / (truth + guess) as f64)
+}
+pub(super) fn pair_counts(
+    labels: impl Iterator<Item = (usize, usize)>,
+    groups: &[usize],
+) -> (u64, u64, u64, usize) {
     let mut actual = BTreeMap::new();
     let mut predicted = BTreeMap::new();
     let mut both = BTreeMap::new();
     let (mut truth, mut guess, mut hits) = (0u64, 0u64, 0u64);
-    for pair in &p.pairs {
-        let g = groups[pair.right];
-        let a = actual.entry(pair.unit).or_insert(0);
+    for (right, unit) in labels {
+        let g = groups[right];
+        let a = actual.entry(unit).or_insert(0);
         let b = predicted.entry(g).or_insert(0);
-        let c = both.entry((pair.unit, g)).or_insert(0);
+        let c = both.entry((unit, g)).or_insert(0);
         truth += *a;
         guess += *b;
         hits += *c;
@@ -77,10 +90,10 @@ fn module_f1(p: &Project, groups: &[usize]) -> Option<f64> {
         *b += 1;
         *c += 1;
     }
-    (actual.len() > 1 && truth > 0).then(|| 2. * hits as f64 / (truth + guess) as f64)
+    (hits, guess, truth, actual.len())
 }
 
-fn weights(p: &Project, net: &Encoder) -> Vec<f32> {
+pub(super) fn weights(p: &Project, net: &Encoder) -> Vec<f32> {
     let vecs: Vec<_> = p.right.iter().map(|b| net.vector(b, true)).collect();
     p.graph
         .edges

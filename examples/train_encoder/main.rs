@@ -1,4 +1,5 @@
 //! Offline contrastive pretraining on paired stripped i386 builds.
+mod affinity;
 mod data;
 mod encoder;
 #[path = "../train_domains/features.rs"]
@@ -83,20 +84,35 @@ fn train(root: &Path, out: &Path) -> Result<(), String> {
 }
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    use matcher::refine;
+    if let [cmd, run, from, to] = &args[..]
+        && cmd == "review"
+    {
+        return refine::review(Path::new(run), Path::new(from), Path::new(to));
+    }
+    if let [cmd, root, base, out] = &args[..]
+        && cmd == "refine"
+    {
+        return refine::train(Path::new(root), Path::new(base), Path::new(out));
+    }
     if let [cmd, run, from, to] = &args[..]
         && cmd == "match"
     {
         return matcher::report(Path::new(run), Path::new(from), Path::new(to));
     }
     let [cmd, root, out] = &args[..] else {
-        return Err("train_encoder train|test IMAGES RUN or match RUN LEFT.elf RIGHT.elf".into());
+        return Err("train_encoder train|test|audit IMAGES RUN, refine IMAGES BASE NEW_RUN, match|review RUN LEFT.elf RIGHT.elf, or group RUN INPUT.elf".into());
     };
     let (root, out) = (Path::new(root), Path::new(out));
-    if cmd == "train" {
+    if cmd == "group" {
+        refine::group(root, out)
+    } else if cmd == "audit" {
+        refine::audit(root, out)
+    } else if cmd == "train" {
         train(root, out)
     } else if cmd == "test" {
         score::evaluate(root, out)
     } else {
-        Err("expected train or test".into())
+        Err("expected train, test, group or audit".into())
     }
 }

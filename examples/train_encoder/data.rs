@@ -12,6 +12,7 @@ pub const VOCAB: usize = 8192;
 pub type Bag = Vec<(u16, f32)>;
 pub struct Body {
     pub local: Bag,
+    pub cues: [Set<u16>; 2],
     pub peers: Bag,
     pub histogram: Bag,
     pub stats: [f32; features::WIDTH],
@@ -56,6 +57,42 @@ fn tokens(code: &[u8]) -> Bag {
     normalise(counts)
 }
 
+// Pair-only evidence. Keep small integer immediates and small positive
+// object offsets separate. Exclude branch targets, absolute addresses,
+// stack-frame offsets and stack adjustments.
+fn cues(code: &[u8]) -> [Set<u16>; 2] {
+    use iced_x86::Register::{EBP, ESP, None as Absent};
+    let mut out = [Set::new(), Set::new()];
+    for ins in Decoder::new(32, code, DecoderOptions::NONE) {
+        for i in 0..ins.op_count() {
+            match ins.op_kind(i) {
+                OpKind::Memory
+                    if !matches!(ins.memory_base(), Absent | ESP | EBP)
+                        && !ins.has_segment_prefix() =>
+                {
+                    let v = ins.memory_displacement32();
+                    if (1..=4095).contains(&v) {
+                        out[1].insert(v as u16);
+                    }
+                }
+                OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate8to32
+                    if !matches!(ins.op0_register(), ESP | EBP) =>
+                {
+                    let v = ins.immediate(i);
+                    if (2..=65535).contains(&v) {
+                        out[0].insert(v as u16);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 struct View {
     graph: Graph,
     bodies: Vec<Body>,
@@ -66,12 +103,12 @@ pub fn image(path: &Path) -> Result<(Graph, Vec<Body>), String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut bags = Map::new();
     let input = stripped::read_with(&bytes, |addr, code| {
-        bags.insert(addr, tokens(code));
+        bags.insert(addr, (tokens(code), cues(code)));
     })?;
     let graph = Graph::from(&input.nodes)?;
     let mut bodies = Vec::new();
     for id in &graph.ids {
-        let local = bags.remove(id).unwrap();
+        let (local, cues) = bags.remove(id).unwrap();
         let histogram = normalise(
             local
                 .iter()
@@ -89,6 +126,7 @@ pub fn image(path: &Path) -> Result<(Graph, Vec<Body>), String> {
             *x /= length;
         }
         bodies.push(Body {
+            cues,
             local,
             peers: vec![],
             histogram,
@@ -155,8 +193,10 @@ pub struct Project {
     pub left: Vec<Body>,
     pub right: Vec<Body>,
     pub graph: Graph,
+    pub left_graph: Graph,
+    pub units: Vec<Option<usize>>,
     pub pairs: Vec<Pair>,
-    // Evaluation only. Includes identical and repeated bodies.
+    // Training targets and evaluation only. Includes identical and repeated bodies.
     pub counterparts: Vec<Option<usize>>,
 }
 pub type Seen = Set<Vec<(u16, u32)>>;
@@ -169,7 +209,10 @@ pub fn load(root: &Path, split: &str, seen: &mut Seen) -> Result<Vec<Project>, S
     let mut names = Set::new();
     let mut hashes = Set::new();
     let mut total = 0;
-    for line in include_str!("sources.tsv").lines() {
+    for line in include_str!("sources.tsv")
+        .lines()
+        .chain(include_str!("fresh.tsv").lines())
+    {
         let row: Vec<_> = line.split('\t').collect();
         let [part, name, _, hash, _, ..] = row[..] else {
             return Err("bad manifest".into());
@@ -184,6 +227,16 @@ pub fn load(root: &Path, split: &str, seen: &mut Seen) -> Result<Vec<Project>, S
         let b = read(root, name, 2)?;
         let mut counterparts = vec![None; a.bodies.len()];
         let mut objects = Map::new();
+        let mut units = vec![None; b.bodies.len()];
+        for (key, &idx) in &b.labels {
+            let next = objects.len();
+            let unit = *objects
+                .entry(key.split_once('/').unwrap().0)
+                .or_insert(next);
+            if units[idx].replace(unit).is_some() {
+                return Err(format!("ambiguous unit in {name}"));
+            }
+        }
         let mut pairs = vec![];
         for (key, &left) in &a.labels {
             let Some(&right) = b.labels.get(key) else {
@@ -199,10 +252,7 @@ pub fn load(root: &Path, split: &str, seen: &mut Seen) -> Result<Vec<Project>, S
             }
             seen.insert(x);
             seen.insert(y);
-            let next = objects.len();
-            let unit = *objects
-                .entry(key.split_once('/').unwrap().0)
-                .or_insert(next);
+            let unit = units[right].unwrap();
             pairs.push(Pair { left, right, unit });
         }
         eprintln!(
@@ -216,6 +266,8 @@ pub fn load(root: &Path, split: &str, seen: &mut Seen) -> Result<Vec<Project>, S
             left: a.bodies,
             right: b.bodies,
             graph: b.graph,
+            left_graph: a.graph,
+            units,
             pairs,
             counterparts,
         });
@@ -227,6 +279,18 @@ pub fn load(root: &Path, split: &str, seen: &mut Seen) -> Result<Vec<Project>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_small_immediates_and_object_offsets_survive() {
+        let code = [
+            0x83, 0xec, 0x24, // sub esp, 36
+            0x8b, 0x45, 0x18, // mov eax, [ebp+24]
+            0xa1, 0x0c, 0, 0, 0, // absolute
+            0xe8, 0x40, 0, 0, 0, // relative call
+            0x8b, 0x41, 0x10, // mov eax, [ecx+16]
+            0x83, 0xf8, 0x2a, // cmp eax, 42
+        ];
+        assert_eq!(cues(&code), [Set::from([42]), Set::from([16])]);
+    }
     #[test]
     fn tokens_preserve_local_order_without_literals_or_call_targets() {
         let a = tokens(&[0xb8, 1, 2, 3, 4, 0xe8, 4, 2, 1, 0, 0xc3]);

@@ -6,6 +6,9 @@ use super::{
 };
 use std::{fmt::Write as _, fs, path::Path};
 
+#[path = "refine.rs"]
+pub mod refine;
+
 #[derive(Clone, Copy)]
 struct Top {
     ids: [usize; 5],
