@@ -1,6 +1,6 @@
 # Training the models
 
-The binary frontend and the IR API share eight weight files. A ninth predicts x87 signatures in the binary frontend. The cleanup trainer reads Rust source. The other trainers generate labelled examples. Rebuilding the x87 weights also uses Clang. No game binaries, symbol maps, GPU or model service required.
+The binary frontend and the IR API share nine weight files. A tenth predicts x87 signatures in the binary frontend. The structural role and cleanup trainers read Rust source. The other trainers generate labelled examples. Rebuilding the x87 weights also uses Clang. No game binaries, symbol maps, GPU or model service required.
 
 The networks suggest names, layouts, operations and groups of related functions. The [emitter](src/ir/emit.rs) writes Rust. A high score alone can't justify a rewrite. For example, [interval analysis](src/ir/interval.rs) checks what a suspected clamp actually returns.
 
@@ -9,6 +9,7 @@ The networks suggest names, layouts, operations and groups of related functions.
 | Weights | Trainer and labels | Inputs | Check |
 |---|---|---|---|
 | `roles-v2.bin` | [names](examples/train_names.rs) samples 96,000 hand-labelled use patterns with random extra uses. An increment stored back suggests a counter. An increment alone can mean anything. | [23 use flags](src/ir/naming/features.rs) → 32 hidden → 9 roles including unknown | [role benchmark](tests/role_benchmark.rs) |
+| `roles-v3.bin` | [Structural roles](#training-structural-roles) expands v2 with Rust examples and generated patterns. | 31 use flags → 32 hidden → 14 roles including unknown | [role benchmark](tests/role_benchmark.rs) |
 | `concepts.bin` | [concepts](examples/train_concepts.rs) generates 50,000 typed functions for contains, min, max, clamp, counter and unknown. Near misses change the compared operand, signedness or store. | [20 relationships](src/ir/concepts/features.rs) → 24 hidden → 6 classes | [concepts](tests/concepts.rs) |
 | `topics.bin` | [topics](examples/train_topics.rs) invents subsystems, strings, calls and callback tables. The generator knows which group owns each function. | [Five binary classifiers](src/ir/topics/features.rs) rank candidate module names | [symbols](tests/symbols.rs) |
 | `layouts.bin` | [layouts](examples/train_layouts.rs) generates 96,000 table and callback pairs. Shared callbacks, missing fields and mismatched offsets supply negative examples. | [16 table and access facts](src/ir/layouts/features.rs) → 16 hidden → 2 classes | [binary fixtures](tests/binary.rs) |
@@ -19,6 +20,34 @@ The networks suggest names, layouts, operations and groups of related functions.
 | `proposals.bin` | [Proposal study](examples/proposal_study/main.rs) mixes compiled C with generated x87 stack operations. | [76 operation features](src/binary/proposals.rs) → 32 hidden → 10 classes | [signature tests](tests/binary/proposals.rs) |
 
 For example, if log messages keep turning into module names, start with `train_evidence` in the topic trainer. Use the same word in a label and in unrelated prose. Add a test with a different word. The network sees patterns in how a term is used. It doesn't learn a list of game-specific names.
+
+## Training structural roles
+
+`--recover-structure` uses v3. Ordinary named exports use v2. Both versions look at how a value is used, including uses in direct callees. The [collector](examples/role_corpus.rs) reads syntax and identifier hints from [pinned projects](examples/train_cleanup/sources.tsv). It emits one label per distinct, unambiguous set of features. The network sees neither identifiers nor source text.
+
+Put the extracted trees under `$src` as for [vector cleanup](#training-vector-cleanup). From the repository root, run this in Bash.
+
+```sh
+set -eu
+out=$(mktemp -d)
+for split in train validation test; do
+    dirs=()
+    while read -r name; do
+        dirs+=("$src/$name")
+    done < <(awk -v part="$split" '$1 == part {print $2}' examples/train_cleanup/sources.tsv)
+    cargo run --release --example role_corpus --features cleanup-training -- \
+        "${dirs[@]}" > "$out/$split.tsv"
+done
+cargo run --release --example train_roles -- "$out/train.tsv" "$out/validation.tsv" \
+    "$out/test.tsv" "$out/checkpoints" > "$out/roles-v3.bin"
+cmp "$out/roles-v3.bin" models/roles-v3.bin
+```
+
+[One network](examples/train_roles.rs) starts with v2's weights and five extra outputs. Training mixes 38 distinct Rust rows from 9,436 functions with 26,767 generated rows. Rust supplies every tenth update. Masked handles rely on generated examples. Mixed uses supply negatives. The learning rate falls linearly from 0.01 to 0.0005 across 10 million SGD updates.
+
+A hash of the full feature vector separates synthetic training, validation and test rows. Rust training and validation rows are excluded from the generated pool. Every 250,000 updates we score synthetic validation and the nine Rust validation vectors absent from training. The earliest best sum of their F0.5 scores wins. Predictions below 0.85 abstain. Each new role also needs supporting operations.
+
+The selected checkpoint is step 500,000. On the three held-out Rust projects it got 28 of 31 distinct vectors right, one wrong and abstained twice. The expanded starting weights got 16 right. **Only two vectors were unseen in training and validation.** The selected model got one wrong and abstained on the other. The 3,388 generated test vectors all matched their labels, including 3,184 negatives. These numbers measure the feature classifier. They say little about recovering original names from a fresh binary.
 
 ## Training shared views
 
@@ -198,4 +227,4 @@ The [topic reader](src/ir/topics.rs) expects these networks concatenated in **fi
 | Callback table | 5 → 8 → 2 | 264 |
 | Local string evidence | 16 → 12 → 2 | 920 |
 
-The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these nine files.
+The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these ten files.

@@ -615,7 +615,65 @@ struct Compact {
     hidden: std::collections::BTreeSet<usize>,
     handles: std::collections::BTreeSet<usize>,
     table_slots: std::collections::BTreeMap<usize, Option<String>>,
+    locals: std::collections::BTreeMap<usize, (usize, u32)>,
 }
+
+impl Compact {
+    // Hide only the canonical address calculation. Keep every guest operation
+    // in place, including a reload after an intervening, possibly aliased store.
+    fn stack_locals(&mut self, body: &Block, plan: &Plan, outer: usize) {
+        let Some(frame) = &plan.frame else { return };
+        let mut covered = std::collections::BTreeMap::<usize, usize>::new();
+        for (index, &op) in body.ops.iter().enumerate() {
+            let address = match op {
+                Op::Load {
+                    address,
+                    ty: Type::U32,
+                } => address,
+                Op::Store { address, value } => {
+                    let ty = match value {
+                        Value::Slot(i) => plan.types[i],
+                        Value::Literal(ty, _) => ty,
+                    };
+                    if ty != Type::U32 {
+                        continue;
+                    }
+                    address
+                }
+                _ => continue,
+            };
+            if let Value::Slot(slot) = address
+                && slot >= outer
+                && frame.word_local(address).is_some()
+                && !plan.fields.contains_key(&index)
+                && !plan.lookups.contains_key(&index)
+                && !self.clears.contains_key(&index)
+                && !plan
+                    .transfer
+                    .as_ref()
+                    .is_some_and(|t| t.hidden.contains(&index))
+            {
+                *covered.entry(slot).or_default() += 1;
+            }
+        }
+        if covered.is_empty() {
+            return;
+        }
+        // The use count includes addresses escaping to other blocks, calls,
+        // stores of the address itself and accesses of a different width.
+        for (i, &op) in body.ops.iter().filter(|op| op.produces_value()).enumerate() {
+            let slot = outer + i;
+            if covered.get(&slot) == Some(&plan.uses[slot])
+                && frame.canonical(slot) == Some(op)
+                && let Some(local) = frame.word_local(Value::Slot(slot))
+            {
+                self.locals.insert(slot, local);
+                self.hidden.insert(slot);
+            }
+        }
+    }
+}
+
 fn compact(
     body: &Block,
     plan: &Plan,
@@ -729,7 +787,10 @@ fn block(
     } else {
         Default::default()
     };
-    let compact = compact(body, plan, outer.len(), &indices);
+    let mut compact = compact(body, plan, outer.len(), &indices);
+    if plan.structure && matches!(access, Access::Memory(_)) {
+        compact.stack_locals(body, plan, outer.len());
+    }
     let mut scope = outer.to_vec();
     let last_access = body.ops.iter().rposition(|op| op.has_effect());
     let addresses: std::collections::BTreeMap<_, _> = plan
@@ -946,6 +1007,18 @@ fn block(
                 writeln!(out, "{indent}{view}.set_{field}({name}, {})?;", value.text).unwrap();
                 continue;
             }
+            if let Value::Slot(addr) = address
+                && let Some(&(base, depth)) = compact.locals.get(&addr)
+            {
+                let stack = resolve(Value::Slot(base), &scope).text;
+                writeln!(
+                    out,
+                    "{indent}{name}.write_local({stack}, {depth}, {})?;",
+                    value.text
+                )
+                .unwrap();
+                continue;
+            }
             let address = resolve(address, &scope).text;
             let width = value.ty.bits() / 8;
             let word = if value.ty == Type::U32 {
@@ -1040,6 +1113,15 @@ fn block(
                 Access::Reader => format!("{name}.slot_address_with(&mut read)"),
                 _ => unreachable!(),
             })
+        } else if let Access::Memory(memory) = access
+            && let Op::Load {
+                address: Value::Slot(addr),
+                ..
+            } = op
+            && let Some(&(base, depth)) = compact.locals.get(&addr)
+        {
+            let stack = resolve(Value::Slot(base), &scope).text;
+            Some(format!("{memory}.read_local({stack}, {depth})"))
         } else if plan.structure
             && field.is_none()
             && let Access::Memory(memory) = access
@@ -1188,6 +1270,13 @@ fn block(
                 .or_else(|| compact.table_slots.contains_key(&i).then_some("table_slot"))
                 .or_else(|| plan.argument_roles.get(&index).map(|role| role.name()))
                 .or_else(|| plan.lookups.contains_key(&index).then_some("entry"))
+                .or_else(|| {
+                    if plan.structure && location.is_some() && load {
+                        plan.locals.get(&index).copied()
+                    } else {
+                        None
+                    }
+                })
                 .or(location.as_deref())
                 .or_else(|| addresses.get(&i).map(String::as_str))
                 .or_else(|| label.and_then(|l| l.field.as_deref()))

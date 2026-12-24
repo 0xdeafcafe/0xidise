@@ -2,6 +2,7 @@
 # Build the import library, a small Win32 caller and its Rust host.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
+start=$PWD
 dir=$(mktemp -d "${TMPDIR:?}/oxidise-hooks-XXXXXX")
 cd "$dir"
 cat > api.c <<'C'
@@ -25,4 +26,5 @@ fi
     --externals "$here/externals.toml" --hooks > generated.rs
 cp "$here/host.rs" "$here/ram.rs" .
 rustc --edition 2024 host.rs -o host
-exec ./host
+cd "$start"
+exec "$dir/host"

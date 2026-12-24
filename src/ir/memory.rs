@@ -37,6 +37,17 @@ pub trait Memory {
         self.read(stack.wrapping_add(position.wrapping_mul(4)), 4)
     }
 
+    /// Read one word at a byte depth below the entry stack pointer.
+    /// A local can alias other guest memory. Always perform the read.
+    fn read_local(&mut self, stack: u32, depth: u32) -> Result<u32, Self::Error> {
+        self.read(stack.wrapping_sub(depth), 4)
+    }
+
+    /// Write one word below the entry stack pointer, preserving the guest fault.
+    fn write_local(&mut self, stack: u32, depth: u32, value: u32) -> Result<(), Self::Error> {
+        self.write(stack.wrapping_sub(depth), 4, value)
+    }
+
     /// Clear consecutive words in order, preserving each write and the first fault.
     fn clear_words(&mut self, start: u32, count: u32) -> Result<(), Self::Error> {
         for i in 0..count {

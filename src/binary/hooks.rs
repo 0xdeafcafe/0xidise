@@ -42,6 +42,7 @@ pub struct Hook<M: Memory, A, R> {
     handler: Option<Box<Handler<M, A, R>>>,
     /// Only consulted for an unbound call. A handler's error always propagates.
     pub fallback: Option<R>,
+    configured: Option<R>,
 }
 
 // A guest-only workspace has no typed import slots to use new and call.
@@ -51,6 +52,7 @@ impl<M: Memory, A, R: Copy> Hook<M, A, R> {
         Self {
             handler: None,
             fallback: None,
+            configured: None,
         }
     }
 
@@ -73,7 +75,7 @@ impl<M: Memory, A, R: Copy> Hook<M, A, R> {
         if let Some(handler) = &mut self.handler {
             return handler(memory, args).map_err(HookError::Host);
         }
-        let Some(value) = self.fallback else {
+        let Some(value) = self.fallback.or(self.configured) else {
             return Err(HookError::Missing(name));
         };
         // Diagnostic output is best effort. A closed pipe must not panic.
@@ -177,6 +179,60 @@ enum GuestAction<M: Memory> {
     Fallback(u32),
 }
 
+fn fallback_word(text: &str) -> Option<u32> {
+    if let Some(hex) = text.strip_prefix("0x") {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        text.parse().ok()
+    }
+}
+
+// The caller stages typed results in local variables. No live bindings
+// change until the entire input, including guest entries, has validated.
+fn parse_fallbacks<M: Memory>(
+    text: &str,
+    mut import: impl FnMut(&str, &str) -> Result<(), &'static str>,
+) -> Result<std::collections::BTreeMap<u32, GuestBinding<M>>, String> {
+    let mut guest = std::collections::BTreeMap::new();
+    let mut names = std::collections::BTreeSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap().trim();
+        let error = |why: &str| format!("line {}: {why}: {line}", i + 1);
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] => continue,
+            ["import", name, result] => {
+                if !names.insert(*name) {
+                    return Err(error("duplicate import"));
+                }
+                import(name, result).map_err(error)?;
+            }
+            ["guest", target, bytes, result] => {
+                let target = fallback_word(target).ok_or_else(|| error("invalid guest target"))?;
+                let cleanup = bytes
+                    .parse::<u16>()
+                    .map_err(|_| error("invalid cleanup bytes"))?;
+                let eax = fallback_word(result).ok_or_else(|| error("invalid EAX result"))?;
+                let binding = GuestBinding {
+                    cleanup,
+                    action: GuestAction::Fallback(eax),
+                };
+                if guest.insert(target, binding).is_some() {
+                    return Err(error("duplicate guest target"));
+                }
+            }
+            _ => {
+                return Err(error(
+                    "expected import NAME RESULT or guest TARGET CLEANUP EAX",
+                ));
+            }
+        }
+    }
+    Ok(guest)
+}
+
 impl<M: Memory, L: std::io::Write> Hooks<M, L> {
     /// Bind one replacement by actual guest address. A later binding replaces it.
     pub fn bind_guest(
@@ -252,7 +308,11 @@ impl<M: Memory, L: std::io::Write> WordHost for Hooks<M, L> {
             },
             cleanup_bytes: cleanup as u16,
         };
-        let Some(binding) = self.guest.get_mut(&target) else {
+        let Some(binding) = self
+            .guest
+            .get_mut(&target)
+            .or_else(|| self.configured_guest.get_mut(&target))
+        else {
             let _ = writeln!(self.log, "missing guest {target:#010x} args={args:08x?}");
             return Err(HookError::MissingGuest(call));
         };

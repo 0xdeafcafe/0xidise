@@ -20,7 +20,8 @@ fn main() {
     );
 
     // This service returns -1 when offline. The caller adds one.
-    host.fallback_guest(QUERY, 8, u32::MAX);
+    host.reload_fallbacks("guest 0x40001000 8 0xffffffff")
+        .unwrap();
     assert_eq!(client(&mut host), Ok(0));
     println!("offline result = 0");
 
@@ -34,5 +35,7 @@ fn main() {
     println!("bound result = 32");
 
     host.unbind_guest(QUERY);
+    assert_eq!(client(&mut host), Ok(0));
+    host.reload_fallbacks("").unwrap();
     assert!(matches!(client(&mut host), Err(HookError::MissingGuest(_))));
 }

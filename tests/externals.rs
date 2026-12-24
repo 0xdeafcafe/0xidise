@@ -385,3 +385,82 @@ fn main() {
     let source = t.source_with_hooks() + include_str!("../examples/hooks/ram.rs") + &check;
     common::compile_and_run("mixed-hooks", &source);
 }
+
+#[test]
+fn reload_validates_both_namespaces_before_replacing_either() {
+    let config = format!(
+        r#"{CONFIG}
+[[external]]
+name = "next"
+slot = 0x402080
+abi = "cdecl"
+args = []
+result = "ptr"
+
+[[external]]
+name = "count"
+slot = 0x402084
+abi = "cdecl"
+args = []
+result = "u32"
+"#
+    );
+    let t = compile(&[CALL, &[0xc3]].concat(), &config).unwrap();
+    let check = r##"
+fn main() {
+    let mut h = Hooks::with_log(Ram::default(), Vec::new());
+    let query = |h: &mut Hooks<Ram, Vec<u8>>| h.dispatch(Transfer::Call, 0x402050, &[32, 1]);
+    // Same address, distinct namespaces. A guest fallback changes only EAX.
+    h.memory.write(100, 4, 9).unwrap();
+    let args = [1, 2, 3, 4, 100, 6, 7, 8, 9, 4];
+    let guest = |h: &mut Hooks<Ram, Vec<u8>>| h.dispatch_words::<7>(0x402050, &args);
+    h.reload_fallbacks("# offline\r\n import query -1  # signed\n\nimport next 0xffffffff\nimport count 42\nguest 0x402050 4 0xff").unwrap();
+    assert_eq!(query(&mut h), Ok(u32::MAX));
+    assert_eq!(h.dispatch(Transfer::Call, 0x402080, &[]), Ok(u32::MAX));
+    assert_eq!(h.dispatch(Transfer::Call, 0x402084, &[]), Ok(42));
+    assert_eq!(guest(&mut h), Ok([255, 2, 3, 4, 6, 7, 8]));
+    let log = std::str::from_utf8(&h.log).unwrap();
+    assert!(log.contains("missing test.dll!Query args=[00000020, 00000001]"));
+    assert!(log.contains("fallback guest 0x00402050 args=[00000001, 00000002"));
+
+    for bad in [
+        "import missing 0", "import query 3", "import next -1", "import count 4294967296",
+        "guest 2 4 -1", "guest 2 65536 0", "guest 2 -1 0", "guest 0x100000000 4 0",
+        "guest 0x1 8 0", "guest 1 4", "import next 0x+1", "import next 0 extra", "something else",
+    ] {
+        let err = h.reload_fallbacks(&format!("import query 10\nguest 1 4 0\n{bad}")).unwrap_err();
+        assert!(err.starts_with("line 3:"), "{err}");
+        assert_eq!(query(&mut h), Ok(u32::MAX));
+        assert_eq!(guest(&mut h), Ok([255, 2, 3, 4, 6, 7, 8]));
+    }
+    for bad in ["2147483648", "-2147483649", "foo"] {
+        assert!(h.reload_fallbacks(&format!("import query {bad}")).is_err());
+    }
+
+    h.on_query.fallback = Some(6);
+    h.fallback_guest(0x402050, 4, 7);
+    h.reload_fallbacks("import query 8\nguest 0x402050 4 9").unwrap();
+    assert_eq!(query(&mut h), Ok(6));
+    assert_eq!(guest(&mut h).unwrap()[0], 7);
+    assert!(matches!(h.dispatch(Transfer::Call, 0x402080, &[]), Err(HookError::Missing(_))));
+    h.on_query.bind(|_, _| Err(22));
+    h.bind_guest(0x402050, 4, |_, _| Err(23));
+    h.reload_fallbacks("import query 10\nguest 0x402050 4 11").unwrap();
+    assert_eq!(query(&mut h), Err(HookError::Host(22)));
+    assert_eq!(guest(&mut h), Err(HookError::Host(23)));
+    h.on_query.unbind();
+    h.on_query.fallback = None;
+    h.unbind_guest(0x402050);
+    assert_eq!(query(&mut h), Ok(10));
+    assert_eq!(guest(&mut h).unwrap()[0], 11);
+
+    h.reload_fallbacks("guest 0x402050 0 42").unwrap();
+    assert!(matches!(query(&mut h), Err(HookError::Missing(_))));
+    assert_eq!(guest(&mut h), Err(HookError::CleanupMismatch { target: 0x402050, expected: 4, actual: 0 }));
+    h.reload_fallbacks("").unwrap();
+    assert!(matches!(guest(&mut h), Err(HookError::MissingGuest(_))));
+}
+"##;
+    let source = t.source_with_hooks() + include_str!("../examples/hooks/ram.rs") + check;
+    common::compile_and_run("reload-hooks", &source);
+}

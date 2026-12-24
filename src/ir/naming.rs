@@ -8,7 +8,7 @@ use super::{
 mod features;
 use features::{
     Feature::{self, *},
-    INPUTS, LABELS, Model,
+    INPUTS, LABELS, Model, ROLES, Structural, WIDTH,
 };
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -18,9 +18,8 @@ type Key = (Base, u32);
 type Roles = BTreeMap<Key, (&'static str, bool)>;
 type Summaries = BTreeMap<u32, Vec<Uses>>;
 
-fn bundled() -> Model {
-    let bytes = include_bytes!("../../models/roles-v2.bin");
-    let mut model = Model::default();
+fn bundled<const I: usize, const O: usize>(bytes: &[u8]) -> crate::mlp::Mlp<I, O, 32> {
+    let mut model = crate::mlp::Mlp::default();
     let (weights, tail) = bytes.as_chunks::<4>();
     assert!(tail.is_empty() && weights.len() == model.parameters().count());
     for (parameter, &bits) in model.parameters().zip(weights) {
@@ -31,7 +30,7 @@ fn bundled() -> Model {
 
 #[derive(Default, Clone, Copy)]
 struct Uses {
-    bits: [f32; INPUTS],
+    bits: [f32; WIDTH],
     literal: Option<u64>,
 }
 
@@ -60,9 +59,17 @@ impl Uses {
         }
     }
 
-    fn predict(&self) -> Option<&'static str> {
+    fn predict(&self, structure: bool) -> Option<&'static str> {
+        if structure {
+            static NET: OnceLock<Structural> = OnceLock::new();
+            let net = NET.get_or_init(|| bundled(include_bytes!("../../models/roles-v3.bin")));
+            let role = features::classify(net, &self.bits);
+            return (role != 0).then_some(ROLES[role]);
+        }
         static MODEL: OnceLock<Model> = OnceLock::new();
-        let (_, logits) = MODEL.get_or_init(bundled).forward(&self.bits);
+        let (_, logits) = MODEL
+            .get_or_init(|| bundled(include_bytes!("../../models/roles-v2.bin")))
+            .forward(self.bits[..INPUTS].try_into().unwrap());
         let best = (0..LABELS.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b]))?;
         let score = 1. / logits.iter().map(|x| (x - logits[best]).exp()).sum::<f32>();
         // A softmax score is a selection threshold, not calibrated accuracy.
@@ -104,6 +111,7 @@ impl ArgumentRole {
 }
 
 struct LoadUse {
+    read_from: Option<usize>,
     through: Option<ArgumentRole>,
     address: Option<Value>,
     field: Option<Site>,
@@ -221,6 +229,40 @@ fn binary(loads: &mut [LoadUse], op: Binary, a: Value, b: Value, x: Origin, y: O
     Unknown
 }
 
+// Match only direct operands. Following arbitrary integer arithmetic could
+// turn a pointer to a float into a float itself.
+fn structural_uses(op: Op, get: impl Fn(Value) -> Origin, loads: &mut [LoadUse]) {
+    use Binary::*;
+    use Unary::*;
+    let mut mark = |v, flag| {
+        if let Origin::Load(i) = get(v) {
+            loads[i].uses.mark(flag);
+        }
+    };
+    match op {
+        Op::Binary(
+            b @ (F32Add | F32QuietAdd | F32Sub | F32QuietSub | F32Mul | F32QuietMul | F32Div
+            | F32QuietDiv | F32ProductToI32),
+            x,
+            y,
+        ) => {
+            mark(x, FloatArithmetic);
+            mark(y, FloatArithmetic);
+            if x == y && matches!(b, F32Mul | F32QuietMul) {
+                mark(x, Square);
+            }
+        }
+        Op::Binary(F32Eq | F32Lt | F32Unordered, x, y) => {
+            mark(x, FloatCompare);
+            mark(y, FloatCompare);
+        }
+        Op::Unary(F32Sqrt | F32QuietSqrt, x) => mark(x, FloatArithmetic),
+        Op::Unary(F32ToF80 | F64ToF80 | F32TruncToI32 | F32RoundToI32, x) => mark(x, FloatConvert),
+        Op::Divide { divisor, .. } => mark(divisor, DivideBy),
+        _ => {}
+    }
+}
+
 fn collect(
     body: &Block,
     plan: &mut Plan,
@@ -275,6 +317,14 @@ fn collect(
                 address_use(loads, get(address, &scope));
             }
         };
+        let base =
+            |address| match field.map_or_else(|| get(address, &scope), |site| scope[site.slot]) {
+                Load(i) | Offset(i) | Step(i) if plan.structure => Some(i),
+                _ => None,
+            };
+        if plan.structure {
+            structural_uses(op, |v| get(v, &scope), loads);
+        }
         let result = match op {
             Op::Wide { address, store, .. } => {
                 observe_address(loads, address, store.is_some());
@@ -291,6 +341,7 @@ fn collect(
                     uses.mark(Narrow);
                 }
                 loads.push(LoadUse {
+                    read_from: base(address),
                     through: None,
                     address: Some(address),
                     field,
@@ -301,7 +352,15 @@ fn collect(
             Op::Store { address, value } => {
                 observe_address(loads, address, true);
                 match get(value, &scope) {
-                    Load(i) => loads[i].uses.mark(Stored),
+                    Load(i) => {
+                        loads[i].uses.mark(Stored);
+                        if let (Some(src), Some(dst)) = (loads[i].read_from, base(address))
+                            && src != dst
+                        {
+                            loads[src].uses.mark(CopyFrom);
+                            loads[dst].uses.mark(CopyTo);
+                        }
+                    }
                     Step(i) | Bits(i) if loads[i].same_address(address, field) => {
                         loads[i].uses.mark(StoredBack);
                         if matches!(get(value, &scope), Bits(_)) {
@@ -317,6 +376,20 @@ fn collect(
             _ => Unknown,
         };
         scope.push(result);
+    }
+    if plan.structure {
+        for action in handles::actions(body, plan, outer.len()).values() {
+            if let handles::Action::Index {
+                handle: Value::Slot(slot),
+                ..
+            } = action
+                && let Load(i) = scope[*slot]
+            {
+                for flag in [LowMask, Scaled, Indexed] {
+                    loads[i].uses.mark(flag);
+                }
+            }
+        }
     }
     if let Exit::Call {
         target, arguments, ..
@@ -341,7 +414,12 @@ fn collect(
                     loads[i].uses.mark(Forwarded);
                 }
             } else if matches!(origin, Offset(_) | Step(_) | Element(..) | Masked(_))
-                && callee.is_some_and(|params| params[index].predict() == Some("pointer"))
+                && callee.is_some_and(|params| {
+                    matches!(
+                        params[index].predict(plan.structure),
+                        Some("pointer" | "source" | "destination")
+                    )
+                })
             {
                 // Passing base + index * stride to a reader is evidence for
                 // both operands. Don't copy the pointer role onto the index
@@ -375,6 +453,7 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
             .enumerate()
             .map(|(i, (_, ty))| {
                 local.push(LoadUse {
+                    read_from: None,
                     through: None,
                     address: None,
                     field: None,
@@ -404,8 +483,9 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
     }
     let mut roles = Roles::new();
     let mut counts = BTreeMap::new();
+    let structure = bodies.first().is_some_and(|(_, _, p)| p.structure);
     for (field, uses) in shared {
-        if let Some(role) = uses.predict() {
+        if let Some(role) = uses.predict(structure) {
             *counts.entry((field.0, role)).or_insert(0usize) += 1;
             roles.insert(field, (role, false));
         }
@@ -443,7 +523,7 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
                 let role = if let Some(site) = load.field {
                     roles.get(&key(site)).map(|&(role, _)| role)
                 } else {
-                    load.uses.predict()
+                    load.uses.predict(plan.structure)
                 };
                 if let Some(site) = load.field
                     && site.record.is_some()

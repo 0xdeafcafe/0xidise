@@ -205,3 +205,50 @@ fn role_benchmark() {
     println!("Role benchmark {exact}/{total}, {wrong} incorrect suggestions");
     assert_eq!((exact, total, wrong), (39, 39, 0));
 }
+
+#[test]
+fn structural_roles_follow_operands_and_preserve_legacy_output() {
+    use oxidise::ir::{StringIndex, Unary};
+    let emit = |ops: Vec<Op>, result, structure| {
+        let mut linker = Linker::default();
+        if structure {
+            linker = linker.with_structural_recovery(&StringIndex::default());
+        }
+        let f = node(ops, Exit::Return(Slot(result)));
+        linker
+            .link_named([1], |_| Ok(Some((f.clone(), None))))
+            .unwrap()
+            .functions[&1]
+            .source
+            .clone()
+    };
+    let root = vec![load(0x4100u32.into()), Op::Unary(Unary::F32Sqrt, Slot(1))];
+    let legacy = emit(root.clone(), 2, false);
+    assert!(!legacy.contains("let float_bits"), "{legacy}");
+    let src = emit(root, 2, true);
+    assert!(src.contains("let float_bits ="), "{src}");
+    let mut copy = vec![
+        load(0x4100u32.into()),
+        load(0x4200u32.into()),
+        load(Slot(1)),
+        Op::Store {
+            address: Slot(2),
+            value: Slot(3),
+        },
+    ];
+    let src = emit(copy.clone(), 3, true);
+    assert!(
+        src.contains("let source =") && src.contains("let destination ="),
+        "{src}"
+    );
+    copy.push(load(Slot(2)));
+    copy.push(Op::Store {
+        address: Slot(1),
+        value: Slot(4),
+    });
+    let src = emit(copy, 4, true);
+    assert!(
+        !src.contains("let source =") && !src.contains("let destination ="),
+        "{src}"
+    );
+}

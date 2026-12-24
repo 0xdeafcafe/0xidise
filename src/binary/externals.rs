@@ -167,7 +167,7 @@ impl<E> From<DivideError> for HookError<E> {
 "#,
         );
     }
-    out.push_str("\npub struct Hooks<M: Memory, L: std::io::Write = std::io::Stderr> {\n    pub memory: M,\n    pub log: L,\n    guest: std::collections::BTreeMap<u32, GuestBinding<M>>,\n");
+    out.push_str("\npub struct Hooks<M: Memory, L: std::io::Write = std::io::Stderr> {\n    pub memory: M,\n    pub log: L,\n    guest: std::collections::BTreeMap<u32, GuestBinding<M>>,\n    configured_guest: std::collections::BTreeMap<u32, GuestBinding<M>>,\n");
     for sig in slots.values() {
         let types = sig
             .args
@@ -183,11 +183,13 @@ impl<E> From<DivideError> for HookError<E> {
         )
         .unwrap();
     }
-    out.push_str("}\nimpl<M: Memory, L: std::io::Write> Hooks<M, L> {\n    pub fn with_log(memory: M, log: L) -> Self {\n        Self {\n            memory, log,\n            guest: std::collections::BTreeMap::new(),\n");
+    out.push_str("}\nimpl<M: Memory, L: std::io::Write> Hooks<M, L> {\n    pub fn with_log(memory: M, log: L) -> Self {\n        Self {\n            memory, log,\n            guest: std::collections::BTreeMap::new(),\n            configured_guest: std::collections::BTreeMap::new(),\n");
     for sig in slots.values() {
         writeln!(out, "            on_{}: Hook::new(),", sig.name).unwrap();
     }
-    out.push_str("        }\n    }\n}\nimpl<M: Memory, L: std::io::Write> Host for Hooks<M, L> {\n    fn dispatch(&mut self, kind: Transfer, target: u32, args: &[u32]) -> Result<u32, Self::Error> {\n        match (kind, target, args) {\n");
+    out.push_str("        }\n    }\n");
+    reload_method(&mut out, slots);
+    out.push_str("}\nimpl<M: Memory, L: std::io::Write> Host for Hooks<M, L> {\n    fn dispatch(&mut self, kind: Transfer, target: u32, args: &[u32]) -> Result<u32, Self::Error> {\n        match (kind, target, args) {\n");
     for (slot, sig) in slots {
         let pattern = (0..sig.argc())
             .map(|i| format!("a{i}"))
@@ -208,4 +210,38 @@ impl<E> From<DivideError> for HookError<E> {
     }
     out.push_str("            _ => Err(HookError::InvalidCall(target)),\n        }\n    }\n}\n");
     out
+}
+
+fn reload_method(out: &mut String, slots: &Slots) {
+    out.push_str(
+        r#"
+    /// Replace configured fallbacks only. Empty input clears them. An error
+    /// keeps the previous configuration. Explicit handlers and fallbacks win.
+    /// One `import NAME RESULT` or `guest TARGET CLEANUP_BYTES EAX` per line.
+    /// Use decimal numbers or 0x hex for unsigned words. # starts a comment.
+    pub fn reload_fallbacks(&mut self, text: &str) -> Result<(), String> {
+"#,
+    );
+    for sig in slots.values() {
+        writeln!(out, "        let mut on_{} = None;", sig.name).unwrap();
+    }
+    out.push_str("        let guest = parse_fallbacks(text, |name, _value| match name {\n");
+    for sig in slots.values() {
+        let parse = match sig.result {
+            Word::I32 => "_value.parse::<i32>().map_err(|_| \"invalid i32 result\")",
+            Word::U32 => "fallback_word(_value).ok_or(\"invalid u32 result\")",
+            Word::Ptr => "fallback_word(_value).map(GuestPtr).ok_or(\"invalid pointer result\")",
+        };
+        writeln!(
+            out,
+            "            \"{0}\" => {{ on_{0} = Some({parse}?); Ok(()) }},",
+            sig.name
+        )
+        .unwrap();
+    }
+    out.push_str("            _ => Err(\"unknown import\"),\n        })?;\n        self.configured_guest = guest;\n");
+    for sig in slots.values() {
+        writeln!(out, "        self.on_{0}.configured = on_{0};", sig.name).unwrap();
+    }
+    out.push_str("        Ok(())\n    }\n");
 }

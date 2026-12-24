@@ -145,6 +145,15 @@ impl Frame {
         Some((self.layout.pointer, self.argument(address, 4)?))
     }
 
+    /// Entry slot and byte depth of a complete, aligned local word.
+    pub(super) fn word_local(&self, address: Value) -> Option<(usize, u32)> {
+        if self.layout.first_argument != 4 || self.layout.argument_stride != 4 {
+            return None;
+        }
+        let offset = self.offset(address)?;
+        (offset < 0 && offset % 4 == 0).then(|| (self.layout.pointer, offset.unsigned_abs()))
+    }
+
     pub(super) fn argument(&self, address: Value, bytes: u32) -> Option<u32> {
         let offset = u32::try_from(self.offset(address)?).ok()?;
         let pos = offset.checked_sub(self.layout.first_argument)?;

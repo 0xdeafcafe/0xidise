@@ -11,7 +11,7 @@ Wish I'd thought of this before rewriting Halo 2 the hard way.
 
 ## Give it a go
 
-You'll need Rust and [Git LFS](https://git-lfs.com/). The nine model files get compiled into the binary. [How to train them](TRAINING.md).
+You'll need Rust and [Git LFS](https://git-lfs.com/). The ten model files get compiled into the binary. [How to train them](TRAINING.md).
 
 ```sh
 git lfs pull
@@ -210,7 +210,7 @@ hooks.on_query.fallback = Some(-1);
 hooks.on_query.bind(|_, (token, delta)| Ok((token as i32).wrapping_add(delta)));
 ```
 
-The [demo](examples/hooks/run.sh) lets you try both without a rebuild. A fallback only supplies a return value. If the caller expects a buffer to be filled in, you need a handler.
+In the [demo](examples/hooks/run.sh), edit [fallbacks.txt](examples/hooks/fallbacks.txt) and enter `reload examples/hooks/fallbacks.txt`. The next call picks it up without a rebuild. Bound handlers and explicit fallbacks take priority. `strict` clears all three. A fallback only supplies a return value. If the caller expects a buffer to be filled in, you need a handler.
 
 ## What about Xbox Live?
 

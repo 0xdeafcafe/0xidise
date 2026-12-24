@@ -256,7 +256,7 @@ Run [the guest example](examples/hooks/guest.sh) with Rust, clang and lld-link. 
 
 * Bind the actual guest target. For indirect calls, `call.site` identifies where the target was selected. `call.argument(memory, 0)` reads the word at ESP + 4. Register arguments are in `call.registers`. Cleanup is in bytes and does not imply an argument count.
 * `returning` changes EAX and preserves the other registers. Return a modified `GuestRegisters` for other results. The adapter rejects a mismatched cleanup before calling the handler, checks required EBP preservation and propagates memory and handler errors.
-* An unbound target logs the raw dispatch words and returns `HookError::MissingGuest`. `host.fallback_guest(target, 4, error_code)` opts that address into a logged EAX result without writing any output buffers. Neither path guesses stack arguments. Rebind to replace it, or use `host.unbind_guest(target)` to restore the error. `Hooks::with_log(memory, writer)` redirects both logs.
+* An unbound target logs the raw dispatch words and returns `HookError::MissingGuest`. `host.fallback_guest(target, 4, error_code)` opts that address into a logged EAX result without writing any output buffers. Neither path guesses stack arguments. Rebind to replace it, or use `host.unbind_guest(target)` to reveal the configured fallback or missing-call error. `Hooks::with_log(memory, writer)` redirects both logs.
 
 `bridge_targets.tsv` counts each entry once, even if several paths reach the same target. `sole_dependency_for` includes transitive callers and excludes entries with another host call target. It measures the current graph. Translating a missing body may expose further dependencies.
 
@@ -296,14 +296,31 @@ Each command calls the same generated function, which returns `Query(32, -1) + 1
 |---|---|
 | `strict` | `Err(Missing("example.dll!_Query@8"))` |
 | `fallback -1` | Logs `missing example.dll!_Query@8 args=[00000020, ffffffff]` and returns `Ok(0)` |
+| `reload examples/hooks/fallbacks.txt` | Loads a replacement set of results from disk. On a fresh host, the example returns `Ok(0)`. |
 | `bind` | Installs a handler and returns `Ok(32)` |
+| `unbind` | Removes the demo handler and explicit fallback, leaving file settings in place |
 | `quit` | Exits the demo |
 
 Use `hooks.on_query.unbind()` to remove a handler and `hooks.on_query.fallback = None` to remove the fallback. The host writes missing-call arguments to stderr only when using a fallback. Pass a different writer to `Hooks::with_log(memory, writer)` to redirect or discard them. Logging is best effort. A fallback cannot initialise output buffers, produce resources or guarantee the caller can continue. [Faults and handler errors](tests/externals.rs) always propagate.
 
+### Reloading fallbacks
+
+Call `hooks.reload_fallbacks(&text)?` between calls. Your host controls when it reads the file. The [parser](src/binary/hooks.rs) accepts one rule per line.
+
+```text
+# Declaration name, without on_
+import query -1
+# Actual target, decimal stack cleanup in bytes, EAX
+guest 0x40001000 8 0xffffffff
+```
+
+Signed import results use decimal `i32`. Addresses, unsigned results and guest EAX accept decimal or `0x` hex. Cleanup must fit a `u16` and match the caller at dispatch. A malformed line, duplicate key or unknown import rejects the entire reload. Empty text clears all file settings. The order is bound handler, explicit fallback, configured fallback, missing-call error. A handler error ends the call. Reloading never executes code from the file.
+
 ## Structural recovery
 
 Pass `--recover-structure` on a binary or use `Linker::with_structural_recovery(&index)` with `link_named` and your symbols. Supply callback addresses with `StringIndex::callback_table_at`. An unordered list alone can't establish positions.
+
+The [structural role model](TRAINING.md#training-structural-roles) can suggest names for float bits, integer divisors, masked handles and either side of a copy. The values keep their original types. Explicit labels and evidence for stack argument direction take priority.
 
 [Shared views](src/ir/relations.rs) require matching field methods and access order. Each pair needs at least two clues from matching displacements after label callbacks, shared global reads, strings and direct callees. Repeated callbacks lose their position evidence. The [pair model](TRAINING.md#training-shared-views) must score every pair in the group at least 0.95. A match suggests a useful common interface. It doesn't establish the original class or its lifetime.
 
@@ -315,7 +332,7 @@ The descriptor stores no guest values. Changes are visible on the [next lookup](
 
 A [shared field copy](src/ir/relations/transfer.rs) takes a single destination when all members agree on the offsets. Independent addresses keep the array form. The exporter folds a lookup into the copy only if the copy alone consumes the result and no effect separates them. Aliased fields still read and write in the original order. Only a function that clears and fills one returned record with no other writes or calls qualifies as `write_record`.
 
-[`Memory::read_arg(stack, position)`](src/ir/memory.rs) counts from one for a 32-bit stack with a four-byte return address and four-byte slots. Other layouts keep explicit byte offsets. `clear_words` writes consecutive four-byte zeros and stops at the first fault. Repeated passes remain visible. Adapters overriding either default must preserve the same ordered accesses and errors.
+[`Memory::read_arg(stack, position)`](src/ir/memory.rs) counts from one for a 32-bit stack with a four-byte return address and four-byte slots. For aligned four-byte locals, `read_local(stack, depth)` and `write_local(stack, depth, value)` use a byte depth below the entry stack pointer. The exporter only hides address arithmetic when every use is covered. These helpers still access guest memory every time. Other layouts keep explicit byte offsets. `clear_words` writes consecutive four-byte zeros and stops at the first fault. Repeated passes remain visible. Adapters overriding these defaults must preserve the same ordered accesses and errors.
 
 ## Learned cleanup
 
@@ -511,7 +528,7 @@ Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::
 
 [Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)
 
-Run `git lfs pull` first. Run the [x87 training check](TRAINING.md#training-x87-proposals) separately. Compare the six single-command trainers with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
+Run `git lfs pull` first. Run the [x87 training check](TRAINING.md#training-x87-proposals), [structural roles](TRAINING.md#training-structural-roles) and [vector cleanup](TRAINING.md#training-vector-cleanup) separately. Compare the six single-command trainers with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
 
 ```sh
 out=$(mktemp -d) || exit 1

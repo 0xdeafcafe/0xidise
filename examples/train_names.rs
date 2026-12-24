@@ -1,60 +1,20 @@
 //! Rebuild the bundled role model offline. Standard output is binary.
 #[path = "../src/ir/naming/features.rs"]
+#[allow(dead_code)]
 mod features;
 #[path = "../src/mlp.rs"]
 mod mlp;
-use features::{
-    Feature::{self, *},
-    INPUTS, LABELS, Model,
-};
+use features::{Feature::*, INPUTS, LABELS, Model};
 use mlp::generator;
+#[path = "train_roles/families.rs"]
+mod patterns;
+use patterns::families;
 use std::io::{self, Write};
 // Hand-labelled use patterns with random incidental uses. Negative rows
 // cover common near misses, e.g. x + 1 passed elsewhere is not a counter.
 fn train() -> Model {
-    let families: &[&[&[Feature]]] = &[
-        &[
-            &[],
-            &[Compared],
-            &[Increment],
-            &[Decrement],
-            &[StoredBack],
-            &[Scaled],
-            &[Aligned],
-            &[SparseMask],
-            &[MaskTest],
-            &[MaskAddress],
-            &[Passed, Forwarded],
-            &[Indexed],
-            &[Compared, ZeroTest],
-        ],
-        &[
-            &[Deref],
-            &[Displaced],
-            &[Deref, Displaced],
-            &[Aligned, MaskAddress],
-            &[Displaced, Increment],
-            &[Displaced, Decrement],
-        ],
-        &[&[Scaled, Indexed]],
-        &[
-            &[BitTest],
-            &[SparseMask, MaskTest],
-            &[SparseMask, BitChange, StoredBack],
-            &[BitChange],
-            &[BitTest, BitChange],
-            &[BitChange, StoredBack],
-        ],
-        &[&[Compared, Alternatives]],
-        &[
-            &[Increment, StoredBack],
-            &[Decrement, StoredBack],
-            &[Increment, Decrement, StoredBack],
-        ],
-        &[&[ShiftAmount]],
-        &[&[UpperBound]],
-        &[&[IndirectCall]],
-    ];
+    let families = families();
+
     let mut random = generator(0x75b1_0da3);
     let mut net = Model::new(&mut random);
     for step in 0..96_000 {

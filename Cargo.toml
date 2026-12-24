@@ -32,3 +32,12 @@ test = true
 [[example]]
 name = "train_relations"
 test = true
+
+[[example]]
+name = "role_corpus"
+required-features = ["cleanup-training"]
+test = true
+
+[[example]]
+name = "train_roles"
+test = true

@@ -161,8 +161,12 @@ fn main(){
     assert_eq!((call.target,call.site,call.return_address,call.cleanup_bytes),(0x4455,Some(0x1002),0x1007,4));
     assert_eq!(call.registers.ecx,50);
     assert!(String::from_utf8_lossy(&h.log).contains("missing guest 0x00004455"));
+    h.reload_fallbacks("guest 0x4455 4 12").unwrap();
+    assert!(h.reload_fallbacks("import unlisted 2").is_err());
+    assert_eq!(run(&mut h),Ok(12));
     h.bind_guest(0x4455,0,|_,_|panic!());
     assert_eq!(run(&mut h),Err(HookError::CleanupMismatch{target:0x4455,expected:4,actual:0}));
+    h.reload_fallbacks("").unwrap();
     h.fallback_guest(0x4455,4,99);
     assert_eq!(run(&mut h),Ok(99));
     assert!(String::from_utf8_lossy(&h.log).contains("fallback guest"));
