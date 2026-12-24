@@ -464,3 +464,230 @@ fn large_sets_of_independent_functions_roll_over_between_crates() {
     assert!(index.lines().last().unwrap().contains("pure_00000401"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn packaging_only_merges_the_modules_in_a_dependency_cycle() {
+    use oxidise::ir::{StringIndex, Symbols};
+    use std::{fs, process::Command};
+    // No function recurses. Folding by namespace introduces the two-way edge
+    // between codec and stream, but leaves device and player independent.
+    let mut symbols = Symbols::default();
+    for (id, module, name) in [
+        (1, "player", "tick"),
+        (2, "codec", "decode"),
+        (3, "stream", "fetch"),
+        (4, "codec", "finish"),
+        (5, "device", "write"),
+    ] {
+        symbols.functions.insert(id, (module.into(), name.into()));
+    }
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named([1], |id| {
+            let f = if id == 5 {
+                node(
+                    vec![Op::Binary(Add, Slot(0), 1u32.into())],
+                    Exit::Return(Slot(1)),
+                )
+            } else {
+                edge(id + 1)
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-domains-{}", std::process::id()));
+    let project = graph
+        .write_project_with_index(&dir, &StringIndex::default())
+        .unwrap();
+    assert_eq!((project.crates, project.cross_crate_calls), (3, 2));
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    let deps = read("dependencies.tsv");
+    assert!(
+        deps.contains("group_codec_stream\ttopic_codec\t2\t"),
+        "{deps}"
+    );
+    assert!(
+        deps.contains("group_codec_stream\ttopic_stream\t1\t"),
+        "{deps}"
+    );
+    assert!(read("crates/topic_player/Cargo.toml").contains("../group_codec_stream"));
+    assert!(read("crates/group_codec_stream/Cargo.toml").contains("../topic_device"));
+    assert!(!read("crates/topic_device/Cargo.toml").contains("group_codec_stream"));
+    fs::create_dir(dir.join("examples")).unwrap();
+    fs::write(
+        dir.join("examples/check.rs"),
+        "fn main(){ assert_eq!(oxidised::player::tick(41),42); }",
+    )
+    .unwrap();
+    assert!(
+        Command::new(env!("CARGO"))
+            .args(["run", "--quiet", "--offline", "--example", "check"])
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn private_views_live_with_their_domain_and_document_offsets() {
+    use oxidise::ir::{StringIndex, Symbols};
+    use std::fs;
+    let mut symbols = Symbols::default();
+    symbols.modules.insert(10, "audio_buffer".into());
+    let index = StringIndex::default();
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .with_structural_recovery(&index)
+        .link_named([10], |_| {
+            Ok(Some((
+                node(
+                    vec![
+                        Op::Load {
+                            address: Slot(0),
+                            ty: U32,
+                        },
+                        Op::Binary(Add, Slot(0), 12u32.into()),
+                        Op::Load {
+                            address: Slot(2),
+                            ty: U32,
+                        },
+                        Op::Binary(Add, Slot(1), Slot(3)),
+                    ],
+                    Exit::Return(Slot(4)),
+                ),
+                None,
+            )))
+        })
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-domain-view-{}", std::process::id()));
+    graph.write_project_with_index(&dir, &index).unwrap();
+    let read =
+        |file: &str| fs::read_to_string(dir.join("crates/topic_audio_buffer").join(file)).unwrap();
+    assert!(read("src/views/audio_buffer.rs").contains("struct AudioBufferFields"));
+    assert!(read("src/modules/audio_buffer.rs").contains("AudioBufferFields("));
+    let map = read("memory.md");
+    assert!(
+        map.contains("src/views/audio_buffer.rs")
+            && map.contains("`0xc`")
+            && map.contains("audio_buffer::"),
+        "{map}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unnamed_helpers_above_and_below_a_domain_do_not_force_a_cycle() {
+    use oxidise::ir::{StringIndex, Symbols};
+    use std::fs;
+
+    // Two unnamed stretches in one connected component. Both midpoints are
+    // beyond the one-hop placement hint. Pooling them would swallow codec.
+    let mut symbols = Symbols::default();
+    for (id, module) in [(1, "player"), (6, "codec"), (11, "device")] {
+        symbols.functions.insert(id, (module.into(), "run".into()));
+    }
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named([1], |id| {
+            let f = if id == 11 {
+                node(vec![], Exit::Return(Slot(0)))
+            } else {
+                edge(id + 1)
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-layers-{}", std::process::id()));
+    let result = graph
+        .write_project_with_index(&dir, &StringIndex::default())
+        .unwrap();
+    assert_eq!((result.crates, result.cross_crate_calls), (5, 4));
+    let index = fs::read_to_string(dir.join("index.tsv")).unwrap();
+    let owners = index
+        .lines()
+        .skip(1)
+        .map(|row| row.split('\t').nth(2).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(owners[0], "topic_player");
+    assert_eq!(owners[5], "topic_codec");
+    assert_eq!(owners[10], "topic_device");
+    assert_eq!(owners[2], owners[3]);
+    assert_eq!(owners[7], owners[8]);
+    assert_ne!(owners[2], owners[7]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn state_clusters_keep_writers_inside_and_index_both_call_boundaries() {
+    use oxidise::ir::{StringIndex, Symbols};
+    use std::fs;
+    let run = |case: &str, names: &[(u32, &str)], index: &StringIndex| {
+        let mut symbols = Symbols::default();
+        for &(id, module) in names {
+            symbols
+                .functions
+                .insert(id, (module.into(), format!("step_{id}")));
+        }
+        let graph = Linker::default()
+            .with_symbols(symbols)
+            .link_named([1], |id| {
+                Ok(Some((
+                    if id == 6 {
+                        node(vec![], Exit::Return(Slot(0)))
+                    } else {
+                        edge(id + 1)
+                    },
+                    None,
+                )))
+            })
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("oxidise-state-{case}-{}", std::process::id()));
+        graph.write_project_with_index(&dir, index).unwrap();
+        let clusters = fs::read_to_string(dir.join("clusters.tsv")).unwrap();
+        let ownership = fs::read_to_string(dir.join("ownership.tsv")).unwrap();
+        if case == "direct" {
+            let home = dir.join("crates/state_00005000");
+            assert!(home.join("src/sections/state_writers.rs").exists());
+            assert!(home.join("src/sections/state_readers.rs").exists());
+            let readme = fs::read_to_string(home.join("README.md")).unwrap();
+            assert!(
+                readme.contains("## Called from") && readme.contains("state.md"),
+                "{readme}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+        (clusters, ownership)
+    };
+    let mut index = StringIndex::default();
+    index.global_access(2, 0x5000, true);
+    index.global_access(3, 0x5000, false);
+    index.global_access(6, 0x5000, false); // an unrelated reader
+    let (clusters, map) = run("direct", &[], &index);
+    assert_eq!(
+        clusters.lines().nth(1),
+        Some(
+            "00000002\t\tstate_00005000\t00000002,00000003\t00000002\t00005000\t00000001\t00000004"
+        )
+    );
+    assert!(
+        map.contains("00005000\tone_writer_crate\t00000002\t00000003,00000006\tstate_00005000\t"),
+        "{map}"
+    );
+    let (named, _) = run("domain", &[(2, "audio")], &index);
+    assert!(named.contains("\taudio\ttopic_audio\t"), "{named}");
+    let (conflict, _) = run("conflict", &[(2, "audio"), (3, "storage")], &index);
+    assert_eq!(conflict.lines().count(), 1);
+    let mut excluded = index.clone();
+    excluded.exclude_from_grouping(3);
+    assert_eq!(run("excluded", &[], &excluded).0.lines().count(), 1);
+    let mut missed = index.clone();
+    missed.global_access(42, 0x5000, true);
+    let (unknown, map) = run("unresolved", &[], &missed);
+    assert_eq!(unknown.lines().count(), 1);
+    assert!(map.contains("00005000\tunknown\t"));
+    index.global_access(6, 0x5000, true);
+    assert_eq!(run("outside-writer", &[], &index).0.lines().count(), 1);
+}

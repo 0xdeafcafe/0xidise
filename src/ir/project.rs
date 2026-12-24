@@ -1,5 +1,10 @@
 //! Write a closed link graph as an offline Cargo workspace. Module names
 //! are hints. Only observed calls and shared layouts determine dependencies.
+mod clusters;
+mod domains;
+mod families;
+mod ownership;
+mod view_files;
 use super::{HOST_SOURCE, LinkedGraph, MEMORY_SOURCE, RecoveredStruct, RustFunction, symbols};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -22,10 +27,11 @@ struct Unit<'a> {
     views: Vec<&'a RecoveredStruct>,
     // Original page in a fallback crate, or the head of a small island.
     pages: BTreeMap<u32, u32>,
+    sections: BTreeMap<u32, String>,
 }
 
 #[derive(Default)]
-struct SharedUses {
+struct IncomingCalls {
     callers: BTreeSet<u32>,
     sites: usize,
 }
@@ -55,6 +61,8 @@ impl LinkedGraph {
         &self,
         index: Option<&super::StringIndex>,
         report: &mut String,
+        dependencies: &mut String,
+        clusters: &mut clusters::Clusters,
     ) -> io::Result<BTreeMap<String, Unit<'_>>> {
         let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
         for (&id, f) in &self.functions {
@@ -203,7 +211,12 @@ impl LinkedGraph {
                     .filter(|v| !folded.contains(v.name.as_str())),
             );
         }
-        Ok(units)
+        Ok(match index {
+            Some(index) => {
+                domains::arrange(self, units, index, &shared, &pages, dependencies, clusters)
+            }
+            None => units,
+        })
     }
 
     pub(crate) fn write_workspace(
@@ -217,7 +230,13 @@ impl LinkedGraph {
             return Err(invalid("no supported functions"));
         }
         let mut grouping = String::new();
-        let units = self.packages(context, &mut grouping)?;
+        let mut dependencies = String::new();
+        let mut clusters = clusters::Clusters::default();
+        let units = self.packages(context, &mut grouping, &mut dependencies, &mut clusters)?;
+        let owners = units
+            .iter()
+            .flat_map(|(name, unit)| unit.functions.keys().map(move |&id| (id, name.as_str())))
+            .collect::<BTreeMap<_, _>>();
         let mut project = Project {
             crates: units.len(),
             functions: self.functions.len(),
@@ -296,7 +315,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             }
             readme.push('\n');
         }
-        let mut shared_uses = BTreeMap::<u32, SharedUses>::new();
+        let mut incoming = BTreeMap::<&str, BTreeMap<u32, IncomingCalls>>::new();
         let mut crates = String::new();
         crates.push_str("| Crate | Functions | Views | Direct imports |\n|---|---:|---:|---:|\n");
         for (name, unit) in &units {
@@ -306,16 +325,13 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             for (&caller, f) in &unit.functions {
                 for &target in &f.linked_targets {
                     if !unit.functions.contains_key(&target) {
-                        if !units
-                            .get("shared")
-                            .is_some_and(|u| u.functions.contains_key(&target))
-                        {
-                            return Err(invalid(format!(
-                                "unresolved cross-crate call to {target:#x}"
-                            )));
-                        }
-                        imports.insert(target, self.functions[&target].symbol.as_str());
-                        let uses = shared_uses.entry(target).or_default();
+                        let owner = owners[&target];
+                        imports.insert(target, (owner, self.functions[&target].symbol.as_str()));
+                        let uses = incoming
+                            .entry(owner)
+                            .or_default()
+                            .entry(target)
+                            .or_default();
                         uses.sites += 1;
                         uses.callers.insert(caller);
                         project.cross_crate_calls += 1;
@@ -332,7 +348,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             .unwrap();
             unit.write(name, imports, &mut files);
         }
-        if !shared_uses.is_empty() {
+        if let Some(shared_uses) = incoming.get("shared") {
             let mut ranked: Vec<_> = shared_uses.iter().collect();
             ranked.sort_by_key(|(_, uses)| std::cmp::Reverse(uses.sites));
             readme.push_str("## Most used shared functions\n\n| Function | Direct callers | Call sites |\n|---|---:|---:|\n");
@@ -369,10 +385,24 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             .unwrap();
         }
         files.add("index.tsv", index);
+        if let Some(index) = context {
+            clusters.write(self, &mut files, &mut readme);
+            ownership::write(index, &mut files, &mut readme);
+        }
         for (name, unit) in &units {
             let mut list = format!(
-                "# ox_{name}\n\n[Workspace](../../README.md) · [Manifest](Cargo.toml) · [Library](src/lib.rs)\n\n| Entry | Function | Calls |\n|---|---|---|\n"
+                "# ox_{name}\n\n[Workspace](../../README.md) · [Manifest](Cargo.toml) · [Library](src/lib.rs)"
             );
+            if files
+                .source
+                .contains_key(&format!("crates/{name}/state.md"))
+            {
+                list.push_str(" · [Global state](state.md)");
+            }
+            if !unit.views.is_empty() {
+                list.push_str(" · [Memory map](memory.md)");
+            }
+            list.push_str("\n\n| Entry | Function | Calls |\n|---|---|---|\n");
             let link = |id: &u32| {
                 let (owner, file, line) = &files.index[id];
                 let symbol = &self.functions[id].symbol;
@@ -401,12 +431,49 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
                     .join(", ");
                 writeln!(list, "| `{id:08x}` | {} | {calls} |", link(id)).unwrap();
             }
-            if name == "shared" && !shared_uses.is_empty() {
+            if let Some(callers) = incoming.get(name.as_str()) {
                 list.push_str("\n## Called from\n\n| Function | Direct callers |\n|---|---|\n");
-                for (id, uses) in &shared_uses {
+                for (id, uses) in callers {
                     let callers = uses.callers.iter().map(link).collect::<Vec<_>>().join(", ");
                     writeln!(list, "| {} | {callers} |", link(id)).unwrap();
                 }
+            }
+            if !unit.views.is_empty() {
+                let mut map = format!(
+                    "# ox_{name} memory map\n\n[Functions](README.md) · Offsets are bytes from the guest address. Views can alias.\n"
+                );
+                for (page, views) in view_files::pages(unit) {
+                    writeln!(map, "\n## [{page}](src/views/{page}.rs)\n").unwrap();
+                    for view in views {
+                        let users = view
+                            .functions
+                            .iter()
+                            .filter(|id| unit.functions.contains_key(id))
+                            .map(link)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        writeln!(map,"### `{}`\n\n{users}\n\n| Offset | Field | Type | Access |\n|---|---|---|---|",view.name).unwrap();
+                        for field in &view.fields {
+                            let access = match (field.reads, field.writes) {
+                                (0, _) => "write",
+                                (_, 0) => "read",
+                                _ => "read/write",
+                            };
+                            let mut ty = field.ty.rust().to_owned();
+                            if let Some(target) = &field.pointee {
+                                write!(ty, " → {target}").unwrap();
+                            }
+                            writeln!(
+                                map,
+                                "| `{:#x}` | `{}` | `{ty}` | {access} |",
+                                field.offset, field.name
+                            )
+                            .unwrap();
+                        }
+                        map.push('\n');
+                    }
+                }
+                files.add(&format!("crates/{name}/memory.md"), map);
             }
             files.add(&format!("crates/{name}/README.md"), list);
         }
@@ -417,6 +484,8 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
         if context.is_some() {
             readme.push_str("\n[Island evidence](islands.tsv) lists grouping hints accepted by the workspace writer.\n");
             files.add("islands.tsv", grouping);
+            readme.push_str("\n[Crate dependencies](dependencies.tsv) shows which proposed crates had to stay together. Shared private types require both directions.\n");
+            files.add("dependencies.tsv", dependencies);
         }
         if !self.relations.is_empty() {
             readme.push_str("\n[Shared views](relations.tsv) lists layout and callback evidence. A view is a guest address and grants no exclusive access.\n");
@@ -471,7 +540,7 @@ impl Files {
 }
 
 impl Unit<'_> {
-    fn write(&self, name: &str, imports: BTreeMap<u32, &str>, files: &mut Files) {
+    fn write(&self, name: &str, imports: BTreeMap<u32, (&str, &str)>, files: &mut Files) {
         let dir = format!("crates/{name}");
         let mut manifest = manifest(&format!("ox_{name}"));
         let mut lib = String::new();
@@ -491,19 +560,24 @@ impl Unit<'_> {
         if runtime {
             manifest.push_str("ox_runtime = { path = \"../runtime\" }\n");
         }
-        if !imports.is_empty() {
-            manifest.push_str("ox_shared = { path = \"../shared\" }\n");
-            for symbol in imports.values() {
-                writeln!(lib, "use ::ox_shared::{symbol};").unwrap();
-            }
+        let mut deps = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        for &(owner, symbol) in imports.values() {
+            deps.insert(owner);
+            paths.insert((owner, symbol.split("::").next().unwrap()));
+        }
+        for dep in deps {
+            writeln!(manifest, "ox_{dep} = {{ path = \"../{dep}\" }}").unwrap();
+        }
+        for (dep, item) in paths {
+            writeln!(lib, "use ::ox_{dep}::{item};").unwrap();
         }
         files.add(&format!("{dir}/Cargo.toml"), manifest);
         let mut owners = BTreeMap::<u32, Vec<&str>>::new();
         if !self.views.is_empty() {
             lib.push_str("#[path = \"views/mod.rs\"]\nmod __views;\n");
             let mut views = String::new();
-            for (i, chunk) in self.views.chunks(32).enumerate() {
-                let page = format!("records_{i:03}");
+            for (page, chunk) in view_files::pages(self) {
                 writeln!(views, "mod {page};\npub(crate) use {page}::*;").unwrap();
                 let mut source = String::new();
                 if chunk.iter().any(|v| v.source.contains("impl Memory")) {
@@ -541,22 +615,26 @@ impl Unit<'_> {
             }
             files.add(&format!("{dir}/src/views/mod.rs"), views);
         }
-        let mut groups = BTreeMap::<(Option<&str>, Option<u32>), Vec<(u32, &RustFunction)>>::new();
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
         for (&id, &f) in &self.functions {
             let topic = f.symbol.split_once("::").map(|p| p.0);
             groups
-                .entry((topic, self.pages.get(&id).copied()))
+                .entry((topic, self.sections.get(&id), self.pages.get(&id).copied()))
                 .or_default()
                 .push((id, f));
         }
-        for ((topic, reserved), functions) in groups {
+        for ((topic, section, reserved), functions) in groups {
             let mut start = 0;
             let mut pages = Vec::new();
             while start < functions.len() {
                 let mut end = start;
                 let mut size = 0;
-                while end < functions.len() && !full(end - start, size) {
-                    size += functions[end].1.source.len();
+                while end < functions.len() {
+                    let bytes = functions[end].1.source.len();
+                    if end > start && full(end - start, size + bytes) {
+                        break;
+                    }
+                    size += bytes;
                     end += 1;
                 }
                 let part = &functions[start..end];
@@ -565,7 +643,11 @@ impl Unit<'_> {
                 } else {
                     part[0].0
                 };
-                let page = format!("part_{head:08x}");
+                let page = if section.is_some() {
+                    format!("__section_{:08x}", part[0].0)
+                } else {
+                    format!("part_{head:08x}")
+                };
                 let file = if let Some(topic) = topic {
                     if start == 0 && end == functions.len() {
                         let file = format!("modules/{topic}.rs");
@@ -578,9 +660,22 @@ impl Unit<'_> {
                         file
                     }
                 } else {
+                    let file = if let Some(section) = section {
+                        let path = if reserved.is_some() {
+                            format!("sections/{section}/{head:08x}.rs")
+                        } else if start == 0 && end == functions.len() {
+                            format!("sections/{section}.rs")
+                        } else {
+                            format!("sections/{section}/{}.rs", pages.len() + 1)
+                        };
+                        writeln!(lib, "#[path = {path:?}]").unwrap();
+                        path
+                    } else {
+                        format!("{page}.rs")
+                    };
                     writeln!(lib, "mod {page};").unwrap();
                     pages.push(page.clone());
-                    format!("{page}.rs")
+                    file
                 };
                 let path = format!("{dir}/src/{file}");
                 let mut uses = BTreeSet::new();
@@ -631,7 +726,7 @@ impl Unit<'_> {
                         for target in &f.linked_targets {
                             if !part.iter().any(|(id, _)| id == target) {
                                 let callee = self.functions.get(target).map_or_else(
-                                    || imports[target].to_owned(),
+                                    || imports[target].1.to_owned(),
                                     |f| f.symbol.clone(),
                                 );
                                 uses.insert(format!(

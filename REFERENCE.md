@@ -401,9 +401,9 @@ memory.write_words(destination, 1, [y, z])?;
 
 The [exporter](src/ir/project.rs) writes a library called `oxidised`. Import it as a path dependency or use individual crates. No network access is needed to build them.
 
-* The workspace README links the five shared functions with the most call sites and counts distinct direct callers separately. Crate READMEs link to definitions and callees. The shared crate also links back to each caller. Search `index.tsv` by address or symbol.
+* The workspace README links the five shared functions with the most call sites and counts distinct direct callers separately. Crate READMEs link to definitions and callees. The Called from table links each imported function back to its direct callers in other crates. Search `index.tsv` by address or symbol.
 * Callers share an `ox_shared` dependency for ungrouped leaves with multiple callers, no shared views and no host calls.
-* Direct calls elsewhere, shared views and common module names keep functions together. Named groups and groups with at least eight functions get their own crates. Smaller groups share crates by behaviour, up to 1,024 functions each.
+* Direct calls, shared views and matching module names form the initial groups. Smaller anonymous groups share crates by behaviour. Fallback crates roll over at 1,024 functions.
 * `ox_runtime` supplies the common memory and host interfaces. Two independent crates can still touch the same guest memory.
 
 The [island model](src/ir/islands/group.rs) looks for relationships between those components. A witness is a distinct common caller, callee, callback roster, string or fixed data address. Callers can contribute even when they fail to lift. A witness with more than 16 users is ignored. Repeated sites count once, and a read-only constant pool alone can't join functions. Above 131,072 distinct candidate pairs the exporter discards every hint and falls back to the dependency groups.
@@ -411,6 +411,26 @@ The [island model](src/ir/islands/group.rs) looks for relationships between thos
 The [placement model](src/ir/islands/placement.rs) looks at the strongest eligible pair, the share of functions with supporting evidence, the density of pairs scoring at least 0.95 and the component sizes. It needs at least one eligible pair. Groups merge in descending placement score, with a cutoff of 0.90. Every pair of original components in the result needs its own supporting edge. The combined size is capped at 32 functions. Shared helpers, conflicting topics and the generic `labels` namespace stay out. An entry that overlaps a preceding instruction cannot contribute a shared caller or callee, and its component stays out of learned groups. IR adapters can mark such entries with `StringIndex::exclude_from_grouping`. This only changes placement. The emitted functions keep their symbols, bodies and calls.
 
 A learned group inherits an existing topic when available. Otherwise four or more functions get a crate. Pairs and triples get separate source pages in `related` crates. Reserving the original page boundaries keeps unrelated files stable. `islands.tsv` lists the root, supporting pair, its `score`, the component `placement` score and the pair's witness counts. Scores are [trained on synthetic examples](TRAINING.md#training-the-island-model).
+
+With an index, [packaging](src/ir/project/domains.rs) can split a mixed group into domain crates. A function can borrow a placement from its direct neighbours if their known topics agree and it has at most eight neighbours. The hint stops after one hop. Another [signal](src/ir/project/families.rs) is a callback at the same relative slot after three or more distinct labels that share a phrase. The callbacks must also share a low-fanout callee.
+
+A call adds a directed dependency. Sharing a private view or referring to another private view ties both sides together. The exporter merges strongly connected components of the proposed crates, then pools unnamed helpers without introducing cycles. `dependencies.tsv` maps each proposal to its final crate and lists outgoing calls and private type constraints. A one-way call can cross a crate boundary.
+
+Look under `src/modules/` for named functions, `src/sections/` for inferred groups and operations, and `src/views/` for guest memory layouts. Pages split at 32 functions or about 48 KiB, keeping individual functions intact. Each crate with views has a `memory.md` linking byte offsets, types and access modes to their consumers. With `--recover-structure`, a private single-user view can take its consumer’s module name. Distinct layouts keep distinct names. Views can overlap, so their names imply no exclusive ownership.
+
+### State clusters
+
+The [cluster pass](src/ir/project/clusters.rs) looks inside call groups for smaller sets of functions that share mutable state. A pair needs a common fixed address written by at least one of them, plus a direct call or a score of at least 0.95 from the island model. Each member needs evidence for every other member. Different known topics cannot merge. A pair cannot extend a known domain across a boundary the component placement model kept separate.
+
+A cluster needs at least one address used by every member and written only by members. An excluded or missing user disqualifies that address, as do more than 16 users. Known domains take priority. A group can keep an existing isolated crate or reserved page. Otherwise its crate takes the name `state_<address>`. Dedicated state crates put functions in `src/sections/state_writers.rs` or `src/sections/state_readers.rs` according to their access to those globals. Large sections split into numbered files. The same dependency check applies to all of them.
+
+| File | What to look for |
+|---|---|
+| `clusters.tsv` | Members, observed writers, supporting globals and direct calls into and out of each cluster. Call boundaries follow the cluster even when two clusters share a crate. |
+| `ownership.tsv` | One row per fixed address used by emitted code. A function that both reads and writes counts as a writer. Multiple writer crates give `conflict`. Missing or excluded users take priority and give `unknown`. |
+| `crates/*/state.md` | Links from each address to the local functions that use it. |
+
+These reports cover observed accesses at exact addresses. They cannot rule out overlapping accesses, computed pointers or host writes. The exporter keeps guest memory calls and the workspace API intact.
 
 For an IR adapter, supply the same evidence with `StringIndex::call`, `reference`, `callback_table` and `global_access(function, address, write)`. Pass the index to `graph.write_project_with_index(dir, &index)`. Plain `write_project` on a linked graph uses only the original grouping rules.
 

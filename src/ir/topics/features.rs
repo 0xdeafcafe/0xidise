@@ -160,6 +160,14 @@ impl StringIndex {
             .map(|&(_, address)| address)
     }
 
+    /// All observed users, including skipped and ambiguous entries. A write
+    /// subsumes any read by the same function at that address.
+    pub(crate) fn global_users(&self) -> impl Iterator<Item = (u32, &BTreeMap<u32, bool>)> {
+        self.globals
+            .iter()
+            .map(|(&address, users)| (address, users))
+    }
+
     /// One vote per function at a fixed data address. A write subsumes a read.
     pub fn global_access(&mut self, function: u32, address: u32, write: bool) {
         let writes = std::sync::Arc::make_mut(&mut self.globals)

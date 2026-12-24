@@ -158,11 +158,16 @@ fn rename(body: &Block, plan: &mut Plan, names: &BTreeMap<String, String>) {
 fn type_name<'a>(mut topics: impl Iterator<Item = Option<&'a str>>, read_only: bool) -> String {
     // Sharing a layout doesn't imply sharing a domain. Only use a short
     // module hint when every member carries the same hint.
+    let topic = topics.next().flatten();
+    let unanimous =
+        topic.filter(|&t| topics.next() == Some(Some(t)) && topics.all(|other| other == Some(t)));
+    domain_name(unanimous, read_only)
+}
+
+fn domain_name(topic: Option<&str>, read_only: bool) -> String {
     let mut name = String::new();
-    if let Some(Some(topic)) = topics.next()
+    if let Some(topic) = topic
         && topic.len() <= 24
-        && topics.next() == Some(Some(topic))
-        && topics.all(|other| other == Some(topic))
     {
         for word in topic.split('_').filter(|w| !w.is_empty()) {
             name.push_str(&word[..1].to_ascii_uppercase());
@@ -277,6 +282,7 @@ pub(super) fn recover(
     }
     let mut names = BTreeMap::new();
     let mut removed = BTreeSet::new();
+    drop(targets);
     for members in groups.values() {
         if !(2..=128).contains(&members.len()) {
             continue;
@@ -355,6 +361,29 @@ pub(super) fn recover(
             root.functions.sort_unstable();
             root.source = root.source.replace(&root.name, &name);
             root.name = name;
+        }
+    }
+    let explicit: BTreeSet<_> = symbols.records.values().map(|r| r.name).collect();
+    // A view need not have an identical sibling to have a known consumer.
+    // Keep distinct layouts distinct. Leave pointer chains, inferred records
+    // and adapter-provided names alone.
+    for members in groups.values() {
+        for &i in members {
+            let view = &mut graph.structs[i];
+            if removed.contains(&i)
+                || view.functions.len() != 1
+                || explicit.contains(view.name.as_str())
+            {
+                continue;
+            }
+            let Some(topic) = nodes[&view.functions[0]].topic.filter(|t| t.len() <= 24) else {
+                continue;
+            };
+            let read_only = view.fields.iter().all(|f| f.writes == 0);
+            let name = type_names.claim(domain_name(Some(topic), read_only));
+            names.insert(view.name.clone(), name.clone());
+            view.source = view.source.replace(&view.name, &name);
+            view.name = name;
         }
     }
     graph.structs = std::mem::take(&mut graph.structs)

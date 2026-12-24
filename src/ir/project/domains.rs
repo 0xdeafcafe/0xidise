@@ -1,0 +1,470 @@
+//! Package names are proposals. Calls impose directed dependencies. A private
+//! type shared by two packages requires them to be built together.
+use super::{BTreeMap, BTreeSet, LinkedGraph, RustFunction, Unit, families};
+use crate::ir::StringIndex;
+use std::fmt::Write as _;
+
+type Edges = BTreeMap<String, BTreeSet<String>>;
+
+// Kosaraju with explicit stacks so a long chain of wrappers is harmless.
+// Run on the proposed packages, not functions. Grouping a DAG can create cycles.
+fn components(edges: &Edges) -> Vec<Vec<&str>> {
+    let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
+    for (from, targets) in edges {
+        reverse.entry(from).or_default();
+        for to in targets {
+            reverse.entry(to).or_default().push(from);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut finish = Vec::new();
+    for root in edges.keys() {
+        let mut work = vec![(root.as_str(), false)];
+        while let Some((id, done)) = work.pop() {
+            if done {
+                finish.push(id);
+            } else if seen.insert(id) {
+                work.push((id, true));
+                work.extend(edges[id].iter().map(|t| (t.as_str(), false)));
+            }
+        }
+    }
+    let mut result = Vec::new();
+    while let Some(root) = finish.pop() {
+        let mut group = Vec::new();
+        let mut work = vec![root];
+        while let Some(id) = work.pop() {
+            if seen.remove(id) {
+                group.push(id);
+                work.extend(reverse[id].iter().copied());
+            }
+        }
+        if !group.is_empty() {
+            group.sort_unstable();
+            result.push(group);
+        }
+    }
+    result
+}
+
+// Use facts from the emitter for file names where no subsystem is known.
+// The first element is a broad operation family, the second is a file stem.
+fn operation(f: &RustFunction) -> Option<(&'static str, &'static str)> {
+    let stem = f.symbol.rsplit_once('_').map_or("", |p| p.0);
+    Some(match stem {
+        "compose_transform" | "cross_product" | "dot_product" => ("math", "vectors"),
+        "in_range" | "min" | "max" | "clamp" => ("math", "bounds"),
+        "store_f32_sum" => ("math", "sums"),
+        "store_f32_product" => ("math", "products"),
+        "store_f32_difference" => ("math", "differences"),
+        "store_f32_quotient" => ("math", "quotients"),
+        "return_constant" | "return_zero" => ("values", "constants"),
+        "return_input" => ("values", "identity"),
+        "set_fields" => ("records", "initializers"),
+        "write_fields" => ("records", "updates"),
+        "read_fields" => ("records", "queries"),
+        "update_counter" => ("records", "counters"),
+        "update_flags" => ("records", "flags"),
+        s if s.starts_with("copy_u") => ("memory", "copies"),
+        s if s.starts_with("clear_u") => ("memory", "clears"),
+        s if s.starts_with("read_indirect_") => ("memory", "indirect"),
+        s if s.starts_with("read_u") => ("memory", "loads"),
+        s if s.starts_with("write_u") => ("memory", "stores"),
+        _ if !f.tables.is_empty() => ("tables", "lookups"),
+        _ if f.uses_handle() => ("tables", "handles"),
+        _ if f.uses_float32() || f.uses_extended() => ("math", "floating_point"),
+        _ if f.uses_wide_memory => ("memory", "wide"),
+        _ if f.divides => ("math", "division"),
+        _ => return None,
+    })
+}
+
+fn topic(f: &RustFunction) -> Option<&str> {
+    f.symbol.split_once("::").map(|p| p.0)
+}
+
+fn hints(
+    graph: &LinkedGraph,
+    index: &StringIndex,
+    shared: &BTreeSet<u32>,
+) -> BTreeMap<u32, String> {
+    let mut hints = families::infer(graph, index);
+    let mut neighbours = BTreeMap::<u32, BTreeSet<u32>>::new();
+    let skip = |id| shared.contains(&id) || index.is_excluded(id);
+    for (&id, f) in &graph.functions {
+        if skip(id) {
+            continue;
+        }
+        if let Some(name) = topic(f)
+            && name != "labels"
+        {
+            hints.insert(id, name.to_owned());
+        }
+        for &to in &f.linked_targets {
+            if !skip(to) {
+                neighbours.entry(id).or_default().insert(to);
+                neighbours.entry(to).or_default().insert(id);
+            }
+        }
+    }
+    // One hop only. Reject competing domains and hubs. These hints affect
+    // file placement, never the name or signature of a function.
+    let mut inferred = Vec::new();
+    for (&id, near) in &neighbours {
+        if hints.contains_key(&id) || topic(&graph.functions[&id]).is_some() || near.len() > 8 {
+            continue;
+        }
+        let mut candidates = near.iter().filter_map(|peer| hints.get(peer));
+        if let Some(first) = candidates.next()
+            && candidates.all(|other| other == first)
+        {
+            inferred.push((id, first.clone()));
+        }
+    }
+    hints.extend(inferred);
+    hints
+}
+
+// Condense first. Count entries into anonymous pools, not individual calls.
+// An edge entering a different pool strictly decreases the rank. Every other
+// edge is non-increasing. After combining equal (pool, rank) pairs, a cycle
+// would have to enter a pool without decreasing rank.
+fn levels<'a>(
+    parts: &[Vec<&'a str>],
+    edges: &Edges,
+    loose: &BTreeMap<String, String>,
+) -> BTreeMap<&'a str, usize> {
+    let mut rank = BTreeMap::new();
+    let mut pools = BTreeMap::new();
+    // components() returns callers first. Unranked targets are internal.
+    for group in parts.iter().rev() {
+        let pool = if group.iter().all(|&id| loose.contains_key(id)) {
+            Some(loose[group[0]].as_str())
+        } else {
+            None
+        };
+        let depth = group
+            .iter()
+            .flat_map(|&node| &edges[node])
+            .filter_map(|target| {
+                let target = target.as_str();
+                let &n = rank.get(target)?;
+                let dest: Option<&str> = pools[target];
+                Some(n + usize::from(dest.is_some() && dest != pool))
+            })
+            .max()
+            .unwrap_or(0);
+        for &node in group {
+            rank.insert(node, depth);
+            pools.insert(node, pool);
+        }
+    }
+    rank
+}
+
+pub(super) fn arrange<'a>(
+    graph: &'a LinkedGraph,
+    units: BTreeMap<String, Unit<'a>>,
+    index: &StringIndex,
+    shared: &BTreeSet<u32>,
+    pages: &BTreeMap<u32, u32>,
+    report: &mut String,
+    clusters: &mut super::clusters::Clusters,
+) -> BTreeMap<String, Unit<'a>> {
+    let hints = hints(graph, index, shared);
+    let assignments = clusters.find(graph, index, shared, &hints, &units);
+    let mut loose = BTreeMap::new();
+    let mut proposed = BTreeMap::<String, Unit>::new();
+    let mut owner = BTreeMap::new();
+    // Reserve operation files before removing learned islands. Taking one
+    // pair out of a page must not move every subsequent function.
+    let mut counts = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
+    let mut fixed = BTreeMap::new();
+    for &id in pages.keys() {
+        let f = &graph.functions[&id];
+        if let Some((area, stem)) = operation(f)
+            && f.linked_targets.is_empty()
+            && !f.calls_host
+        {
+            let count = counts.entry(area).or_insert(0);
+            let block = *count / 1024;
+            *count += 1;
+            let name = if block == 0 {
+                area.to_owned()
+            } else {
+                format!("{area}_{}", block + 1)
+            };
+            let (page, len, bytes) = sizes.entry((area, block, stem)).or_insert((id, 0, 0));
+            if *len > 0 && super::full(*len, *bytes + f.source.len()) {
+                (*page, *len, *bytes) = (id, 0, 0);
+            }
+            *len += 1;
+            *bytes += f.source.len();
+            fixed.insert(id, (name, *page));
+        }
+    }
+    let mut views = Vec::new();
+    for (original, unit) in units {
+        let fallback = matches!(
+            original.split('_').next(),
+            Some("pure" | "writers" | "readers")
+        );
+        let cut = unit.functions.keys().any(|id| {
+            assignments
+                .get(id)
+                .is_some_and(|new| new.package != original)
+        });
+        let split = (cut && !fallback && !original.starts_with("related"))
+            || (original.starts_with("group_") || unit.functions.len() > 32)
+                && original != "shared"
+                && !original.starts_with("related")
+                && unit
+                    .functions
+                    .iter()
+                    .any(|(id, f)| topic(f).is_some() || hints.contains_key(id));
+        let head = *unit.functions.keys().next().unwrap();
+        views.extend(unit.views);
+        for (id, f) in unit.functions {
+            let hint = hints.get(&id);
+            let section = operation(f);
+            let name = if let Some(cluster) = assignments.get(&id) {
+                cluster.package.clone()
+            } else if split {
+                if let Some(domain) = topic(f).or(hint.map(String::as_str)) {
+                    format!("topic_{domain}")
+                } else {
+                    let key = format!("loose_{id:08x}");
+                    let pool = if original.starts_with("group_") || original.starts_with("topic_") {
+                        format!("group_{head:08x}")
+                    } else {
+                        original.clone()
+                    };
+                    loose.insert(key.clone(), pool);
+                    key
+                }
+            } else if fallback && let Some(domain) = hint {
+                format!("topic_{domain}")
+            } else if fallback && let Some((name, _)) = fixed.get(&id) {
+                name.clone()
+            } else {
+                original.clone()
+            };
+            let package = proposed.entry(name.clone()).or_default();
+            owner.insert(id, name);
+            package.functions.insert(id, f);
+            if let Some(cluster) = assignments.get(&id)
+                && topic(f).is_none()
+                && !cluster.package.starts_with("related")
+            {
+                package.sections.insert(id, cluster.section.into());
+            } else if topic(f).is_none()
+                && !original.starts_with("related")
+                && let Some(stem) = hint.map(String::as_str).or_else(|| section.map(|p| p.1))
+            {
+                package.sections.insert(id, stem.into());
+                if fallback
+                    && hint.is_none()
+                    && let Some(&(_, page)) = fixed.get(&id)
+                {
+                    package.pages.insert(id, page);
+                }
+            } else if let Some(&page) = unit.pages.get(&id) {
+                package.pages.insert(id, page);
+            }
+        }
+    }
+
+    let mut edges: Edges = proposed
+        .keys()
+        .map(|k| (k.clone(), BTreeSet::new()))
+        .collect();
+    for (&id, f) in &graph.functions {
+        for target in &f.linked_targets {
+            if owner[&id] != owner[target] {
+                edges
+                    .get_mut(&owner[&id])
+                    .unwrap()
+                    .insert(owner[target].clone());
+            }
+        }
+    }
+    let calls = edges.clone();
+    let mut types = Edges::new();
+    let mut tie = |left: &str, right: &str| {
+        if left != right {
+            types
+                .entry(left.to_owned())
+                .or_default()
+                .insert(right.to_owned());
+            types
+                .entry(right.to_owned())
+                .or_default()
+                .insert(left.to_owned());
+            edges.get_mut(left).unwrap().insert(right.into());
+            edges.get_mut(right).unwrap().insert(left.into());
+        }
+    };
+    let mut definitions = BTreeMap::new();
+    for &view in &views {
+        let mut users = view.functions.iter().filter_map(|id| owner.get(id));
+        if let Some(first) = users.next() {
+            definitions.insert(&view.name, first);
+            for other in users {
+                tie(first, other);
+            }
+            proposed.get_mut(first).unwrap().views.push(view);
+        }
+    }
+    for view in views {
+        if let Some(&parent) = definitions.get(&view.name) {
+            for child in view.fields.iter().filter_map(|f| f.pointee.as_ref()) {
+                if let Some(&target) = definitions.get(child) {
+                    tie(parent, target);
+                }
+            }
+        }
+    }
+    let mut result = BTreeMap::new();
+    writeln!(
+        report,
+        "crate\tproposed_crate\tfunctions\tcalls\tprivate_types"
+    )
+    .unwrap();
+    let mut taken = edges.keys().cloned().collect::<BTreeSet<_>>();
+    let groups = components(&edges);
+    let ranks = levels(&groups, &edges, &loose);
+    for parts in groups {
+        let anchored = parts
+            .iter()
+            .copied()
+            .filter(|&p| !loose.contains_key(p))
+            .collect::<Vec<_>>();
+        let name = if anchored.is_empty() {
+            let rank = ranks[parts[0]];
+            let pool = &loose[parts[0]];
+            if rank == 0 {
+                pool.clone()
+            } else {
+                format!("{pool}_layer_{rank}")
+            }
+        } else if anchored.len() == 1 {
+            anchored[0].to_owned()
+        } else {
+            let topics = parts
+                .iter()
+                .filter_map(|s| s.strip_prefix("topic_"))
+                .collect::<Vec<_>>();
+            let id = parts
+                .iter()
+                .map(|&s| *proposed[s].functions.keys().next().unwrap())
+                .min()
+                .unwrap();
+            let mut n =
+                if !topics.is_empty() && topics.iter().map(|t| t.len() + 1).sum::<usize>() <= 80 {
+                    format!("group_{}", topics.join("_"))
+                } else {
+                    format!("group_{id:08x}")
+                };
+            if !taken.insert(n.clone()) {
+                n = format!("cluster_{id:08x}");
+            }
+            n
+        };
+        let merged = result.entry(name.clone()).or_insert_with(Unit::default);
+        for part in parts {
+            let unit = proposed.remove(part).unwrap();
+            writeln!(
+                report,
+                "{name}\t{part}\t{}\t{}\t{}",
+                unit.functions.len(),
+                calls[part].iter().cloned().collect::<Vec<_>>().join(","),
+                types
+                    .get(part)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+            .unwrap();
+            merged.functions.extend(unit.functions);
+            merged.views.extend(unit.views);
+            merged.sections.extend(unit.sections);
+            merged.pages.extend(unit.pages);
+        }
+    }
+    result
+}
+
+#[test]
+fn packaging_every_four_node_call_graph_leaves_a_dag() {
+    use crate::ir::{Block, Function};
+
+    // Two proposed domains and two anonymous helpers. Vary all twelve
+    // directed edges, including calls back through either or both helpers.
+    let mut graph = LinkedGraph::default();
+    let mut index = StringIndex::default();
+    for (id, name) in [
+        (0, "codec::read"),
+        (1, "device::open"),
+        (2, "helper"),
+        (3, "other"),
+    ] {
+        let mut f = Function {
+            inputs: vec![],
+            body: Block::returning(0u32.into()),
+        }
+        .compile()
+        .unwrap();
+        f.symbol = name.into();
+        graph.functions.insert(id, f);
+        index.exclude_from_grouping(id);
+    }
+    for mask in 0..(1 << 12) {
+        let mut bit = 1;
+        for (&id, f) in &mut graph.functions {
+            f.linked_targets.clear();
+            for target in (0..4).filter(|&t| t != id) {
+                if mask & bit != 0 {
+                    f.linked_targets.push(target);
+                }
+                bit <<= 1;
+            }
+        }
+        let unit = Unit {
+            functions: graph.functions.iter().map(|(&id, f)| (id, f)).collect(),
+            ..Unit::default()
+        };
+        let result = arrange(
+            &graph,
+            BTreeMap::from([("group_00000000".into(), unit)]),
+            &index,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &mut String::new(),
+            &mut super::clusters::Clusters::default(),
+        );
+
+        // Independently remove complete leaf crates. A remaining component
+        // without a leaf would prevent Cargo from building the workspace.
+        let mut remaining: BTreeSet<_> = graph.functions.keys().copied().collect();
+        while !remaining.is_empty() {
+            let before = remaining.len();
+            for unit in result.values() {
+                if unit
+                    .functions
+                    .values()
+                    .flat_map(|f| &f.linked_targets)
+                    .all(|id| unit.functions.contains_key(id) || !remaining.contains(id))
+                {
+                    remaining.retain(|id| !unit.functions.contains_key(id));
+                }
+            }
+            assert!(
+                remaining.len() < before,
+                "cycle or lost definition for {mask:#x}"
+            );
+        }
+    }
+}

@@ -18,7 +18,7 @@ fn load(bytes: &[u8; 728]) -> Model {
     }
     model
 }
-fn models() -> &'static (Model, placement::Model) {
+pub(in crate::ir) fn models() -> &'static (Model, placement::Model) {
     static MODELS: OnceLock<(Model, placement::Model)> = OnceLock::new();
     MODELS.get_or_init(|| {
         (

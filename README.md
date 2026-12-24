@@ -59,7 +59,7 @@ The [recogniser](src/ir/transforms.rs) found one such routine across the four ga
 
 ## Where does it go?
 
-The Halo 2 export has 5,096 functions in 44 implementation crates, with 1,136 calls across crate boundaries. Here's a slice of it.
+Here's part of the Halo 2 workspace with `--learned-reconstruction --learned-cleanup --recover-structure`.
 
 ```text
 halo2-rust/
@@ -67,41 +67,37 @@ halo2-rust/
 ├── src/lib.rs                         re-exports the recovered functions
 ├── crates/
 │   ├── runtime/                       memory and host interfaces
-│   ├── shared/src/
-│   │   └── part_0010a040.rs           compose_transform_00142a60
-│   ├── linked/                        one of two crates that call it
-│   └── group_00016a90/src/modules/
-│       ├── player/
-│       ├── unit.rs
-│       └── weapon.rs
+│   ├── shared/src/sections/vectors.rs
+│   ├── state_00510a0c/                two writers, no reliable domain name
+│   ├── topic_engine_globals/
+│   ├── topic_player/
+│   │   ├── memory.md                  offsets, types and access modes
+│   │   ├── state.md                   fixed addresses and their users
+│   │   └── src/
+│   │       ├── modules/player/
+│   │       └── views/player.rs        PlayerFields and PlayerView
+│   └── group_projectile_turret_weapon/src/
+│       ├── modules/{projectile,turret,weapon}.rs
+│       └── views/{projectile,shared,turret,weapon}.rs
 ├── index.tsv                          address → crate, file, line and calls
-├── islands.tsv                        why two groups ended up together
-├── entries.tsv                        what got through and what didn't
-├── candidates.tsv                     why each address looks like a function
-├── boundaries.tsv                     calls, branch targets and overlapping code
-├── coverage.tsv                       results by evidence for each start
-├── coverage_blockers.tsv              first failure and underlying cause
-└── blockers.tsv                       which callees held up the most callers
+├── islands.tsv                        evidence for grouping functions
+├── dependencies.tsv                   which crates had to stay together
+├── clusters.tsv                       who calls into each group
+├── ownership.tsv                      who reads and writes each global
+└── entries.tsv                        what got through and what didn't
 ```
 
-`group_00016a90` depends on the shared crate through Cargo.
+Player calls into engine globals, so Cargo gets a path dependency.
 
 ```toml
-ox_shared = { path = "../shared" }
+ox_topic_engine_globals = { path = "../topic_engine_globals" }
 ```
 
-Here's the import in its `src/lib.rs` and a call in `src/part_000bc300.rs`.
-
-```rust
-use ::ox_shared::compose_transform_00142a60;
-
-// ...
-let result = self::compose_transform_00142a60(local_104_addr, local_52_addr, local_176_addr, memory)?;
-```
+Projectile, turret and weapon all use the same private record. They share a crate and keep their own files. If two proposed crates call back into each other, [the exporter](src/ir/project/domains.rs) keeps those together too.
 
 In Halo 2, `000167a0` and `0001bd50` never call each other, but they touch ten of the same globals. The [two grouping models](TRAINING.md#training-the-island-model) put them and two neighbours in `group_000167a0`. `islands.tsv` shows why.
 
-Open the generated README to jump to the most used shared functions. Each crate links to its definitions and calls. The shared crate links back to the callers.
+Follow a crate’s `state.md` to the functions that write a global. `memory.md` shows the fields they access. If more than one crate writes the same address, [the report](REFERENCE.md#state-clusters) flags the conflict.
 
 ## Why bother joining branches?
 
@@ -164,7 +160,7 @@ flowchart TD
 | 5. [Recover operations](src/ir/interval.rs) | Check what the branches return across the integer domain. Recover `contains`, `min`, `max` and `clamp`. Trace floating-point products back to [matrices and transforms](src/ir/transforms.rs). |
 | 6. [Name things](src/ir/symbols.rs) | Match [tables](src/ir/layouts.rs) to the fields each callback touches. Neural nets suggest [roles](src/ir/naming.rs), [operations](src/ir/concepts.rs) and [module names](src/ir/topics.rs) from usage, strings, calls and neighbouring callbacks. |
 | 7. [Emit Rust](src/ir/emit.rs) | Emit [shared branch tails](REFERENCE.md#control-flow) once. Recover [loops](src/binary/lift/loops.rs), early returns, short-circuit conditions and `match` arms from [jump tables](REFERENCE.md#jump-tables). |
-| 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together. One [network](TRAINING.md#training-the-island-model) scores pairs using calls, callbacks, strings and globals. A [second](TRAINING.md#training-file-placement) checks how much evidence connects the groups. Cargo path dependencies link the crates. |
+| 8. [Write the workspace](src/ir/project.rs) | Keep shared layouts together. One [network](TRAINING.md#training-the-island-model) scores pairs using calls, callbacks, strings and globals. A [second](TRAINING.md#training-file-placement) checks how much evidence connects the groups. Merge dependency cycles and link the remaining crates through Cargo. |
 | Optional [replay](src/verify.rs) | Run both versions with the same inputs. Compare results and memory accesses, then fail each access in turn. |
 
 Experimental `--learned-reconstruction` lets a network suggest how many values a function takes and returns on the x87 stack. The lifter [checks the suggestion](REFERENCE.md#learned-reconstruction) before using it. See `proposals.tsv` for the ones it rejected.
