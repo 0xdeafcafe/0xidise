@@ -203,3 +203,26 @@ fn ambiguous_starts_neither_receive_nor_supply_group_evidence() {
     assert!(!files.contains("/related/"));
     assert_eq!(files.lines().count(), 5);
 }
+
+#[test]
+fn one_strong_pair_cannot_drag_a_large_unrelated_module_with_it() {
+    let names: Vec<_> = (1..=12).map(|id| (id, "archive")).collect();
+    let mut index = StringIndex::default();
+    associate(&mut index, &[1, 13], 5000);
+    // Control for the strength of the very same evidence in isolation.
+    let (single, _) = export("two-singletons", &functions(13, &[]), &index);
+    let row = single.lines().nth(1).expect("supported singleton pair");
+    let cols: Vec<_> = row.split('\t').collect();
+    assert_eq!(cols.len(), 10);
+    assert!(cols[3].parse::<f32>().unwrap() >= 0.95);
+    assert!(cols[4].parse::<f32>().unwrap() >= 0.90);
+    let (report, files) = export("sparse-placement", &functions(13, &names), &index);
+    assert_eq!(report.lines().count(), 1);
+    assert_eq!(
+        files
+            .lines()
+            .filter(|l| l.contains("\ttopic_archive\t"))
+            .count(),
+        12
+    );
+}

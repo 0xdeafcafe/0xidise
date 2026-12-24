@@ -2,6 +2,7 @@
 //! what can be compiled together, not ownership of the guest's memory.
 pub(super) mod features;
 pub(super) mod group;
+pub(super) mod placement;
 use super::{HostBoundary, LinkedGraph, RecoveredStruct, RustFunction};
 use std::collections::{BTreeMap, BTreeSet};
 

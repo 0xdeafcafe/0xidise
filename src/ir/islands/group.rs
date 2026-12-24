@@ -2,40 +2,31 @@
 //! imports and their callers stay separate, so no new Cargo edge is needed.
 use super::{
     Island,
-    features::{self, MIN_SCORE, Model},
+    features::Model,
+    placement::{self, Group, LIMIT, THRESHOLD},
 };
 use crate::ir::StringIndex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::sync::OnceLock;
 
-fn model() -> &'static Model {
-    static MODEL: OnceLock<Model> = OnceLock::new();
-    MODEL.get_or_init(|| {
-        let mut model = Model::default();
-        let bytes: &[u8; 728] = include_bytes!("../../../models/islands.bin");
-        assert_eq!(model.parameters().count() * 4, bytes.len());
-        for (weight, bits) in model.parameters().zip(bytes.as_chunks::<4>().0) {
-            *weight = f32::from_le_bytes(*bits);
-        }
-        model
+fn load(bytes: &[u8; 728]) -> Model {
+    let mut model = Model::default();
+    assert_eq!(model.parameters().count() * 4, bytes.len());
+    for (weight, bits) in model.parameters().zip(bytes.as_chunks::<4>().0) {
+        *weight = f32::from_le_bytes(*bits);
+    }
+    model
+}
+fn models() -> &'static (Model, placement::Model) {
+    static MODELS: OnceLock<(Model, placement::Model)> = OnceLock::new();
+    MODELS.get_or_init(|| {
+        (
+            load(include_bytes!("../../../models/islands.bin")),
+            load(include_bytes!("../../../models/placement.bin")),
+        )
     })
 }
-
-struct Edge {
-    pair: (u32, u32),
-    score: f32,
-    counts: [usize; 5],
-}
-
-#[derive(Default)]
-struct Group<'a> {
-    members: Vec<usize>,
-    size: usize,
-    topic: Option<&'a str>,
-}
-
-const LIMIT: usize = 32;
 
 pub(in crate::ir) fn combine<'a>(
     islands: Vec<Island<'a>>,
@@ -45,7 +36,7 @@ pub(in crate::ir) fn combine<'a>(
 ) -> Vec<(Island<'a>, bool)> {
     writeln!(
         report,
-        "island\tleft\tright\tscore\tcallers\tcallees\ttables\tstrings\tglobals"
+        "island\tleft\tright\tscore\tplacement\tcallers\tcallees\ttables\tstrings\tglobals"
     )
     .unwrap();
     let mut groups = Vec::new();
@@ -65,9 +56,9 @@ pub(in crate::ir) fn combine<'a>(
             && topic != Some("labels")
             && !island.functions.keys().any(|&id| index.excluded(id))
         {
-            for &id in island.functions.keys() {
+            for (ordinal, &id) in island.functions.keys().enumerate() {
                 if !shared.contains(&id) {
-                    owner.insert(id, i);
+                    owner.insert(id, (i, ordinal));
                 }
             }
         }
@@ -77,62 +68,21 @@ pub(in crate::ir) fn combine<'a>(
             topic,
         });
     }
-    // Strongest actual pair per component edge. Never manufacture evidence
-    // by summing unrelated facts across a large component.
-    let mut edges = BTreeMap::new();
     let pairs = index.pairs(|id| owner.contains_key(&id));
     if pairs.overflow {
         eprintln!("island pair budget exceeded, using dependency groups");
         return islands.into_iter().map(|i| (i, false)).collect();
     }
-    for (pair @ (a, b), e) in pairs.links {
-        let (x, y) = (owner[&a], owner[&b]);
-        if x == y || !e.eligible() {
-            continue;
-        }
-        let score = features::score(model(), &e.input());
-        if !score.is_finite() || score < MIN_SCORE {
-            continue;
-        }
-        let edge = Edge {
-            pair,
-            score,
-            counts: e.counts(),
-        };
-        let key = (x.min(y), x.max(y));
-        if edges.get(&key).is_none_or(|old: &Edge| old.score < score) {
-            edges.insert(key, edge);
-        }
-    }
-    let mut order: Vec<_> = edges.iter().collect();
-    order.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
-    let mut leaders: Vec<_> = (0..islands.len()).collect();
-    for (&(a, b), _) in order {
-        let (i, j) = (leaders[a].min(leaders[b]), leaders[a].max(leaders[b]));
-        if i == j {
-            continue;
-        }
-        let (left, right) = groups.split_at_mut(j);
-        let (x, y) = (&mut left[i], &mut right[0]);
-        if x.size + y.size > LIMIT || matches!((x.topic,y.topic),(Some(a),Some(b)) if a!=b) {
-            continue;
-        }
-        // Require independent evidence for every component pair. A-B and
-        // B-C must not silently join A with C.
-        if !x.members.iter().all(|&l| {
-            y.members
-                .iter()
-                .all(|&r| edges.contains_key(&(l.min(r), l.max(r))))
-        }) {
-            continue;
-        }
-        for &k in &y.members {
-            leaders[k] = i;
-        }
-        x.members.append(&mut y.members);
-        x.size += y.size;
-        x.topic = x.topic.or(y.topic);
-    }
+    let (pair_model, placement_model) = models();
+    let edges = placement::candidates(pairs, &owner, &groups, pair_model);
+    let scores = edges
+        .iter()
+        .filter_map(|(&k, e)| {
+            let score = placement::predict(placement_model, &e.input);
+            (score >= THRESHOLD).then_some((k, score))
+        })
+        .collect();
+    let leaders = placement::cluster(&mut groups, &scores);
     let mut original: Vec<_> = islands.into_iter().map(Some).collect();
     let mut result = Vec::new();
     for i in 0..original.len() {
@@ -155,10 +105,11 @@ pub(in crate::ir) fn combine<'a>(
             island.imports.append(&mut other.imports);
             island.boundaries.append(&mut other.boundaries);
             for &k in &group.members[..pos] {
-                let edge = &edges[&(n.min(k), n.max(k))];
+                let key = (n.min(k), n.max(k));
+                let edge = &edges[&key];
                 let (a, b) = edge.pair;
                 let [calls, targets, tables, strings, globals] = edge.counts;
-                writeln!(report,"{root:08x}\t{a:08x}\t{b:08x}\t{:.5}\t{calls}\t{targets}\t{tables}\t{strings}\t{globals}",edge.score).unwrap();
+                writeln!(report,"{root:08x}\t{a:08x}\t{b:08x}\t{:.5}\t{:.5}\t{calls}\t{targets}\t{tables}\t{strings}\t{globals}",edge.score,scores[&key]).unwrap();
             }
         }
         result.push((island, true));

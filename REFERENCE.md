@@ -332,9 +332,9 @@ The [exporter](src/ir/project.rs) writes a library called `oxidised`. Import it 
 
 The [island model](src/ir/islands/group.rs) looks for relationships between those components. A witness is a distinct common caller, callee, callback roster, string or fixed data address. Callers can contribute even when they fail to lift. A witness with more than 16 users is ignored. Repeated sites count once, and a read-only constant pool alone can't join functions. Above 131,072 distinct candidate pairs the exporter discards every hint and falls back to the dependency groups.
 
-The strongest eligible pair between two components must score at least 0.95. Groups merge in score order. Every pair of original components in the result needs its own supporting edge. The combined size is capped at 32 functions. Shared helpers, conflicting topics and the generic `labels` namespace stay out. An entry that overlaps a preceding instruction cannot contribute a shared caller or callee, and its component stays out of learned groups. IR adapters can mark such entries with `StringIndex::exclude_from_grouping`. This only changes placement. The emitted functions keep their symbols, bodies and calls.
+The [placement model](src/ir/islands/placement.rs) looks at the strongest eligible pair, the share of functions with supporting evidence, the density of pairs scoring at least 0.95 and the component sizes. It needs at least one eligible pair. Groups merge in descending placement score, with a cutoff of 0.90. Every pair of original components in the result needs its own supporting edge. The combined size is capped at 32 functions. Shared helpers, conflicting topics and the generic `labels` namespace stay out. An entry that overlaps a preceding instruction cannot contribute a shared caller or callee, and its component stays out of learned groups. IR adapters can mark such entries with `StringIndex::exclude_from_grouping`. This only changes placement. The emitted functions keep their symbols, bodies and calls.
 
-A learned group inherits an existing topic when available. Otherwise four or more functions get a crate. Pairs and triples get separate source pages in `related` crates. Reserving the original page boundaries keeps unrelated files stable. `islands.tsv` lists the root, supporting pair, score and witness counts. Scores are [trained on synthetic examples](TRAINING.md#training-the-island-model).
+A learned group inherits an existing topic when available. Otherwise four or more functions get a crate. Pairs and triples get separate source pages in `related` crates. Reserving the original page boundaries keeps unrelated files stable. `islands.tsv` lists the root, supporting pair, its `score`, the component `placement` score and the pair's witness counts. Scores are [trained on synthetic examples](TRAINING.md#training-the-island-model).
 
 For an IR adapter, supply the same evidence with `StringIndex::call`, `reference`, `callback_table` and `global_access(function, address, write)`. Pass the index to `graph.write_project_with_index(dir, &index)`. Plain `write_project` on a linked graph uses only the original grouping rules.
 
@@ -452,11 +452,11 @@ Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::
 
 [Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)
 
-Run `git lfs pull` first. Compare all five bundled files with clean training runs.
+Run `git lfs pull` first. Compare all six bundled files with clean training runs.
 
 ```sh
 out=$(mktemp -d) || exit 1
-for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands; do
+for pair in names:roles-v2 concepts:concepts topics:topics layouts:layouts islands:islands placement:placement; do
     cargo run --release --offline --example "train_${pair%:*}" > "$out/weights.bin" || exit 1
     cmp "models/${pair#*:}.bin" "$out/weights.bin" || exit 1
 done
