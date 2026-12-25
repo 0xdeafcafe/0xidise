@@ -90,7 +90,7 @@ impl Batch {
             let into = &mut batch.tokens[i * LENGTH..(i + 1) * LENGTH];
             let no_strings = random() % 5 == 0;
             for (slot, t) in into.iter_mut().enumerate() {
-                if random() % 8 == 0 || (no_strings && slot < WORD_SLOTS) {
+                if random() % 3 == 0 || (no_strings && slot < WORD_SLOTS) {
                     *t = 0;
                 }
             }

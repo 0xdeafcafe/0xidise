@@ -154,7 +154,7 @@ impl Build {
     }
     fn dropout(&self, x: &Tensor, keep: &Tensor) -> Tensor {
         // `keep` is one or zero: blend, so prediction uses the plain value.
-        let dropped = unsafe { self.graph.dropoutTensor_rate_name(x, 0.1, None) };
+        let dropped = unsafe { self.graph.dropoutTensor_rate_name(x, 0.3, None) };
         let change = self.sub(&dropped, x);
         self.add(x, &self.mul(&change, keep))
     }
