@@ -5,6 +5,7 @@ mod body;
 mod data;
 #[path = "../../src/retrieval/encoder.rs"]
 mod encoder;
+mod facts;
 #[path = "../../src/retrieval/features.rs"]
 mod features;
 #[path = "../../src/retrieval/graph.rs"]

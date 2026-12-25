@@ -325,6 +325,25 @@ groups="${CARGO_TARGET_DIR:-target}/release/examples/train_groups"
 
 To inspect an existing export, run `"$groups" report "$work/groups" path/to/workspace "$work/review"`. The [report reader](examples/train_groups/reports.rs) uses only entry IDs, calls and complete fixed-address observations. `groups.tsv` lists members. `links.tsv` lists distinct calls across groups. `owners.tsv` proposes a group when all observed writers agree and lists read-only consumers. These are hypotheses. Aliases, indirect writes and missing callers can change the answer. The report never edits the workspace.
 
+## Studying function verbs
+
+[This study](examples/train_encoder/verbs.rs) asks whether machine code alone can suggest names like `get`, `init` or `destroy`. The exporter doesn't use it yet. Labels come from verbs in open-source C function names. Inputs are instruction bags plus [facts](examples/train_encoder/facts.rs) about each function, its callees and its callers, such as what it returns, what it stores and the words in strings it mentions.
+
+```sh
+"$enc" verbs "$work/corpus/images"
+FRESH=path/to/other/images "$enc" verbs "$work/corpus/images"
+```
+
+The first form cross-validates over whole projects. The second scores projects that never train or set a cutoff. We tuned on 496 projects, then scored 282 fresh ones with 19,980 optimised functions, 7,640 of which had a listed verb.
+
+| Target precision | Named | Right | Precision |
+|---|---:|---:|---:|
+| 0.7 | 549 | 406 | 74.0% |
+| 0.8 | 198 | 169 | 85.4% |
+| 0.9 | 61 | 56 | 91.8% |
+
+**It names about 1% of functions at 85% precision.** On the tuning projects, most confident names were `destroy` or `create`. Names like `kv_finish` counted as wrong until the verb list covered them, so check the label list before blaming the network.
+
 ## Retrain one
 
 Run from the repo root. Pull the existing files first because the library embeds them at compile time. Cargo needs its dependencies cached for `--offline`.
