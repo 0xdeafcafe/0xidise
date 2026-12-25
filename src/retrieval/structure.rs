@@ -1,6 +1,6 @@
 //! Stripped-view evidence independent of the instruction embedding.
 //! Only equality and frequency enter the scorer. Numeric addresses never do.
-use crate::data::{Body, eligible};
+use super::data::{Body, eligible};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind, Register};
 use object::{Object, ObjectSection};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -227,7 +227,7 @@ mod tests {
             local: vec![],
             peers: vec![],
             histogram: vec![],
-            stats: [1.; crate::features::WIDTH],
+            stats: [1.; super::super::features::WIDTH],
         }
     }
     #[test]

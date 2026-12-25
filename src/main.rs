@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -56,19 +56,26 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
+    let mut reference = None;
     let mut frames = false;
     let mut learned = false;
     let mut cleanup = false;
     let mut structure = false;
+    let mut unwind = false;
     let (mut external, mut hooks, mut bridge) = (None, false, false);
     while let Some(flag) = args.next() {
         let slot = if flag == "--stdout" && !stdout {
             stdout = true;
             continue;
+        } else if flag == "--unwind-entries" && !unwind {
+            unwind = true;
+            continue;
+        } else if flag == "--match-reference" {
+            &mut reference
         } else if flag == "--out" {
             &mut output
         } else if flag == "--learned-reconstruction" && !learned {
@@ -104,6 +111,9 @@ fn binary() -> Result<(), String> {
             return Err(format!("duplicate option {}", flag.display()));
         }
     }
+    if stdout && reference.is_some() {
+        return Err("--match-reference requires workspace output".into());
+    }
     if stdout && output.is_some() {
         return Err("choose --out DIR or --stdout".into());
     }
@@ -120,6 +130,7 @@ fn binary() -> Result<(), String> {
     profile.analysis.learned_reconstruction |= learned;
     profile.analysis.learned_cleanup |= cleanup;
     profile.analysis.structural_recovery |= structure;
+    profile.analysis.unwind_entries |= unwind;
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let external = if let Some(file) = external {
         let text =
@@ -130,6 +141,19 @@ fn binary() -> Result<(), String> {
         return Err("--hooks requires --externals FILE or bridge calls".into());
     } else {
         oxidise::binary::Externals::default()
+    };
+    let matches = if let Some(file) = reference {
+        let input = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let found = oxidise::retrieval::compare(&input, &bytes)
+            .map_err(|e| format!("--match-reference: {e}"))?;
+        eprintln!(
+            "{} review suggestions from {} eligible reference functions",
+            found.suggestions(),
+            found.candidates()
+        );
+        Some(found)
+    } else {
+        None
     };
     let result = oxidise::binary::translate_with_externals(&bytes, &profile, &external)?;
     let count = result.graph.functions.len();
@@ -220,7 +244,7 @@ fn binary() -> Result<(), String> {
             stem.into()
         });
         let project = result
-            .write_project(&dir, hooks)
+            .write_project_with_matches(&dir, hooks, matches.as_ref())
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         eprintln!(
             "{} implementation crates, {} cross-crate calls. Open {}",

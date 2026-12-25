@@ -82,6 +82,16 @@ impl Translation {
         dir: &std::path::Path,
         hooks: bool,
     ) -> std::io::Result<crate::ir::Project> {
+        self.write_project_with_matches(dir, hooks, None)
+    }
+
+    /// Attach review decisions for this image without changing the translated graph.
+    pub fn write_project_with_matches(
+        &self,
+        dir: &std::path::Path,
+        hooks: bool,
+        matches: Option<&crate::retrieval::Matches>,
+    ) -> std::io::Result<crate::ir::Project> {
         let runtime = (hooks && !self.graph.boundaries.is_empty()).then(|| {
             externals::runtime(
                 &self.slots,
@@ -136,6 +146,7 @@ impl Translation {
                 .analysis
                 .learned_islands
                 .then_some(&self.context),
+            matches,
         )
     }
 
@@ -493,7 +504,14 @@ pub fn translate_with_externals(
     external: &Externals,
 ) -> Result<Translation, String> {
     profile.validate()?;
-    let image = Image::parse(bytes)?;
+    let mut image = Image::parse(bytes)?;
+    if profile.analysis.unwind_entries {
+        for addr in
+            crate::retrieval::unwind_entries(bytes).map_err(|e| format!("unwind entries: {e}"))?
+        {
+            image.seed(addr);
+        }
+    }
     let slots = external.resolve(&image, profile)?;
     let discovery = image.discover(&profile.analysis)?;
     let calls::Batch {

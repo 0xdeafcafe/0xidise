@@ -29,6 +29,9 @@ pub struct RecoveredField {
     /// Static access sites in the simplified IR.
     pub reads: usize,
     pub writes: usize,
+    /// Distinct guest entries that access this field, before any host effects.
+    pub readers: BTreeSet<u32>,
+    pub writers: BTreeSet<u32>,
 }
 
 // An input or a particular load, identified independently of branch-local
@@ -309,12 +312,16 @@ impl Layout {
             pointee: None,
             reads: 0,
             writes: 0,
+            readers: BTreeSet::new(),
+            writers: BTreeSet::new(),
         });
         self.conflict |= f.ty != ty;
         if store {
             f.writes += 1;
+            f.writers.insert(site.base.0);
         } else {
             f.reads += 1;
+            f.readers.insert(site.base.0);
             if reader {
                 self.readers.insert(offset);
             } else {

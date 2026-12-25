@@ -47,6 +47,8 @@ pub struct Analysis {
     pub learned_cleanup: bool,
     /// Infer shared layouts and typed indices after linking.
     pub structural_recovery: bool,
+    /// Seed unique .text ranges from a stripped i386 ELF unwind index.
+    pub unwind_entries: bool,
     /// Seed speculative callback addresses passed at decoded calls.
     pub callback_immediates: bool,
     /// Seed isolated data pointers with independent code boundary evidence.
@@ -88,6 +90,7 @@ impl Default for Analysis {
             learned_reconstruction: false,
             learned_cleanup: false,
             structural_recovery: false,
+            unwind_entries: false,
             callback_immediates: false,
             isolated_pointers: false,
             exclude_instruction_interiors: false,

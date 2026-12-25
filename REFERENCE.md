@@ -14,6 +14,8 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
 | `boundaries.tsv` | [Classify each start](#candidates) and show the instructions that support each interpretation. |
 | `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. `checks_frame` and `checks_target` include checks in linked callees. |
+| `view_fields.tsv` | Each recovered field, storage type, possible pointee, reader and writer entries, crates and static site counts. Crate memory maps link to the code. |
+| `matches.tsv` | [Reference suggestions](#matching-two-builds), including abstentions. |
 | `relations.tsv` | Each pair in a shared view, its field count, matching callback displacement if present, shared reference counts and model score. Written when any views merge. |
 | `proposals.tsv` | With `--learned-reconstruction`, the proposed x87 input and output counts, abstentions and rejection reasons. Join `entry` to `entries.tsv` for the final export status. |
 | `frame_blocks.tsv` | With `--frame-blocks`, the enclosing entry, stack depth and host requirements for each [continuation](#candidates). |
@@ -31,6 +33,19 @@ let image = std::fs::read(path)?;
 let translation = oxidise::binary::translate(&image)?;
 translation.write_project(std::path::Path::new("recovered"), false)?;
 ```
+
+### Matching two builds
+
+```sh
+cargo run --release -- binary fast.elf --unwind-entries --match-reference debug.elf --out recovered
+```
+
+Both options support stripped i386 ELF with a section table, `.text` and the LLD-style PC-relative `.eh_frame_hdr` and `.eh_frame` index. Symbol tables, including dynamic ones, are rejected. The benchmark uses statically linked executables.
+
+- `--unwind-entries` (or `analysis.unwind_entries = true`) seeds discovery from unique in-bounds code ranges in the input alone. They count as image seeds. An unwind range can be a fragment. All ordinary lift checks still apply.
+- `--match-reference` compares a second build (typically `-O0`) with the input (typically `-O2`). The [encoder and classifier](TRAINING.md#learning-a-function-encoder) use decoded bodies, nearby calls and data references. This flag only adds a workspace report. It never seeds discovery or transfers names.
+
+`matches.tsv` has one row per eligible reference function (at least 12 decoded instructions). A review score ranks suggestions. It isn't a probability. Several rows can point at the same target. Empty source columns mean the target has no emitted Rust. Look up its address in `entries.tsv` to distinguish a skip from an undiscovered address.
 
 ### Compare exports
 
@@ -318,6 +333,8 @@ Signed import results use decimal `i32`. Addresses, unsigned results and guest E
 
 ## Structural recovery
 
+When the graph contains record views, `view_fields.tsv` distinguishes `read_only`, `one_writer` and `shared_writers` by distinct emitted functions. A read-modify-write appears in both lists. The offsets are bytes. Aliases, host calls and missing functions prevent inferring exclusive Rust ownership from a single observed writer.
+
 Pass `--recover-structure` on a binary or use `Linker::with_structural_recovery(&index)` with `link_named` and your symbols. Supply callback addresses with `StringIndex::callback_table_at`. An unordered list alone can't establish positions.
 
 The [structural role model](TRAINING.md#training-structural-roles) can suggest names for float bits, integer divisors, masked handles and either side of a copy. The values keep their original types. Explicit labels and evidence for stack argument direction take priority.
@@ -548,7 +565,7 @@ Workspaces put [Float32](src/ir/float32.rs) in the runtime crate. `LinkedGraph::
 
 [Training guide](TRAINING.md) · [Examples and labels](TRAINING.md#where-to-make-a-change) · [Weight format](TRAINING.md#weight-format)
 
-Run `git lfs pull` first. Run the [x87 training check](TRAINING.md#training-x87-proposals), [structural roles](TRAINING.md#training-structural-roles) and [vector cleanup](TRAINING.md#training-vector-cleanup) separately. Compare the six single-command trainers with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
+Run `git lfs pull` first. The [reference matcher](TRAINING.md#expanding-the-shortlist) needs its paired compiler builds. Run the [x87 training check](TRAINING.md#training-x87-proposals), [structural roles](TRAINING.md#training-structural-roles) and [vector cleanup](TRAINING.md#training-vector-cleanup) separately. Compare the six single-command trainers with clean runs. The [placement trainer](TRAINING.md#training-file-placement) continues from the installed weights and writes its selected checkpoint separately.
 
 ```sh
 out=$(mktemp -d) || exit 1

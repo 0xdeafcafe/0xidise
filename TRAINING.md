@@ -1,6 +1,6 @@
 # Training the models
 
-The binary frontend and the IR API share nine weight files. A tenth predicts x87 signatures in the binary frontend. The structural role and cleanup trainers read Rust source. The other bundled models use generated examples. Rebuilding the x87 weights also uses Clang. No game binaries, symbol maps, GPU or model service required.
+The IR API and binary frontend share nine weight files. The frontend adds an x87 predictor and two weights for optional cross-build matching. The role and cleanup trainers read Rust source. The matcher uses paired open-source C builds and linker maps for labels. No game data, GPU or model service required.
 
 The networks suggest names, layouts, operations and groups of related functions. The [emitter](src/ir/emit.rs) writes Rust. A high score alone can't justify a rewrite. For example, [interval analysis](src/ir/interval.rs) checks what a suspected clamp actually returns.
 
@@ -18,6 +18,7 @@ The networks suggest names, layouts, operations and groups of related functions.
 | `cleanup.bin` | [Vector cleanup](#training-vector-cleanup) mines Rust expressions and method calls. | [8 arithmetic features](src/ir/cleanup/features.rs) → 12 hidden → 4 classes | [bit and memory tests](tests/cleanup.rs) |
 | `relations.bin` | [Shared views](#training-shared-views) learns whether two views belong to the same synthetic record family. | [9 graph and access features](src/ir/relations/features.rs) → 12 hidden → 2 classes | [alias and fault tests](tests/relations.rs) |
 | `proposals.bin` | [Proposal study](examples/proposal_study/main.rs) mixes compiled C with generated x87 stack operations. | [76 operation features](src/binary/proposals.rs) → 32 hidden → 10 classes | [signature tests](tests/binary/proposals.rs) |
+| `reference-encoder.bin`, `reference-pair.bin` | [Compiler pairs](#learning-a-function-encoder) from the same functions built at different optimisation levels. | 32-dimensional embedding and a [pair classifier](src/retrieval/ranker.rs) | [Export tests](tests/binary.rs) and [held-out audits](#expanding-the-shortlist) |
 
 For example, if log messages keep turning into module names, start with `train_evidence` in the topic trainer. Use the same word in a label and in unrelated prose. Add a test with a different word. The network sees patterns in how a term is used. It doesn't learn a list of game-specific names.
 
@@ -177,7 +178,7 @@ If a test result informs a change, reserve new test seeds before the next evalua
 
 ## Learning a function encoder
 
-[The encoder](examples/train_encoder/encoder.rs) learns to match a function compiled at `-O0` to the same function at `-O2`. It can suggest matches for manual review. It never transfers names or changes generated code.
+[The encoder](src/retrieval/encoder.rs) learns to match a function compiled at `-O0` to the same function at `-O2`. It can suggest matches for manual review. It never transfers names or changes generated code.
 
 [The corpus script](examples/train_encoder/corpus.sh) needs Bash, Clang, Zig's musl headers, ld.lld, curl, shasum and bsdtar. Use `MUSL_HEADERS` to point directly at Zig's `libc/include` directory. [The manifest](examples/train_encoder/sources.tsv) pins 522 C translation units across 30 open-source projects by archive digest. Pass an optional second directory containing `<project>.tar` archives for offline builds. **Never run the linked fixtures.** They have no startup code or external implementations.
 
@@ -241,13 +242,35 @@ bash examples/train_encoder/corpus.sh "$work/extra" "$work/downloads" train-o1
 "$enc" review "$work/wide" "$held/libuv1.0.elf" "$held/libuv1.2.elf"
 ```
 
-[Structural search](examples/train_encoder/structure.rs) keeps the original five graph candidates, appends up to twelve matches from rare shared features, then adds up to five body-only neighbours. Each target appears once. The index counts features in the two stripped images. It compares operand shapes, small constants, field widths and offsets, index scales and fingerprints of printable strings referenced in `.rodata`. The classifier also compares instruction, branch, call and field access counts. The 16 edge inputs double as structural inputs on match rows. Task indicators distinguish the two uses.
+[Structural search](src/retrieval/structure.rs) keeps the original five graph candidates, appends up to twelve matches from rare shared features, then adds up to five body-only neighbours. Each target appears once. The index counts features in the two stripped images. It compares operand shapes, small constants, field widths and offsets, index scales and fingerprints of printable strings referenced in `.rodata`. The classifier also compares instruction, branch, call and field access counts. The 16 edge inputs double as structural inputs on match rows. Task indicators distinguish the two uses.
 
 `train-o1` compiles just the 17 training projects at `-O0` and `-O1` with another section shuffle. The optional last directory adds those examples to training. Omit it for the original compiler mix. Validation stays on the five original `-O0` / `-O2` project pairs.
 
 `refine-wide` checks every 10,000 updates and at the final step. It picks the highest validation average precision among checkpoints with a qualifying cutoff. The ranking pools the unrelated searches with the real ones, counts tied scores together and gives zero credit for missed counterparts. If no checkpoint qualifies, the highest average precision wins and the model abstains on every query. `pair-validation.tsv` logs both loss and ranking metrics.
 
-The `OXPAIR02` header selects this search automatically in `review`, `audit` and `audit-test`. In `audit-queries.tsv`, ranks above five identify candidates added by the wider search. Use `audit-test "$images" RUN` for the eight original test libraries. Each audit writes the same report names, so use separate copies of the checkpoint directory. No model in this experiment changes exported Rust.
+The `OXPAIR02` header selects this search automatically in `review`, `audit` and `audit-test`. In `audit-queries.tsv`, ranks above five identify candidates added by the wider search. Use `audit-test "$images" RUN` for the eight original test libraries. Each audit writes the same report names, so use separate copies of the checkpoint directory. The export command shares the [ranking implementation](src/retrieval/ranker.rs). It writes suggestions to [matches.tsv](REFERENCE.md#matching-two-builds).
+
+The bundled pair classifier used 300,000 updates with the encoder frozen. Validation selected step 90,000 at a cutoff of 0.527. Keep the three files together when updating the checkpoint. Only the first line of the settings file controls review. The remaining lines are offline grouping parameters.
+
+```sh
+cp "$work/wide/encoder.bin" models/reference-encoder.bin
+cp "$work/wide/pair.bin" models/reference-pair.bin
+cp "$work/wide/pair-settings.txt" models/reference-settings.txt
+cargo test --release --features domain-training --example train_encoder --test binary
+```
+
+Before accepting new weights, compare the first four columns of `matches.tsv` with `review` on the same pair, excluding headers. Check the generated Rust against an export without matching. Count application functions separately from any linked runtime when scoring with linker maps.
+
+### Whole executable check
+
+[Run the benchmark](examples/train_encoder/bench_export.sh) from the repo root with Clang, Zig, LLD and the corpus tools above. It downloads the pinned `tree` 2.1.0 archive or takes a local tarball as the second argument. It never runs the guest.
+
+```sh
+cargo build --locked --release --bin oxidise
+bash examples/train_encoder/bench_export.sh "$work/tree"
+```
+
+The script compiles two stripped i386 executables with independently shuffled code sections. It compares normal discovery with unwind seeds, checks that adding the matcher leaves generated Rust unchanged and runs `cargo check`. Only then does it read the linker maps. It scores unique object and function section pairs in application code. A correct address can still point at an unlifted function. Linked runtime functions count only in the source location check.
 
 ## Guessing a domain from machine code
 
@@ -262,7 +285,7 @@ cargo run --locked --release --example train_domains --features domain-training 
 [The manifest](examples/train_domains/sources.tsv) pins 48 Debian i386 packages by SHA-256. The script needs curl, shasum and bsdtar. To work offline, pass a second directory containing packages named `<package>.deb`. Only the specified static archive is extracted. Keep the archives outside the repo.
 
 - Split by source project. Train on 28, select on eight, then open the final 12. Earlier splits keep the first occurrence of each distinct feature vector.
-- [ELF symbols](examples/train_domains/archive.rs) bound functions and resolve edges within one archive. [48 instruction statistics](examples/train_domains/features.rs) exclude symbol names, addresses and literal values. Reject invalid bodies and those shorter than 12 instructions.
+- [ELF symbols](examples/train_domains/archive.rs) bound functions and resolve edges within one archive. [48 instruction statistics](src/retrieval/features.rs) exclude symbol names, addresses and literal values. Reject invalid bodies and those shorter than 12 instructions.
 - Train one 48 → 32 → 4 network for 400,000 updates. Sample a domain, project and function uniformly in turn. Use 1/8 feature dropout and a learning rate of `0.02 / (1 + step / 50000)`. Output order is image, compression, text, audio.
 - Check every 100,000 updates. Pick the earliest best validation score for combined calls and shared data. `selected.txt` points to the winning step. Each `<step>.bin` holds 6,800 bytes in the [shared format](#weight-format).
 
@@ -286,8 +309,8 @@ groups="${CARGO_TARGET_DIR:-target}/release/examples/train_groups"
 "$groups" test "$work/elf" "$work/groups" "$work/run/$(cat "$work/run/selected.txt").bin"
 ```
 
-- [Read the stripped ELF](examples/train_groups/stripped.rs). Unwind records supply candidate ranges. This tests grouping on decodable bodies with unwind information. It doesn't measure function discovery.
-- [Build edges](examples/train_groups/graph.rs) from direct calls, common callers and callees, and observed data accesses. Suppress hubs above 16 users. Addresses serve as keys. The reader rejects symbol tables. Only the evaluator and training labels use maps.
+- [Read the stripped ELF](src/retrieval/stripped.rs). Unwind records supply candidate ranges. This tests grouping on decodable bodies with unwind information. It doesn't measure function discovery.
+- [Build edges](src/retrieval/graph.rs) from direct calls, common callers and callees, and observed data accesses. Suppress hubs above 16 users. Addresses serve as keys. The reader rejects symbol tables. Only the evaluator and training labels use maps.
 - Sample a same-object or different-object edge with equal probability, then sample a project and edge uniformly within that class. Train a 16 → 24 → 2 network for 400,000 updates with a learning rate of `0.015 / (1 + step / 80000)`.
 - Merge mutually preferred neighbours when their combined edge weight exceeds the expectation from their weighted degrees. Validate every 100,000 steps. Choose the checkpoint, resolution and score exponent with the highest mean pairwise F1 on multi-object validation projects. Tune the equal-weight baseline separately. `selected.txt` records those four values in order.
 
@@ -351,4 +374,4 @@ The [topic reader](src/ir/topics.rs) expects these networks concatenated in **fi
 | Callback table | 5 → 8 → 2 | 264 |
 | Local string evidence | 16 → 12 → 2 | 920 |
 
-The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update these ten files.
+The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update the bundled weights.

@@ -82,6 +82,17 @@ fn matching_views_preserve_overlaps_and_fault_prefixes() {
     let graph = callbacks(|_, _, _| {});
     let source = graph.source();
     assert_eq!(graph.relations.len(), 3, "{source}");
+    let shared = graph
+        .structs
+        .iter()
+        .find(|view| view.functions.len() == 3)
+        .unwrap();
+    assert_eq!(shared.fields.len(), 4);
+    for field in &shared.fields {
+        assert_eq!(field.readers, [0x101, 0x201, 0x301].into());
+        assert_eq!(field.reads, 3);
+        assert!(field.writers.is_empty());
+    }
     assert!(
         graph
             .relations

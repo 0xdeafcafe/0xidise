@@ -44,7 +44,7 @@ impl LinkedGraph {
     /// Every directly linked definition must be present. Unresolved host
     /// boundaries use the shared guest interface and keep their error paths.
     pub fn write_project(&self, dir: &Path) -> io::Result<Project> {
-        self.write_workspace(dir, None, &[], None)
+        self.write_workspace(dir, None, &[], None, None)
     }
 
     /// Use the same grouping evidence as a binary export. Existing symbols,
@@ -54,7 +54,7 @@ impl LinkedGraph {
         dir: &Path,
         index: &super::StringIndex,
     ) -> io::Result<Project> {
-        self.write_workspace(dir, None, &[], Some(index))
+        self.write_workspace(dir, None, &[], Some(index), None)
     }
 
     fn packages(
@@ -225,6 +225,7 @@ impl LinkedGraph {
         hooks: Option<&str>,
         reports: &[(&str, String)],
         context: Option<&super::StringIndex>,
+        matches: Option<&crate::retrieval::Matches>,
     ) -> io::Result<Project> {
         if self.functions.is_empty() {
             return Err(invalid("no supported functions"));
@@ -385,6 +386,32 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             .unwrap();
         }
         files.add("index.tsv", index);
+        ownership::write_fields(self, &mut files, &mut readme);
+        if let Some(matches) = matches {
+            let mut rows =
+                String::from("reference\tpriority\ttarget\tscore\tsymbol\tcrate\tfile\tline\n");
+            let mut linked = 0;
+            for (addr, choice) in matches.decisions() {
+                let Some((id, score)) = choice else {
+                    writeln!(rows, "{addr:08x}\tabstain\t-\t-\t\t\t\t").unwrap();
+                    continue;
+                };
+                write!(rows, "{addr:08x}\treview\t{id:08x}\t{score:.6}\t").unwrap();
+                if let Some((name, file, line)) = files.index.get(&id) {
+                    linked += 1;
+                    writeln!(
+                        rows,
+                        "{}\t{name}\t{file}\t{line}",
+                        self.functions[&id].symbol
+                    )
+                    .unwrap();
+                } else {
+                    rows.push_str("\t\t\t\n")
+                }
+            }
+            files.add("matches.tsv", rows);
+            writeln!(readme,"\n[Reference matches](matches.tsv) has {} suggestions, {linked} with generated source locations. Empty locations mean the target was not emitted. Scores are for review only. No names or code were transferred.",matches.suggestions()).unwrap();
+        }
         if let Some(index) = context {
             clusters.write(self, &mut files, &mut readme);
             ownership::write(index, &mut files, &mut readme);
@@ -452,12 +479,10 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
                             .map(link)
                             .collect::<Vec<_>>()
                             .join(", ");
-                        writeln!(map,"### `{}`\n\n{users}\n\n| Offset | Field | Type | Access |\n|---|---|---|---|",view.name).unwrap();
+                        writeln!(map,"### `{}`\n\n{users}\n\n| Offset | Field | Type | Readers | Writers |\n|---|---|---|---|---|",view.name).unwrap();
                         for field in &view.fields {
-                            let access = match (field.reads, field.writes) {
-                                (0, _) => "write",
-                                (_, 0) => "read",
-                                _ => "read/write",
+                            let links = |ids: &BTreeSet<u32>| {
+                                ids.iter().map(link).collect::<Vec<_>>().join(", ")
                             };
                             let mut ty = field.ty.rust().to_owned();
                             if let Some(target) = &field.pointee {
@@ -465,8 +490,11 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
                             }
                             writeln!(
                                 map,
-                                "| `{:#x}` | `{}` | `{ty}` | {access} |",
-                                field.offset, field.name
+                                "| `{:#x}` | `{}` | `{ty}` | {} | {} |",
+                                field.offset,
+                                field.name,
+                                links(&field.readers),
+                                links(&field.writers)
                             )
                             .unwrap();
                         }

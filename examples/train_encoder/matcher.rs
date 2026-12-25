@@ -1,7 +1,7 @@
 //! Map-free search. A mutual, separated match is a review candidate only.
 use super::{
-    data::{self, Body, Project},
-    encoder::{Encoder, dot},
+    data::{self, Project},
+    encoder::Encoder,
     mlp,
 };
 use std::{fmt::Write as _, fs, path::Path};
@@ -9,74 +9,9 @@ use std::{fmt::Write as _, fs, path::Path};
 #[path = "refine.rs"]
 pub mod refine;
 
-#[derive(Clone, Copy)]
-struct Top {
-    ids: [usize; 5],
-    scores: [f32; 5],
-}
-impl Default for Top {
-    fn default() -> Self {
-        Self {
-            ids: [usize::MAX; 5],
-            scores: [f32::NEG_INFINITY; 5],
-        }
-    }
-}
-impl Top {
-    fn offer(&mut self, id: usize, score: f32) {
-        if score <= self.scores[4] {
-            return;
-        }
-        let pos = self.scores.partition_point(|&s| s >= score);
-        self.scores[pos..].rotate_right(1);
-        self.ids[pos..].rotate_right(1);
-        self.scores[pos] = score;
-        self.ids[pos] = id;
-    }
-    fn gap(self) -> f32 {
-        if self.scores[1].is_finite() {
-            self.scores[0] - self.scores[1]
-        } else {
-            0.
-        }
-    }
-}
-struct Search {
-    forward: Vec<Top>,
-    reverse: Vec<Top>,
-}
-impl Search {
-    fn new(model: &Encoder, left: &[Body], right: &[Body]) -> Self {
-        let embed = |rows: &[Body]| {
-            rows.iter()
-                .enumerate()
-                .filter(|(_, b)| data::eligible(b))
-                .map(|(i, b)| (i, model.vector(b, true)))
-                .collect::<Vec<_>>()
-        };
-        let mut forward = vec![Top::default(); left.len()];
-        let mut reverse = vec![Top::default(); right.len()];
-        let targets = embed(right);
-        for (i, x) in embed(left) {
-            for (j, y) in &targets {
-                let s = dot(&x, y);
-                forward[i].offer(*j, s);
-                reverse[*j].offer(i, s);
-            }
-        }
-        Self { forward, reverse }
-    }
-    fn margin(&self, i: usize) -> f32 {
-        let top = self.forward[i];
-        if let Some(back) = self.reverse.get(top.ids[0])
-            && back.ids[0] == i
-        {
-            top.gap().min(back.gap())
-        } else {
-            0.
-        }
-    }
-}
+use crate::search::Search;
+#[cfg(test)]
+use crate::search::Top;
 
 pub fn calibrate(valid: &[Project], net: &Encoder) -> f32 {
     let mut trials = vec![];

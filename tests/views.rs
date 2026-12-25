@@ -64,6 +64,10 @@ fn repeated_roles_keep_distinct_offsets_across_readers_and_writers() {
         })
         .unwrap();
     let view = &graph.structs[0];
+    for field in &view.fields {
+        assert_eq!(field.readers, [1, 2].into());
+        assert_eq!(field.writers, [1].into());
+    }
     let fields = view
         .fields
         .iter()

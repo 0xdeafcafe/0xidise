@@ -11,7 +11,7 @@ Wish I'd thought of this before rewriting Halo 2 the hard way.
 
 ## Give it a go
 
-You'll need Rust and [Git LFS](https://git-lfs.com/). The ten model files get compiled into the binary. [How to train them](TRAINING.md).
+You'll need Rust and [Git LFS](https://git-lfs.com/). The twelve model files get compiled into the binary. [How to train them](TRAINING.md).
 
 ```sh
 git lfs pull
@@ -27,6 +27,8 @@ Use `--out DIR` to pick a new directory. [Bring your own host](REFERENCE.md#exte
 | Windows, x86-64 (PE32+) | No Win64 lifter yet |
 | Linux, x86 (ELF32) | Reads executables and shared objects |
 | Original Xbox (XBE) | Reads the extracted executable |
+
+Got two stripped i386 ELF builds? [Match functions across builds](REFERENCE.md#matching-two-builds) while you export. Each suggestion links to the Rust when available.
 
 ## What comes out?
 

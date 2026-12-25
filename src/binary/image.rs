@@ -98,7 +98,7 @@ impl<'a> Image<'a> {
             .filter(|s| addr - s.base < s.bytes.len() as u32)
     }
 
-    fn seed(&mut self, addr: u32) -> bool {
+    pub(super) fn seed(&mut self, addr: u32) -> bool {
         if self.section(addr).is_some_and(|s| s.code) {
             self.seeds.insert(addr);
             true

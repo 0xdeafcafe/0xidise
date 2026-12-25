@@ -3,6 +3,7 @@ pub mod binary;
 pub mod hybrid;
 pub mod ir;
 mod mlp;
+pub mod retrieval;
 pub mod synth;
 pub mod trace;
 pub mod verify;

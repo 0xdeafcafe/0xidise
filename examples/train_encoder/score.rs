@@ -40,23 +40,10 @@ pub fn validation(projects: &[Project], net: &Encoder) -> f64 {
         / projects.len() as f64
 }
 use super::{
-    data::{self, Bag},
+    data::{self, sparse_dot},
     mlp,
 };
 use std::{collections::BTreeMap, fmt::Write as _, fs};
-
-pub(super) fn sparse_dot(a: &Bag, b: &Bag) -> f32 {
-    let (mut j, mut result) = (0, 0.);
-    for &(k, v) in a {
-        while j < b.len() && b[j].0 < k {
-            j += 1;
-        }
-        if j < b.len() && b[j].0 == k {
-            result += v * b[j].1;
-        }
-    }
-    result
-}
 
 // Score every labelled pair, even functions with no graph connection.
 // Avoid rewarding a trivial all-in-one answer on single-file projects.

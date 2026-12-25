@@ -354,6 +354,8 @@ pub(super) fn recover(
                 for (field, extra) in root.fields.iter_mut().zip(&tail[0].fields) {
                     field.reads += extra.reads;
                     field.writes += extra.writes;
+                    field.readers.extend(&extra.readers);
+                    field.writers.extend(&extra.writers);
                 }
                 removed.insert(other);
             }

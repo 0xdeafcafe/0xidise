@@ -1,20 +1,28 @@
 //! Offline contrastive pretraining on paired stripped i386 builds.
 mod affinity;
+#[path = "../../src/retrieval/data.rs"]
+mod body;
 mod data;
+#[path = "../../src/retrieval/encoder.rs"]
 mod encoder;
-#[path = "../train_domains/features.rs"]
+#[path = "../../src/retrieval/features.rs"]
 mod features;
-#[path = "../train_groups/graph.rs"]
+#[path = "../../src/retrieval/graph.rs"]
 #[allow(dead_code)]
 mod graph;
 mod matcher;
 #[path = "../../src/mlp.rs"]
 #[allow(dead_code)]
 mod mlp;
+#[path = "../../src/retrieval/ranker.rs"]
+mod ranker;
 mod score;
-#[path = "../train_groups/stripped.rs"]
+#[path = "../../src/retrieval/search.rs"]
+mod search;
+#[path = "../../src/retrieval/stripped.rs"]
 #[allow(dead_code)]
 mod stripped;
+#[path = "../../src/retrieval/structure.rs"]
 mod structure;
 
 use encoder::{BATCH, Encoder};

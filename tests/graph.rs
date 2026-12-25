@@ -568,7 +568,12 @@ fn private_views_live_with_their_domain_and_document_offsets() {
         |file: &str| fs::read_to_string(dir.join("crates/topic_audio_buffer").join(file)).unwrap();
     assert!(read("src/views/audio_buffer.rs").contains("struct AudioBufferFields"));
     assert!(read("src/modules/audio_buffer.rs").contains("AudioBufferFields("));
+    let fields = fs::read_to_string(dir.join("view_fields.tsv")).unwrap();
+    assert_eq!(fields.lines().count(), 3);
+    assert!(fields.contains("AudioBufferFields\t0xc\t"));
+    assert!(fields.contains("\tread_only\t0000000a\t\ttopic_audio_buffer\t\t1\t"));
     let map = read("memory.md");
+    assert!(map.contains("| Readers | Writers |"));
     assert!(
         map.contains("src/views/audio_buffer.rs")
             && map.contains("`0xc`")

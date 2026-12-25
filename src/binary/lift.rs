@@ -529,7 +529,9 @@ impl State {
                 || (i.has_repne_prefix() && comparison.is_none())
                 // Only explicit data operands go through Builder::address.
                 // Never reinterpret a segmented import slot as a flat address.
+                // Alignment NOPs encode a memory operand but never access it.
                 || (i.has_segment_prefix()
+                    && i.mnemonic() != M::Nop
                     && (!matches!(i.segment_prefix(), Register::FS | Register::GS)
                         || !i.op_kinds().any(|op| op == OpKind::Memory)
                         || matches!(i.mnemonic(), M::Call | M::Jmp)))

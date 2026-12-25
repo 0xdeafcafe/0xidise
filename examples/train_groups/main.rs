@@ -1,11 +1,13 @@
 mod benchmark;
-#[path = "../train_domains/features.rs"]
+#[path = "../../src/retrieval/features.rs"]
 mod features;
+#[path = "../../src/retrieval/graph.rs"]
 mod graph;
 #[path = "../../src/mlp.rs"]
 #[allow(dead_code)]
 mod mlp;
 mod reports;
+#[path = "../../src/retrieval/stripped.rs"]
 mod stripped;
 use benchmark::{Project, pairs};
 use graph::Model;

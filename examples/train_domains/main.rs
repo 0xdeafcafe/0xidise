@@ -1,6 +1,7 @@
 //! Offline experiment. No weights or domain vocabulary enter the exporter.
 mod archive;
 mod data;
+#[path = "../../src/retrieval/features.rs"]
 mod features;
 #[allow(dead_code)]
 #[path = "../../src/mlp.rs"]

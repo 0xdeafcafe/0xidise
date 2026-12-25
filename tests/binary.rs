@@ -45,6 +45,90 @@ fn fixture(table: &[u32]) -> Vec<u8> {
     image
 }
 
+// A sectioned ELF32 with an uncalled second function. Only its FDE
+// identifies the start. No code bytes, symbols or maps from a real program.
+fn unwind_fixture() -> Vec<u8> {
+    let mut image = fixture(&[]);
+    image.resize(0x500, 0);
+    put(&mut image, 28, 0);
+    put(&mut image, 32, 0x300);
+    put(&mut image, 44, 40 << 16);
+    put(&mut image, 48, 5 | 4 << 16);
+    let names = b"\0.text\0.eh_frame_hdr\0.eh_frame\0.shstrtab\0";
+    image[0x280..0x280 + names.len()].copy_from_slice(names);
+    for (i, name, kind, flags, addr, offset, size) in [
+        (1, 1, 1, 6, 0x1000, 0x100, 0x100),
+        (2, 7, 1, 2, 0x2000, 0x200, 20),
+        (3, 21, 1, 2, 0x2100, 0x240, 16),
+        (4, 31, 3, 0, 0, 0x280, names.len() as u32),
+    ] {
+        for (j, value) in [name, kind, flags, addr, offset, size]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut image, 0x300 + 40 * i + 4 * j, value);
+        }
+    }
+    image[0x140..0x14b].fill(0x90);
+    for (offset, value) in [
+        (0x200, 0x3b031b01),
+        (0x204, 0xfc),
+        (0x208, 1),
+        (0x20c, 0x1040u32.wrapping_sub(0x2000)),
+        (0x210, 0x100),
+        (0x240, 12),
+        (0x248, 0x1040u32.wrapping_sub(0x2108)),
+        (0x24c, 12),
+    ] {
+        put(&mut image, offset, value);
+    }
+    image
+}
+
+#[test]
+fn unwind_discovery_is_independent_of_review_and_rejects_bad_records() {
+    use oxidise::binary::{Profile, translate_with_profile};
+    let mut image = unwind_fixture();
+    let profile = Profile::from_toml("[analysis]\nunwind_entries=true").unwrap();
+    let plain = translate(&image).unwrap();
+    assert!(!plain.graph.functions.contains_key(&0x1040));
+    let found = translate_with_profile(&image, &profile).unwrap();
+    assert!(found.graph.functions.contains_key(&0x1040));
+    let matches = oxidise::retrieval::compare(&image, &image).unwrap();
+    assert_eq!(matches.candidates(), 1);
+    assert_eq!(matches.suggestions(), 0); // No competing target.
+    let dir = std::env::temp_dir().join(format!("oxidise-unwind-{}", std::process::id()));
+    plain
+        .write_project_with_matches(&dir, false, Some(&matches))
+        .unwrap();
+    let rows = std::fs::read_to_string(dir.join("matches.tsv")).unwrap();
+    assert_eq!(rows.lines().nth(1), Some("00001040\tabstain\t-\t-\t\t\t\t"));
+    assert!(
+        !std::fs::read_to_string(dir.join("index.tsv"))
+            .unwrap()
+            .contains("00001040")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+
+    put(&mut image, 0x240, 1000);
+    assert!(translate_with_profile(&image, &profile).is_err());
+    assert!(oxidise::retrieval::compare(&image, &image).is_err());
+    assert!(translate(&image).is_ok());
+}
+
+#[test]
+fn alignment_nops_ignore_segment_overrides_without_permitting_segmented_loads() {
+    let code = [0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0, 0, 0, 0, 0xc3];
+    let t = profiled("", &code, &[]);
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!(
+        f.source,
+        profiled("", &[0xc3], &[]).graph.functions[&0x1000].source
+    );
+    let load = profiled("", &[0x2e, 0x8b, 0x00, 0xc3], &[]);
+    assert_eq!(load.skipped[&0x1000], "unsupported prefix");
+}
+
 #[test]
 fn candidate_sources_survive_overlapping_decodes() {
     // All four immediate bytes also decode as RET when entered separately.

@@ -2,8 +2,58 @@
 //! accesses and host effects prevent inferring Rust ownership from these.
 use super::Files;
 use crate::ir::StringIndex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+
+pub(super) fn write_fields(graph: &super::LinkedGraph, files: &mut Files, readme: &mut String) {
+    if graph.structs.is_empty() {
+        return;
+    }
+    let ids = |set: &BTreeSet<u32>| {
+        set.iter()
+            .map(|id| format!("{id:08x}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let crates = |set: &BTreeSet<u32>| {
+        set.iter()
+            .map(|id| files.index[id].0.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut report = String::from(
+        "record\toffset\tfield\tstorage\tpointee\tstatus\treader_ids\twriter_ids\treader_crates\twriter_crates\tread_sites\twrite_sites\n",
+    );
+    for view in &graph.structs {
+        for field in &view.fields {
+            let status = match field.writers.len() {
+                0 => "read_only",
+                1 => "one_writer",
+                _ => "shared_writers",
+            };
+            writeln!(
+                report,
+                "{}\t{:#x}\t{}\t{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{}\t{}",
+                view.name,
+                field.offset,
+                field.name,
+                field.ty.rust(),
+                field.pointee.as_deref().unwrap_or(""),
+                ids(&field.readers),
+                ids(&field.writers),
+                crates(&field.readers),
+                crates(&field.writers),
+                field.reads,
+                field.writes
+            )
+            .unwrap();
+        }
+    }
+    files.add("view_fields.tsv", report);
+    readme.push_str("\n[Field access](view_fields.tsv) lists observed readers and writers by record and offset. Aliases, skipped functions and host calls may access the same bytes.\n");
+}
 
 const HEADER: &str = "address\tstatus\twriter_ids\tread_only_ids\twriter_crates\treader_crates\tunresolved_ids\texcluded_ids\n";
 

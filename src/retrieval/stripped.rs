@@ -26,12 +26,19 @@ fn word(bytes: &[u8], at: usize) -> Result<u32, String> {
     ))
 }
 
+#[allow(dead_code)] // The group trainer needs only the graph.
 pub fn read(bytes: &[u8]) -> Result<Input, String> {
     read_with(bytes, |_, _| {})
 }
 
-/// Expose decoded ranges to offline feature extractors without a symbol map.
-pub fn read_with(bytes: &[u8], mut visit: impl FnMut(u32, &[u8])) -> Result<Input, String> {
+struct IndexedText<'a> {
+    file: object::File<'a>,
+    start: u32,
+    text: &'a [u8],
+    ranges: BTreeMap<u32, Option<&'a [u8]>>,
+}
+
+fn indexed_text(bytes: &[u8]) -> Result<IndexedText<'_>, String> {
     let file = object::File::parse(bytes).map_err(|e| e.to_string())?;
     if file.architecture() != object::Architecture::I386
         || file.format() != object::BinaryFormat::Elf
@@ -59,7 +66,11 @@ pub fn read_with(bytes: &[u8], mut visit: impl FnMut(u32, &[u8])) -> Result<Inpu
         let addr = base.wrapping_add(word(h, 12 + 8 * i)?);
         let fde = base.wrapping_add(word(h, 16 + 8 * i)?);
         let off = fde.checked_sub(frame).ok_or("bad frame offset")? as usize;
-        if word(f, off)? < 12 || word(f, off + 8)?.wrapping_add(fde.wrapping_add(8)) != addr {
+        let length = word(f, off)? as usize;
+        if length < 12
+            || f.get(off + 4..off + 4 + length).is_none()
+            || word(f, off + 8)?.wrapping_add(fde.wrapping_add(8)) != addr
+        {
             return Err("unexpected frame encoding".into());
         }
         let size = word(f, off + 12)? as usize;
@@ -73,6 +84,36 @@ pub fn read_with(bytes: &[u8], mut visit: impl FnMut(u32, &[u8])) -> Result<Inpu
                 .or_insert(Some(code));
         }
     }
+    Ok(IndexedText {
+        file,
+        start,
+        text,
+        ranges,
+    })
+}
+
+// A frame can describe a fragment. A unique start is only a candidate.
+#[allow(dead_code)] // Not needed in the offline trainers.
+pub(crate) fn unwind_entries(bytes: &[u8]) -> Result<Vec<u32>, String> {
+    let ranges = indexed_text(bytes)?.ranges;
+    let entries: Vec<_> = ranges
+        .into_iter()
+        .filter_map(|(addr, range)| range.map(|_| addr))
+        .collect();
+    if entries.is_empty() {
+        return Err("no usable unwind ranges".into());
+    }
+    Ok(entries)
+}
+
+/// Expose decoded ranges to feature extractors without a symbol map.
+pub fn read_with(bytes: &[u8], mut visit: impl FnMut(u32, &[u8])) -> Result<Input, String> {
+    let IndexedText {
+        file,
+        start,
+        text,
+        ranges,
+    } = indexed_text(bytes)?;
     let storage: Vec<_> = file
         .sections()
         .filter(|s| {

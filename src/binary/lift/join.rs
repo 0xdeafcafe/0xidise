@@ -300,7 +300,7 @@ impl Builder {
 }
 
 fn allowed(i: &Instruction, pc: u32) -> bool {
-    !(i.has_segment_prefix()
+    !((i.has_segment_prefix() && i.mnemonic() != M::Nop)
         || i.has_lock_prefix()
         || i.has_rep_prefix()
         || i.has_repne_prefix()
