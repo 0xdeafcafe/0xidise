@@ -1150,3 +1150,93 @@ fn main(){
 }"#),
     );
 }
+#[test]
+fn balanced_switch_preserves_partition_defaults_and_coalesces_adjacent_labels() {
+    fn leaf(labels: &[u32], slot: usize, fallback: u32) -> Block {
+        let Some((&n, rest)) = labels.split_first() else {
+            return Block::returning(fallback.into());
+        };
+        Block {
+            ops: vec![Op::Binary(Eq, Slot(0), n.into())],
+            exit: Exit::Branch {
+                condition: Slot(slot),
+                yes: Box::new(Block {
+                    ops: vec![Op::Load {
+                        address: 9u32.into(),
+                        ty: U32,
+                    }],
+                    exit: Exit::Return(Slot(slot + 1)),
+                }),
+                no: Box::new(leaf(rest, slot + 1, fallback)),
+            },
+        }
+    }
+    let body = Block {
+        ops: vec![Op::Binary(Ult, Slot(0), 8u32.into())],
+        exit: Exit::Branch {
+            condition: Slot(1),
+            yes: Box::new(leaf(&[4, 2, 3], 2, 71)),
+            no: Box::new(leaf(&[8, 13, u32::MAX], 2, 72)),
+        },
+    };
+    let f = function(body).compile().unwrap();
+    assert_eq!(f.source.matches("match key").count(), 1, "{}", f.source);
+    assert!(f.source.contains("2u32..=4u32"), "{}", f.source);
+    common::compile_and_run(
+        "balanced-ranges",
+        &(f.source
+            + r#"
+fn main() {
+    for k in (0u32..=16).chain([u32::MAX-1,u32::MAX]) {
+        let selected=matches!(k,2..=4|8|13|u32::MAX);
+        let mut accesses=vec![];
+        let result=candidate(k,|a,w|{accesses.push((a,w));Err::<u32,_>(3)});
+        assert_eq!(result,if selected {Err(3)} else if k<8 {Ok(71)} else {Ok(72)});
+        assert_eq!(accesses,if selected {vec![(9,4)]} else {vec![]});
+    }
+}
+"#),
+    );
+}
+
+#[test]
+fn equal_branches_drop_the_jump_but_keep_the_faulting_test() {
+    let same = Block {
+        ops: vec![Op::Load {
+            address: 44u32.into(),
+            ty: U32,
+        }],
+        exit: Exit::Return(Slot(3)),
+    };
+    let f = function(Block {
+        ops: vec![
+            Op::Load {
+                address: Slot(0),
+                ty: U32,
+            },
+            Op::Binary(Eq, Slot(1), 5u32.into()),
+        ],
+        exit: Exit::Branch {
+            condition: Slot(2),
+            yes: Box::new(same.clone()),
+            no: Box::new(same),
+        },
+    })
+    .compile()
+    .unwrap();
+    assert!(!f.source.contains("if "), "{}", f.source);
+    common::compile_and_run(
+        "converged-reads",
+        &(f.source
+            + r#"
+fn main(){
+    for stop in 1..=3{
+        let mut trace=vec![];
+        let got=candidate(7,|a,_|{trace.push(a);if trace.len()==stop {Err(a)} else {Ok(a)}});
+        assert_eq!(trace,if stop==1 {vec![7]} else {vec![7,44]});
+        assert_eq!(got,match stop {1=>Err(7),2=>Err(44),_=>Ok(44)});
+    }
+}
+"#),
+    );
+}

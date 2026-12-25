@@ -34,6 +34,20 @@ let translation = oxidise::binary::translate(&image)?;
 translation.write_project(std::path::Path::new("recovered"), false)?;
 ```
 
+### Checking the wiring
+
+Every workspace export checks the generated Rust against the link graph before writing files. To check a saved workspace or compare two exports of the **same binary**, run
+
+```sh
+oxidise check recovered
+oxidise check recovered --against previous
+cargo check --manifest-path recovered/Cargo.toml --workspace --offline
+```
+
+The check parses the indexed Rust pages, follows the generated module exports and crate imports, and counts direct calls per caller and target. For binaries it also cross-checks the candidate ledger in `entries.tsv`. A missing definition, an extra call or a changed direct target fails the check. Folding identical branches can reduce the number of copies of a call. The comparison reports those differences too. `--against` compares guest addresses, so moving a function between crates or renaming it is fine.
+
+Keep the generated layout and reports intact. This check understands the emitter's import and call syntax. It compares counts, so it cannot tell whether two calls exchanged branches, whether arguments changed, or where a runtime pointer goes. Use [execution checks](#running-a-static-linux-executable) for observed paths.
+
 ### Running a static Linux executable
 
 For a trusted, statically linked i386 ELF (`ET_EXEC`), add an executable to the workspace.

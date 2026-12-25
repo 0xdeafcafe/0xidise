@@ -16,6 +16,7 @@ You'll need Rust and [Git LFS](https://git-lfs.com/). The twelve model files get
 ```sh
 git lfs pull
 cargo run --release -- binary app.exe
+cargo run --release -- check app-rust
 cargo check --manifest-path app-rust/Cargo.toml --workspace --offline
 ```
 

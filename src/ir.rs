@@ -35,7 +35,7 @@ pub use layouts::{LayoutIndex, LayoutInference};
 mod memory;
 mod naming;
 mod project;
-pub use project::Project;
+pub use project::{Project, Wiring, check_project};
 mod simplify;
 mod stack;
 mod suffix;

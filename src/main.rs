@@ -8,6 +8,27 @@ fn main() -> Result<(), String> {
     let mode = std::env::args().nth(1).unwrap_or_default();
     match mode.as_str() {
         "binary" => binary()?,
+        "check" => {
+            let args: Vec<_> = std::env::args_os().skip(2).collect();
+            let (dir, baseline) = match args.as_slice() {
+                [dir] => (dir, None),
+                [dir, flag, base] if flag == "--against" => (dir, Some(base)),
+                _ => return Err("Usage: oxidise check DIR [--against BEFORE]".into()),
+            };
+            let check = |p: &std::ffi::OsString| {
+                oxidise::ir::check_project(std::path::Path::new(p))
+                    .map_err(|e| format!("{}: {e}", std::path::Path::new(p).display()))
+            };
+            let result = check(dir)?;
+            if let Some(base) = baseline {
+                result.compare(&check(base)?).map_err(|e| e.to_string())?;
+                println!("Same definitions and direct call targets by guest address");
+            }
+            println!(
+                "{} definitions, {} direct calls, {} cross-crate calls checked",
+                result.functions, result.calls, result.cross_crate
+            );
+        }
         "trace" | "trace-guided" => trace(mode == "trace-guided")?,
         "probes" | "inputs" => {
             let mut xs = PROBES.to_vec();
@@ -46,7 +67,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }

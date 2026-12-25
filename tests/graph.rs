@@ -696,3 +696,63 @@ fn state_clusters_keep_writers_inside_and_index_both_call_boundaries() {
     index.global_access(6, 0x5000, true);
     assert_eq!(run("outside-writer", &[], &index).0.lines().count(), 1);
 }
+#[test]
+fn the_export_checks_same_signature_miswires_and_repeated_calls() {
+    use oxidise::ir::check_project;
+    use std::fs;
+    let mut graph = Linker::default()
+        .link_from([1, 2, 3], |id| {
+            let f = match id {
+                1 => node(
+                    vec![],
+                    Exit::Call {
+                        target: 2u32.into(),
+                        arguments: vec![Slot(0)],
+                        next: Box::new(edge(2).body),
+                    },
+                ),
+                _ => node(
+                    vec![Op::Binary(Add, Slot(0), id.into())],
+                    Exit::Return(Slot(1)),
+                ),
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-wiring-{}", std::process::id()));
+    graph.write_project(&dir).unwrap();
+    let check = check_project(&dir).unwrap();
+    assert_eq!((check.functions, check.calls), (3, 2));
+    let index = fs::read_to_string(dir.join("index.tsv")).unwrap();
+    let path = dir.join(index.lines().nth(1).unwrap().split('\t').nth(3).unwrap());
+    let source = fs::read_to_string(&path).unwrap();
+    let actual = format!("self::{}", graph.functions[&2].symbol);
+    let wrong = format!("self::{}", graph.functions[&3].symbol);
+    let edited = source.replacen(&actual, &wrong, 1);
+    assert_ne!(source, edited);
+    fs::write(&path, edited).unwrap();
+    assert!(
+        check_project(&dir)
+            .unwrap_err()
+            .to_string()
+            .contains("wiring mismatch at 00000001")
+    );
+    fs::write(&path, &source).unwrap();
+    // Even when a second export is internally consistent, comparing by
+    // guest address must catch a call that moved to another definition.
+    let caller = graph.functions.get_mut(&1).unwrap();
+    caller.source = caller.source.replacen(&actual, &wrong, 1);
+    caller.linked_targets[0] = 3;
+    let other = dir.join("retargeted");
+    graph.write_project(&other).unwrap();
+    let changed = check_project(&other).unwrap();
+    let diagnostic = changed.compare(&check).unwrap_err().to_string();
+    assert!(diagnostic.contains("direct calls changed at 00000001 to 00000002 (2 -> 1)"));
+    assert!(diagnostic.contains("direct calls changed at 00000001 to 00000003 (0 -> 1)"));
+    assert!(check.compare(&check).is_ok());
+    graph.functions.get_mut(&1).unwrap().linked_targets.pop();
+    let broken = dir.join("broken");
+    assert!(graph.write_project(&broken).is_err());
+    assert!(!broken.exists());
+    fs::remove_dir_all(dir).unwrap();
+}

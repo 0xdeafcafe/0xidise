@@ -417,6 +417,30 @@ struct State {
     flags: Option<Flags>,
 }
 
+// Chase only plain, same-width direct jumps. If both sides converge we
+// can continue on the fallthrough path after validating the condition.
+// Keep the original instructions on that path for budget and cycle checks.
+fn jump_destination(code: &BTreeMap<u32, Instruction>, mut pc: u32) -> u32 {
+    for _ in 0..16 {
+        let Some(i) = code.get(&pc) else {
+            break;
+        };
+        if i.ip32() != pc
+            || i.code_size() != CodeSize::Code32
+            || !i.is_jmp_short_or_near()
+            || !direct_branch(i)
+            || i.has_segment_prefix()
+            || i.has_repne_prefix()
+            || i.has_rep_prefix()
+            || i.has_lock_prefix()
+        {
+            break;
+        }
+        pc = i.near_branch32();
+    }
+    pc
+}
+
 pub(super) fn direct_branch(i: &Instruction) -> bool {
     (i.is_jmp_short_or_near()
         || i.is_jcc_short_or_near()
@@ -874,6 +898,12 @@ impl State {
                     }
                     _ => b.condition(i.condition_code())?,
                 };
+                if cx.profile.analysis.branch_joins
+                    && jump_destination(code, pc) == jump_destination(code, i.next_ip32())
+                {
+                    pc = i.next_ip32();
+                    continue;
+                }
                 if cx.profile.analysis.branch_joins
                     && depth < cx.profile.analysis.max_branch_depth
                     && let Some(join) = b.state.join(code, pc, i.next_ip32(), &path, depth, cx)
@@ -1815,6 +1845,22 @@ mod tests {
     }
 
     #[test]
+    fn converged_branches_keep_effects_and_avoid_expansion() {
+        let mut bytes = vec![0x85, 0xc0];
+        bytes.extend([0x74, 2, 0xeb, 0].repeat(40));
+        bytes.extend([0x8b, 0x01, 0xc3]);
+        let f = lower(&bytes).unwrap().compile_with_stack(LAYOUT).unwrap();
+        assert_eq!(f.source.matches("read(").count(), 1);
+        assert!(!f.source.contains("if "));
+        // LOOP decrements ECX even when its destination is the next instruction.
+        let f = lower(&[0xe2, 0, 0x89, 0xc8, 0xc3])
+            .unwrap()
+            .compile_with_stack(LAYOUT)
+            .unwrap();
+        assert!(f.source.contains("wrapping_sub"), "{}", f.source);
+    }
+
+    #[test]
     fn test_and_jumps_share_a_return_without_forming_a_cycle() {
         let f = lower(&[
             0x85, 0xc0, // test eax,eax
@@ -1849,7 +1895,8 @@ mod tests {
         long.push(0xc3);
         assert_eq!(lower(&long).unwrap_err(), "expanded instruction limit");
         let mut nested = vec![0x85, 0xc0];
-        nested.extend([0x74, 0].repeat(Profile::default().analysis.max_branch_depth + 1));
+        // The untaken arm changes EAX, so these branches cannot collapse.
+        nested.extend([0x74, 1, 0x40].repeat(Profile::default().analysis.max_branch_depth + 1));
         nested.push(0xc3);
         assert_eq!(lower(&nested).unwrap_err(), "branch nesting limit");
     }

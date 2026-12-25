@@ -7,7 +7,7 @@ description = "Local Rust candidate synthesis and differential checking for lift
 
 [features]
 domain-training = []
-cleanup-training = ["dep:syn"]
+cleanup-training = ["syn/extra-traits"]
 proposal-study = []
 
 [[example]]
@@ -26,7 +26,7 @@ test = true
 
 [dependencies]
 object = { version = "0.37.3", default-features = false, features = ["read", "std"] }
-syn = { version = "3", features = ["full", "visit", "extra-traits"], optional = true }
+syn = { version = "3", features = ["full", "visit"] }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 
 serde = { version = "1", features = ["derive"] }

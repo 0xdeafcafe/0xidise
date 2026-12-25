@@ -75,6 +75,31 @@ impl Expr {
     }
 }
 
+fn case_labels(ty: Type, mut labels: Vec<u64>) -> String {
+    labels.sort_unstable();
+    let mut patterns = Vec::new();
+    let mut it = labels.into_iter().peekable();
+    while let Some(lo) = it.next() {
+        let mut hi = lo;
+        while hi
+            .checked_add(1)
+            .is_some_and(|next| it.peek() == Some(&next))
+        {
+            hi = it.next().unwrap();
+        }
+        let first = literal(ty, lo).text;
+        if hi - lo >= 2 {
+            patterns.push(format!("{first}..={}", literal(ty, hi).text));
+        } else {
+            patterns.push(first);
+            if hi != lo {
+                patterns.push(literal(ty, hi).text);
+            }
+        }
+    }
+    patterns.join(" | ")
+}
+
 fn literal(t: Type, n: u64) -> Expr {
     let text = match t {
         Type::Bool => (n != 0).to_string(),
@@ -1636,13 +1661,15 @@ fn block(
             if let Some(cases) = cases {
                 writeln!(out, "{indent}match {} {{", resolve(cases.key, &scope).text).unwrap();
                 let arm_indent = format!("{inner}    ");
-                let fallthrough = flow::has_branch(cases.default.1)
+                let fallthrough = cases.defaults.is_empty()
+                    && flow::has_branch(cases.default.1)
                     && cases
                         .arms
                         .iter()
                         .all(|(_, _, _, p, _)| !flow::has_branch(p));
-                let mut arms = Vec::<(String, String)>::new();
-                for (ty, n, b, p, len) in cases.arms {
+                let key_ty = cases.arms[0].0;
+                let mut arms = Vec::<(Vec<u64>, String)>::new();
+                for (_, n, b, p, len) in cases.arms {
                     // Skipped comparisons account for slots but have no
                     // surviving uses. Preserve every arm's original indices.
                     scope.resize(len, None);
@@ -1656,19 +1683,27 @@ fn block(
                         &mut code,
                         if fallthrough { End::Guard } else { end },
                     );
-                    let label = literal(ty, n).text;
-                    if let Some((labels, _)) = arms.iter_mut().find(|(_, body)| *body == code) {
-                        write!(labels, " | {label}").unwrap();
+                    if p.link_depth() == 0
+                        && let Some((labels, _)) = arms.iter_mut().find(|(_, body)| *body == code)
+                    {
+                        labels.push(n);
                     } else {
-                        arms.push((label, code));
+                        arms.push((vec![n], code));
                     }
                 }
-                for (labels, code) in arms {
+                for (numbers, code) in arms {
+                    let labels = case_labels(key_ty, numbers);
                     if end == End::Value && !fallthrough && code.lines().count() == 1 {
                         writeln!(out, "{inner}{labels} => {},", code.trim()).unwrap();
                     } else {
                         writeln!(out, "{inner}{labels} => {{\n{code}{inner}}}").unwrap();
                     }
+                }
+                for (lo, hi, (b, p, len)) in cases.defaults {
+                    scope.resize(len, None);
+                    writeln!(out, "{inner}{lo}..={hi} => {{").unwrap();
+                    block(b, p, &scope, access, &arm_indent, out, end);
+                    writeln!(out, "{inner}}}").unwrap();
                 }
                 let (b, p, len) = cases.default;
                 scope.resize(len, None);

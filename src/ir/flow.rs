@@ -3,15 +3,97 @@
 use super::{validate::Plan, *};
 use std::collections::BTreeSet;
 
+type Destination<'a> = (&'a Block, &'a Plan, usize);
 pub(super) struct Cases<'a> {
     pub key: Value,
     pub arms: Vec<(Type, u64, &'a Block, &'a Plan, usize)>,
-    pub default: (&'a Block, &'a Plan, usize),
+    pub defaults: Vec<(u64, u64, Destination<'a>)>,
+    pub default: Destination<'a>,
+}
+
+// Large switch tables are lowered as unsigned splits with short equality
+// chains at the leaves. Collect exact labels first, then retain each region's
+// original fallback (including its check for a changed jump-table target).
+type Region<'a> = (u64, u64, &'a Block, &'a Plan);
+fn partitions<'a>(
+    block: &'a Block,
+    plan: &'a Plan,
+    root: bool,
+    key: &mut Option<Value>,
+    range: std::ops::Range<u64>,
+    regions: &mut Vec<Region<'a>>,
+) -> Option<()> {
+    let Exit::Branch {
+        condition: Value::Slot(test),
+        yes,
+        no,
+    } = &block.exit
+    else {
+        return None;
+    };
+    let start = plan.types.len() - block.ops.iter().filter(|op| op.produces_value()).count();
+    if *test < start
+        || plan.uses[*test] != 1
+        || (!root
+            && (block.ops.iter().any(|op| op.has_effect())
+                || (start..plan.types.len()).any(|i| i != *test && plan.uses[i] != 0)))
+    {
+        return None;
+    }
+    let op = block
+        .ops
+        .iter()
+        .filter(|op| op.produces_value())
+        .nth(*test - start)?;
+    if let Op::Binary(Binary::Ult, subject @ Value::Slot(_), Value::Literal(Type::U32, pivot)) = *op
+    {
+        if pivot <= range.start || pivot >= range.end || *key.get_or_insert(subject) != subject {
+            return None;
+        }
+        partitions(
+            yes,
+            &plan.children[0],
+            false,
+            key,
+            range.start..pivot,
+            regions,
+        )?;
+        partitions(no, &plan.children[1], false, key, pivot..range.end, regions)?;
+    } else {
+        regions.push((range.start, range.end, block, plan));
+    }
+    Some(())
+}
+
+pub(super) fn cases<'a>(block: &'a Block, plan: &'a Plan) -> Option<Cases<'a>> {
+    let mut key = None;
+    let mut regions = Vec::new();
+    partitions(block, plan, true, &mut key, 0..1u64 << 32, &mut regions)?;
+    if regions.len() == 1 {
+        return ladder(block, plan, 3);
+    }
+    let mut arms = Vec::new();
+    let mut defaults = Vec::new();
+    for (lo, hi, b, p) in regions {
+        let cases = ladder(b, p, 1)?;
+        if Some(cases.key) != key || cases.arms.iter().any(|(_, n, ..)| !(lo..hi).contains(n)) {
+            return None;
+        }
+        arms.extend(cases.arms);
+        defaults.push((lo, hi - 1, cases.default));
+    }
+    let default = defaults.pop()?.2;
+    Some(Cases {
+        key: key?,
+        arms,
+        defaults,
+        default,
+    })
 }
 
 // A chain of literal comparisons can share one match if every intervening
 // block does nothing else. The first block's operations still run normally.
-pub(super) fn cases<'a>(mut block: &'a Block, mut plan: &'a Plan) -> Option<Cases<'a>> {
+fn ladder<'a>(mut block: &'a Block, mut plan: &'a Plan, minimum: usize) -> Option<Cases<'a>> {
     let mut arms = Vec::new();
     let mut labels = BTreeSet::new();
     let mut key = None;
@@ -55,12 +137,13 @@ pub(super) fn cases<'a>(mut block: &'a Block, mut plan: &'a Plan) -> Option<Case
         block = children[1 - hit];
         plan = &plan.children[1 - hit];
     }
-    if arms.len() < 3 {
+    if arms.len() < minimum {
         return None;
     }
     Some(Cases {
         key: key?,
         arms,
+        defaults: Vec::new(),
         default: (block, plan, scope),
     })
 }

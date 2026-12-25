@@ -171,8 +171,12 @@ impl Scope {
                 returns = self.block(next, &plan.children[2], need_return, depth + 1);
                 // Fold only after simplifying each scope with its original
                 // slot numbering. Keep every effect in the selected arm.
-                if let Literal(Type::Bool, flag) = *condition {
-                    let arm = if flag == 0 { no } else { yes };
+                if yes == no || matches!(*condition, Literal(Type::Bool, _)) {
+                    let arm = if matches!(*condition, Literal(Type::Bool, 0)) {
+                        no
+                    } else {
+                        yes
+                    };
                     let start = self.aliases.len() - result_count;
                     if suffix::splice_yield(start, arm, next, depth) {
                         block.ops.append(&mut arm.ops);
@@ -273,7 +277,12 @@ impl Scope {
                         self.guards.remove(&i);
                     }
                     returns = left || right;
-                    if let Some(mut joined) = suffix::join(*condition, yes, no, plan) {
+                    if yes == no {
+                        // The parent has already evaluated all effects of the
+                        // test. Either arm uses the same slots and continuation.
+                        block.ops.append(&mut yes.ops);
+                        block.exit = std::mem::replace(&mut yes.exit, Exit::Return(*condition));
+                    } else if let Some(mut joined) = suffix::join(*condition, yes, no, plan) {
                         block.ops.append(&mut joined.ops);
                         block.exit = joined.exit;
                     }

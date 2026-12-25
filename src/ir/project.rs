@@ -5,12 +5,14 @@ mod domains;
 mod families;
 mod ownership;
 mod view_files;
+mod wiring;
 use super::{HOST_SOURCE, LinkedGraph, MEMORY_SOURCE, RecoveredStruct, RustFunction, symbols};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+pub use wiring::{Wiring, check_project};
 
 #[derive(Debug)]
 pub struct Project {
@@ -270,7 +272,7 @@ impl LinkedGraph {
         root.push_str("\n[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[dependencies]\nox_runtime = { path = \"crates/runtime\" }\n");
         let mut exports = String::from("pub use ::ox_runtime::*;\n");
         let mut readme = String::from(
-            "# Recovered Rust\n\nRun `cargo check --workspace --offline`. The root library re-exports every recovered function. [Index](index.tsv) maps guest addresses to source files and calls.\n\n[Guest interfaces](crates/runtime/src/lib.rs) define memory and external calls. Isolated crates can still access the same guest memory.\n\n",
+            "# Recovered Rust\n\nRun `oxidise check .` to audit direct calls and `cargo check --workspace --offline` to type-check the crates. The root library re-exports every recovered function. [Index](index.tsv) maps guest addresses to source files and calls.\n\n[Guest interfaces](crates/runtime/src/lib.rs) define memory and external calls. Isolated crates can still access the same guest memory.\n\n",
         );
         if let Some((_, rows)) = reports.iter().find(|(name, _)| *name == "frame_blocks.tsv")
             && rows.lines().nth(1).is_some()
@@ -533,6 +535,22 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             "/target/\n"
         };
         files.add(".gitignore", ignore.into());
+        let wiring = wiring::verify(
+            &files.source["index.tsv"],
+            files.source.get("entries.tsv").map(String::as_str),
+            |path| {
+                files
+                    .source
+                    .get(path)
+                    .map(|s| std::borrow::Cow::Borrowed(s.as_str()))
+                    .ok_or_else(|| invalid(format!("missing {path}")))
+            },
+        )?;
+        if wiring.functions != self.functions.len()
+            || wiring.cross_crate != project.cross_crate_calls
+        {
+            return Err(invalid("workspace wiring disagrees with linked graph"));
+        }
         files.save(dir, runner)?;
         Ok(project)
     }
