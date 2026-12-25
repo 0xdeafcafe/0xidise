@@ -4,9 +4,31 @@ use super::{validate::Plan, *};
 use Value::{Literal, Slot};
 use std::collections::HashMap;
 
+mod loop_masks;
+
 pub(super) fn run(input: &Function, plan: &Plan) -> Function {
+    let (output, recovered) = simplify(input, plan, plan.structure);
+    // Source recovery must preserve the transfer sites and host contracts
+    // of the ordinary simplifier. This guard keeps proof-driven readability
+    // rewrites from changing wiring through the linker.
+    if recovered {
+        let calls = link::transfer_shape(&output.body);
+        if calls != link::transfer_shape(&input.body) {
+            let (baseline, _) = simplify(input, plan, false);
+            if calls != link::transfer_shape(&baseline.body) {
+                return baseline;
+            }
+        }
+    }
+    output
+}
+
+fn simplify(input: &Function, plan: &Plan, structure: bool) -> (Function, bool) {
     let count = input.inputs.len();
     let mut scope = Scope {
+        structure,
+        recovered: false,
+        proving_loop: false,
         aliases: (0..count).map(Slot).collect(),
         definitions: vec![None; count],
         available: HashMap::new(),
@@ -14,12 +36,15 @@ pub(super) fn run(input: &Function, plan: &Plan) -> Function {
     };
     let mut output = input.clone();
     scope.block(&mut output.body, plan, true, 0);
-    output
+    (output, scope.recovered)
 }
 
 // Retain slot numbers so that the original type table remains valid. An
 // aliased operation becomes dead and disappears during final liveness.
 struct Scope {
+    structure: bool,
+    recovered: bool,
+    proving_loop: bool,
     aliases: Vec<Value>,
     definitions: Vec<Option<Op>>,
     available: HashMap<Op, Value>,
@@ -29,6 +54,27 @@ struct Scope {
 enum Fold {
     Alias(Value),
     Keep(Op),
+}
+
+fn literal_binary(kind: Binary, operand: Type, x: u64, y: u64, result: Type) -> Option<u64> {
+    use Binary::*;
+    let signed = |n| n ^ (1u64 << (operand.bits() - 1));
+    let bits = match kind {
+        And => x & y,
+        Or => x | y,
+        Xor => x ^ y,
+        Add => x.wrapping_add(y),
+        Sub => x.wrapping_sub(y),
+        Mul => x.wrapping_mul(y),
+        Eq => u64::from(x == y),
+        Ne => u64::from(x != y),
+        Ult => u64::from(x < y),
+        Ule => u64::from(x <= y),
+        Slt => u64::from(signed(x) < signed(y)),
+        Sle => u64::from(signed(x) <= signed(y)),
+        _ => return None,
+    };
+    Some(bits & result.mask())
 }
 
 impl Scope {
@@ -124,8 +170,16 @@ impl Scope {
                 .as_ref()
                 .and_then(|frame| frame.canonical(i))
                 .unwrap_or(mapped);
+            let folded = if self.structure
+                && let Some(fold) = self.boolean_arithmetic(mapped, plan.types[i], &plan.types)
+            {
+                self.recovered = true;
+                fold
+            } else {
+                self.fold(mapped, plan.types[i], &plan.types)
+            };
             let mut def = None;
-            let value = match self.fold(mapped, plan.types[i], &plan.types) {
+            let value = match folded {
                 Fold::Alias(v) => v,
                 Fold::Keep(new) => {
                     *op = new;
@@ -146,12 +200,28 @@ impl Scope {
         let result_count = block.exit.child_slots();
         match &mut block.exit {
             Exit::Loop { initial, body } => {
-                for v in initial {
+                for v in initial.iter_mut() {
                     *v = self.resolve(*v);
                     self.aliases.push(Slot(self.aliases.len()));
                     self.definitions.push(None);
                 }
-                self.block(body, &plan.children[0], true, depth + 1);
+                let nested = &plan.children[0];
+                let optimise = self.structure && !self.proving_loop;
+                if optimise {
+                    self.keep_loop_constants(body, nested, initial, depth + 1);
+                }
+                self.block(body, nested, true, depth + 1);
+                if optimise {
+                    let mut start = plan.types.len();
+                    if let Some(setup) = peel_loop_setup(start, initial, body) {
+                        self.recovered = true;
+                        start += setup.iter().filter(|op| op.produces_value()).count();
+                        block.ops.extend(setup);
+                    }
+                    self.recovered |=
+                        loop_masks::hoist(start, initial, body, &self.available, &mut block.ops)
+                            .is_some();
+                }
             }
             Exit::Join {
                 condition,
@@ -297,6 +367,44 @@ impl Scope {
         returns
     }
 
+    // Prove each initial constant independently. Under the assumption it
+    // remains constant on entry, every reachable back edge must preserve it.
+    fn keep_loop_constants(&mut self, body: &Block, plan: &Plan, initial: &[Value], depth: usize) {
+        if initial.len() > 16 || !initial.iter().any(|v| matches!(v, Literal(..))) {
+            return;
+        }
+        let mut budget = 256;
+        if !fits_loop_probe(body, &mut budget) {
+            return;
+        }
+        let start = self.aliases.len() - initial.len();
+        let mut proved = Vec::new();
+        self.proving_loop = true;
+        for (i, &value) in initial.iter().enumerate() {
+            if !matches!(value, Literal(..)) {
+                continue;
+            }
+            let slot = start + i;
+            let preserve = |updated| updated == value || updated == Slot(slot);
+            if preserves_latches(body, i, preserve) {
+                proved.push((slot, value));
+                continue;
+            }
+            let mut probe = body.clone();
+            self.aliases[slot] = value;
+            self.block(&mut probe, plan, true, depth);
+            self.aliases[slot] = Slot(slot);
+            if preserves_latches(&probe, i, preserve) {
+                proved.push((slot, value));
+            }
+        }
+        self.proving_loop = false;
+        self.recovered |= !proved.is_empty();
+        for (slot, value) in proved {
+            self.aliases[slot] = value;
+        }
+    }
+
     // For d = x - y, signed overflow is the sign bit of (x ^ y) & (x ^ d).
     // Only the exact same subtraction and operands justify replacing sign XOR
     // overflow with a signed comparison. A sign test alone is insufficient.
@@ -316,6 +424,73 @@ impl Scope {
         (self.def(a) == Some(Op::Binary(Xor, x, y))
             && self.def(b) == Some(Op::Binary(Xor, x, diff)))
         .then_some(Op::Binary(Slt, x, y))
+    }
+
+    // Evaluate both values of a shared predicate. Normalize one operation
+    // at a time so long arithmetic chains need only look up their inputs.
+    // Two different predicates cannot establish the same correlation.
+    fn boolean_arithmetic(&self, op: Op, ty: Type, types: &[Type]) -> Option<Fold> {
+        let Op::Binary(
+            kind @ (Binary::Add
+            | Binary::Sub
+            | Binary::Mul
+            | Binary::And
+            | Binary::Or
+            | Binary::Xor
+            | Binary::Eq
+            | Binary::Ne
+            | Binary::Ult
+            | Binary::Ule
+            | Binary::Slt
+            | Binary::Sle),
+            a,
+            b,
+        ) = op
+        else {
+            return None;
+        };
+        let operands = |value| {
+            if let Literal(t, n) = value {
+                return Some((t, None, [n, n]));
+            }
+            let Slot(slot) = value else { unreachable!() };
+            match self.def(value)? {
+                Op::Cast(Cast::ZeroExtend, Slot(i), t) if types[i] == Type::Bool => {
+                    Some((t, Some(Slot(i)), [1, 0]))
+                }
+                Op::Select {
+                    condition,
+                    yes: Literal(_, yes),
+                    no: Literal(_, no),
+                } => Some((types[slot], Some(condition), [yes, no])),
+                _ => None,
+            }
+        };
+        let (operand, left, [x, x0]) = operands(a)?;
+        let (_, right, [y, y0]) = operands(b)?;
+        if left.is_some() && right.is_some() && left != right {
+            return None;
+        }
+        let condition = left.or(right)?;
+        let yes = literal_binary(kind, operand, x, y, ty)?;
+        let no = literal_binary(kind, operand, x0, y0, ty)?;
+        Some(if yes == no {
+            Fold::Alias(Literal(ty, yes))
+        } else if ty == Type::Bool {
+            if yes == 1 {
+                Fold::Alias(condition)
+            } else {
+                self.fold(Op::Unary(Unary::Not, condition), ty, types)
+            }
+        } else if yes == 1 && no == 0 {
+            Fold::Keep(Op::Cast(Cast::ZeroExtend, condition, ty))
+        } else {
+            Fold::Keep(Op::Select {
+                condition,
+                yes: Literal(ty, yes),
+                no: Literal(ty, no),
+            })
+        })
     }
 
     fn fold(&self, op: Op, ty: Type, types: &[Type]) -> Fold {
@@ -355,16 +530,7 @@ impl Scope {
                 _ => Keep(op),
             },
             Op::Binary(k @ (And | Or | Xor | Add | Sub | Mul), Literal(_, x), Literal(_, y)) => {
-                let n = match k {
-                    And => x & y,
-                    Or => x | y,
-                    Xor => x ^ y,
-                    Add => x.wrapping_add(y),
-                    Sub => x.wrapping_sub(y),
-                    Mul => x.wrapping_mul(y),
-                    _ => unreachable!(),
-                };
-                Alias(Literal(ty, n & ty.mask()))
+                Alias(Literal(ty, literal_binary(k, ty, x, y, ty).unwrap()))
             }
             Op::Binary(k, a, b) if a == b => match k {
                 Sub | Xor | Ne | Ult | Slt => Alias(zero),
@@ -564,4 +730,107 @@ impl Scope {
             _ => Keep(op),
         }
     }
+}
+
+// A speculative pass visits the same declarations as the regular pass,
+// including nested bodies. Limit its work before cloning any part of the IR.
+fn fits_loop_probe(block: &Block, budget: &mut usize) -> bool {
+    let Some(left) = budget.checked_sub(block.ops.len() + 1) else {
+        return false;
+    };
+    *budget = left;
+    match &block.exit {
+        Exit::Branch { yes, no, .. } => fits_loop_probe(yes, budget) && fits_loop_probe(no, budget),
+        Exit::Join { yes, no, next, .. } => {
+            fits_loop_probe(yes, budget)
+                && fits_loop_probe(no, budget)
+                && fits_loop_probe(next, budget)
+        }
+        Exit::Call { next, .. } | Exit::CallMany { next, .. } | Exit::Loop { body: next, .. } => {
+            fits_loop_probe(next, budget)
+        }
+        _ => true,
+    }
+}
+
+fn preserves_latches(
+    block: &Block,
+    index: usize,
+    preserves: impl Fn(Value) -> bool + Copy,
+) -> bool {
+    match &block.exit {
+        Exit::Continue(values) => preserves(values[index]),
+        Exit::Branch {
+            condition: Literal(Type::Bool, flag),
+            yes,
+            no,
+        } => preserves_latches(if *flag == 0 { no } else { yes }, index, preserves),
+        Exit::Branch { yes, no, .. } => {
+            preserves_latches(yes, index, preserves) && preserves_latches(no, index, preserves)
+        }
+        Exit::Call { next, .. } | Exit::CallMany { next, .. } | Exit::Join { next, .. } => {
+            preserves_latches(next, index, preserves)
+        }
+        // A nested loop's back edges update its own parameters. Any
+        // return in that loop exits the function as a whole.
+        _ => true,
+    }
+}
+
+// A first-iteration guard can be removed when its setup runs once and
+// every reachable back edge leaves the flag in the other state. Splice
+// setup into the preheader and substitute the values it passes to the loop.
+fn peel_loop_setup(start: usize, initial: &mut Vec<Value>, body: &mut Block) -> Option<Vec<Op>> {
+    let Exit::Branch {
+        condition: Slot(flag),
+        yes,
+        no,
+    } = &mut body.exit
+    else {
+        return None;
+    };
+    if !body.ops.is_empty() {
+        return None;
+    }
+    let i = flag.checked_sub(start)?;
+    let &Literal(Type::Bool, active) = initial.get(i)? else {
+        return None;
+    };
+    let flag = *flag;
+    let inactive = Literal(Type::Bool, active ^ 1);
+    let (setup, repeat) = if active == 0 { (no, yes) } else { (yes, no) };
+    let Exit::Continue(values) = &setup.exit else {
+        return None;
+    };
+    if values[i] != inactive
+        || !preserves_latches(repeat, i, |next| next == inactive || next == Slot(flag))
+    {
+        return None;
+    }
+
+    let parameters = initial.len();
+    let setup_value = |value| match value {
+        Slot(n) if (start..start + parameters).contains(&n) => initial[n - start],
+        Slot(n) if n >= start + parameters => Slot(n - parameters),
+        _ => value,
+    };
+    suffix::renumber(setup, &setup_value, true).expect("loop setup has no nested exits");
+    let Exit::Continue(values) = &mut setup.exit else {
+        unreachable!()
+    };
+    *initial = std::mem::take(values);
+    let shift = setup.ops.iter().filter(|op| op.produces_value()).count();
+    suffix::renumber(
+        repeat,
+        &|value| match value {
+            Slot(n) if n == flag => inactive,
+            Slot(n) if n >= start => Slot(n + shift),
+            _ => value,
+        },
+        true,
+    )
+    .expect("all loop slots can be shifted");
+    let ops = std::mem::take(&mut setup.ops);
+    *body = std::mem::replace(repeat.as_mut(), Block::returning(inactive));
+    Some(ops)
 }

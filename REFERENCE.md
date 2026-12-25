@@ -124,8 +124,8 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.learned_islands` | Group related [workspace components](#splitting-the-output) and write `islands.tsv`. On by default. |
 | `analysis.jump_tables` | Lift [bounded jump tables](#jump-tables) into Rust. On by default. |
 | `analysis.stack_helpers` | Inline [frame helpers and stack probes](#image-and-calling-constraints) at direct calls. On by default. |
-| `analysis.structural_recovery` | `--recover-structure` enables [shared guest views and typed handles](#structural-recovery). Off by default. |
-| `analysis.learned_cleanup` | `--learned-cleanup` enables [checked vector expressions](#learned-cleanup). Off by default. |
+| `analysis.structural_recovery` | `--recover-structure` enables [shared guest views and typed handles](#structural-recovery). On for workspace exports without a profile. Off by default in profiles and on stdout. |
+| `analysis.learned_cleanup` | `--learned-cleanup` enables [checked vector expressions](#learned-cleanup). On for workspace exports without a profile. Off by default in profiles and on stdout. |
 | `analysis.learned_reconstruction` | `--learned-reconstruction` enables [experimental x87 signature recovery](#learned-reconstruction). Off by default. |
 | `analysis.frame_blocks` | `--frame-blocks` also exports [continuations](#candidates) with a known stack depth. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
@@ -260,6 +260,31 @@ Only completed reference returns count in the main table. A separate check runs 
 
 Unsupported instructions, indirect transfers and exceeded limits can leave an input unchecked. For each completed run, the generated Rust must match EAX, ordered accesses and final bytes. Failing each access in turn must produce the same trace up to the fault and preserve only earlier writes. This checks standalone functions on those inputs. It doesn't test host implementations or boot a game.
 
+### Editable stubs
+
+```sh
+oxidise binary app.exe --stubs --out app-rust
+```
+
+`--stubs` is shorthand for `--bridge-calls --hooks` on a workspace export.
+Add `--externals api.toml` for signatures you know. With surviving host calls,
+the workspace includes [STUBS.md](src/binary/externals/STUBS.md), `stubs.tsv`
+and `crates/runtime/src/stubs/`. The standalone `--stdout` path has no sidecar files.
+
+The TSV lists one endpoint per declared import in use, direct guest target,
+or surviving indirect site and cleanup pair. Join `callers` with `index.tsv`
+by address. The index is an export snapshot. For a call through a pointer,
+`slot` records a known absolute operand and `label` may include a PE import
+name or ordinal. These hints never supply a signature. A site may dispatch to
+many targets. Inspect the actual target before acting.
+
+Use `Hooks` to run the endpoints. Explicit bindings and fallbacks take priority.
+An untouched stub declines the call with `Ok(None)`. The host reports the
+missing call. Return `Ok(Some(value))` to handle a case or propagate a memory
+error. Guest results still pass through the register and continuation checks.
+Functions skipped during lifting stay in `entries.tsv`. Stubs do not count as
+translated functions or supply missing services.
+
 ### Guest calls
 
 Pass `--bridge-calls` or set the profile option below. Add `--hooks` to generate a registry for the guest addresses. You can combine it with typed imports.
@@ -375,7 +400,7 @@ Signed import results use decimal `i32`. Addresses, unsigned results and guest E
 
 When the graph contains record views, `view_fields.tsv` distinguishes `read_only`, `one_writer` and `shared_writers` by distinct emitted functions. A read-modify-write appears in both lists. The offsets are bytes. Aliases, host calls and missing functions prevent inferring exclusive Rust ownership from a single observed writer.
 
-Pass `--recover-structure` on a binary or use `Linker::with_structural_recovery(&index)` with `link_named` and your symbols. Supply callback addresses with `StringIndex::callback_table_at`. An unordered list alone can't establish positions.
+Use `--recover-structure` to opt in with a profile or on stdout or use `Linker::with_structural_recovery(&index)` with `link_named` and your symbols. Supply callback addresses with `StringIndex::callback_table_at`. An unordered list alone can't establish positions.
 
 The [structural role model](TRAINING.md#training-structural-roles) can suggest names for float bits, integer divisors, masked handles and either side of a copy. The values keep their original types. Explicit labels and evidence for stack argument direction take priority.
 
@@ -389,11 +414,11 @@ The descriptor stores no guest values. Changes are visible on the [next lookup](
 
 A [shared field copy](src/ir/relations/transfer.rs) takes a single destination when all members agree on the offsets. Independent addresses keep the array form. The exporter folds a lookup into the copy only if the copy alone consumes the result and no effect separates them. Aliased fields still read and write in the original order. Only a function that clears and fills one returned record with no other writes or calls qualifies as `write_record`.
 
-[`Memory::read_arg(stack, position)`](src/ir/memory.rs) counts from one for a 32-bit stack with a four-byte return address and four-byte slots. For aligned four-byte locals, `read_local(stack, depth)` and `write_local(stack, depth, value)` use a byte depth below the entry stack pointer. The exporter only hides address arithmetic when every use is covered. These helpers still access guest memory every time. Other layouts keep explicit byte offsets. `clear_words` writes consecutive four-byte zeros and stops at the first fault. Repeated passes remain visible. Adapters overriding these defaults must preserve the same ordered accesses and errors.
+[`Memory::read_arg(stack, position)`](src/ir/memory.rs) counts from one for a 32-bit stack with a four-byte return address and four-byte slots. For aligned four-byte locals, `read_local(stack, depth)` and `write_local(stack, depth, value)` use a byte depth below the entry stack pointer. `write_locals` saves consecutive words towards lower addresses. `read_locals` restores them towards higher addresses. The first fault ends the sequence. These helpers still access guest memory every time. Other layouts keep explicit byte offsets. `clear_words` replaces unrolled clears and single-store countdown loops with an exact four-byte stride. It stops at the first fault. Repeated passes remain visible. Adapters overriding these defaults must preserve the same ordered accesses and errors.
 
 ## Learned cleanup
 
-Enable `--learned-cleanup` on a binary or use `Linker::with_learned_cleanup()` with your own IR. It works independently of x87 recovery. The [classifier](TRAINING.md#training-vector-cleanup) chooses between leaving a sum alone and suggesting `Float32::dot`, `length_squared` or `distance_squared`. Scores below 0.8 leave the sum alone.
+Use `--learned-cleanup` to opt in with a profile or on stdout or use `Linker::with_learned_cleanup()` with your own IR. It works independently of x87 recovery. The [classifier](TRAINING.md#training-vector-cleanup) chooses between leaving a sum alone and suggesting `Float32::dot`, `length_squared` or `distance_squared`. Scores below 0.8 leave the sum alone.
 
 The [emitter check](src/ir/cleanup.rs) requires two to four quiet binary32 products added left to right in one block. It keeps both operand orders, starts with the first product and rounds at each operation. A squared length needs identical operands in every product. A squared distance also needs a subtraction per lane. When another calculation uses a difference, the emitter keeps the binding and computes the squared length of the differences. Shared products and partial sums stay available. Memory operations remain in place.
 
@@ -471,7 +496,7 @@ A learned group inherits an existing topic when available. Otherwise four or mor
 
 With an index, [packaging](src/ir/project/domains.rs) can split a mixed group into domain crates. A function can borrow a placement from its direct neighbours if their known topics agree and it has at most eight neighbours. The hint stops after one hop. Another [signal](src/ir/project/families.rs) is a callback at the same relative slot after three or more distinct labels that share a phrase. The callbacks must also share a low-fanout callee.
 
-A call adds a directed dependency. Sharing a private view or referring to another private view ties both sides together. The exporter merges strongly connected components of the proposed crates, then pools unnamed helpers without introducing cycles. `dependencies.tsv` maps each proposal to its final crate and lists outgoing calls and private type constraints. A one-way call can cross a crate boundary.
+A recovered record used by independent crates lives in `crates/runtime/src/shared_views.rs` if it has no typed pointers to or from other views. A call adds a directed dependency. Sharing a private view or referring to another private view ties both sides together. The exporter merges strongly connected components of the proposed crates, then pools unnamed helpers without introducing cycles. `dependencies.tsv` maps each proposal to its final crate and lists outgoing calls and private type constraints. A one-way call can cross a crate boundary.
 
 Look under `src/modules/` for named functions, `src/sections/` for inferred groups and operations, and `src/views/` for guest memory layouts. Pages split at 32 functions or about 48 KiB, keeping individual functions intact. Each crate with views has a `memory.md` linking byte offsets, types and access modes to their consumers. With `--recover-structure`, a private single-user view can take its consumer’s module name. Distinct layouts keep distinct names. Views can overlap, so their names imply no exclusive ownership.
 

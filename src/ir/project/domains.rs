@@ -305,10 +305,27 @@ pub(super) fn arrange<'a>(
             edges.get_mut(right).unwrap().insert(left.into());
         }
     };
+    // Structural recovery can identify a common record in otherwise
+    // independent domains. Its methods depend only on runtime primitives.
+    // Keep typed pointer chains and private user layouts in their owners.
+    let families: BTreeSet<_> = graph.relations.iter().map(|r| r.view.as_str()).collect();
+    let children: BTreeSet<_> = views
+        .iter()
+        .flat_map(|v| v.fields.iter().filter_map(|f| f.pointee.as_deref()))
+        .collect();
+    let mut shared_records = Vec::new();
     let mut definitions = BTreeMap::new();
     for &view in &views {
         let mut users = view.functions.iter().filter_map(|id| owner.get(id));
         if let Some(first) = users.next() {
+            if families.contains(view.name.as_str())
+                && !children.contains(view.name.as_str())
+                && view.fields.iter().all(|f| f.pointee.is_none())
+                && users.clone().any(|other| other != first)
+            {
+                shared_records.push(view);
+                continue;
+            }
             definitions.insert(&view.name, first);
             for other in users {
                 tie(first, other);
@@ -392,6 +409,23 @@ pub(super) fn arrange<'a>(
             merged.views.extend(unit.views);
             merged.sections.extend(unit.sections);
             merged.pages.extend(unit.pages);
+        }
+    }
+    // Only publish records still crossing a crate boundary after genuine
+    // call cycles have been condensed.
+    let final_owners: BTreeMap<_, _> = result
+        .iter()
+        .flat_map(|(name, unit)| unit.functions.keys().map(move |id| (*id, name.clone())))
+        .collect();
+    for view in shared_records {
+        let users: BTreeSet<_> = view.functions.iter().map(|id| &final_owners[id]).collect();
+        for name in &users {
+            let unit = result.get_mut(*name).unwrap();
+            if users.len() == 1 {
+                unit.views.push(view);
+            } else {
+                unit.shared_views.insert(&view.name, view);
+            }
         }
     }
     result

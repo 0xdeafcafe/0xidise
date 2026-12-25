@@ -67,7 +67,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -77,11 +77,12 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
     let mut reference = None;
+    let mut stubs = false;
     let mut frames = false;
     let mut learned = false;
     let mut cleanup = false;
@@ -118,6 +119,9 @@ fn binary() -> Result<(), String> {
         } else if flag == "--bridge-calls" && !bridge {
             bridge = true;
             continue;
+        } else if flag == "--stubs" && !stubs {
+            stubs = true;
+            continue;
         } else if flag == "--hooks" && !hooks {
             hooks = true;
             continue;
@@ -136,6 +140,11 @@ fn binary() -> Result<(), String> {
             return Err(format!("duplicate option {}", flag.display()));
         }
     }
+    if stdout && stubs {
+        return Err("--stubs requires workspace output".into());
+    }
+    hooks |= stubs;
+    bridge |= stubs;
     if stdout && linux_runner {
         return Err("--linux-runner requires workspace output".into());
     }
@@ -144,6 +153,12 @@ fn binary() -> Result<(), String> {
     }
     if stdout && output.is_some() {
         return Err("choose --out DIR or --stdout".into());
+    }
+    // Normal workspace exports use the readability passes. An explicit
+    // profile remains authoritative, as does the raw stdout workflow.
+    if !stdout && config.is_none() {
+        structure = true;
+        cleanup = true;
     }
     let mut profile = if let Some(file) = config {
         let text =
@@ -285,6 +300,13 @@ fn binary() -> Result<(), String> {
             project.cross_crate_calls,
             dir.join("README.md").display()
         );
+        if hooks && !result.graph.boundaries.is_empty() {
+            eprintln!(
+                "Editable stubs in {}. See {}",
+                dir.join("stubs.tsv").display(),
+                dir.join("STUBS.md").display()
+            );
+        }
         if linux_runner {
             eprintln!(
                 "Linux runner uses separate Rust blocks. Keep src/load_*.bin private. Set OX_CHECK=1 at runtime to check eligible library calls."

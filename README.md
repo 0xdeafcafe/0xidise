@@ -62,26 +62,28 @@ The [recogniser](src/ir/transforms.rs) found one such routine across the four ga
 
 ## Where does it go?
 
-Here's part of the Halo 2 workspace with `--learned-reconstruction --learned-cleanup --recover-structure`.
+Here's part of the Halo 2 workspace with `--stubs --learned-reconstruction`.
 
 ```text
 halo2-rust/
 ├── Cargo.toml
 ├── src/lib.rs                         re-exports the recovered functions
 ├── crates/
-│   ├── runtime/                       memory and host interfaces
+│   ├── runtime/src/
+│   │   ├── lib.rs                     memory and host interfaces
+│   │   └── shared_views.rs            records used across crates
 │   ├── shared/src/sections/vectors.rs
 │   ├── state_00510a0c/                two writers, no reliable domain name
 │   ├── topic_engine_globals/
-│   ├── topic_player/
-│   │   ├── memory.md                  offsets, types and access modes
-│   │   ├── state.md                   fixed addresses and their users
-│   │   └── src/
-│   │       ├── modules/player/
-│   │       └── views/player.rs        PlayerFields and PlayerView
-│   └── group_projectile_turret_weapon/src/
-│       ├── modules/{projectile,turret,weapon}.rs
-│       └── views/{projectile,shared,turret,weapon}.rs
+│   ├── topic_projectile/
+│   ├── topic_turret/
+│   └── topic_weapon/
+│       ├── memory.md                  offsets, types and access modes
+│       ├── state.md                   fixed addresses and their users
+│       └── src/
+│           ├── modules/weapon/
+│           ├── sections/weapon.rs      inferred from nearby functions
+│           └── views/weapon.rs
 ├── index.tsv                          address → crate, file, line and calls
 ├── islands.tsv                        evidence for grouping functions
 ├── dependencies.tsv                   which crates had to stay together
@@ -90,13 +92,13 @@ halo2-rust/
 └── entries.tsv                        what got through and what didn't
 ```
 
-Player calls into engine globals, so Cargo gets a path dependency.
+Weapon calls into engine globals, so Cargo gets a path dependency.
 
 ```toml
 ox_topic_engine_globals = { path = "../topic_engine_globals" }
 ```
 
-Projectile, turret and weapon all use the same private record. They share a crate and keep their own files. If two proposed crates call back into each other, [the exporter](src/ir/project/domains.rs) keeps those together too.
+Projectile, turret and weapon use the same four-field record. It lives in `runtime`, so each gets its own crate. When two crates call back into each other, [the exporter](src/ir/project/domains.rs) keeps them together.
 
 In Halo 2, `000167a0` and `0001bd50` never call each other, but they touch ten of the same globals. The [two grouping models](TRAINING.md#training-the-island-model) put them and two neighbours in `group_000167a0`. `islands.tsv` shows why.
 
@@ -168,17 +170,17 @@ flowchart TD
 
 Experimental `--learned-reconstruction` lets a network suggest how many values a function takes and returns on the x87 stack. The lifter [checks the suggestion](REFERENCE.md#learned-reconstruction) before using it. See `proposals.tsv` for the ones it rejected.
 
-Add [`--learned-cleanup`](REFERENCE.md#learned-cleanup) to let a second pass spot vector maths. It learnt from [Rust projects and games](TRAINING.md#training-vector-cleanup). This is the same calculation, in the same order.
+Workspace exports run [structural recovery](REFERENCE.md#structural-recovery) and [vector cleanup](REFERENCE.md#learned-cleanup) by default. An explicit profile controls both. The second pass spots vector maths. It learnt from [Rust projects and games](TRAINING.md#training-vector-cleanup). This is the same calculation, in the same order.
 
 ```rust
 // Before
 let sum = Float32::add(Float32::mul(x, x), Float32::mul(y, y));
 
-// With --learned-cleanup
+// After
 let length_squared = Float32::length_squared([x, y]);
 ```
 
-Three Halo 2 callbacks copy the same four fields. With [`--recover-structure`](REFERENCE.md#structural-recovery) they share one implementation. Here's the body of `weapon::write_record`.
+Three Halo 2 callbacks copy the same four fields. They share one implementation. Here's the body of `weapon::write_record`.
 
 ```rust
 let destination = memory.read_arg(stack, 3)?;
@@ -186,7 +188,7 @@ for _ in 0..2 {
     memory.clear_words(destination, 4)?;
 }
 let handle = memory.read_arg(stack, 1)?;
-RecordFields::copy_from(memory, RECORDS, handle, destination)?;
+RecordFields3::copy_from(memory, RECORDS, handle, destination)?;
 Ok(destination)
 ```
 
@@ -196,7 +198,9 @@ Yes, it clears the same four words twice. Either pass can fault. The [network](T
 
 ## What if I don't have the DLL?
 
-Give 0xidise [the signature](examples/hooks/externals.toml) with `--externals api.toml`. Add `--hooks` if you want to swap handlers while the program's running.
+Run `oxidise binary app.exe --stubs`. You get editable Rust for unresolved calls the exporter can route. Hand [the guide](src/binary/externals/STUBS.md) and `stubs.tsv` to a coding agent. Each row points to a function to implement and the callers to check. Untouched stubs return an error. Conversion runs offline.
+
+Know [the signature](examples/hooks/externals.toml)? Pass `--externals api.toml` for a typed endpoint. Add `--hooks` if you want to swap handlers while the program's running.
 
 ```rust
 // Missing calls return an error by default.

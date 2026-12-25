@@ -1,3 +1,5 @@
+mod epilogue;
+mod structured;
 use super::{validate::Plan, *};
 use std::fmt::Write;
 
@@ -504,13 +506,49 @@ fn loop_bindings(body: &Block, start: usize, bindings: &mut [LoopBinding]) {
 
 // A guard must leave the current path explicitly. At the end of a loop
 // body a back edge can instead fall through, after its parallel updates.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum End<'a> {
     Value,
     Guard,
     Iteration,
-    While { after: &'a Block, start: usize },
+    While {
+        after: &'a Block,
+        start: usize,
+    },
     Yield(&'a [usize]),
+    Decision(&'a epilogue::Epilogue<'a>),
+    LoopExit {
+        epilogue: &'a epilogue::Epilogue<'a>,
+        guard: bool,
+    },
+}
+
+impl<'a> End<'a> {
+    fn epilogue(self) -> Option<&'a epilogue::Epilogue<'a>> {
+        match self {
+            Self::Decision(epilogue) | Self::LoopExit { epilogue, .. } => Some(epilogue),
+            _ => None,
+        }
+    }
+
+    fn guard(self) -> Self {
+        match self {
+            Self::LoopExit { epilogue, .. } => Self::LoopExit {
+                epilogue,
+                guard: true,
+            },
+            _ => Self::Guard,
+        }
+    }
+
+    fn decision_value(self, out: &mut String, indent: &str, value: &str) {
+        match self {
+            Self::Decision(_) => writeln!(out, "{indent}{value}").unwrap(),
+            Self::LoopExit { .. } if value == "()" => writeln!(out, "{indent}break;").unwrap(),
+            Self::LoopExit { .. } => writeln!(out, "{indent}break {value};").unwrap(),
+            _ => unreachable!(),
+        }
+    }
 }
 
 fn resolve(v: Value, scope: &[Option<Expr>]) -> Expr {
@@ -668,8 +706,7 @@ impl Compact {
                 _ => continue,
             };
             if let Value::Slot(slot) = address
-                && slot >= outer
-                && frame.word_local(address).is_some()
+                && let Some(local) = frame.word_local(address)
                 && !plan.fields.contains_key(&index)
                 && !plan.lookups.contains_key(&index)
                 && !self.clears.contains_key(&index)
@@ -678,6 +715,14 @@ impl Compact {
                     .as_ref()
                     .is_some_and(|t| t.hidden.contains(&index))
             {
+                // Reuse a known displacement across arms and calls without
+                // hiding the address. It may also be passed as a raw pointer.
+                if slot < outer
+                    || plan.children.iter().any(|child| child.uses[slot] != 0)
+                    || matches!(&body.exit, Exit::Call { arguments, .. } | Exit::CallMany { arguments, .. } | Exit::TailCall { arguments, .. } if arguments.contains(&address))
+                {
+                    self.locals.insert(slot, local);
+                }
                 *covered.entry(slot).or_default() += 1;
             }
         }
@@ -782,6 +827,34 @@ fn compact(
     result
 }
 
+fn guard_check(op: Op, scope: &[Option<Expr>], indent: &str, out: &mut String) -> bool {
+    let (actual, expected, error) = match op {
+        Op::CheckTarget { actual, expected } => (
+            resolve(actual, scope).text,
+            format!("{expected:#010x}u32"),
+            "TargetError",
+        ),
+        Op::CheckFrame { actual, expected } => (
+            resolve(actual, scope).text,
+            resolve(expected, scope).text,
+            "FrameError",
+        ),
+        _ => return false,
+    };
+    guard_error(&actual, &expected, error, indent, out);
+    true
+}
+
+fn guard_error(actual: &str, expected: &str, error: &str, indent: &str, out: &mut String) {
+    writeln!(out, "{indent}if {actual} != {expected} {{").unwrap();
+    writeln!(
+        out,
+        "{indent}    return Err({error} {{ expected: {expected}, actual: {actual} }}.into());"
+    )
+    .unwrap();
+    writeln!(out, "{indent}}}").unwrap();
+}
+
 fn block(
     body: &Block,
     plan: &Plan,
@@ -798,26 +871,78 @@ fn block(
         return;
     }
     let finish = |out: &mut String, text: &str| {
-        if end != End::Value {
+        if !matches!(end, End::Value) {
             writeln!(out, "{indent}return {text};").unwrap();
         } else {
             writeln!(out, "{indent}{text}").unwrap();
         }
     };
+    let epilogue = end.epilogue();
+    let arm = epilogue.and_then(|e| e.arm(plan));
     let cases = flow::cases(body, plan);
-    let summary = interval::recognise(body, plan);
-    let cleanups = cleanup::actions(body, plan, outer.len());
-    let indices = if plan.structure {
+    let summary = epilogue
+        .is_none()
+        .then(|| interval::recognise(body, plan))
+        .flatten();
+    let own_epilogue = if epilogue.is_none()
+        && cases.is_none()
+        && summary.is_none()
+        && matches!(body.exit, Exit::Branch { .. } | Exit::Loop { .. })
+    {
+        epilogue::Epilogue::find(body, plan, outer.len(), access)
+    } else {
+        None
+    };
+    let cleanups = if arm.is_none() {
+        cleanup::actions(body, plan, outer.len())
+    } else {
+        Default::default()
+    };
+    let indices = if plan.structure && arm.is_none() {
         handles::actions(body, plan, outer.len())
     } else {
         Default::default()
     };
+    let ordered = if arm.is_none() {
+        structured::ordered_tests(body, plan, outer.len())
+    } else {
+        Default::default()
+    };
     let mut compact = compact(body, plan, outer.len(), &indices);
+    if let Some(epilogue) = epilogue.or(own_epilogue.as_ref()) {
+        compact.hidden.extend(epilogue.elided(plan));
+    }
+    if !ordered.is_empty() {
+        for (i, op) in body.ops.iter().filter(|op| op.produces_value()).enumerate() {
+            if ordered.contains_key(&(outer.len() + i))
+                && let Op::Binary(_, Value::Slot(a), Value::Slot(b)) = op
+            {
+                compact.hidden.extend([*a, *b]);
+            }
+        }
+    }
     if plan.structure && matches!(access, Access::Memory(_)) {
         compact.stack_locals(body, plan, outer.len());
     }
+    let cleanup_start = arm.and_then(|a| a.cleanup_start);
+    let runs = structured::StackRuns::find(body, plan, &compact, cleanup_start);
     let mut scope = outer.to_vec();
     let last_access = body.ops.iter().rposition(|op| op.has_effect());
+    // Construct a consumed record at the load site. Raw uses can still
+    // access the same guest address via the view's transparent word.
+    let mut records = std::collections::BTreeMap::new();
+    if plan.structure {
+        for (&index, site) in &plan.fields {
+            if site.slot >= outer.len() {
+                records.entry(site.slot).or_insert_with(|| {
+                    plan.labels
+                        .get(&index)
+                        .and_then(|label| label.owner.clone())
+                        .unwrap_or_else(|| site.name())
+                });
+            }
+        }
+    }
     let addresses: std::collections::BTreeMap<_, _> = plan
         .labels
         .iter()
@@ -829,6 +954,21 @@ fn block(
     for (index, &op) in body.ops.iter().enumerate() {
         if summary.as_ref().is_some_and(|s| index >= s.start) {
             break;
+        }
+        if cleanup_start.is_some_and(|start| index >= start && op.has_effect()) {
+            if op.produces_value() {
+                scope.push(None);
+            }
+            continue;
+        }
+        if arm.is_some_and(|arm| op.produces_value() && arm.dead.contains(&scope.len())) {
+            scope.push(None);
+            continue;
+        }
+        if let Access::Memory(memory) = access
+            && runs.emit(index, plan, &mut scope, memory, indent, out)
+        {
+            continue;
         }
         if let Op::Wide {
             address,
@@ -994,19 +1134,7 @@ fn block(
             scope.push(None); // first field load
             continue;
         }
-        if let Op::CheckTarget { actual, expected } = op {
-            let actual = resolve(actual, &scope).text;
-            writeln!(out, "{indent}if {actual} != {expected:#010x}u32 {{").unwrap();
-            writeln!(out, "{indent}    return Err(TargetError {{ expected: {expected:#010x}u32, actual: {actual} }}.into());").unwrap();
-            writeln!(out, "{indent}}}").unwrap();
-            continue;
-        }
-        if let Op::CheckFrame { actual, expected } = op {
-            let actual = resolve(actual, &scope).text;
-            let expected = resolve(expected, &scope).text;
-            writeln!(out, "{indent}if {actual} != {expected} {{").unwrap();
-            writeln!(out,"{indent}    return Err(FrameError {{ expected: {expected}, actual: {actual} }}.into());").unwrap();
-            writeln!(out, "{indent}}}").unwrap();
+        if guard_check(op, &scope, indent, out) {
             continue;
         }
         if op == Op::StoreFence {
@@ -1032,7 +1160,8 @@ fn block(
                 writeln!(out, "{indent}{view}.set_{field}({name}, {})?;", value.text).unwrap();
                 continue;
             }
-            if let Value::Slot(addr) = address
+            if value.ty == Type::U32
+                && let Value::Slot(addr) = address
                 && let Some(&(base, depth)) = compact.locals.get(&addr)
             {
                 let stack = resolve(Value::Slot(base), &scope).text;
@@ -1138,10 +1267,11 @@ fn block(
                 Access::Reader => format!("{name}.slot_address_with(&mut read)"),
                 _ => unreachable!(),
             })
-        } else if let Access::Memory(memory) = access
+        } else if field.is_none()
+            && let Access::Memory(memory) = access
             && let Op::Load {
                 address: Value::Slot(addr),
-                ..
+                ty: Type::U32,
             } = op
             && let Some(&(base, depth)) = compact.locals.get(&addr)
         {
@@ -1154,7 +1284,6 @@ fn block(
                 address: Value::Slot(addr),
                 ty: Type::U32,
             } = op
-            && plan.uses[addr] == 1
             && let Some((base, n)) = plan
                 .frame
                 .as_ref()
@@ -1186,6 +1315,7 @@ fn block(
         // All remaining operations are pure and unused if this load is
         // returned directly. Earlier reads must still run in order.
         if returned
+            && arm.is_none()
             && last_access == Some(index)
             && let Op::Load {
                 address,
@@ -1197,7 +1327,19 @@ fn block(
             return;
         }
         let mut reduction_name = None;
-        let mut expr = if let Some(&handles::Action::Index {
+        let mut expr = if let Some(&(a, b)) = ordered.get(&i) {
+            let lhs = resolve(a, &scope).as_float();
+            let rhs = resolve(b, &scope).as_float();
+            Expr {
+                text: format!("{lhs} <= {rhs}"),
+                ty,
+                atomic: false,
+                float: None,
+                signed: None,
+                inverse: None,
+                view: None,
+            }
+        } else if let Some(&handles::Action::Index {
             handle,
             mask,
             stride,
@@ -1272,6 +1414,22 @@ fn block(
             scope.push(Some(expr));
             continue;
         }
+        if matches!(op, Op::Load { ty: Type::U32, .. })
+            && let Some(view) = records.get(&i)
+            && !compact.table_slots.contains_key(&i)
+        {
+            let prefix = if plan.lookups.contains_key(&index) {
+                "entry"
+            } else {
+                "record"
+            };
+            let name = fresh_name(prefix, &scope);
+            writeln!(out, "{indent}let {name} = {view}({});", expr.text).unwrap();
+            expr.text = format!("{name}.0");
+            expr.view = Some(name);
+            scope.push(Some(expr));
+            continue;
+        }
         if load && plan.uses[i] == 0 {
             writeln!(out, "{indent}let _ = {};", expr.text).unwrap();
             scope.push(None);
@@ -1283,12 +1441,24 @@ fn block(
                 .name(Value::Slot(i), 1)
                 .map(|name| format!("{name}_addr")),
         });
+        // The entry stack pointer is immutable. A canonical displacement
+        // can stay inline even across branches and call continuations.
+        if plan.structure
+            && !load
+            && plan
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.canonical(i) == Some(op))
+        {
+            scope.push(Some(expr));
+            continue;
+        }
         if load
             || plan.uses[i] > 1
             || (!returned
                 && (reduction_name.is_some()
                     || (!plan.structure && location.is_some())
-                    || expr.text.len() > 56))
+                    || (expr.text.len() > 56 && !ordered.contains_key(&i))))
         {
             let prefix = (load && compact.handles.contains(&i))
                 .then_some("handle")
@@ -1396,6 +1566,39 @@ fn block(
             body: inner,
         } => {
             let start = scope.len();
+            if plan.structure
+                && let Access::Memory(memory) = access
+                && let Some((after, continuation)) = structured::clear_loop(
+                    inner,
+                    &plan.children[0],
+                    initial,
+                    &mut scope,
+                    memory,
+                    indent,
+                    out,
+                )
+            {
+                if let Some(epilogue) = own_epilogue {
+                    let (binding, names) = epilogue.binding(&scope);
+                    let nested = format!("{indent}    ");
+                    writeln!(out, "{indent}{binding}{{").unwrap();
+                    block(
+                        after,
+                        continuation,
+                        &scope,
+                        access,
+                        &nested,
+                        out,
+                        End::Decision(&epilogue),
+                    );
+                    writeln!(out, "{indent}}};").unwrap();
+                    let result = epilogue.finish(&names, &scope[..start], access, indent, out);
+                    finish(out, &result);
+                } else {
+                    block(after, continuation, &scope, access, indent, out, end);
+                }
+                return;
+            }
             let mut bindings = vec![LoopBinding::default(); initial.len()];
             loop_bindings(inner, start, &mut bindings);
             for (i, &value) in initial.iter().enumerate() {
@@ -1429,6 +1632,26 @@ fn block(
             }
             let header = &plan.children[0];
             let nested = format!("{indent}    ");
+            if let Some(epilogue) = own_epilogue {
+                let (binding, names) = epilogue.binding(&scope);
+                writeln!(out, "{indent}{binding}loop {{").unwrap();
+                block(
+                    inner,
+                    header,
+                    &scope,
+                    access,
+                    &nested,
+                    out,
+                    End::LoopExit {
+                        epilogue: &epilogue,
+                        guard: false,
+                    },
+                );
+                writeln!(out, "{indent}}};").unwrap();
+                let result = epilogue.finish(&names, &scope[..start], access, indent, out);
+                finish(out, &result);
+                return;
+            }
             if let Some(shape) = flow::while_loop(inner, header) {
                 let test = inline_condition(
                     inner,
@@ -1489,7 +1712,10 @@ fn block(
                     .unwrap();
                 }
             }
-            if !matches!(end, End::Iteration | End::While { .. }) {
+            if !matches!(
+                end,
+                End::Iteration | End::While { .. } | End::LoopExit { guard: false, .. }
+            ) {
                 writeln!(out, "{indent}continue;").unwrap();
             }
         }
@@ -1584,10 +1810,21 @@ fn block(
                 } else {
                     (call, fallible)
                 };
-            // A continuation that only forwards the result needs no binding.
-            // Keep the transfer kind and all observable operations intact.
+            // When the continuation only passes the call's result to the
+            // epilogue, use the call as the value of the branch or break.
+            if let Some(epilogue) = epilogue
+                && let [ty] = results
+                && let Exit::Call { next, .. } | Exit::CallMany { next, .. } = &body.exit
+                && epilogue.forwards_call_result(next, &plan.children[0], scope.len(), *ty)
+            {
+                let propagate = if fallible { "?" } else { "" };
+                end.decision_value(out, indent, &format!("{call}{propagate}"));
+                return;
+            }
+            // A continuation that forwards the result needs no binding
+            // unless it passes that value to a shared epilogue.
             if let Exit::Call { next, .. } | Exit::CallMany { next, .. } = &body.exit
-                && (results.len() > 1 || !forwards_result(next, scope.len()))
+                && (epilogue.is_some() || results.len() > 1 || !forwards_result(next, scope.len()))
             {
                 let child = &plan.children[0];
                 let mut names = Vec::new();
@@ -1633,6 +1870,11 @@ fn block(
             }
         }
         Exit::Return(_) | Exit::ReturnWithStack { .. } | Exit::ReturnMany { .. } => {
+            if let Some(arm) = arm {
+                let value = arm.value(&scope);
+                end.decision_value(out, indent, &value);
+                return;
+            }
             let text = match &body.exit {
                 Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
                     resolve(*value, &scope).text
@@ -1661,7 +1903,8 @@ fn block(
             if let Some(cases) = cases {
                 writeln!(out, "{indent}match {} {{", resolve(cases.key, &scope).text).unwrap();
                 let arm_indent = format!("{inner}    ");
-                let fallthrough = cases.defaults.is_empty()
+                let fallthrough = !matches!(end, End::Decision(_))
+                    && cases.defaults.is_empty()
                     && flow::has_branch(cases.default.1)
                     && cases
                         .arms
@@ -1681,7 +1924,7 @@ fn block(
                         access,
                         &arm_indent,
                         &mut code,
-                        if fallthrough { End::Guard } else { end },
+                        if fallthrough { end.guard() } else { end },
                     );
                     if p.link_depth() == 0
                         && let Some((labels, _)) = arms.iter_mut().find(|(_, body)| *body == code)
@@ -1693,7 +1936,10 @@ fn block(
                 }
                 for (numbers, code) in arms {
                     let labels = case_labels(key_ty, numbers);
-                    if end == End::Value && !fallthrough && code.lines().count() == 1 {
+                    if matches!(end, End::Value | End::Decision(_))
+                        && !fallthrough
+                        && code.lines().count() == 1
+                    {
                         writeln!(out, "{inner}{labels} => {},", code.trim()).unwrap();
                     } else {
                         writeln!(out, "{inner}{labels} => {{\n{code}{inner}}}").unwrap();
@@ -1717,8 +1963,49 @@ fn block(
                 }
                 return;
             }
+            if let End::LoopExit { epilogue, .. } = end
+                && let Some(prefix) = epilogue.breaks(body, plan, &scope, access, indent)
+            {
+                writeln!(out, "{indent}if {} {{", prefix.condition).unwrap();
+                end.decision_value(out, &inner, &prefix.value);
+                writeln!(out, "{indent}}}").unwrap();
+                scope.resize(prefix.slots, None);
+                block(prefix.next, prefix.plan, &scope, access, indent, out, end);
+                return;
+            }
+            if let End::Decision(epilogue) = end
+                && epilogue.predicate(body, plan, &scope, access, indent, None, out)
+            {
+                return;
+            }
             let test = resolve(*condition, &scope);
-            if let Some(chain) = flow::guards(body, plan) {
+            if let Some(epilogue) = own_epilogue {
+                let (binding, names) = epilogue.binding(&scope);
+                if names.len() != 1
+                    || !epilogue.predicate(body, plan, &scope, access, indent, Some(&binding), out)
+                {
+                    let selected = End::Decision(&epilogue);
+                    writeln!(out, "{indent}{binding}if {} {{", test.text).unwrap();
+                    block(yes, a, &scope, access, &inner, out, selected);
+                    writeln!(out, "{indent}}} else {{").unwrap();
+                    block(no, b, &scope, access, &inner, out, selected);
+                    writeln!(out, "{indent}}};").unwrap();
+                }
+                let result = epilogue.finish(&names, &scope, access, indent, out);
+                finish(out, &result);
+                return;
+            }
+            if epilogue.is_none()
+                && let Some((binding, value)) =
+                    structured::choice(body, plan, &scope, access, indent)
+            {
+                out.push_str(&binding);
+                finish(out, &value);
+                return;
+            }
+            if epilogue.is_none()
+                && let Some(chain) = flow::guards(body, plan)
+            {
                 // A zero return in a predicate means every check must pass.
                 // Otherwise stop at the first matching guard.
                 let all = chain.predicate.is_some() && matches!(chain.value, Value::Literal(_, 0));
@@ -1776,14 +2063,24 @@ fn block(
                 return;
             }
             let (left, right) = (flow::has_branch(a), flow::has_branch(b));
-            if left != right || matches!(yes.exit, Exit::Continue(_)) {
-                let (guard, g, rest, r, check) = if left {
+            let (next_left, next_right) = (
+                matches!(yes.exit, Exit::Continue(_)),
+                matches!(no.exit, Exit::Continue(_)),
+            );
+            let loop_guard = plan.structure
+                && matches!(end, End::Iteration | End::LoopExit { .. })
+                && !left
+                && !right
+                && next_left != next_right;
+            if !matches!(end, End::Decision(_)) && (left != right || next_left || loop_guard) {
+                let guard_is_right = if loop_guard { next_left } else { left };
+                let (guard, g, rest, r, check) = if guard_is_right {
                     (no, b, yes, a, test.negated())
                 } else {
                     (yes, a, no, b, test.text)
                 };
                 writeln!(out, "{indent}if {check} {{").unwrap();
-                block(guard, g, &scope, access, &inner, out, End::Guard);
+                block(guard, g, &scope, access, &inner, out, end.guard());
                 writeln!(out, "{indent}}}").unwrap();
                 block(rest, r, &scope, access, indent, out, end);
                 return;
@@ -1802,7 +2099,26 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     let mut used_inputs = Vec::new();
     let mut args = Vec::new();
     let mut scope = Vec::new();
+    let mut handle = plan
+        .lookups
+        .values()
+        .filter_map(|lookup| match lookup.handle {
+            Value::Slot(i) if i < f.inputs.len() => Some(i),
+            _ => None,
+        });
+    let handle = handle.next().filter(|first| {
+        handle.all(|i| i == *first) && !f.inputs.iter().any(|(name, _)| name == "handle")
+    });
     for (i, (name, ty)) in f.inputs.iter().enumerate() {
+        let name = if handle == Some(i)
+            && matches!(
+                name.as_str(),
+                "eax" | "ecx" | "edx" | "ebx" | "ebp" | "esi" | "edi"
+            ) {
+            "handle".to_string()
+        } else {
+            name.clone()
+        };
         if plan.uses[i] > 0 {
             used_inputs.push(i);
             let mutable = if looping { "mut " } else { "" };

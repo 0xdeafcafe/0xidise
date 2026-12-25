@@ -54,6 +54,9 @@ pub struct LinkedGraph {
     pub relations: Vec<Relation>,
     pub functions: BTreeMap<u32, RustFunction>,
     pub boundaries: Vec<HostBoundary>,
+    /// Caller and site of each surviving call with the reserved word ABI.
+    /// The final literal argument identifies the site even if the target folded.
+    pub host_sites: BTreeSet<(u32, u32)>,
     /// Emit these address views once in the same module as the functions.
     pub structs: Vec<RecoveredStruct>,
 }
@@ -80,6 +83,42 @@ struct Edge {
     target: Value,
     arity: usize,
     many: bool,
+    last: Option<Value>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct TransferShape {
+    tail: bool,
+    target: Option<u32>,
+    arity: usize,
+    many: bool,
+    site: Option<u32>,
+}
+
+/// Compare surviving guest transfers independently of their lexical order.
+pub(super) fn transfer_shape(block: &Block) -> Vec<TransferShape> {
+    let literal = |v| match v {
+        Value::Literal(Type::U32, n) => Some(n as u32),
+        _ => None,
+    };
+    let mut edges = Vec::new();
+    transfers(block, &mut edges);
+    let mut shape: Vec<_> = edges
+        .into_iter()
+        .map(|edge| TransferShape {
+            tail: edge.kind == Transfer::Tail,
+            target: literal(edge.target),
+            arity: edge.arity,
+            many: edge.many,
+            site: if edge.many {
+                edge.last.and_then(literal)
+            } else {
+                None
+            },
+        })
+        .collect();
+    shape.sort_unstable();
+    shape
 }
 
 // The block tree has already passed the control-flow nesting limit.
@@ -106,6 +145,7 @@ fn transfers(block: &Block, out: &mut Vec<Edge>) {
                 kind: Transfer::Call,
                 target: *target,
                 arity: arguments.len(),
+                last: arguments.last().copied(),
                 many: matches!(block.exit, Exit::CallMany { .. }),
             });
             transfers(next, out);
@@ -116,6 +156,7 @@ fn transfers(block: &Block, out: &mut Vec<Edge>) {
             kind: Transfer::Tail,
             target: *target,
             arity: arguments.len(),
+            last: None,
             many: false,
         }),
         _ => {}
@@ -324,10 +365,16 @@ impl Linker {
                         target: v,
                         arity,
                         many,
+                        last,
                     } in edges
                     {
                         let target = match v {
-                            _ if many && pending.host_arity == Some(arity) => HostTarget::Indirect,
+                            _ if many && pending.host_arity == Some(arity) => {
+                                if let Some(Value::Literal(Type::U32, site)) = last {
+                                    graph.host_sites.insert((id, site as u32));
+                                }
+                                HostTarget::Indirect
+                            }
                             Value::Slot(_) => HostTarget::Indirect,
                             Value::Literal(_, n) if pending.is_host(n as u32, arity) => {
                                 HostTarget::Explicit(n as u32)

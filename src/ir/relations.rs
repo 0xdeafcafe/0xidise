@@ -255,6 +255,29 @@ pub(super) fn recover(
             },
         );
     }
+    // A private record can inherit a topic from unambiguous nearby users.
+    // Do not feed this weaker cue into family scoring or propagate it again.
+    let mut neighbours = BTreeMap::<u32, BTreeSet<u32>>::new();
+    for (&id, node) in &nodes {
+        if index.is_excluded(id) {
+            continue;
+        }
+        for &peer in &node.calls {
+            if nodes.contains_key(&peer) && id != peer {
+                neighbours.entry(id).or_default().insert(peer);
+                neighbours.entry(peer).or_default().insert(id);
+            }
+        }
+    }
+    let nearby = |id: u32| {
+        let peers = neighbours.get(&id)?;
+        if peers.len() > 8 {
+            return None;
+        }
+        let mut topics = peers.iter().filter_map(|peer| nodes[peer].topic);
+        let first = topics.next()?;
+        topics.all(|topic| topic == first).then_some(first)
+    };
     let mut type_names = TypeNames::new(symbols, &graph.structs);
     let mut groups = BTreeMap::<String, Vec<usize>>::new();
     let targets: BTreeSet<_> = graph
@@ -378,7 +401,11 @@ pub(super) fn recover(
             {
                 continue;
             }
-            let Some(topic) = nodes[&view.functions[0]].topic.filter(|t| t.len() <= 24) else {
+            let Some(topic) = nodes[&view.functions[0]]
+                .topic
+                .or_else(|| nearby(view.functions[0]))
+                .filter(|t| t.len() <= 24)
+            else {
                 continue;
             };
             let read_only = view.fields.iter().all(|f| f.writes == 0);

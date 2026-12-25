@@ -50,6 +50,9 @@ pub struct Translation {
     context: crate::ir::StringIndex,
     evidence: BTreeMap<u32, discover::Evidence>,
     slots: externals::Slots,
+    // Absolute pointer operands are evidence, never assumed destinations.
+    site_slots: BTreeMap<u32, u32>,
+    import_names: BTreeMap<u32, (String, String)>,
     pub profile: Profile,
     /// Guest implementations required by surviving word calls and their RET cleanup in bytes.
     pub bridges: BTreeMap<u32, u16>,
@@ -94,12 +97,8 @@ impl Translation {
         hooks: bool,
         matches: Option<&crate::retrieval::Matches>,
     ) -> std::io::Result<crate::ir::Project> {
-        let runtime = (hooks && !self.graph.boundaries.is_empty()).then(|| {
-            externals::runtime(
-                &self.slots,
-                self.graph.functions.values().any(|f| f.divides),
-            )
-        });
+        let runtime =
+            (hooks && !self.graph.boundaries.is_empty()).then(|| externals::workspace(self));
         let mut reports = vec![
             ("entries.tsv", self.report()),
             ("candidates.tsv", self.candidate_report()),
@@ -142,7 +141,9 @@ impl Translation {
         }
         self.graph.write_workspace(
             dir,
-            runtime.as_deref(),
+            runtime
+                .as_ref()
+                .map(|(source, files)| (source.as_str(), files)),
             &reports,
             self.profile
                 .analysis
@@ -284,6 +285,7 @@ impl Translation {
                 out.push_str(&externals::runtime(
                     &self.slots,
                     self.graph.functions.values().any(|f| f.divides),
+                    false,
                 ));
             }
         }
@@ -612,7 +614,24 @@ fn translate_impl(
         })
         .collect();
     bridges.retain(|id, _| reached.contains(id));
+    let site_slots: BTreeMap<_, _> = graph
+        .host_sites
+        .iter()
+        .filter_map(|&(_, pc)| {
+            let slot = lift::import_slot(discovery.code.get(&pc)?, &discovery.code)?;
+            Some((pc, slot))
+        })
+        .collect();
+    // Metadata is optional for undeclared calls. Failure to parse it must
+    // neither prevent a lift nor promote a raw site to a typed import.
+    let import_names = if site_slots.is_empty() {
+        BTreeMap::new()
+    } else {
+        image.imports().unwrap_or_default()
+    };
     Ok(Translation {
+        site_slots,
+        import_names,
         runner: None,
         context: discovery.index,
         indirect_sites,

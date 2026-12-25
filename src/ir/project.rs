@@ -27,6 +27,7 @@ pub struct Project {
 struct Unit<'a> {
     functions: BTreeMap<u32, &'a RustFunction>,
     views: Vec<&'a RecoveredStruct>,
+    shared_views: BTreeMap<&'a str, &'a RecoveredStruct>,
     // Original page in a fallback crate, or the head of a small island.
     pages: BTreeMap<u32, u32>,
     sections: BTreeMap<u32, String>,
@@ -224,7 +225,7 @@ impl LinkedGraph {
     pub(crate) fn write_workspace(
         &self,
         dir: &Path,
-        hooks: Option<&str>,
+        hooks: Option<(&str, &BTreeMap<String, String>)>,
         reports: &[(&str, String)],
         context: Option<&super::StringIndex>,
         matches: Option<&crate::retrieval::Matches>,
@@ -264,7 +265,36 @@ impl LinkedGraph {
         }
         if host {
             runtime.push_str(HOST_SOURCE);
-            runtime.push_str(hooks.unwrap_or_default());
+            if let Some((source, extra)) = hooks {
+                runtime.push_str(source);
+                for (path, contents) in extra {
+                    files.add(path, contents.clone());
+                }
+            }
+        }
+        let shared_views: BTreeMap<_, _> = units
+            .values()
+            .flat_map(|unit| unit.shared_views.iter().map(|(&key, &view)| (key, view)))
+            .collect();
+        if !shared_views.is_empty() {
+            runtime.push_str("\npub mod shared_views;\n");
+            let mut source = String::new();
+            if shared_views
+                .values()
+                .any(|v| v.source.contains("impl Memory"))
+            {
+                source.push_str("use super::Memory;\n");
+            }
+            if shared_views
+                .values()
+                .any(|v| v.source.contains("table: GuestTable"))
+            {
+                source.push_str("use super::GuestTable;\n");
+            }
+            for view in shared_views.values() {
+                writeln!(source, "\n{}", view_source(view, "pub")).unwrap();
+            }
+            files.add("crates/runtime/src/shared_views.rs", source);
         }
         files.add("crates/runtime/src/lib.rs", runtime);
         files.add("crates/runtime/Cargo.toml", manifest("ox_runtime"));
@@ -278,6 +308,12 @@ impl LinkedGraph {
             && rows.lines().nth(1).is_some()
         {
             readme.push_str("[Frame blocks](frame_blocks.tsv) resume inside an existing function. Pass the owner's return slot address and the live machine state at the block. Do not call them as fresh functions.\n\n");
+        }
+        if !shared_views.is_empty() {
+            readme.push_str("[Shared records](crates/runtime/src/shared_views.rs) provides common guest layouts for independent crates.\n\n");
+        }
+        if hooks.is_some() {
+            readme.push_str("[Stub endpoints](stubs.tsv) lists unresolved calls and their Rust files. [Implementation guide](STUBS.md) covers dispatch, evidence and tests.\n\n");
         }
         let bridged = self
             .functions
@@ -600,21 +636,31 @@ impl Files {
     }
 }
 
+fn view_source(view: &RecoveredStruct, visibility: &str) -> String {
+    view.source
+        .replace(
+            &format!("struct {}(u32);", view.name),
+            &format!("{visibility} struct {}({visibility} u32);", view.name),
+        )
+        .replace("\n    fn ", &format!("\n    {visibility} fn "))
+}
+
 impl Unit<'_> {
     fn write(&self, name: &str, imports: BTreeMap<u32, (&str, &str)>, files: &mut Files) {
         let dir = format!("crates/{name}");
         let mut manifest = manifest(&format!("ox_{name}"));
         let mut lib = String::new();
-        let runtime = self.functions.values().any(|f| {
-            f.divides
-                || f.writes_memory
-                || f.uses_wide_memory
-                || f.calls_host
-                || !f.tables.is_empty()
-                || f.uses_handle()
-                || f.uses_float32()
-                || f.uses_extended()
-        });
+        let runtime = !self.shared_views.is_empty()
+            || self.functions.values().any(|f| {
+                f.divides
+                    || f.writes_memory
+                    || f.uses_wide_memory
+                    || f.calls_host
+                    || !f.tables.is_empty()
+                    || f.uses_handle()
+                    || f.uses_float32()
+                    || f.uses_extended()
+            });
         if runtime || !imports.is_empty() {
             manifest.push_str("\n[dependencies]\n");
         }
@@ -635,6 +681,11 @@ impl Unit<'_> {
         }
         files.add(&format!("{dir}/Cargo.toml"), manifest);
         let mut owners = BTreeMap::<u32, Vec<&str>>::new();
+        for view in self.shared_views.values() {
+            for id in &view.functions {
+                owners.entry(*id).or_default().push(&view.name);
+            }
+        }
         if !self.views.is_empty() {
             lib.push_str("#[path = \"views/mod.rs\"]\nmod __views;\n");
             let mut views = String::new();
@@ -660,17 +711,7 @@ impl Unit<'_> {
                     for &id in &v.functions {
                         owners.entry(id).or_default().push(&v.name);
                     }
-                    writeln!(
-                        source,
-                        "\n{}",
-                        v.source
-                            .replace(
-                                &format!("struct {}(u32);", v.name),
-                                &format!("pub(crate) struct {}(pub(crate) u32);", v.name)
-                            )
-                            .replace("\n    fn ", "\n    pub(crate) fn ")
-                    )
-                    .unwrap();
+                    writeln!(source, "\n{}", view_source(v, "pub(crate)")).unwrap();
                 }
                 files.add(&format!("{dir}/src/views/{page}.rs"), source);
             }
@@ -780,7 +821,12 @@ impl Unit<'_> {
                     }
                     for v in owners.get(&id).into_iter().flatten() {
                         if f.uses_view(v) {
-                            uses.insert(format!("crate::__views::{v}"));
+                            let path = if self.shared_views.contains_key(v) {
+                                "::ox_runtime::shared_views"
+                            } else {
+                                "crate::__views"
+                            };
+                            uses.insert(format!("{path}::{v}"));
                         }
                     }
                     if topic.is_none() {

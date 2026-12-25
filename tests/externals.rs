@@ -464,3 +464,132 @@ fn main() {
     let source = t.source_with_hooks() + include_str!("../examples/hooks/ram.rs") + check;
     common::compile_and_run("reload-hooks", &source);
 }
+
+#[test]
+fn stubs_cli_preserves_import_evidence_without_assuming_a_signature() {
+    use std::{fs, process::Command};
+    let dir = std::env::temp_dir().join(format!("oxidise-stubs-cli-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let code = [&CALL[4..], &[0xc3]].concat();
+    let run = |name: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_oxidise"))
+            .current_dir(&dir)
+            .args(["binary", name, "--stubs"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    fs::write(dir.join("app.exe"), pe(&code)).unwrap();
+    assert!(!run("app.exe", &["--stdout"]).status.success());
+    let export = run("app.exe", &[]);
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let index = fs::read_to_string(dir.join("app-rust/stubs.tsv")).unwrap();
+    assert_eq!(index.lines().count(), 2);
+    assert!(
+        index.contains(
+            "site_00401000_pop0\tsite\t00401000\t00402050\tTest.DLL!Query\t0\tzero\t00401000\t"
+        ),
+        "{index}"
+    );
+    let mut dirty = pe(&code);
+    dirty[0x372] = b'\n';
+    fs::write(dir.join("other.exe"), dirty).unwrap();
+    assert!(run("other.exe", &[]).status.success());
+    let index = fs::read_to_string(dir.join("other-rust/stubs.tsv")).unwrap();
+    assert_eq!(index.lines().count(), 2);
+    assert!(index.contains(r"Test.DLL!\nuery"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn exported_stubs_are_live_and_keep_runtime_checks() {
+    use std::{fs, process::Command};
+    // Two calls to the same unsupported body, a register call, then a typed import.
+    let mut code = [
+        &[0xe8, 27, 0, 0, 0, 0xe8, 22, 0, 0, 0, 0xff, 0xd0][..],
+        CALL,
+        &[0x40, 0xc3],
+    ]
+    .concat();
+    code.resize(32, 0xcc);
+    code.extend_from_slice(&[0x0f, 0xa2, 0xc3]); // cpuid, ret
+    let mut profile = Profile::default();
+    profile.analysis.bridge_calls = true;
+    let t = translate_with_externals(&pe(&code), &profile, &Externals::from_toml(CONFIG).unwrap())
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-live-stubs-{}", std::process::id()));
+    t.write_project(&dir, true).unwrap();
+    let index = fs::read_to_string(dir.join("stubs.tsv")).unwrap();
+    assert!(dir.join("STUBS.md").is_file());
+    assert_eq!(index.lines().count(), 4, "{index}");
+    let file = |id: &str| {
+        let row = index.lines().find(|r| r.starts_with(id)).unwrap();
+        let fields = row.split('\t').collect::<Vec<_>>();
+        assert_eq!(fields[7], "00401000");
+        dir.join(fields[8])
+    };
+    assert!(index.contains("test.dll!Query\t8\tdeclared stdcall"));
+    let entry = &t.graph.functions[&0x401000].symbol;
+    let run = |checks: &str| {
+        let src = format!(
+            "use oxidised::*;\n{}\nfn main() {{\n    let mut h = Hooks::with_log(Ram::default(), Vec::new());\n    let run = |h: &mut Hooks<Ram, Vec<u8>>| {entry}(1,2,3,4,100,6,7,8,h);\n{checks}\n}}",
+            include_str!("../examples/hooks/ram.rs")
+        );
+        fs::write(dir.join("src/main.rs"), src).unwrap();
+        let out = Command::new(env!("CARGO"))
+            .args(["run", "--offline", "--quiet"])
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(r#"
+        assert!(matches!(run(&mut h), Err(HookError::MissingGuest(c)) if c.target == 0x401020 && c.site.is_none()));
+        h.bind_guest(0x401020, 0, |_, c| Ok(c.returning(0x1234)));
+        assert!(matches!(run(&mut h), Err(HookError::MissingGuest(c)) if c.site == Some(0x40100a)));
+        h.bind_guest(0x1234, 0, |_, c| Ok(c.returning(0)));
+        assert_eq!(run(&mut h), Err(HookError::Missing("test.dll!Query")));
+    "#);
+    let implement = |id, body| {
+        let path = file(id);
+        let source = fs::read_to_string(&path).unwrap();
+        fs::write(path, source.replacen("Ok(None)", body, 1)).unwrap();
+    };
+    implement("direct_00401020", "Ok(Some(_call.returning(0x1234)))");
+    implement(
+        "site_0040100a_pop0",
+        r#"
+        if _call.target != 0x1234 { return Ok(None); }
+        _memory.write(32, 4, 17)?;
+        Ok(Some(_call.returning(0)))"#,
+    );
+    implement(
+        "import_00402050",
+        "Ok(Some(_memory.read(_args.0.0, 4)? as i32 + _args.1))",
+    );
+    run(r#"
+        assert_eq!(run(&mut h), Ok(17));
+        h.on_query.fallback = Some(8);
+        assert_eq!(run(&mut h), Ok(9));
+        h.bind_guest(0x401020, 0, |_, c| Ok(c.returning(0x4567)));
+        assert!(matches!(run(&mut h), Err(HookError::MissingGuest(c)) if c.target == 0x4567));
+        h.unbind_guest(0x401020);
+        assert_eq!(run(&mut h), Ok(9));
+    "#);
+    let path = file("direct_00401020");
+    let source = fs::read_to_string(&path)
+        .unwrap()
+        .replace("Ok(Some(", "_memory.write(_call.esp, 4, 0)?; Ok(Some(");
+    fs::write(path, source).unwrap();
+    run("assert!(matches!(run(&mut h), Err(HookError::Target(_))));");
+    fs::remove_dir_all(dir).unwrap();
+}

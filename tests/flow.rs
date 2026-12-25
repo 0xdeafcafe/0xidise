@@ -1240,3 +1240,290 @@ fn main(){
 "#),
     );
 }
+
+#[test]
+fn ordered_float_guards_share_a_tuple_without_speculative_reads() {
+    use oxidise::ir::{StringIndex, Symbols};
+    let done = |n: u32| {
+        Box::new(Block {
+            ops: vec![],
+            exit: Exit::ReturnMany {
+                values: vec![n.into(), Slot(0)],
+                pointer: None,
+            },
+        })
+    };
+    let f = Function {
+        inputs: vec![("left".into(), U32), ("right".into(), U32)],
+        body: Block {
+            ops: vec![
+                Op::Binary(F32Lt, Slot(0), Slot(1)),
+                Op::Binary(F32Eq, Slot(1), Slot(0)),
+                Op::Binary(Or, Slot(3), Slot(2)),
+            ],
+            exit: Exit::Branch {
+                condition: Slot(4),
+                yes: done(42),
+                no: Box::new(Block {
+                    ops: vec![
+                        Op::Load {
+                            address: 88u32.into(),
+                            ty: U32,
+                        },
+                        Op::Binary(Eq, Slot(5), 1u32.into()),
+                    ],
+                    exit: Exit::Branch {
+                        condition: Slot(6),
+                        yes: done(42),
+                        no: done(17),
+                    },
+                }),
+            },
+        },
+    };
+    let mut symbols = Symbols::default();
+    symbols
+        .functions
+        .insert(1, ("range".into(), "check".into()));
+    let graph = Linker::default()
+        .with_structural_recovery(&StringIndex::default())
+        .with_symbols(symbols)
+        .link_named([1], |_| Ok(Some((f.clone(), None))))
+        .unwrap();
+    let source = graph.source();
+    assert!(
+        source.contains(" <= ") && source.contains("||") && source.matches("Ok((").count() == 1,
+        "{source}"
+    );
+    let driver = r#"
+fn main() {
+    for x in [0.,-0.,1.,-1.,f32::INFINITY,f32::NAN,f32::from_bits(0x7f800001)] {
+        for y in [0.,-0.,2.,-3.,f32::INFINITY,f32::NAN] {
+            for word in [Ok(0u32),Ok(1),Err(9u32)] {
+                let mut reads=0;
+                let got=range::check(x.to_bits(),y.to_bits(),|address,width|{
+                    assert_eq!((address,width),(88,4));reads+=1;word
+                });
+                let expected=if (x<y)|(y==x) {Ok((42,x.to_bits()))}
+                    else {word.map(|v|(if v==1 {42}else{17},x.to_bits()))};
+                assert_eq!(got,expected);
+                assert_eq!(reads,usize::from(!(x<=y)));
+            }
+        }
+    }
+}"#;
+    common::compile_and_run("float-guard", &(source + driver));
+}
+
+#[test]
+fn counted_clear_keeps_end_pointer_zero_trips_wrap_and_faults() {
+    use oxidise::ir::{StringIndex, Symbols};
+    let build = |stride: u32| {
+        let f = Function {
+            inputs: vec![("base".into(), U32), ("count".into(), U32)],
+            body: Block {
+                ops: vec![],
+                exit: Exit::Loop {
+                    initial: vec![Slot(0), Slot(1)],
+                    body: Box::new(Block {
+                        ops: vec![Op::Binary(Eq, Slot(3), 0u32.into())],
+                        exit: Exit::Branch {
+                            condition: Slot(4),
+                            yes: Box::new(Block {
+                                ops: vec![],
+                                exit: Exit::ReturnMany {
+                                    values: vec![Slot(2), Slot(3)],
+                                    pointer: None,
+                                },
+                            }),
+                            no: Box::new(Block {
+                                ops: vec![
+                                    Op::Store {
+                                        address: Slot(2),
+                                        value: 0u32.into(),
+                                    },
+                                    Op::Binary(Add, Slot(2), stride.into()),
+                                    Op::Binary(Sub, Slot(3), 1u32.into()),
+                                ],
+                                exit: Exit::Continue(vec![Slot(5), Slot(6)]),
+                            }),
+                        },
+                    }),
+                },
+            },
+        };
+        let mut symbols = Symbols::default();
+        symbols
+            .functions
+            .insert(1, ("buffer".into(), "clear".into()));
+        Linker::default()
+            .with_structural_recovery(&StringIndex::default())
+            .with_symbols(symbols)
+            .link_named([1], |_| Ok(Some((f.clone(), None))))
+            .unwrap()
+            .source()
+    };
+    assert!(!build(8).contains(".clear_words("));
+    let source = build(4);
+    assert!(
+        source.contains(".clear_words(") && !source.contains("while "),
+        "{source}"
+    );
+    let driver = r#"
+struct Ram { trace:Vec<u32>, fail:usize }
+impl Memory for Ram {
+    type Error=usize;
+    fn read(&mut self,_:u32,_:u8)->Result<u32,usize>{panic!()}
+    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),usize>{
+        assert_eq!((w,x),(4,0));
+        self.trace.push(a);
+        if self.trace.len()==self.fail {Err(self.fail)} else {Ok(())}
+    }
+}
+fn main(){
+    for base in [0u32,1,u32::MAX-4] {
+        for n in 0..=4 {
+            for fail in 1..=5 {
+                let mut ram=Ram{trace:vec![],fail};
+                let got=buffer::clear(base,n,&mut ram);
+                assert_eq!(got,if fail<=n as usize {Err(fail)} else {Ok((base.wrapping_add(n*4),0))});
+                assert_eq!(ram.trace,(0..n.min(fail as u32)).map(|i|base.wrapping_add(4*i)).collect::<Vec<_>>());
+            }
+        }
+    }
+}
+"#;
+    common::compile_and_run(
+        "counted-clear",
+        &(oxidise::ir::MEMORY_SOURCE.to_string() + &source + driver),
+    );
+}
+
+#[test]
+fn a_match_inside_a_shared_return_groups_identical_host_calls() {
+    use oxidise::ir::{HOST_SOURCE, MEMORY_SOURCE, StackLayout, StringIndex, Type::Bool};
+
+    let restore = |slot, value| Block {
+        ops: vec![Op::Load {
+            address: Slot(3),
+            ty: U32,
+        }],
+        exit: Exit::ReturnMany {
+            values: vec![value, Slot(slot)],
+            pointer: Some(Slot(1)),
+        },
+    };
+    let mut cases = restore(7, 44u32.into());
+    for i in (0..3usize).rev() {
+        cases = Block {
+            ops: vec![Op::Binary(Eq, Slot(0), (i as u32).into())],
+            exit: Exit::Branch {
+                condition: Slot(4 + i),
+                yes: Box::new(Block {
+                    ops: vec![],
+                    exit: Exit::Call {
+                        target: 7u32.into(),
+                        arguments: vec![if i < 2 { 70u32.into() } else { 90u32.into() }],
+                        next: Box::new(restore(6 + i, Slot(5 + i))),
+                    },
+                }),
+                no: Box::new(cases),
+            },
+        };
+    }
+    let f = Function {
+        inputs: vec![
+            ("key".into(), U32),
+            ("sp".into(), U32),
+            ("use_host".into(), Bool),
+        ],
+        body: Block {
+            ops: vec![
+                Op::Binary(Sub, Slot(1), 4u32.into()),
+                Op::Store {
+                    address: Slot(3),
+                    value: 10u32.into(),
+                },
+            ],
+            exit: Exit::Branch {
+                condition: Slot(2),
+                yes: Box::new(cases),
+                no: Box::new(restore(4, 33u32.into())),
+            },
+        },
+    };
+    let stack = StackLayout {
+        pointer: 1,
+        first_argument: 4,
+        argument_stride: 4,
+    };
+    let graph = Linker::default()
+        .with_structural_recovery(&StringIndex::default())
+        .link_named([1], |id| Ok((id == 1).then(|| (f.clone(), Some(stack)))))
+        .unwrap();
+    let src = &graph.functions[&1].source;
+    assert!(src.contains("match key"), "{src}");
+    assert_eq!(src.matches(".dispatch(").count(), 2, "{src}");
+    assert_eq!(src.matches(".read_local(").count(), 1, "{src}");
+    common::compile_and_run(
+        "match-shared-host-return",
+        &format!(
+            "{MEMORY_SOURCE}\n{HOST_SOURCE}\n{src}\n{}",
+            r#"
+struct Ram { events: Vec<(char, u32)>, word: u32, fail: usize }
+impl Ram {
+    fn event(&mut self, kind: char, value: u32) -> Result<(), usize> {
+        self.events.push((kind, value));
+        if self.events.len() == self.fail { Err(self.fail) } else { Ok(()) }
+    }
+}
+impl Memory for Ram {
+    type Error = usize;
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, usize> {
+        assert_eq!(w, 4);
+        self.event('r', a)?;
+        Ok(self.word)
+    }
+    fn write(&mut self, a: u32, w: u8, v: u32) -> Result<(), usize> {
+        assert_eq!(w, 4);
+        self.event('w', a)?;
+        self.word = v;
+        Ok(())
+    }
+}
+impl Host for Ram {
+    fn dispatch(&mut self, mode: Transfer, target: u32, args: &[u32]) -> Result<u32, usize> {
+        assert_eq!((mode, target, args.len()), (Transfer::Call, 7, 1));
+        self.event('c', args[0])?;
+        self.word = args[0];
+        Ok(args[0])
+    }
+}
+fn main() {
+    for key in [0, 1, 2, 3, u32::MAX] {
+        for use_host in [false, true] {
+            let mut trace = vec![('w', u32::MAX - 3)];
+            let (result, word) = if use_host && key <= 2 {
+                let value = if key == 2 { 90 } else { 70 };
+                trace.push(('c', value));
+                (value, value)
+            } else if use_host { (44, 10) } else { (33, 10) };
+            trace.push(('r', u32::MAX - 3));
+            for fail in 0..=3 {
+                let mut ram = Ram { events: Vec::new(), word: 0, fail };
+                let got = sub_00000001(key, 0, use_host, &mut ram);
+                if fail > 0 && fail <= trace.len() {
+                    assert_eq!(got, Err(fail));
+                    assert_eq!(ram.events, trace[..fail]);
+                } else {
+                    assert_eq!(got, Ok((result, word)));
+                    assert_eq!(ram.events, trace);
+                }
+            }
+        }
+    }
+}
+"#
+        ),
+    );
+}

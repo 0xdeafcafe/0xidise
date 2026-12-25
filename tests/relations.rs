@@ -452,3 +452,35 @@ fn different_projected_destinations_keep_independent_stores() {
         &format!("{MEMORY_SOURCE}\n{source}\nfn main() {{}}"),
     );
 }
+
+#[test]
+fn shared_record_alone_does_not_merge_independent_domains() {
+    let graph = callbacks(|_, _, _| {});
+    let dir = std::env::temp_dir().join(format!("ox-shared-record-{}", std::process::id()));
+    graph
+        .write_project_with_index(&dir, &StringIndex::default())
+        .unwrap();
+    let index = std::fs::read_to_string(dir.join("index.tsv")).unwrap();
+    let owners = index
+        .lines()
+        .skip(1)
+        .filter(|line| matches!(&line[..8], "00000101" | "00000201" | "00000301"))
+        .map(|r| r.split('\t').nth(2).unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(owners.len(), 3, "{index}");
+    let shared = std::fs::read_to_string(dir.join("crates/runtime/src/shared_views.rs")).unwrap();
+    assert_eq!(shared.matches("pub struct ").count(), 1, "{shared}");
+    assert!(shared.contains("pub fn copy_fields_to"));
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(["check", "--workspace", "--offline"])
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

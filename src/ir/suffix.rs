@@ -194,7 +194,11 @@ pub(super) fn splice_yield(start: usize, arm: &mut Block, next: &mut Block, dept
     true
 }
 
-fn renumber(block: &mut Block, map: &impl Fn(Value) -> Value, continuation: bool) -> Option<()> {
+pub(super) fn renumber(
+    block: &mut Block,
+    map: &impl Fn(Value) -> Value,
+    continuation: bool,
+) -> Option<()> {
     let replace = |v: &mut Value| *v = map(*v);
     for op in &mut block.ops {
         match op {

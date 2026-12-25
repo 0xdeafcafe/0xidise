@@ -964,7 +964,7 @@ impl State {
 }
 
 // A direct call can also target a single absolute import jump thunk.
-fn import_slot(i: &Instruction, code: &BTreeMap<u32, Instruction>) -> Option<u32> {
+pub(super) fn import_slot(i: &Instruction, code: &BTreeMap<u32, Instruction>) -> Option<u32> {
     let op = match i.code() {
         Code::Call_rm32 => i,
         Code::Call_rel32_32 => {

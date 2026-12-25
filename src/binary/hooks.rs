@@ -71,12 +71,15 @@ impl<M: Memory, A, R: Copy> Hook<M, A, R> {
         name: &'static str,
         words: &[u32],
         log: &mut impl std::io::Write,
+        stub: fn(&mut M, A) -> Result<Option<R>, M::Error>,
     ) -> Result<R, HookError<M::Error>> {
         if let Some(handler) = &mut self.handler {
             return handler(memory, args).map_err(HookError::Host);
         }
         let Some(value) = self.fallback.or(self.configured) else {
-            return Err(HookError::Missing(name));
+            return stub(memory, args)
+                .map_err(HookError::Host)?
+                .ok_or(HookError::Missing(name));
         };
         // Diagnostic output is best effort. A closed pipe must not panic.
         let _ = writeln!(log, "missing {name} args={words:08x?}");
@@ -308,30 +311,35 @@ impl<M: Memory, L: std::io::Write> WordHost for Hooks<M, L> {
             },
             cleanup_bytes: cleanup as u16,
         };
-        let Some(binding) = self
+        let binding = self
             .guest
             .get_mut(&target)
-            .or_else(|| self.configured_guest.get_mut(&target))
-        else {
+            .or_else(|| self.configured_guest.get_mut(&target));
+        let result = if let Some(binding) = binding {
+            if binding.cleanup != call.cleanup_bytes {
+                return Err(HookError::CleanupMismatch {
+                    target,
+                    expected: call.cleanup_bytes,
+                    actual: binding.cleanup,
+                });
+            }
+            match &mut binding.action {
+                GuestAction::Handler(f) => f(&mut self.memory, call).map_err(HookError::Host)?,
+                GuestAction::Fallback(value) => {
+                    let _ = writeln!(
+                        self.log,
+                        "fallback guest {target:#010x} args={args:08x?} eax={value:#010x}"
+                    );
+                    call.returning(*value)
+                }
+            }
+        } else if let Some(registers) =
+            guest_stub(&mut self.memory, call).map_err(HookError::Host)?
+        {
+            registers
+        } else {
             let _ = writeln!(self.log, "missing guest {target:#010x} args={args:08x?}");
             return Err(HookError::MissingGuest(call));
-        };
-        if binding.cleanup != call.cleanup_bytes {
-            return Err(HookError::CleanupMismatch {
-                target,
-                expected: call.cleanup_bytes,
-                actual: binding.cleanup,
-            });
-        }
-        let result = match &mut binding.action {
-            GuestAction::Handler(f) => f(&mut self.memory, call).map_err(HookError::Host)?,
-            GuestAction::Fallback(value) => {
-                let _ = writeln!(
-                    self.log,
-                    "fallback guest {target:#010x} args={args:08x?} eax={value:#010x}"
-                );
-                call.returning(*value)
-            }
         };
         if mask != 0 && result.ebp != ebp {
             return Err(HookError::PreservedRegister { target, mask });

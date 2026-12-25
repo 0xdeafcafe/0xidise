@@ -48,6 +48,42 @@ pub trait Memory {
         self.write(stack.wrapping_sub(depth), 4, value)
     }
 
+    /// Store words toward lower addresses, in the guest's push order.
+    fn write_locals<const N: usize>(
+        &mut self,
+        stack: u32,
+        depth: u32,
+        words: [u32; N],
+    ) -> Result<(), Self::Error>
+    where
+        Self: Sized,
+    {
+        let mut address = stack.wrapping_sub(depth);
+        for word in words {
+            self.write(address, 4, word)?;
+            address = address.wrapping_sub(4);
+        }
+        Ok(())
+    }
+
+    /// Reload words toward higher addresses. A fault stops at that word.
+    fn read_locals<const N: usize>(
+        &mut self,
+        stack: u32,
+        depth: u32,
+    ) -> Result<[u32; N], Self::Error>
+    where
+        Self: Sized,
+    {
+        let mut address = stack.wrapping_sub(depth);
+        let mut words = [0; N];
+        for word in &mut words {
+            *word = self.read(address, 4)?;
+            address = address.wrapping_add(4);
+        }
+        Ok(words)
+    }
+
     /// Clear consecutive words in order, preserving each write and the first fault.
     fn clear_words(&mut self, start: u32, count: u32) -> Result<(), Self::Error> {
         for i in 0..count {

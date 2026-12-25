@@ -1,9 +1,11 @@
 //! A signature is supplied by the caller. An import name alone says nothing
 //! about the callee's stack cleanup, parameter types or return value.
+mod stubs;
 use super::{Image, Profile, profile};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+pub(super) use stubs::workspace;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,8 +153,13 @@ impl Externals {
     }
 }
 
-pub(super) fn runtime(slots: &Slots, divides: bool) -> String {
+pub(super) fn runtime(slots: &Slots, divides: bool, workspace: bool) -> String {
     let mut out = String::from(include_str!("hooks.rs"));
+    if workspace {
+        out.push_str("\nmod stubs;\nuse stubs::guest_stub;\n");
+    } else {
+        out.push_str("\nfn guest_stub<M: Memory>(_: &mut M, _: GuestCall) -> Result<Option<GuestRegisters>, M::Error> { Ok(None) }\n");
+    }
     if divides {
         out.push_str(
             r#"
@@ -191,6 +198,11 @@ impl<E> From<DivideError> for HookError<E> {
     reload_method(&mut out, slots);
     out.push_str("}\nimpl<M: Memory, L: std::io::Write> Host for Hooks<M, L> {\n    fn dispatch(&mut self, kind: Transfer, target: u32, args: &[u32]) -> Result<u32, Self::Error> {\n        match (kind, target, args) {\n");
     for (slot, sig) in slots {
+        let stub = if workspace {
+            format!("stubs::import_{slot:08x}")
+        } else {
+            "|_, _| Ok(None)".to_owned()
+        };
         let pattern = (0..sig.argc())
             .map(|i| format!("a{i}"))
             .collect::<Vec<_>>()
@@ -206,7 +218,7 @@ impl<E> From<DivideError> for HookError<E> {
             Word::I32 => ".map(|v| v as u32)",
             Word::Ptr => ".map(|v| v.0)",
         };
-        writeln!(out,"            (Transfer::Call, {slot:#010x}, [{pattern}]) => self.on_{}.call(&mut self.memory, ({}), {:?}, args, &mut self.log){convert},",sig.name,values.trim_end(),sig.label()).unwrap();
+        writeln!(out,"            (Transfer::Call, {slot:#010x}, [{pattern}]) => self.on_{}.call(&mut self.memory, ({}), {:?}, args, &mut self.log, {stub}){convert},",sig.name,values.trim_end(),sig.label()).unwrap();
     }
     out.push_str("            _ => Err(HookError::InvalidCall(target)),\n        }\n    }\n}\n");
     out
