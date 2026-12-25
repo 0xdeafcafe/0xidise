@@ -44,7 +44,7 @@ impl LinkedGraph {
     /// Every directly linked definition must be present. Unresolved host
     /// boundaries use the shared guest interface and keep their error paths.
     pub fn write_project(&self, dir: &Path) -> io::Result<Project> {
-        self.write_workspace(dir, None, &[], None, None)
+        self.write_workspace(dir, None, &[], None, None, None)
     }
 
     /// Use the same grouping evidence as a binary export. Existing symbols,
@@ -54,7 +54,7 @@ impl LinkedGraph {
         dir: &Path,
         index: &super::StringIndex,
     ) -> io::Result<Project> {
-        self.write_workspace(dir, None, &[], Some(index), None)
+        self.write_workspace(dir, None, &[], Some(index), None, None)
     }
 
     fn packages(
@@ -226,8 +226,9 @@ impl LinkedGraph {
         reports: &[(&str, String)],
         context: Option<&super::StringIndex>,
         matches: Option<&crate::retrieval::Matches>,
+        runner: Option<&BTreeMap<String, Vec<u8>>>,
     ) -> io::Result<Project> {
-        if self.functions.is_empty() {
+        if self.functions.is_empty() && runner.is_none() {
             return Err(invalid("no supported functions"));
         }
         let mut grouping = String::new();
@@ -367,6 +368,9 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             readme.push_str("\n## Crates\n\n");
         }
         readme.push_str(&crates);
+        if runner.is_some() {
+            root.push_str("\n[profile.dev]\ndebug = 0\n");
+        }
         files.add("Cargo.toml", root);
         files.add("src/lib.rs", exports);
         let mut index = String::from("entry\tsymbol\tcrate\tfile\tline\tcallees\n");
@@ -519,9 +523,17 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             readme.push_str("\n[Shared views](relations.tsv) lists layout and callback evidence. A view is a guest address and grants no exclusive access.\n");
             files.add("relations.tsv", super::relations::report(&self.relations));
         }
+        if runner.is_some() {
+            readme.push_str("\n## Linux entry\n\nRun `cargo run --offline -- ARGS...`. The binary uses separately lowered [machine blocks](src/blocks) with a limited Linux host. Set `OX_CHECK=1` to replay eligible leaf calls through the structured library and compare the results and ordered accesses. Set `OX_BLOCKS=1` to log visited blocks. Unsupported paths stop with diagnostics and status 125. [Traps](runner_traps.tsv) lists unsupported instructions in generated blocks. The load files contain private input image data.\n");
+        }
         files.add("README.md", readme);
-        files.add(".gitignore", "/target/\n".into());
-        files.save(dir)?;
+        let ignore = if runner.is_some() {
+            "/target/\n/src/load_*.bin\n"
+        } else {
+            "/target/\n"
+        };
+        files.add(".gitignore", ignore.into());
+        files.save(dir, runner)?;
         Ok(project)
     }
 }
@@ -546,24 +558,27 @@ impl Files {
     fn add(&mut self, path: &str, content: String) {
         assert!(self.source.insert(path.to_owned(), content).is_none());
     }
-    fn save(self, dir: &Path) -> io::Result<()> {
+    fn save(self, dir: &Path, runner: Option<&BTreeMap<String, Vec<u8>>>) -> io::Result<()> {
         // Never merge with a user's edited export or follow a pre-existing
         // destination. Write the root manifest last.
         if let Some(parent) = dir.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::create_dir(dir)?;
-        let write = |path: &str, text: &str| -> io::Result<()> {
+        let write = |path: &str, text: &[u8]| -> io::Result<()> {
             let file = dir.join(path);
             fs::create_dir_all(file.parent().unwrap())?;
-            fs::File::create_new(&file)?.write_all(text.as_bytes())
+            fs::File::create_new(&file)?.write_all(text)
         };
         for (path, text) in &self.source {
             if path != "Cargo.toml" {
-                write(path, text)?;
+                write(path, text.as_bytes())?;
             }
         }
-        write("Cargo.toml", &self.source["Cargo.toml"])
+        for (path, data) in runner.into_iter().flatten() {
+            write(path, data)?;
+        }
+        write("Cargo.toml", self.source["Cargo.toml"].as_bytes())
     }
 }
 

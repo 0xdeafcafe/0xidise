@@ -11,6 +11,7 @@ mod image;
 mod lift;
 pub mod profile;
 mod proposals;
+mod runner;
 #[cfg(feature = "proposal-study")]
 pub mod teacher;
 use profile::ControlChange;
@@ -45,6 +46,7 @@ pub struct Proposal {
 }
 
 pub struct Translation {
+    runner: Option<runner::Runner>,
     context: crate::ir::StringIndex,
     evidence: BTreeMap<u32, discover::Evidence>,
     slots: externals::Slots,
@@ -147,6 +149,7 @@ impl Translation {
                 .learned_islands
                 .then_some(&self.context),
             matches,
+            self.runner.as_ref().map(|r| &r.files),
         )
     }
 
@@ -496,12 +499,36 @@ pub fn translate_with_profile(bytes: &[u8], profile: &Profile) -> Result<Transla
     translate_with_externals(bytes, profile, &Externals::default())
 }
 
+/// Export both the structured library and a separate process entry for the same image.
+/// Runtime host bindings for the library do not change the process's Linux host.
+pub fn translate_linux(
+    bytes: &[u8],
+    profile: &Profile,
+    external: &Externals,
+) -> Result<Translation, String> {
+    let mut runner = runner::generate(bytes)?;
+    let mut eligible = BTreeSet::new();
+    let mut result = translate_impl(bytes, profile, external, Some(&mut eligible))?;
+    runner.add_checks(&result, &eligible);
+    result.runner = Some(runner);
+    Ok(result)
+}
+
 /// Resolve declared external calls. Rejected guest functions require the
 /// separate opt-in bridge contract in the analysis profile.
 pub fn translate_with_externals(
     bytes: &[u8],
     profile: &Profile,
     external: &Externals,
+) -> Result<Translation, String> {
+    translate_impl(bytes, profile, external, None)
+}
+
+fn translate_impl(
+    bytes: &[u8],
+    profile: &Profile,
+    external: &Externals,
+    replay: Option<&mut BTreeSet<u32>>,
 ) -> Result<Translation, String> {
     profile.validate()?;
     let mut image = Image::parse(bytes)?;
@@ -558,6 +585,13 @@ pub fn translate_with_externals(
             .functions
             .insert(id, ("frame_blocks".into(), format!("resume_{id:08x}")));
     }
+    if let Some(eligible) = replay {
+        eligible.extend(
+            functions
+                .iter()
+                .filter_map(|(&pc, f)| runner::bounded_leaf(&f.body, false).then_some(pc)),
+        );
+    }
     let roots = functions.keys().copied().collect::<Vec<_>>();
     let mut linker = calls::linker(profile, &host_reasons);
     if profile.analysis.structural_recovery {
@@ -579,6 +613,7 @@ pub fn translate_with_externals(
         .collect();
     bridges.retain(|id, _| reached.contains(id));
     Ok(Translation {
+        runner: None,
         context: discovery.index,
         indirect_sites,
         cleanup_sources,

@@ -34,6 +34,32 @@ let translation = oxidise::binary::translate(&image)?;
 translation.write_project(std::path::Path::new("recovered"), false)?;
 ```
 
+### Running a static Linux executable
+
+For a trusted, statically linked i386 ELF (`ET_EXEC`), add an executable to the workspace.
+
+```sh
+cargo run --release -- binary tree.elf --linux-runner --unwind-entries --out tree-rust
+cargo build --manifest-path tree-rust/Cargo.toml --offline
+printf 'src/main.rs\nsrc/lib.rs\n' | OX_CHECK=1 tree-rust/target/debug/oxidised --fromfile -J .
+```
+
+The executable starts at the ELF entry. It runs Rust blocks in `src/blocks/` with explicit registers, flags and a guest stack. Indirect calls and returns select the next block by address. This lets a caller run when the function lifter failed on a different path. The library and its coverage figures stay separate.
+
+- `OX_CHECK=1` replays eligible completed calls through the structured library. Each call must consume the same reads and writes in order and agree on the stack pointer and returned registers. Replay uses recorded read values and never repeats writes. It covers scalar leaves, including loops where each back edge consumes a memory event. Stderr lists checked addresses and counts.
+- `OX_BLOCKS=1` prints each visited block address once. Join with `entries.tsv` to see which skipped starts ran. `OX_CALLS=1` logs calls and syscalls. `OX_TRACE=1` logs block registers.
+- An unsupported instruction, missing block, unknown syscall, memory fault, replay mismatch or resource limit stops execution with a diagnostic and status 125. `runner_traps.tsv` includes static traps such as padding. Execution can also stop at a computed target the decoder missed.
+
+The single-threaded host provides arguments, standard streams, an empty environment, a virtual root, TLS and limited allocation. Guest paths never open host files. Library hooks only apply to the library. There is no dynamic loader, general filesystem, complete x86 implementation or Xbox host. The runner caps translated instructions at 500,000, guest memory at 256 MiB and execution at five million blocks. Use trusted inputs. Keep the workspace private because `src/load_*.bin` contains original load segments.
+
+To reproduce the native comparison, build the release CLI and run [bench_export.sh](examples/train_encoder/bench_export.sh) followed by [check_runner.sh](examples/train_encoder/check_runner.sh). The first script builds two stripped, shuffled layouts of tree 2.1.0 with Clang, Zig and LLD. The second builds a native reference from the same source and compares stdout, stderr and status for 20 cases per layout. It also records visited blocks and replayed calls. These cases exercise specific paths. They cannot establish equivalence for every input.
+
+```sh
+cargo build --release --locked --bin oxidise
+bash examples/train_encoder/bench_export.sh "$TMPDIR/tree-bench"
+bash examples/train_encoder/check_runner.sh "$TMPDIR/tree-bench" "$TMPDIR/tree-runs"
+```
+
 ### Matching two builds
 
 ```sh

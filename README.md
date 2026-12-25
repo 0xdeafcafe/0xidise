@@ -25,7 +25,7 @@ Use `--out DIR` to pick a new directory. [Bring your own host](REFERENCE.md#exte
 |---|---|
 | Windows, x86 (PE32) | Reads `.exe` and `.dll` files, including exported functions |
 | Windows, x86-64 (PE32+) | No Win64 lifter yet |
-| Linux, x86 (ELF32) | Reads executables and shared objects |
+| Linux, x86 (ELF32) | Reads executables and shared objects. [Run a static executable](REFERENCE.md#running-a-static-linux-executable) with `--linux-runner` |
 | Original Xbox (XBE) | Reads the extracted executable |
 
 Got two stripped i386 ELF builds? [Match functions across builds](REFERENCE.md#matching-two-builds) while you export. Each suggestion links to the Rust when available.

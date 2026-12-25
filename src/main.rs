@@ -46,7 +46,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -56,7 +56,7 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
@@ -65,11 +65,15 @@ fn binary() -> Result<(), String> {
     let mut learned = false;
     let mut cleanup = false;
     let mut structure = false;
+    let mut linux_runner = false;
     let mut unwind = false;
     let (mut external, mut hooks, mut bridge) = (None, false, false);
     while let Some(flag) = args.next() {
         let slot = if flag == "--stdout" && !stdout {
             stdout = true;
+            continue;
+        } else if flag == "--linux-runner" && !linux_runner {
+            linux_runner = true;
             continue;
         } else if flag == "--unwind-entries" && !unwind {
             unwind = true;
@@ -110,6 +114,9 @@ fn binary() -> Result<(), String> {
         if slot.replace(args.next().ok_or(usage)?).is_some() {
             return Err(format!("duplicate option {}", flag.display()));
         }
+    }
+    if stdout && linux_runner {
+        return Err("--linux-runner requires workspace output".into());
     }
     if stdout && reference.is_some() {
         return Err("--match-reference requires workspace output".into());
@@ -155,7 +162,12 @@ fn binary() -> Result<(), String> {
     } else {
         None
     };
-    let result = oxidise::binary::translate_with_externals(&bytes, &profile, &external)?;
+    let translate = if linux_runner {
+        oxidise::binary::translate_linux
+    } else {
+        oxidise::binary::translate_with_externals
+    };
+    let result = translate(&bytes, &profile, &external)?;
     let count = result.graph.functions.len();
     eprintln!(
         "{} entry {:#x}, {} instructions, {count}/{} candidates emitted, {} views, {} skipped",
@@ -231,7 +243,7 @@ fn binary() -> Result<(), String> {
         file.write_all(contents.as_bytes())
             .map_err(|e| e.to_string())?;
     }
-    if count == 0 {
+    if count == 0 && !linux_runner {
         return Err("no supported functions".into());
     }
     if !stdout {
@@ -252,6 +264,11 @@ fn binary() -> Result<(), String> {
             project.cross_crate_calls,
             dir.join("README.md").display()
         );
+        if linux_runner {
+            eprintln!(
+                "Linux runner uses separate Rust blocks. Keep src/load_*.bin private. Set OX_CHECK=1 at runtime to check eligible library calls."
+            );
+        }
         return Ok(());
     }
     use std::io::Write;
