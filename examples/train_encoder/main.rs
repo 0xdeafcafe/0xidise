@@ -24,6 +24,7 @@ mod search;
 mod stripped;
 #[path = "../../src/retrieval/structure.rs"]
 mod structure;
+mod verbs;
 
 use encoder::{BATCH, Encoder};
 use std::{fmt::Write as _, fs, path::Path};
@@ -94,6 +95,12 @@ fn train(root: &Path, out: &Path) -> Result<(), String> {
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     use matcher::refine;
+    if let [cmd, roots @ ..] = &args[..]
+        && cmd == "verbs"
+        && !roots.is_empty()
+    {
+        return verbs::study(&roots.iter().map(Path::new).collect::<Vec<_>>());
+    }
     if let [cmd, run, from, to] = &args[..]
         && cmd == "review"
     {

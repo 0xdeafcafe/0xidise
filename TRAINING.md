@@ -26,29 +26,32 @@ For example, if log messages keep turning into module names, start with `train_e
 
 `--recover-structure` uses v3. Ordinary named exports use v2. Both versions look at how a value is used, including uses in direct callees. The [collector](examples/role_corpus.rs) reads syntax and identifier hints from [pinned projects](examples/train_cleanup/sources.tsv). It emits one label per distinct, unambiguous set of features. The network sees neither identifiers nor source text.
 
-Put the extracted trees under `$src` as for [vector cleanup](#training-vector-cleanup). From the repository root, run this in Bash.
+The counted tables are in the repo, so retraining needs no downloads and takes about 20 seconds on ten cores.
 
 ```sh
-set -eu
 out=$(mktemp -d)
-for split in train validation test; do
-    dirs=()
-    while read -r name; do
-        dirs+=("$src/$name")
-    done < <(awk -v part="$split" '$1 == part {print $2}' examples/train_cleanup/sources.tsv)
-    cargo run --release --example role_corpus --features cleanup-training -- \
-        "${dirs[@]}" > "$out/$split.tsv"
-done
-cargo run --release --example train_roles -- "$out/train.tsv" "$out/validation.tsv" \
-    "$out/test.tsv" "$out/checkpoints" > "$out/roles-v3.bin"
+cargo run --release --offline --example train_roles -- \
+    --counted examples/train_roles/corpus "$out/runs" > "$out/roles-v3.bin"
 cmp "$out/roles-v3.bin" models/roles-v3.bin
 ```
 
-[One network](examples/train_roles.rs) starts with v2's weights and five extra outputs. Training mixes 38 distinct Rust rows from 9,436 functions with 26,767 generated rows. Rust supplies every tenth update. Masked handles rely on generated examples. Mixed uses supply negatives. The learning rate falls linearly from 0.01 to 0.0005 across 10 million SGD updates.
+To count a different corpus, point the collector at a directory of unpacked crates, such as a Cargo registry's `src/index.crates.io-*`.
 
-A hash of the full feature vector separates synthetic training, validation and test rows. Rust training and validation rows are excluded from the generated pool. Every 250,000 updates we score synthetic validation and the nine Rust validation vectors absent from training. The earliest best sum of their F0.5 scores wins. Predictions below 0.85 abstain. Each new role also needs supporting operations.
+```sh
+cargo run --release --example role_corpus --features cleanup-training -- --registry "$crates" "$out/corpus"
+```
 
-The selected checkpoint is step 500,000. On the three held-out Rust projects it got 28 of 31 distinct vectors right, one wrong and abstained twice. The expanded starting weights got 16 right. **Only two vectors were unseen in training and validation.** The selected model got one wrong and abstained on the other. The 3,388 generated test vectors all matched their labels, including 3,184 negatives. These numbers measure the feature classifier. They say little about recovering original names from a fresh binary.
+Each row holds a label, its uses, the number of samples and the number of project families that agree. The bundled tables come from 1,257 published crates with 812,521 functions. Only 25,466 values had a clear label. Crates sharing a name prefix stay in one split, and a function body copied between splits counts only in the held-out one.
+
+[Training](examples/train_roles.rs) runs eight seeds for 20 million SGD updates each and keeps the checkpoint with the best validation score. A third of updates draw a role evenly, then a pattern by how many projects support it. A third use generated patterns. The rest replay confident answers from the [previous weights](examples/train_roles/teacher.bin) on random combinations of uses, because Rust syntax never shows most combinations a binary produces. Without replay, the network stopped recognising some dereferenced pointers in real exports.
+
+| 264 held-out crates, one vote per project and pattern | Right | Wrong | Abstained |
+|---|---:|---:|---:|
+| Previous weights | 632 | 4 | 34 |
+| Commonest training label for the same uses | 641 | 11 | 18 |
+| Bundled weights | 643 | 6 | 21 |
+
+The gains are in `index` and `shift`. On generated test patterns the new weights name three negatives that the previous ones left alone, out of 3,385. **More data won't move this model much further.** It sees 31 yes-or-no uses, and 693,000 training functions produced only 185 distinct rows. A better role model needs richer inputs. These numbers measure the classifier, not recovery of original names from a fresh binary.
 
 ## Training shared views
 

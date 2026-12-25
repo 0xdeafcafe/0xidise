@@ -1,10 +1,13 @@
 //! Run once per split in train_cleanup/sources.tsv, passing the local project
 //! directories (or individual .rs files) as arguments. Redirect stdout to a
 //! TSV. Only labels and observed features leave the syntax visitor.
+//! `role_corpus --registry DIR OUT` instead splits a directory of unpacked
+//! crates by project family and writes one counted table per split.
 //! No macro expansion, dependency resolution, compilation or execution.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    hash::{Hash, Hasher},
     io::{self, Write},
     path::Path,
 };
@@ -473,6 +476,8 @@ struct Corpus {
     functions: usize,
     samples: BTreeMap<Word, usize>,
     rows: BTreeMap<Features, BTreeSet<Word>>,
+    // Every labelled value by function body, for deduplication across splits.
+    bodies: Option<BTreeMap<u64, Vec<(Word, Features)>>>,
 }
 
 impl Corpus {
@@ -488,6 +493,7 @@ impl Corpus {
         }
         f.visit_block(body);
         self.functions += 1;
+        let mut labelled = Vec::new();
         for (name, uses) in f.uses {
             // Discard shadowed and free identifiers, including function names
             // that would otherwise masquerade as an indirect call.
@@ -495,8 +501,17 @@ impl Corpus {
                 && let Some(label) = uses.label(&name)
             {
                 *self.samples.entry(label).or_default() += 1;
+                labelled.push((label, uses.features.clone()));
                 self.rows.entry(uses.features).or_default().insert(label);
             }
+        }
+        if let Some(bodies) = &mut self.bodies
+            && !labelled.is_empty()
+        {
+            let mut hash = std::hash::DefaultHasher::new();
+            sig.inputs.hash(&mut hash);
+            body.hash(&mut hash);
+            bodies.insert(hash.finish(), labelled);
         }
     }
 
@@ -578,9 +593,132 @@ impl<'a> Visit<'a> for Corpus {
     }
 }
 
+// Versions and sibling crates of one project must land in one split.
+fn family(name: &str) -> &str {
+    name.split(['-', '_', '.']).next().unwrap_or(name)
+}
+
+const SPLITS: [&str; 3] = ["test", "validation", "train"];
+
+// Projects already pinned in train_cleanup/sources.tsv keep their split.
+fn split(name: &str) -> usize {
+    let family = family(name);
+    let pinned = include_str!("train_cleanup/sources.tsv")
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut columns = line.split('\t');
+            let split = columns.next()?;
+            (self::family(columns.next()?) == family)
+                .then(|| SPLITS.iter().position(|&s| s == split))?
+        })
+        .min();
+    pinned.unwrap_or_else(|| {
+        let hash = family.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        match (hash >> 32) % 10 {
+            0 | 1 => 0,
+            2 => 1,
+            _ => 2,
+        }
+    })
+}
+
+type Votes = BTreeMap<(Word, String), (usize, BTreeSet<String>)>;
+
+fn registry(root: &Path, out: &Path) -> io::Result<()> {
+    let mut crates: Vec<_> = fs::read_dir(root)?
+        .map(|e| Ok(e?.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    crates.retain(|p| p.is_dir());
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    crates.sort_by_key(|p| (split(&name(p)), p.clone()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut mined: Vec<(usize, Corpus)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(path) = crates.get(i) else {
+                            return Ok::<_, io::Error>(done);
+                        };
+                        let mut corpus = Corpus {
+                            bodies: Some(BTreeMap::new()),
+                            ..Corpus::default()
+                        };
+                        corpus.read(path)?;
+                        done.push((i, corpus));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<io::Result<Vec<_>>>()
+    })?
+    .into_iter()
+    .flatten()
+    .collect();
+    mined.sort_by_key(|(i, _)| *i);
+
+    // Held-out projects claim a copied body first, so none leaks into training.
+    let mut seen = BTreeSet::new();
+    let mut votes: [Votes; 3] = Default::default();
+    let mut totals = [[0; 5]; 3];
+    let mut manifest = String::from("split\tcrate\tfunctions\n");
+    for (i, corpus) in mined {
+        let crate_name = name(&crates[i]);
+        let part = split(&crate_name);
+        manifest += &format!("{}\t{crate_name}\t{}\n", SPLITS[part], corpus.functions);
+        let total = &mut totals[part];
+        total[0] += 1;
+        total[1] += corpus.functions;
+        total[2] += corpus.failed;
+        for (hash, labelled) in corpus.bodies.unwrap() {
+            if !seen.insert(hash) {
+                total[3] += 1;
+                continue;
+            }
+            for (label, features) in labelled {
+                total[4] += 1;
+                let key = features.into_iter().collect::<Vec<_>>().join(",");
+                let vote = votes[part].entry((label, key)).or_default();
+                vote.0 += 1;
+                vote.1.insert(family(&crate_name).to_owned());
+            }
+        }
+    }
+    fs::create_dir_all(out)?;
+    fs::write(out.join("crates.tsv"), manifest)?;
+    for (part, votes) in votes.iter().enumerate() {
+        let [crates, functions, invalid, copies, samples] = totals[part];
+        eprintln!(
+            "{} crates={crates} functions={functions} invalid={invalid} copies={copies} samples={samples} rows={}",
+            SPLITS[part],
+            votes.len()
+        );
+        let mut table = String::new();
+        for ((label, features), (samples, families)) in votes {
+            table += &format!("{label}\t{features}\t{samples}\t{}\n", families.len());
+        }
+        fs::write(out.join(format!("{}.tsv", SPLITS[part])), table)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [mode, root, out] = args.as_slice()
+        && mode == "--registry"
+    {
+        return registry(Path::new(root), Path::new(out));
+    }
     let mut corpus = Corpus::default();
-    let mut paths = std::env::args_os().skip(1).peekable();
+    let mut paths = args.into_iter().peekable();
     if paths.peek().is_none() {
         return Err(io::Error::other(
             "usage: role_corpus <crate-directory-or-rs-file>...",
