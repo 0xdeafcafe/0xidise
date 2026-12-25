@@ -126,6 +126,14 @@ fn image(map: &Path, project: usize, out: &mut Vec<Row>) -> Result<(), String> {
 /// `ROOT...` supply training and validation projects. A quarter of the last
 /// root's projects are the test, which nothing else may use.
 pub fn export(out: &Path, roots: &[&Path]) -> Result<(), String> {
+    // A later export into the same directory keeps earlier splits and words, so
+    // training can continue from a checkpoint without seeing a test project.
+    let pinned: BTreeMap<String, u8> = fs::read_to_string(out.join("projects.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(name, part)| (name.to_owned(), part.parse().unwrap()))
+        .collect();
     let mut projects = BTreeMap::<String, usize>::new();
     let mut maps = vec![];
     for (r, root) in roots.iter().enumerate() {
@@ -143,12 +151,15 @@ pub fn export(out: &Path, roots: &[&Path]) -> Result<(), String> {
         let name = map.file_name().unwrap().to_string_lossy();
         let name = name.rsplitn(3, '.').last().unwrap().to_owned();
         let next = projects.len();
-        let id = *projects.entry(name).or_insert(next);
+        let id = *projects.entry(name.clone()).or_insert(next);
         if id == next {
             let mix = (id as u32).wrapping_mul(0x9e37_79b9) >> 16;
-            split.push(match mix % 12 {
-                0..3 if *test => 2,
-                3 => 1,
+            split.push(match (pinned.get(&name), mix % 12) {
+                (Some(&part), _) => part,
+                // Once pinned, everything new is for training.
+                _ if !pinned.is_empty() => 0,
+                (_, 0..3) if *test => 2,
+                (_, 3) => 1,
                 _ => 0,
             });
         }
@@ -190,6 +201,9 @@ pub fn export(out: &Path, roots: &[&Path]) -> Result<(), String> {
         .collect();
     vocabulary.sort_by(|a, b| b.cmp(a));
     vocabulary.truncate(LIMIT);
+    if let Ok(text) = fs::read_to_string(out.join("words.txt")) {
+        vocabulary = text.lines().map(|w| (0, w.to_owned())).collect();
+    }
     let index: BTreeMap<_, _> = vocabulary
         .iter()
         .enumerate()
@@ -220,6 +234,11 @@ pub fn export(out: &Path, roots: &[&Path]) -> Result<(), String> {
     f.write_all(&file).map_err(|e| e.to_string())?;
     let list: String = vocabulary.iter().map(|(_, w)| format!("{w}\n")).collect();
     fs::write(out.join("words.txt"), list).map_err(|e| e.to_string())?;
+    let list: String = projects
+        .iter()
+        .map(|(name, &id)| format!("{name}\t{}\n", split[id]))
+        .collect();
+    fs::write(out.join("projects.tsv"), list).map_err(|e| e.to_string())?;
     println!(
         "projects={} train={} validation={} test={} words={}",
         projects.len(),
