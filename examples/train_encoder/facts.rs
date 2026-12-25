@@ -141,6 +141,15 @@ impl Track {
 }
 
 pub fn read(address: u32, code: &[u8], image: &Image<'_>) -> Vec<u32> {
+    scan(address, code, image, true)
+}
+
+fn summary(address: u32, code: &[u8], image: &Image<'_>) -> Vec<u32> {
+    let ids = scan(address, code, image, false);
+    ids.into_iter().map(|id| id % SEQUENCE_FACTS).collect()
+}
+
+fn scan(address: u32, code: &[u8], image: &Image<'_>, bags: bool) -> Vec<u32> {
     let mut out = Set::new();
     let mut t = Track {
         source: [Source::Unset; 8],
@@ -165,7 +174,7 @@ pub fn read(address: u32, code: &[u8], image: &Image<'_>) -> Vec<u32> {
         history = [history[1], m as u64];
         shape = shape.wrapping_mul(1_000_003).wrapping_add(m as u64 + 1);
         for n in 0..i.op_count() {
-            if matches!(i.op_kind(n), OpKind::Immediate32) {
+            if bags && matches!(i.op_kind(n), OpKind::Immediate32) {
                 image.words(i.immediate32(), &mut out);
             }
         }
@@ -188,7 +197,9 @@ pub fn read(address: u32, code: &[u8], image: &Image<'_>) -> Vec<u32> {
                 arguments.insert(k);
                 from_argument = true;
             } else if base == None && i.memory_index() == None {
-                image.words(i.memory_displacement32(), &mut out);
+                if bags {
+                    image.words(i.memory_displacement32(), &mut out);
+                }
                 if writes {
                     globals_written += 1
                 } else {
@@ -336,4 +347,80 @@ pub fn read(address: u32, code: &[u8], image: &Image<'_>) -> Vec<u32> {
 // `None` names a register here, so spell the empty option out.
 const fn no_frame() -> Option<i64> {
     Option::None
+}
+
+/// One function as an ordered sequence for the name model. String words come
+/// first, then facts, then instruction shapes, each hashed into its own range.
+pub const SEQUENCE_WORDS: u32 = 8192;
+pub const SEQUENCE_FACTS: u32 = 4096;
+pub const SEQUENCE_CODE: u32 = 4096;
+
+fn small(value: u32) -> u64 {
+    match value as i32 {
+        v @ -1..=16 => (v + 1) as u64,
+        _ if value.is_power_of_two() => 32 + u64::from(value.trailing_zeros()),
+        _ if (value & 0xffff).leading_zeros() == value.leading_zeros() => 64,
+        _ => 65,
+    }
+}
+
+pub struct Parts {
+    pub words: Vec<u32>,
+    pub facts: Vec<u32>,
+    pub code: Vec<u32>,
+}
+
+pub fn parts(address: u32, code: &[u8], image: &Image<'_>) -> Parts {
+    let (mut words, mut seen) = (vec![], Set::new());
+    let mut mention = |at: u32| {
+        for word in image
+            .string(at)
+            .unwrap_or("")
+            .split(|c: char| !c.is_ascii_alphabetic())
+        {
+            if (3..=14).contains(&word.len()) {
+                let id = hash(&word.to_ascii_lowercase(), 0) % SEQUENCE_WORDS;
+                if seen.insert(id) {
+                    words.push(id);
+                }
+            }
+        }
+    };
+    let mut sequence = vec![];
+    for i in Decoder::with_ip(32, code, u64::from(address), DecoderOptions::NONE) {
+        let mut shape = i.mnemonic() as u64;
+        for n in 0..i.op_count() {
+            let role = match i.op_kind(n) {
+                OpKind::Register => 1 + i.op_register(n).size() as u64,
+                OpKind::Memory => {
+                    let at = i.memory_displacement32();
+                    if i.memory_base() == None {
+                        mention(at);
+                    }
+                    let place = match i.memory_base() {
+                        None => 0,
+                        ESP | EBP => 1,
+                        _ => 2 + small(at / 4),
+                    };
+                    1000 + place * 16 + i.memory_size().size().min(15) as u64
+                }
+                OpKind::NearBranch32 if i.flow_control() == FlowControl::ConditionalBranch => {
+                    40 + u64::from(i.near_branch_target() < i.ip())
+                }
+                OpKind::NearBranch32 => 42,
+                _ => {
+                    let v = i.immediate(n) as u32;
+                    mention(v);
+                    100 + small(v)
+                }
+            };
+            shape = shape.wrapping_mul(4099).wrapping_add(role);
+        }
+        sequence.push(hash("shape", shape) % SEQUENCE_CODE);
+    }
+    Parts {
+        words,
+        facts: summary(address, code, image),
+        code: sequence,
+    }
 }

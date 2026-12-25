@@ -15,6 +15,7 @@ mod matcher;
 #[path = "../../src/mlp.rs"]
 #[allow(dead_code)]
 mod mlp;
+mod names;
 #[path = "../../src/retrieval/ranker.rs"]
 mod ranker;
 mod score;
@@ -96,6 +97,13 @@ fn train(root: &Path, out: &Path) -> Result<(), String> {
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     use matcher::refine;
+    if let [cmd, out, roots @ ..] = &args[..]
+        && cmd == "names"
+        && roots.len() >= 2
+    {
+        let roots: Vec<_> = roots.iter().map(Path::new).collect();
+        return names::export(Path::new(out), &roots);
+    }
     if let [cmd, roots @ ..] = &args[..]
         && cmd == "verbs"
         && !roots.is_empty()
