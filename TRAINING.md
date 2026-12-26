@@ -402,7 +402,7 @@ The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided tra
 
 The Rust pair experiment workflow builds the checksum-pinned projects in
 [projects.tsv](examples/train_pairs/projects.tsv) for i686 Linux at speed
-and size optimisation. Each family belongs to one split. The collector
+and size optimisation, plus i586 with frame pointers at optimisation level 2. Each family belongs to one split. The collector
 uses debug locations and function names as labels, rejects ambiguous source
 ranges and repeated text addresses, then joins those labels to the stripped
 binary export by entry. It never executes the linked binaries. The runner
@@ -437,3 +437,9 @@ variants of one function are correlated observations.
 For private inference the reader workflow also builds a WASI executable.
 Run `bash examples/train_pairs/read.sh READER.wasm CHECKPOINT_DIR EXPORT`
 with Node 24. Redirect output to a private file.
+
+Collection runs three separate projects at a time. Reports separate the
+test projects and compiler profiles. The i586 profile varies both the
+instruction set and frame pointers, so a change in score cannot be
+attributed to either factor in isolation. Geometry (kurbo) and audio
+(hound) serve as fresh test projects alongside font parsing (ttf-parser).

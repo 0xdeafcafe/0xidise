@@ -4,6 +4,7 @@ type Net = mlp::Mlp<N, 2, 24>;
 struct Row {
     split: String,
     opt: String,
+    project: String,
     x: [f32; N],
     baseline: [bool; K],
     y: [bool; K],
@@ -23,7 +24,7 @@ fn rows(root: &Path) -> Vec<Row> {
         let cols: Vec<_> = line.split('\t').collect();
         let (split, project) = (cols[0], cols[1]);
         assert!(projects.insert(project, split).is_none());
-        for opt in ["2", "s"] {
+        for opt in ["2", "s", "i586"] {
             let path = root.join(split).join(project).join(opt).join("pairs");
             if !path.exists() {
                 continue;
@@ -44,6 +45,7 @@ fn rows(root: &Path) -> Vec<Row> {
                     Row {
                         split: split.into(),
                         opt: opt.into(),
+                        project: project.into(),
                         x: r.features,
                         baseline: r.labels,
                         y: c.labels,
@@ -107,7 +109,9 @@ pub(super) fn train(root: &Path, out: &Path) {
     );
     let mut curve = String::from("label\tupdates\tvalidation_f1\tthreshold\n");
     let mut bytes = b"OXPAIR01".to_vec();
-    println!("label\topt\tn\ttrain_positive\tvalid_positive\ttp\tfp\tfn\tf1\trough_f1\tthreshold");
+    println!(
+        "label\topt\tn\ttrain_positive\tvalid_positive\ttp\tfp\tfn\tf1\trough_f1\tthreshold\tproject"
+    );
     for (k, name) in LABELS.iter().enumerate() {
         let mut rng = mlp::generator(424242 + k as u32);
         let mut net = Net::new(&mut rng);
@@ -162,22 +166,28 @@ pub(super) fn train(root: &Path, out: &Path) {
         for value in net.parameters() {
             bytes.extend(value.to_le_bytes());
         }
-        for opt in ["2", "s"] {
-            let sample = test
+        for opt in ["2", "s", "i586"] {
+            for project in test
                 .iter()
-                .copied()
-                .filter(|r| r.opt == opt)
-                .collect::<Vec<_>>();
-            let (s, b) = score(&sample, &net, k, threshold);
-            println!(
-                "{name}\t{opt}\t{}\t{positives}\t{support}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{threshold}",
-                sample.len(),
-                s.tp,
-                s.fp,
-                s.miss,
-                s.f1(),
-                b.f1()
-            );
+                .map(|r| r.project.as_str())
+                .collect::<BTreeSet<_>>()
+            {
+                let sample = test
+                    .iter()
+                    .copied()
+                    .filter(|r| r.opt == opt && r.project == project)
+                    .collect::<Vec<_>>();
+                let (s, b) = score(&sample, &net, k, threshold);
+                println!(
+                    "{name}\t{opt}\t{}\t{positives}\t{support}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{threshold}\t{project}",
+                    sample.len(),
+                    s.tp,
+                    s.fp,
+                    s.miss,
+                    s.f1(),
+                    b.f1()
+                );
+            }
         }
     }
     fs::write(out.join("validation.tsv"), curve).unwrap();
