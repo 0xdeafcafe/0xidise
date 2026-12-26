@@ -24,6 +24,8 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | `bridge_targets.tsv` | In the same mode, rank targets by entries with no other host dependency. |
 | `cleanup.tsv` | Expected bytes popped and the evidence for each indirect call site in host mode. |
 | `controls.tsv` | Decoded instructions that change the execution mode. |
+| `regions.tsv` | Loads and stores in each function by where the address leads. `frame` is stack relative, `global` starts from a constant image address, and `object` starts from a loaded, passed or returned word. A field adds only a constant and an element adds something computed. The last column is the weakest host the function needs. |
+| `globals.tsv` | Each run of overlapping writable image bytes and how instructions refer to it. `ownable` means only exported functions use it, always at a constant address. An array accessed from a lower base can still overlap it. |
 | `profile.txt` | Effective target settings and analysis limits. |
 
 For a single Rust stream use `--stdout` instead of `--out`. Both modes accept `--report FILE` and `--controls FILE` for separate copies of the reports at new paths.
