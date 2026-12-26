@@ -128,7 +128,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.learned_cleanup` | `--learned-cleanup` enables [checked vector expressions](#learned-cleanup). On for workspace exports without a profile. Off by default in profiles and on stdout. |
 | `analysis.learned_reconstruction` | `--learned-reconstruction` enables [experimental x87 signature recovery](#learned-reconstruction). Off by default. |
 | `analysis.frame_blocks` | `--frame-blocks` also exports [continuations](#candidates) with a known stack depth. Off by default. |
-| `analysis.block_loops` | `--block-loops` emits [a loop over basic blocks](#control-flow) when no structured form is found. Off by default. |
+| `analysis.block_loops` | `--block-loops` emits [a loop over basic blocks](#control-flow) when no structured form is found, or when that form repeats too much code. Off by default. |
 | `analysis.stack_results` | `--stack-results` exports code that starts inside a frame and [returns ESP](#candidates). Off by default. |
 | `analysis.partial_cleanup` | `--partial-cleanup` bridges a callee using its known returns when it also has [an unknown exit](#guest-calls). Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
@@ -217,7 +217,9 @@ Legacy `cmpss` and `cmpps` select one of eight predicates with the low three imm
 
 [Packed SSE](src/binary/lift/packed.rs) tracks four lanes per XMM register. Moves, shuffles, unpacking, bitwise operations, arithmetic, min, max and square root preserve lane order and rounding. A scalar memory load clears the high lanes. A scalar register move preserves them. Each incoming lane used by the function becomes a `u32` argument carrying the original float bits. In `used_inputs`, slots 0–7 are the integer registers and `8 + 4 * register + lane` identifies an XMM word, low word first. For example, `xmm7_0` is slot 36. Linked callers forward only the required lanes. With `xmm_inputs` enabled, a [linked call](src/binary/lift/xmm_input.rs) preserves words that its body and nested callees leave untouched on every path. If the caller needs a computed word, [leaf recovery](src/binary/lift/float_call.rs) can replay the helper in the caller, including the return-address store and any memory faults. Imports, host calls and unresolved control flow invalidate all lanes. A loop carries only words preserved on every back edge. A store needs every lane it writes. [Examples and fault tests](tests/binary/packed.rs).
 
-[x87](src/binary/lift/x87.rs) starts with an empty stack. A linked call, return or loop back edge requires a balanced stack. The lifter can [inline short direct helpers](src/binary/lift/float_call.rs) that read or return temporary x87 values. A branching helper must consume the live stack, restore ESP on every path and use a plain return. The continuation runs once after the join. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. Runtime changes to the control word, the full status word and public floating-point returns in ST(0) remain outside this model.
+[x87](src/binary/lift/x87.rs) starts with an empty stack. If the instructions read or leave up to two values, they become inputs or results of the function. Values can stay live across linked calls and around loops if every edge has the same depth. The lifter can [inline short direct helpers](src/binary/lift/float_call.rs) that read or return temporary x87 values. A branching helper must consume the live stack, restore ESP on every path and use a plain return. The continuation runs once after the join. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. Constant loads such as `fldpi` are exact 80-bit values. Runtime changes to the control word remain outside this model.
+
+[Locked operations](src/binary/lift/processor.rs), including `xchg` with memory, make one call to `Memory::atomic` per instruction. Its default does a read, then a write. Override it if other threads share the memory. Functions marked `uses_machine` also need the [Machine](src/ir/machine.rs) trait. It supplies `rdtsc`, `int3`, port access, MXCSR, the SSE reciprocal approximations, functions such as `fsin` and `fpatan`, and the status word bits that generated code doesn't track. An `int3` with no decoded code after it passes the next address to the host.
 
 [Extended](src/ir/extended.rs) keeps a 64-bit significand and a 15-bit exponent. Binary32, binary64 and signed 16-, 32- and 64-bit integer loads widen exactly. `FIADD`, `FIMUL`, `FISUB`, `FISUBR`, `FIDIV` and `FIDIVR` read signed 16- or 32-bit operands at their original width. They widen the operand directly to extended precision before arithmetic. A [64-bit memory operand](tests/binary/double.rs) uses one `WideMemory` operation, including at unaligned addresses. Add, subtract, multiply, divide and square root round each result to extended precision. Invalid numeric operations yield the negative indefinite NaN. NaNs propagate by quiet bit, then payload, then destination priority. Comparisons feed integer flags directly or go through `fnstsw ax` and `sahf` or a supported `test ah`.
 
@@ -313,7 +315,9 @@ With `multi_call_cleanup = "pushes"`, an underdetermined system can also use sep
 
 `cleanup.tsv` records `zero` for the default, `return` or `loop` for one site, `paths` for a joint solution and `pushes` when push groups were needed. The [tests](tests/binary/bridge.rs) check argument order, separate cleanup sizes, early returns and faults.
 
-A recursive call, a call over the configured depth limit or a call with an unavailable XMM argument can go to the host even when other calls to the same address link to Rust. Check `bridges.tsv` for the reason. The word interface carries no SIMD state. The host must supply any required XMM values from its own guest state or return an error.
+A recursive call, a call over the configured depth limit or a call with an unavailable XMM argument can go to the host even when other calls to the same address link to Rust. Check `bridges.tsv` for the reason. The caller sends the XMM words it knows if the target reads them, or if the caller reads them after the return. A linked callee returns the XMM words its callers read.
+
+A `jmp r/m32` without a recovered table hands the rest of the function to the host as a tail transfer. It gets the whole register state, not a new continuation.
 
 `entries.tsv` marks callers that need a guest implementation as `bridged`, including indirect dependencies through other Rust functions. A new caller can require more register results from an existing function. Check `extra_registers` when switching profiles.
 
@@ -327,6 +331,17 @@ A recursive call, a call over the configured depth limit or a call with an unava
 | `arguments[10]`, when present | Register preservation mask. Bit 5 requires unchanged EBP. Reject any violation. |
 | `arguments[11]`, when present | Address of the indirect call instruction. Resolve the actual target or fail. |
 | `Ok([..])` | EAX, ECX, EDX, EBX, EBP, ESI, EDI after the return |
+
+More than twelve arguments carry floating-point state. Arguments 10 and 11 are then zero if they don't apply. Bind these calls with `Hooks::bind_guest_state`, which receives a `GuestState`. Other handlers return `HookError::UnhandledState`.
+
+| Argument | Meaning |
+|---|---|
+| `[12]` | Live x87 values on entry (bits 0 to 7) and on return (8 to 15). Bit 16 marks XMM words and bit 17 a tail transfer. |
+| `[13]` | Address of the return address that ends the transfer |
+| Next 3 per x87 value | From ST(0) down: significand low, significand high, sign and exponent |
+| Next 33 with bit 16 | A mask of the XMM words the caller knows, then XMM0 to XMM7, low word first. Fail if the target reads a word outside the mask. |
+
+The results add the x87 values left on the stack, then all 32 XMM words. A tail transfer has continuation 0 and cleanup 0xffff, and ESP is the stack pointer at the jump. Run until the function returns through argument 13.
 
 The host must reject a different continuation, a final ESP other than `input_esp + 4 + cleanup` modulo 2³², backward direction, an unbalanced x87 stack or incompatible floating-point controls. The generated caller trusts the host. With `--hooks`, handlers replace a call at a fixed cleanup size. They return seven registers. The adapter checks the saved continuation after the handler succeeds and the caller advances ESP. It does not emulate a service or execute a guest routine.
 
@@ -431,11 +446,11 @@ The [emitter check](src/ir/cleanup.rs) requires two to four quiet binary32 produ
 
 ## Learned reconstruction
 
-When a function reads an unknown x87 input or returns with live x87 values, the [network](src/binary/proposals.rs) gets one guess per address. It can abstain. A guess specifies up to two inputs and two outputs, with ST(0) first. For example, a function ending in `fld1; ret` can return one extended value.
+The lifter first derives x87 inputs and results from the stack depth. If that fails, the [network](src/binary/proposals.rs) gets one guess per address. It can abstain. A guess specifies up to two inputs and two outputs, with ST(0) first. For example, a function ending in `fld1; ret` can return one extended value.
 
 The [lifter](src/binary/lift.rs) retries with that signature. It requires a returning path, matching depths at every recovered return and valid IR. If both counts are positive, removing one input and output must cause an input underflow. The smaller signature is never substituted. Passing these checks establishes consistency on the recovered paths. The original calling convention and behaviour on unobserved paths remain unproven.
 
-A linked producer can pass extended results directly to its caller. A word-only call cannot supply x87 inputs, and `WordHost` cannot carry extended results. An incompatible caller can therefore stay unresolved even when its callee exports.
+A linked producer passes extended results directly to its caller. A host call carries them in the [wide word form](#guest-calls).
 
 ## From a lift
 
@@ -554,7 +569,7 @@ With `branch_joins` on, the first 24 continuations along a path after calls, joi
 
 For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. A loop may run forever. A function with no return keeps the ordinary `u32` signature. A pre-test with one repeating arm can become `while` when the condition preserves all header effects, including a single comparison read. When a body exit and the failed header test lead to identical straight-line cleanup, the body can `break` and run that cleanup after the loop. The [comparison](src/ir/suffix.rs) accounts for private slot numbers and checks every operation and return value. Escaping header temporaries and more complex header effects keep the explicit `loop`. The emitter follows dependencies across iterations to drop unused parameters and updates. Reads and writes stay in order even when their results go unused. [Example and validation tests](tests/flow.rs).
 
-With `--block-loops`, a function that has no structured form becomes `loop { match block { .. } }`. The [lifter](src/binary/lift/machine.rs) starts a block only where paths meet, so straight code and private branches stay nested. It passes a register, flag, XMM lane or x87 value between blocks only if some path reads it. A stack pointer at a fixed distance from the entry pointer is recalculated instead of passed. If a call or reload hides it, the return checks it when it runs. An ordinary function never takes this form if it already converts.
+With `--block-loops`, a function that has no structured form becomes `loop { match block { .. } }`. The [lifter](src/binary/lift/machine.rs) starts a block only where paths meet, so straight code and private branches stay nested. It passes a register, flag, XMM lane or x87 value between blocks only if some path reads it. A stack pointer at a fixed distance from the entry pointer is recalculated instead of passed. If a call or reload hides it, the return checks it when it runs. A function that already converts takes this form only if its structured version has more than 4,096 operations and blocks need at most half as many. Splitting paths at every branch repeats the code after them, and rustc needs gigabytes for the worst cases.
 
 [A replay test](src/binary/calls/replay.rs) lifts each structured function a second time in block form. It runs both on made-up registers and memory, then compares every read, write, call, failed check and result. Floating-point arithmetic is symbolic. Point it at an image:
 

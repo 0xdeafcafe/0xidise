@@ -199,6 +199,7 @@ fn intrinsic(
         Intrinsic::X87Status => (used == [U16], Some(U16)),
         Intrinsic::Reciprocal { .. } => (used == [U32], Some(U32)),
         Intrinsic::ReadMxcsr => (true, Some(U32)),
+        Intrinsic::ReadX87Control => (true, Some(U16)),
         Intrinsic::PortRead(t) => (used == [U16] && matches!(t, U8 | U16 | U32), Some(t)),
         Intrinsic::PortWrite => (used[0] == U16 && matches!(used[1], U8 | U16 | U32), None),
     };
@@ -480,7 +481,8 @@ fn block(
             .map_err(|why| error(None, why))?;
         // Only a definition can declare an extended input.
         let extended = |i: usize| {
-            signature.is_some_and(|s| s.parameters.contains(&(i, Type::F80)))
+            signature.is_none() && links.linker.unresolved && words[i] == Type::F80
+                || signature.is_some_and(|s| s.parameters.contains(&(i, Type::F80)))
                 // Argument elimination drops an unused parameter's type.
                 || signature.is_some_and(|s| !s.parameters.iter().any(|&(n, _)| n == i))
                     && words[i] == Type::F80

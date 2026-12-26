@@ -325,7 +325,7 @@ impl Builder {
         };
         let mut stack = self.state.fp;
         // Never reuse condition codes across an unmodelled status update.
-        if !matches!(i.code(), Fnstsw_AX | Fnstsw_m2byte) {
+        if !matches!(i.code(), Fnstsw_AX | Fnstsw_m2byte | Fnstcw_m2byte | Wait) {
             stack.comparison = None;
         }
         match i.code() {
@@ -337,6 +337,48 @@ impl Builder {
                 if i.code() == Fnstsw_AX {
                     self.state.status_ax = Some((a, b));
                 }
+            }
+            Fnstcw_m2byte => {
+                let value = self.intrinsic(crate::ir::Intrinsic::ReadX87Control, &[]);
+                let place = self.place(i, 0)?;
+                self.write(place, value);
+            }
+            // These move all 80 bits and never change a signalling NaN.
+            Fld_m80fp => {
+                let address = self.address(i)?;
+                let mut words = [address; 3];
+                for (word, (offset, ty)) in
+                    words
+                        .iter_mut()
+                        .zip([(0u32, Type::U32), (4, Type::U32), (8, Type::U16)])
+                {
+                    let address = self.bin(B::Add, address, offset.into());
+                    *word = self.emit(Op::Load { address, ty });
+                }
+                words[2] = self.emit(Op::Cast(Cast::ZeroExtend, words[2], Type::U32));
+                let value = self.assemble(words);
+                stack.push(Slot {
+                    value,
+                    format: Format::Extended,
+                })?;
+            }
+            Fstp_m80fp => {
+                let address = self.address(i)?;
+                let [low, high, sign] = self.split(stack.get(0)?);
+                let sign = self.emit(Op::Cast(Cast::Truncate, sign, Type::U16));
+                for (offset, value) in [(0u32, low), (4, high), (8, sign)] {
+                    let address = self.bin(B::Add, address, offset.into());
+                    self.ops.push(Op::Store { address, value });
+                }
+                stack.pop();
+            }
+            Ftst => {
+                if mode.exceptions != profile::Exceptions::Masked {
+                    return Err("unsupported x87 exception mode");
+                }
+                let zero = self.emit(Op::Unary(Unary::I32ToF80, 0u32.into()));
+                let order = self.bin(B::F80Relation, stack.get(0)?, zero);
+                stack.comparison = Some((order, 0u32.into()));
             }
             Wait if mode.exceptions == profile::Exceptions::Masked => {}
             Fldpi | Fldl2e | Fldl2t | Fldlg2 | Fldln2 => {

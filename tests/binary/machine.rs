@@ -33,6 +33,7 @@ impl Machine for Ram {
     }
     fn x87_status(&mut self,c:u16)->Result<u16,usize>{self.event(format!("sw{c:x}"))?;Ok(c|0x3800)}
     fn reciprocal(&mut self,root:bool,v:u32)->Result<u32,usize>{self.event(format!("rcp{root}{v:x}"))?;Ok(v+1)}
+    fn x87_control(&mut self)->Result<u16,usize>{self.event("fnstcw".into())?;Ok(0x27f)}
     fn mxcsr(&mut self)->Result<u32,usize>{self.event("stmxcsr".into())?;Ok(0x1f80)}
     fn set_mxcsr(&mut self,v:u32)->Result<(),usize>{self.event(format!("ldmxcsr{v:x}"))}
     fn port_read(&mut self,p:u16,w:u8)->Result<u32,usize>{self.event(format!("in{p:x}/{w}"))?;Ok(5)}

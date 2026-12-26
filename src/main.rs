@@ -261,6 +261,15 @@ fn binary() -> Result<(), String> {
     if blocks != 0 {
         eprintln!("{blocks} of these are continuations requiring a live frame");
     }
+    let machine = result
+        .graph
+        .functions
+        .values()
+        .filter(|f| f.uses_machine)
+        .count();
+    if machine != 0 {
+        eprintln!("{machine} entries use processor state through the Machine trait");
+    }
     if !result.stack_results.is_empty() {
         eprintln!(
             "{} of these start inside a frame and return ESP explicitly",

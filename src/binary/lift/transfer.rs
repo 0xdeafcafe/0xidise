@@ -32,7 +32,7 @@ impl Resume {
 }
 
 impl Builder {
-    fn split(&mut self, value: Value) -> [Value; 3] {
+    pub(super) fn split(&mut self, value: Value) -> [Value; 3] {
         let bits = self.emit(Op::Unary(Unary::F80Significand, value));
         let high = self.bin(B::Shr, bits, 32u32.into());
         [
@@ -42,7 +42,7 @@ impl Builder {
         ]
     }
 
-    fn assemble(&mut self, [low, high, sign]: [Value; 3]) -> Value {
+    pub(super) fn assemble(&mut self, [low, high, sign]: [Value; 3]) -> Value {
         let low = self.emit(Op::Cast(Cast::ZeroExtend, low, Type::U64));
         let high = self.emit(Op::Cast(Cast::ZeroExtend, high, Type::U64));
         let high = self.bin(B::Shl, high, 32u32.into());

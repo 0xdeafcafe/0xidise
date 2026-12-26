@@ -19,6 +19,9 @@ impl<M: Machine, L: std::io::Write> Machine for Hooks<M, L> {
     fn reciprocal(&mut self, square_root: bool, bits: u32) -> Result<u32, Self::Error> {
         self.memory.reciprocal(square_root, bits).map_err(HookError::Host)
     }
+    fn x87_control(&mut self) -> Result<u16, Self::Error> {
+        self.memory.x87_control().map_err(HookError::Host)
+    }
     fn mxcsr(&mut self) -> Result<u32, Self::Error> {
         self.memory.mxcsr().map_err(HookError::Host)
     }

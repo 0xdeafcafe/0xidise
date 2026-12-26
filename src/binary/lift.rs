@@ -25,6 +25,9 @@ use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value
 use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The callee can leave through a jump that nobody has inspected.
+pub(super) const OPEN_CALLEE: &str = "inconsistent callee cleanup";
+
 type Result<T> = std::result::Result<T, &'static str>;
 #[cfg(test)]
 pub(super) type Lifted = Result<Function>;
@@ -40,6 +43,7 @@ pub(super) struct Abi {
     // Replay the same lowering when compacting the signature.
     loop_exits: bool,
     share_tails: bool,
+    blocks: bool,
     leaf_outputs: bool,
     /// No path returns. Callers see EAX only, and never read it.
     pub(super) diverges: bool,
@@ -201,9 +205,16 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// Private switch arms are missing from `code`. Decode those directly.
+    pub fn fetch(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<Instruction> {
+        code.get(&pc)
+            .copied()
+            .or_else(|| super::calls::switch::decode(self.image?, pc))
+    }
+
     /// The guest function linked at this call. None means that a host runs it.
     pub fn linked_at(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<u32> {
-        let i = code.get(&pc)?;
+        let i = self.fetch(code, pc)?;
         let target = i.near_branch32();
         (i.code() == Code::Call_rel32_32
             && self.bridge(pc, target).is_none()
@@ -218,20 +229,20 @@ impl<'a> Context<'a> {
 
     /// Declared imports return only EAX. Their other state stays unknown.
     pub fn is_import(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> bool {
-        code.get(&pc)
-            .and_then(|i| import_slot(i, code))
+        self.fetch(code, pc)
+            .and_then(|i| import_slot(&i, code))
             .is_some_and(|slot| self.slots.is_some_and(|s| s.contains_key(&slot)))
     }
 
     /// Lanes that the instruction at `pc` needed and could not find.
     pub fn missing_xmm(&self, code: &BTreeMap<u32, Instruction>) -> u32 {
-        let Some(i) = code.get(&self.pc) else {
+        let Some(i) = self.fetch(code, self.pc) else {
             return 0;
         };
         let needed = match i.flow_control() {
             iced_x86::FlowControl::Return => self.xmm_outputs,
             iced_x86::FlowControl::Next => {
-                xmm_input::reads(i, &mut iced_x86::InstructionInfoFactory::new())
+                xmm_input::reads(&i, &mut iced_x86::InstructionInfoFactory::new())
             }
             _ => self
                 .linked_at(code, self.pc)
@@ -311,7 +322,9 @@ pub(super) fn lift(
 ) -> Result<Function> {
     // An accepted body has one known strategy. Trying the others first could
     // stop at a different error now that more callees are known.
-    if let Some(known) = cx.callees.get(&entry) {
+    if let Some(known) = cx.callees.get(&entry)
+        && known.blocks == cx.blocks
+    {
         cx.abi.leaf_outputs = known.leaf_outputs;
         cx.loop_exits = known.loop_exits;
         cx.share_tails = known.share_tails;
@@ -358,6 +371,7 @@ pub(super) fn lift(
     }
     cx.abi.loop_exits = cx.loop_exits;
     cx.abi.share_tails = cx.share_tails;
+    cx.abi.blocks = cx.blocks;
     finished(result, cx)
 }
 
@@ -368,6 +382,8 @@ fn finished(result: Result<Function>, cx: &mut Context<'_>) -> Result<Function> 
         cx.abi.diverges = true;
         cx.abi.direction = cx.profile.target.direction;
         cx.abi.outputs = PRIMARY;
+        cx.abi.xmm_outputs = 0;
+        cx.abi.xmm_preserved = u32::MAX;
     }
     result
 }
@@ -1048,7 +1064,7 @@ impl State {
                 }
                 b.state.direction = callee.direction;
                 b.state.volatile = callee.volatile;
-                let cleanup = callee.cleanup.ok_or("inconsistent callee cleanup")?;
+                let cleanup = callee.cleanup.ok_or(OPEN_CALLEE)?;
                 cx.abi.depth = cx.abi.depth.max(callee.depth + 1);
                 if cx.abi.depth > cx.profile.analysis.max_call_depth {
                     cx.depth_boundary = Some((target, cleanup));

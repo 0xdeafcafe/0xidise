@@ -159,7 +159,7 @@ impl<'a> Machine<'a> {
                     I::Atomic(_, ty) | I::PortRead(ty) => ty,
                     I::Timestamp => Type::U64,
                     I::X87(_) => Type::F80,
-                    I::X87Status => Type::U16,
+                    I::X87Status | I::ReadX87Control => Type::U16,
                     _ => Type::U32,
                 };
                 symbolic(ty, name, operands)

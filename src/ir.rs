@@ -56,7 +56,7 @@ pub(crate) fn checked_inputs(
     f: &Function,
     stack: impl Into<Option<StackLayout>>,
 ) -> Result<Vec<usize>, Error> {
-    let mut uses = validate::analyse(f, stack.into(), &Linker::default(), false)?.uses;
+    let mut uses = validate::analyse(f, stack.into(), &Linker::unresolved(), false)?.uses;
     uses.truncate(f.inputs.len());
     Ok(uses)
 }
@@ -305,6 +305,8 @@ pub enum Intrinsic {
         square_root: bool,
     },
     ReadMxcsr,
+    /// The x87 control word as u16.
+    ReadX87Control,
     /// The new word. Produces no slot.
     WriteMxcsr,
     /// The port as u16. Returns this width.
@@ -334,7 +336,7 @@ impl Intrinsic {
                 | X87Function::ScaledLog2Plus1
                 | X87Function::Scale,
             ) => 2,
-            Self::Timestamp | Self::ReadMxcsr => 0,
+            Self::Timestamp | Self::ReadMxcsr | Self::ReadX87Control => 0,
             _ => 1,
         }
     }
@@ -499,6 +501,29 @@ pub enum Exit {
         yes: Box<Block>,
         no: Box<Block>,
     },
+}
+
+impl Block {
+    /// Operations and exits in this block and everything nested in it.
+    pub(crate) fn size(&self) -> usize {
+        let (mut total, mut pending) = (0, vec![self]);
+        while let Some(block) = pending.pop() {
+            total += block.ops.len() + 1;
+            match &block.exit {
+                Exit::Join { yes, no, next, .. } => pending.extend([&**yes, &**no, &**next]),
+                Exit::Branch { yes, no, .. } => pending.extend([&**yes, &**no]),
+                Exit::Loop { body, .. } => pending.push(body),
+                Exit::Call { next, .. } | Exit::CallMany { next, .. } => pending.push(next),
+                Exit::Yield(_)
+                | Exit::Continue(_)
+                | Exit::Return(_)
+                | Exit::ReturnMany { .. }
+                | Exit::TailCall { .. }
+                | Exit::ReturnWithStack { .. } => {}
+            }
+        }
+        total
+    }
 }
 
 impl Exit {

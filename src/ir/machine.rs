@@ -48,6 +48,9 @@ pub trait Machine: Memory {
     /// the processor.
     fn reciprocal(&mut self, square_root: bool, bits: u32) -> Result<u32, Self::Error>;
 
+    /// FNSTCW.
+    fn x87_control(&mut self) -> Result<u16, Self::Error>;
+
     /// STMXCSR.
     fn mxcsr(&mut self) -> Result<u32, Self::Error>;
 

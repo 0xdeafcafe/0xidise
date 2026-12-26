@@ -14,11 +14,23 @@ pub struct Linker {
     pub(super) learned_cleanup: bool,
     pub(super) structure: Option<std::sync::Arc<StringIndex>>,
     tail_loops: bool,
+    /// Accept any argument types for a call whose definition isn't known yet.
+    pub(super) unresolved: bool,
     host_signatures: BTreeSet<(u32, usize)>,
     host_arity: Option<usize>,
     pub(super) word_calls: bool,
     symbols: Symbols,
     definitions: BTreeMap<u32, Signature>,
+}
+
+impl Linker {
+    /// For checking one body on its own, before its callees are defined.
+    pub(super) fn unresolved() -> Self {
+        Self {
+            unresolved: true,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone)]

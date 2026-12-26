@@ -121,7 +121,7 @@ impl Recovery {
                 None => Step::Stuck,
             };
         }
-        let flow = code.get(&cx.pc).map(|i| i.flow_control());
+        let flow = cx.fetch(code, cx.pc).map(|i| i.flow_control());
         if flow == Some(FlowControl::Return) && self.lanes.remove(&id).is_some() {
             // Some exit has no value to return. Keep the original signature.
             self.refused.insert(id);
@@ -158,7 +158,7 @@ impl Recovery {
     }
 
     fn result(&mut self, id: u32, cx: &Context<'_>, code: &Code) -> Step {
-        if code.get(&cx.pc).map(|i| i.flow_control()) != Some(FlowControl::Return) {
+        if cx.fetch(code, cx.pc).map(|i| i.flow_control()) != Some(FlowControl::Return) {
             return Step::Stuck;
         }
         let contract = self.contracts.entry(id).or_default();

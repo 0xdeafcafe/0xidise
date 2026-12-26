@@ -318,6 +318,13 @@ impl LinkedGraph {
         if hooks.is_some() {
             readme.push_str("[Stub endpoints](stubs.tsv) lists unresolved calls and their Rust files. [Implementation guide](STUBS.md) covers dispatch, evidence and tests.\n\n");
         }
+        let machine = self.functions.values().filter(|f| f.uses_machine).count();
+        if machine != 0 {
+            writeln!(
+                readme,
+                "**{machine} functions need a `Machine`** for processor state such as the timestamp counter or `fsin`.\n"
+            ).unwrap();
+        }
         let bridged = self
             .functions
             .values()

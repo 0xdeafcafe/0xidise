@@ -191,6 +191,7 @@ fn intrinsic(
             format!("{host}.reciprocal({square_root}, {})?", word(0))
         }
         Intrinsic::ReadMxcsr => format!("{host}.mxcsr()?"),
+        Intrinsic::ReadX87Control => format!("{host}.x87_control()?"),
         Intrinsic::WriteMxcsr => format!("{host}.set_mxcsr({})?", word(0)),
         Intrinsic::PortRead(ty) => narrow(
             format!(
