@@ -70,8 +70,8 @@ pub(crate) fn checked_inputs(
     Ok(uses)
 }
 pub use islands::Island;
-pub(crate) use link::state_arity;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
+pub(crate) use link::{reserved_arity, state_arity};
 pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};

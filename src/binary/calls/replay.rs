@@ -74,6 +74,9 @@ pub(in crate::binary) struct Machine<'a> {
     pub visited: BTreeSet<*const Block>,
     extended: Vec<Extended>,
     depth: usize,
+    /// Forget the unused stack around each call, so an uninitialised local
+    /// never shows what earlier code left there.
+    pub clears_frames: bool,
 }
 
 pub(in crate::binary) fn mix(mut x: u64) -> u64 {
@@ -128,6 +131,7 @@ impl<'a> Machine<'a> {
             visited: BTreeSet::new(),
             extended: Vec::new(),
             depth: 0,
+            clears_frames: false,
         }
     }
 
@@ -465,6 +469,8 @@ impl<'a> Machine<'a> {
                     Unary::I32ToF32 => return Some(word((bits as i32 as f32).to_bits())),
                     Unary::F32TruncToI32 => return Some(word(Float32::trunc_i32(bits))),
                     Unary::F32RoundToI32 => return Some(word(Float32::round_i32(bits))),
+                    Unary::F80Significand => return Some(wide(x().significand())),
+                    Unary::F80SignExponent => return Some(word(x().sign_exponent())),
                     Unary::F80RoundToI64 => return Some(wide(x().round_i64())),
                     Unary::F80TruncToI64 => return Some(wide(x().trunc_i64())),
                     Unary::F80ToF64 => return Some(wide(x().to_f64())),
@@ -501,6 +507,7 @@ impl<'a> Machine<'a> {
                     B::F32QuietDiv => return Some(word(Float32::div(n, m))),
                     B::F32ProductToI32 => return Some(word(Float32::round_product_i32(n, m))),
                     B::F80Relation => return Some(word(x().relation(y()))),
+                    B::F80FromParts => Extended::from_parts(a.bits, m),
                     B::F80Add => x().plus(y()),
                     B::F80Sub => x().minus(y()),
                     B::F80ReverseSub => x().reverse_minus(y()),
@@ -689,12 +696,18 @@ impl<'a> Machine<'a> {
         if let Some(f) = world.functions.get(&target)
             && f.inputs.iter().all(|(_, ty)| *ty != Type::F80)
         {
-            let words = f.inputs.iter().enumerate().map(|(i, &(_, ty))| Word {
-                ty,
-                bits: registers.get(i).copied().unwrap_or(0).into(),
+            let words = f.inputs.iter().enumerate().map(|(i, (name, ty))| Word {
+                ty: *ty,
+                bits: match registers.get(i) {
+                    Some(&r) => r.into(),
+                    None => self.argument(name, registers[4]).into(),
+                },
             });
             let words = words.collect();
+            // Nothing below the return address is live on entry or on return.
+            self.forget_below(registers[4]);
             let values = self.enter(f, words)?;
+            self.forget_below(registers[4].wrapping_add(4));
             registers[0] = values[0].bits as u32;
             let mut st0 = None;
             let names = world.extra.get(&target).into_iter().flatten();
@@ -725,9 +738,31 @@ impl<'a> Machine<'a> {
             answer,
         });
         registers[..3].copy_from_slice(&answer);
+        self.forget_below(registers[4].wrapping_add(4));
         Some(Returned {
             registers,
             st0: None,
+        })
+    }
+
+    fn forget_below(&mut self, end: u32) {
+        if self.clears_frames {
+            let dead = self.memory.range(end.saturating_sub(0x100_0000)..end);
+            let dead: Vec<_> = dead.map(|(&at, _)| at).collect();
+            for at in dead {
+                self.memory.remove(&at);
+            }
+        }
+    }
+
+    /// A stack argument that became an input, or zero.
+    pub fn argument(&self, name: &str, stack: u32) -> u32 {
+        let word = name
+            .strip_prefix("arg_")
+            .and_then(|n| n.parse::<u32>().ok());
+        word.map_or(0, |n| {
+            let at = stack.wrapping_add(4 * n);
+            u32::from_le_bytes([0, 1, 2, 3].map(|b| self.byte(at.wrapping_add(b))))
         })
     }
 

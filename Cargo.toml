@@ -26,7 +26,9 @@ test = true
 
 [dependencies]
 object = { version = "0.37.3", default-features = false, features = ["read", "std"] }
-syn = { version = "3", features = ["full", "visit"] }
+syn = { version = "3", features = ["full", "visit", "visit-mut"] }
+quote = "1"
+proc-macro2 = "1"
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 
 serde = { version = "1", features = ["derive"] }

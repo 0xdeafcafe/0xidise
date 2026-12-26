@@ -71,6 +71,7 @@ fn run(
         signatures: None,
         function: None,
         bind: None,
+        root: None,
         cases: 64,
         inputs: None,
     };

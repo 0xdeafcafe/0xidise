@@ -81,6 +81,27 @@ pub fn bound(eax: u32, guest: &mut Guest) -> Result<bool, Stop> {
 
 An error from the rewrite matches only a division fault in the original. A case is left out if the original reaches a limit, one of its own stack or jump checks, or processor state that a case cannot hold, such as the time stamp counter. Locked operations run as a read and a write. Reads aren't compared, nor are writes to the stack. Any memory a case doesn't mention comes from the image, or is made up from the case number. When the rewrite calls an original function, only the registers and stack arguments it supplies are compared. An entry without a lifted body can't be replayed.
 
+### Exporting functions that only compute
+
+`oxidise clean IMAGE --out DIR` writes an ordinary crate from the functions whose whole call tree touches nothing but its own stack frame. Each gets typed parameters, one result and a file of its own. None takes guest memory, a host or a stack pointer, and the crate has no dependencies. It needs `rustfmt`.
+
+| Option | Use |
+| --- | --- |
+| `--entries FILE` | Hexadecimal addresses to export. Their callees come too. |
+| `--signatures FILE` | [Symbols](#c-signatures) for names, types and modules. If the optimiser moved the parameters and no single placement explains the code, only the name and result are used. |
+| `--names FILE` | Tab-separated address and name for the rest. |
+
+Without a symbol, a parameter is a register or stack word that the code reads, and the result is what some caller reads back. `binds` holds an adapter for each of those, for `oxidise replay --bind`. Known 64-bit helpers such as `_allmul` get their documented types. `refused.tsv` gives the reason for everything left out.
+
+The [frame pass](src/binary/frames.rs) behind it is also available for a normal export as `--recover-frames`, or `analysis.recover_frames`. Private stack slots become variables, stack arguments become parameters named `arg_1` and up, and registers that no caller reads are dropped. A slot stays in memory if its address leaves the function. It assumes that no other pointer reaches a private slot, and that a host callee keeps EBX, EBP, ESI and EDI.
+
+Check each function against the original. `--root` compiles the whole crate, so calls between its files work.
+
+```sh
+oxidise clean default.xbe --entries wanted.txt --signatures symbols.tsv --out clean
+oxidise replay default.xbe 0013e3a0 clean/src/integer_math/floor_log2.rs --root clean/src --signatures symbols.tsv
+```
+
 ### Running a static Linux executable
 
 For a trusted, statically linked i386 ELF (`ET_EXEC`), add an executable to the workspace.

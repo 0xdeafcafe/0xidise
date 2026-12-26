@@ -71,6 +71,8 @@ pub struct Analysis {
     pub partial_cleanup: bool,
     /// Write one row per guest memory access with its instruction and view.
     pub access_sites: bool,
+    /// Turn private stack slots, saved registers and stack arguments into values.
+    pub recover_frames: bool,
     /// Group related functions using the bundled island classifier.
     pub learned_islands: bool,
     /// Recover bounded indirect branches with a runtime destination check.
@@ -110,6 +112,7 @@ impl Default for Analysis {
             stack_results: false,
             partial_cleanup: false,
             access_sites: false,
+            recover_frames: false,
             learned_islands: true,
             jump_tables: true,
             stack_helpers: true,

@@ -9,6 +9,7 @@ fn main() -> Result<(), String> {
     match mode.as_str() {
         "binary" => binary()?,
         "replay" => replay()?,
+        "clean" => clean()?,
         "check" => {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
             let (dir, baseline) = match args.as_slice() {
@@ -80,7 +81,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--bind FILE.rs] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise facts FILE --source NAME\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--recover-frames] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--bind FILE.rs] [--root DIR] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--profile FILE]\n       oxidise facts FILE --source NAME\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -90,7 +91,7 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--recover-frames] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
@@ -99,7 +100,7 @@ fn binary() -> Result<(), String> {
     let mut stubs = false;
     let mut frames = false;
     let (mut block_loops, mut stack_results, mut partial) = (false, false, false);
-    let mut sites = false;
+    let (mut sites, mut recover) = (false, false);
     let mut learned = false;
     let mut cleanup = false;
     let mut structure = false;
@@ -147,6 +148,9 @@ fn binary() -> Result<(), String> {
             continue;
         } else if flag == "--sites" && !sites {
             sites = true;
+            continue;
+        } else if flag == "--recover-frames" && !recover {
+            recover = true;
             continue;
         } else if flag == "--partial-cleanup" && !partial {
             partial = true;
@@ -220,6 +224,7 @@ fn binary() -> Result<(), String> {
     profile.analysis.stack_results |= stack_results;
     profile.analysis.partial_cleanup |= partial;
     profile.analysis.access_sites |= sites;
+    profile.analysis.recover_frames |= recover;
     profile.analysis.learned_reconstruction |= learned;
     profile.analysis.learned_cleanup |= cleanup;
     profile.analysis.structural_recovery |= structure;
@@ -707,7 +712,7 @@ fn read_traces(input: impl BufRead) -> Result<Vec<oxidise::trace::Trace>, String
 /// Check one hand-written function against the original code.
 fn replay() -> Result<(), String> {
     use oxidise::binary::oracle::{Options, Verdict, replay};
-    let usage = "Usage: oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--bind FILE.rs] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]";
+    let usage = "Usage: oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--bind FILE.rs] [--root DIR] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]";
     let mut positional = Vec::new();
     let mut flags = std::collections::BTreeMap::new();
     let mut args = std::env::args().skip(2);
@@ -716,6 +721,7 @@ fn replay() -> Result<(), String> {
             let known = [
                 "--function",
                 "--bind",
+                "--root",
                 "--signatures",
                 "--profile",
                 "--cases",
@@ -766,6 +772,7 @@ fn replay() -> Result<(), String> {
             .transpose()?,
         function: flags.get("--function").cloned(),
         bind: flags.get("--bind").map(Into::into),
+        root: flags.get("--root").map(Into::into),
         cases: match flags.get("--cases") {
             Some(n) => n.parse().map_err(|_| "--cases takes a number")?,
             None => 64,
@@ -783,4 +790,122 @@ fn replay() -> Result<(), String> {
         Verdict::Different => std::process::exit(1),
         Verdict::Undecided => std::process::exit(2),
     }
+}
+
+/// Export the functions that need no guest memory as an ordinary crate.
+fn clean() -> Result<(), String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--profile FILE]";
+    let mut args = std::env::args().skip(2);
+    let image = args.next().filter(|a| !a.starts_with("--")).ok_or(usage)?;
+    let mut flags = BTreeMap::new();
+    while let Some(flag) = args.next() {
+        let known = ["--out", "--entries", "--signatures", "--names", "--profile"];
+        if !known.contains(&flag.as_str()) {
+            return Err(usage.into());
+        }
+        if flags.insert(flag, args.next().ok_or(usage)?).is_some() {
+            return Err(usage.into());
+        }
+    }
+    let text = |flag: &str| {
+        let read = |p: &String| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+        flags.get(flag).map(read).transpose()
+    };
+    let address = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let mut profile = match text("--profile")? {
+        Some(text) => oxidise::binary::Profile::from_toml(&text)?,
+        None => oxidise::binary::Profile::default(),
+    };
+    profile.analysis.recover_frames = true;
+    profile.analysis.bridge_calls = true;
+    let entries: BTreeSet<u32> = text("--entries")?
+        .iter()
+        .flat_map(|t| t.split_whitespace())
+        .map(|s| address(s).ok_or_else(|| format!("{s} is not a hexadecimal address")))
+        .collect::<Result<_, _>>()?;
+    let signatures = text("--signatures")?
+        .map(|t| oxidise::signatures::Table::from_tsv(&t))
+        .transpose()?;
+    // Address first, name last, so a table with a column between them works.
+    let names: BTreeMap<u32, String> = text("--names")?
+        .iter()
+        .flat_map(|t| t.lines())
+        .filter_map(|l| {
+            let mut fields = l.split('\t');
+            Some((address(fields.next()?)?, fields.next_back()?.to_owned()))
+        })
+        .collect();
+    let bytes = std::fs::read(&image).map_err(|e| format!("{image}: {e}"))?;
+    let export = oxidise::binary::clean::clean(&bytes, &entries, &profile, signatures, &names)?;
+    let out = Path::new(flags.get("--out").ok_or(usage)?);
+    let write = |path: &Path, text: &str| {
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(path, text))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let mut modules = BTreeMap::<&str, Vec<&str>>::new();
+    let mut index = String::from("entry\tname\tsignature\tfile\n");
+    for f in &export.functions {
+        let (module, _) = f.file.split_once('/').unwrap();
+        modules.entry(module).or_default().push(&f.name);
+        write(&out.join("src").join(&f.file), &f.source)?;
+        if let Some(adapter) = &f.adapter {
+            write(&out.join(format!("binds/{:08x}.rs", f.entry)), adapter)?;
+        }
+        index.push_str(&format!(
+            "{:08x}\t{}\t{}\tsrc/{}\n",
+            f.entry, f.name, f.signature, f.file
+        ));
+    }
+    let list = |names: &mut dyn Iterator<Item = &str>| {
+        names.map(|n| format!("pub mod {n};\n")).collect::<String>()
+    };
+    write(&out.join("src/lib.rs"), &list(&mut modules.keys().copied()))?;
+    for (module, mut names) in modules {
+        names.sort_unstable();
+        let uses: String = names
+            .iter()
+            .map(|n| format!("pub use {n}::{n};\n"))
+            .collect();
+        let text = names
+            .iter()
+            .map(|n| format!("mod {n};\n"))
+            .collect::<String>();
+        write(
+            &out.join(format!("src/{module}/mod.rs")),
+            &format!("{text}\n{uses}"),
+        )?;
+    }
+    write(
+        &out.join("Cargo.toml"),
+        "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    )?;
+    write(&out.join("index.tsv"), &index)?;
+    let refused = export.refused.iter();
+    let refused = refused.map(|(id, why)| format!("{id:08x}\t{why}\n"));
+    write(
+        &out.join("refused.tsv"),
+        &format!("entry\treason\n{}", refused.collect::<String>()),
+    )?;
+    let sources = export
+        .functions
+        .iter()
+        .map(|f| out.join("src").join(&f.file));
+    let status = std::process::Command::new("rustfmt")
+        .args(["--edition", "2024"])
+        .args(sources)
+        .status()
+        .map_err(|e| format!("rustfmt: {e}"))?;
+    if !status.success() {
+        return Err("rustfmt could not read the generated files".into());
+    }
+    println!(
+        "{} functions, {} refused",
+        export.functions.len(),
+        export.refused.len()
+    );
+    Ok(())
 }

@@ -60,6 +60,8 @@ version = "0.1.0"
 dependencies = [
  "iced-x86",
  "object",
+ "proc-macro2",
+ "quote",
  "serde",
  "syn",
  "toml",

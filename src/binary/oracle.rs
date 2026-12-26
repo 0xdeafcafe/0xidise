@@ -36,6 +36,9 @@ pub struct Options {
     pub function: Option<String>,
     /// An adapter with the raw interface that calls the rewrite.
     pub bind: Option<std::path::PathBuf>,
+    /// Directory of the crate the rewrite belongs to, with its `lib.rs`. The
+    /// whole crate is compiled, so the rewrite can call its other functions.
+    pub root: Option<std::path::PathBuf>,
     pub cases: usize,
     /// Cases to run instead of made-up ones, in the recorded format.
     pub inputs: Option<String>,
@@ -413,6 +416,20 @@ impl Drop for Harness {
     }
 }
 
+fn copy_sources(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            std::fs::create_dir(&target).map_err(|e| e.to_string())?;
+            copy_sources(&path, &target)?;
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            std::fs::copy(&path, &target).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 enum Request {
     Read(u32, u32),
     Write(u32, u32, u32),
@@ -423,7 +440,11 @@ enum Request {
 }
 
 impl Harness {
-    fn build(module: &str, path: &std::path::Path) -> Result<Self, String> {
+    fn build(
+        module: &str,
+        path: &std::path::Path,
+        root: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("oxidise-replay-{}-{n}", std::process::id()));
@@ -435,8 +456,55 @@ impl Harness {
             lines,
         };
         let source = harness.dir.join("main.rs");
-        let copy = harness.dir.join("rewrite.rs");
-        std::fs::write(&source, program()).map_err(|e| e.to_string())?;
+        let mut copy = harness.dir.join("rewrite.rs");
+        let mut program = program();
+        if let Some(root) = root {
+            let root = root
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", root.display()))?;
+            let inside = path
+                .strip_prefix(&root)
+                .map_err(|_| format!("{} is outside {}", path.display(), root.display()))?;
+            copy_sources(&root, &harness.dir)?;
+            let library =
+                std::fs::read_to_string(root.join("lib.rs")).map_err(|e| format!("lib.rs: {e}"))?;
+            // Two files cannot be the same module, so point at this one.
+            let mut parts: Vec<_> = inside
+                .with_extension("")
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            if parts.last().is_some_and(|p| p == "mod") {
+                parts.pop();
+            }
+            copy = harness.dir.join(inside);
+            let call = "rewrite::replay_adapter::replay_entry";
+            if !program.contains(call) {
+                return Err("the replay entry moved".into());
+            }
+            program = program
+                .replace("\nmod rewrite;\n", &format!("\n{library}\n"))
+                .replace(call, "replay_entry");
+            // The path down to a private module is only open from inside it.
+            let mut above = harness.dir.clone();
+            for pair in parts.windows(2) {
+                let [part, next] = pair else { unreachable!() };
+                above.push(part);
+                let file = [above.join("mod.rs"), above.with_extension("rs")];
+                let file = file.iter().find(|f| f.exists());
+                let file = file.ok_or_else(|| format!("no file for module {part}"))?;
+                let mut text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+                text.push_str(&format!("\npub use {next}::replay_entry;\n"));
+                std::fs::write(file, text).map_err(|e| e.to_string())?;
+            }
+            program.push_str(&format!("\nuse {}::replay_entry;\n", parts[0]));
+        }
+        let module = if root.is_some() {
+            format!("{module}\npub use replay_adapter::replay_entry;\n")
+        } else {
+            module.to_owned()
+        };
+        std::fs::write(&source, program).map_err(|e| e.to_string())?;
         std::fs::write(&copy, module).map_err(|e| e.to_string())?;
         let output = Command::new("rustc")
             .args([
@@ -632,11 +700,12 @@ fn stopped(m: &Machine<'_>) -> &'static str {
     }
 }
 
-fn blocks<'a>(b: &'a crate::ir::Block, out: &mut BTreeSet<*const crate::ir::Block>) {
+fn blocks(b: &crate::ir::Block) -> Vec<&crate::ir::Block> {
     use crate::ir::Exit;
+    let mut out = Vec::new();
     let mut work = vec![b];
     while let Some(b) = work.pop() {
-        out.insert(b);
+        out.push(b);
         match &b.exit {
             Exit::Join { yes, no, next, .. } => work.extend([&**yes, &**no, &**next]),
             Exit::Branch { yes, no, .. } => work.extend([&**yes, &**no]),
@@ -645,6 +714,27 @@ fn blocks<'a>(b: &'a crate::ir::Block, out: &mut BTreeSet<*const crate::ir::Bloc
             _ => {}
         }
     }
+    out
+}
+
+/// Numbers the body compares with or combines, in order.
+fn constants(b: &crate::ir::Block) -> Vec<u32> {
+    use crate::ir::{Op, Value};
+    let mut out = BTreeSet::new();
+    for b in blocks(b) {
+        for &op in &b.ops {
+            if let Op::Binary(..) = op {
+                let mut op = op;
+                op.map_values(&mut |v| {
+                    if let Value::Literal(_, n) = v {
+                        out.insert(n as u32);
+                    }
+                    v
+                });
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// Lift the entry and everything it can call directly.
@@ -784,7 +874,7 @@ fn run(
     cases: &[Case],
 ) -> Result<Report, String> {
     // Find a mistake in the rewrite before the slower lift.
-    let mut harness = Harness::build(module, path)?;
+    let mut harness = Harness::build(module, path, options.root.as_deref())?;
     let mut image = Image::parse(bytes)?;
     let (world, contract, contradicted) = load(&mut image, options, profile)?;
     let places = interface.places(contract.as_ref())?;
@@ -793,8 +883,11 @@ fn run(
         let s = image.section(at)?;
         s.bytes.get((at - s.base) as usize).copied()
     };
-    let mut all = BTreeSet::new();
-    blocks(&function.body, &mut all);
+    let all: BTreeSet<*const _> = blocks(&function.body)
+        .into_iter()
+        .map(std::ptr::from_ref)
+        .collect();
+    let constants = constants(&function.body);
     let mut report = Report {
         verdict: Verdict::Undecided,
         text: String::new(),
@@ -828,7 +921,20 @@ fn run(
             for i in 0..kind.words() {
                 let salt = (words.len() as u64 + 99) << 32;
                 let x = mix(case.seed ^ salt);
+                let near = mix(x ^ 0x2545_f491_4f6c_dd1d);
                 let made = match kind {
+                    // A path behind a comparison needs that very number.
+                    Kind::Integer { bits, signed }
+                        if near.is_multiple_of(3) && !constants.is_empty() =>
+                    {
+                        let n = constants[(near >> 8) as usize % constants.len()];
+                        let n = n.wrapping_add((near >> 40) as u32 % 3).wrapping_sub(1);
+                        match (*bits < 32, signed) {
+                            (false, _) => n,
+                            (true, true) => ((n << (32 - bits)) as i32 >> (32 - bits)) as u32,
+                            (true, false) => n & (u32::MAX >> (32 - bits)),
+                        }
+                    }
                     Kind::Bool => (x & 1) as u32,
                     Kind::Integer { bits, signed } if *bits < 32 => {
                         let v = plausible(x) << (32 - bits);

@@ -835,7 +835,97 @@ pub(super) fn lower(
         image_byte(image, at)
     });
     batch.bridges.extend(bridges);
+    if profile.analysis.recover_frames {
+        recover_frames(&mut batch, profile, &BTreeSet::new())?;
+    }
     Ok(batch)
+}
+
+/// Take private slots out of guest memory, then drop the registers that no
+/// caller needs back. The `pinned` ones keep every result.
+pub(super) fn recover_frames(
+    batch: &mut Batch,
+    profile: &Profile,
+    pinned: &BTreeSet<u32>,
+) -> Result<(), String> {
+    let order = super::regions::callee_first(&batch.functions);
+    // These run inside another function's frame.
+    let mut fixed = batch.stack_results.clone();
+    fixed.extend(batch.frame_blocks.keys());
+    let mut kept = BTreeMap::new();
+    let stuck = super::frames::run(
+        &mut batch.functions,
+        &fixed,
+        &batch.stack_results,
+        &batch.extra_registers,
+        &mut kept,
+    );
+    if cfg!(test) {
+        println!("{stuck} frames never settled");
+    }
+    for (id, kept) in kept {
+        if let Some(all) = batch.instructions.get_mut(&id) {
+            let site = |at: Option<usize>| at.and_then(|at| all.get(at)).copied();
+            // Zero marks the read of an argument for a callee.
+            *all = kept
+                .into_iter()
+                .map(|at| site(at).unwrap_or_default())
+                .collect();
+        }
+    }
+    let mut keep = BTreeMap::new();
+    for (&id, f) in &batch.functions {
+        let names = batch
+            .extra_registers
+            .get(&id)
+            .map_or(&[][..], Vec::as_slice);
+        let wide = profile.target.result == ResultRegisters::EaxEdx;
+        let plain = |name: &str| lift::INPUTS.contains(&name) && !(wide && name == "edx");
+        let all = fixed.contains(&id)
+            || pinned.contains(&id)
+            || super::frames::results(&f.body) != Some(names.len() + 1);
+        let mut flags = vec![true];
+        flags.extend(names.iter().map(|name| all || !plain(name)));
+        keep.insert(id, flags);
+    }
+    loop {
+        let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
+        let mut changed = false;
+        for id in &order {
+            let outputs = keep[id].clone();
+            links
+                .track_results(
+                    *id,
+                    &batch.functions[id],
+                    (!batch.stack_results.contains(id)).then_some(STACK),
+                    &outputs,
+                    |callee, index| {
+                        if let Some(slot) = keep.get_mut(&callee).and_then(|f| f.get_mut(index)) {
+                            changed |= !*slot;
+                            *slot = true;
+                        }
+                    },
+                )
+                .map_err(|e| format!("result analysis at {id:#x}: {e}"))?;
+        }
+        if !changed {
+            break;
+        }
+    }
+    keep.retain(|_, flags| flags.contains(&false));
+    for (&id, f) in &mut batch.functions {
+        super::frames::drop_results(f, id, &keep);
+        if let Some(flags) = keep.get(&id)
+            && let Some(names) = batch.extra_registers.get_mut(&id)
+        {
+            let mut flags = flags[1..].iter();
+            names.retain(|_| *flags.next().unwrap());
+            if names.is_empty() {
+                batch.extra_registers.remove(&id);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

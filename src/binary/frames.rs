@@ -1,0 +1,1747 @@
+//! Turn private stack slots into values. Saved registers, return addresses,
+//! locals and stack arguments leave guest memory where nothing else can reach
+//! them, and arguments become `arg_1`, `arg_2` and so on.
+//!
+//! A slot is private if every access to it has a constant distance from the
+//! entry stack pointer and its address goes nowhere. Everything else stays in
+//! memory. Two assumptions cannot be proved from one function: a pointer from
+//! elsewhere never points into a private slot, and a host callee keeps EBX,
+//! EBP, ESI and EDI and leaves its caller's saved registers alone.
+use super::STACK;
+use super::lift::{INPUTS, RESULTS};
+use crate::ir::{self, Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Known {
+    /// Distance from the entry stack pointer.
+    Exact(i32),
+    /// Somewhere at or above that distance.
+    From(i32),
+    /// Somewhere in the frame.
+    Any,
+
+    Other,
+}
+use Known::*;
+
+impl Known {
+    fn merge(self, other: Self) -> Self {
+        if self == other { self } else { Any }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cell {
+    ty: Type,
+    value: Value,
+    known: Known,
+}
+
+impl Cell {
+    fn bytes(self) -> i32 {
+        self.ty.bits() as i32 / 8
+    }
+}
+
+/// Values of private slots by offset. They never overlap. A missing slot has
+/// no known value, and reading one puts it back in memory.
+type Cells = BTreeMap<i32, Cell>;
+type Slot = (Value, Known);
+
+/// What callers need to know about a finished function.
+struct Summary {
+    /// The input each result always equals.
+    same: Vec<Option<usize>>,
+    used: Vec<bool>,
+    /// The register of each result, while they are plain registers.
+    registers: Vec<usize>,
+    /// Stack words that became inputs, counted from 1.
+    arguments: Vec<i32>,
+    writes_arguments: bool,
+    /// Bytes at and above the entry stack pointer still read from memory.
+    memory: Option<(i32, i32)>,
+}
+
+/// What earlier attempts learned about one function. It only ever grows.
+struct Facts {
+    /// Locals from here up to the return address are in memory.
+    low: i32,
+    /// So are arguments from here on.
+    high: i32,
+    /// And these single bytes.
+    bytes: BTreeSet<i32>,
+
+    arguments: BTreeSet<i32>,
+    writes_arguments: bool,
+    memory: Option<(i32, i32)>,
+    /// Slots each loop changes, or leaves without a value.
+    carried: BTreeSet<(usize, i32)>,
+    lost: BTreeSet<(usize, i32)>,
+    /// Loop parameters, then slots, whose frame offset changes.
+    moving: BTreeSet<(usize, bool, i32)>,
+    changed: bool,
+    /// Leave the whole frame in memory. Only calls and results change.
+    whole: bool,
+}
+
+impl Facts {
+    fn new(arguments: bool) -> Self {
+        Self {
+            low: 0,
+            high: if arguments { i32::MAX } else { 4 },
+            bytes: BTreeSet::new(),
+
+            arguments: BTreeSet::new(),
+            writes_arguments: false,
+            memory: None,
+            carried: BTreeSet::new(),
+            lost: BTreeSet::new(),
+            moving: BTreeSet::new(),
+            changed: false,
+            whole: false,
+        }
+    }
+
+    fn learn<T: Ord>(changed: &mut bool, set: &mut BTreeSet<T>, item: T) {
+        *changed |= set.insert(item);
+    }
+
+    fn touch(&mut self, from: i32, to: i32) {
+        let old = self.memory.unwrap_or((from, to));
+        self.memory = Some((old.0.min(from).max(0), old.1.max(to)));
+    }
+
+    /// Code we cannot follow may use anything from here up to the end of the
+    /// locals, or of the arguments.
+    fn expose(&mut self, from: i32) {
+        let (low, high) = (self.low, self.high);
+        if from < 0 {
+            self.low = self.low.min(from);
+        } else {
+            self.high = self.high.min(from.max(4));
+            self.touch(from, i32::MAX);
+        }
+        self.changed |= (low, high) != (self.low, self.high);
+    }
+
+    /// An address left the function, or a computed offset was added to it.
+    fn escape(&mut self, known: Known) {
+        match known {
+            Exact(at) | From(at) => self.expose(at),
+            Any => {
+                self.expose(i32::MIN);
+                self.expose(0);
+            }
+            Other => {}
+        }
+    }
+
+    /// Another function uses this frame, saved registers and all.
+    fn share(&mut self) {
+        self.changed |= !self.whole;
+        self.whole = true;
+        self.arguments.clear();
+        self.high = 4;
+        self.touch(0, i32::MAX);
+    }
+
+    fn spill(&mut self, at: i32, bytes: i32) {
+        for at in at..at.saturating_add(bytes) {
+            Self::learn(&mut self.changed, &mut self.bytes, at);
+        }
+        if at.saturating_add(bytes) > 0 {
+            self.touch(at, at.saturating_add(bytes));
+        }
+    }
+
+    fn private(&self, at: i32, bytes: i32) -> bool {
+        let end = at.saturating_add(bytes);
+        let inside = if self.whole {
+            false
+        } else if at < 0 {
+            end <= 0 && end <= self.low
+        } else {
+            at >= 4 && end <= self.high
+        };
+        inside && self.bytes.range(at..end).next().is_none()
+    }
+}
+
+struct Repeat {
+    id: usize,
+    parameters: Vec<Known>,
+    entry: Cells,
+    /// Slots passed from one iteration to the next, in order.
+    carried: Vec<i32>,
+}
+
+/// How an arm ended.
+struct Arm {
+    types: Vec<Type>,
+    known: Vec<Known>,
+    cells: Cells,
+}
+
+struct Walk<'a> {
+    functions: &'a BTreeMap<u32, Function>,
+    done: &'a BTreeMap<u32, Summary>,
+    facts: Facts,
+    /// Argument words that this attempt was the first to read.
+    learned: BTreeSet<i32>,
+    /// Types of the slots in scope in the new body.
+    types: Vec<Type>,
+    loops: Vec<Repeat>,
+    /// Loops seen so far. Every attempt visits them in the same order.
+    seen: usize,
+    /// Original position of each access that is still there.
+    accesses: usize,
+    kept: Vec<Option<usize>>,
+    returns: Option<Vec<Option<Value>>>,
+    arm: Option<Arm>,
+}
+
+const REGISTERS: usize = 8;
+/// Stands for the result's own slot, which has no number yet.
+const NEW: Value = Value::Slot(usize::MAX);
+
+impl Walk<'_> {
+    fn ty(&self, v: Value) -> Type {
+        match v {
+            Value::Slot(i) => self.types[i],
+            Value::Literal(ty, _) => ty,
+        }
+    }
+
+    fn emit(&mut self, ops: &mut Vec<Op>, op: Op) -> Value {
+        let ty = ir::infer(op, &self.types).ok().flatten();
+        ops.push(op);
+        self.types.push(ty.unwrap_or(Type::U32));
+        Value::Slot(self.types.len() - 1)
+    }
+
+    /// State a known frame address in terms of the entry stack pointer, so
+    /// that no loop or branch has to carry it.
+    fn place(&mut self, (v, known): Slot, ops: &mut Vec<Op>) -> Value {
+        match known {
+            Exact(0) => Value::Slot(4),
+            Exact(n) => {
+                let by = (n as u32).into();
+                self.emit(ops, Op::Binary(Binary::Add, Value::Slot(4), by))
+            }
+            _ => v,
+        }
+    }
+
+    fn cast(&mut self, ops: &mut Vec<Op>, v: Value, ty: Type) -> Value {
+        match (self.ty(v), v) {
+            (from, _) if from == ty => v,
+            (from, Value::Literal(_, n)) if from.bits() < ty.bits() => Value::Literal(ty, n),
+            (_, Value::Literal(_, n)) => Value::Literal(ty, n & (u64::MAX >> (64 - ty.bits()))),
+            (from, _) if from.bits() < ty.bits() => {
+                self.emit(ops, Op::Cast(Cast::ZeroExtend, v, ty))
+            }
+            _ => self.emit(ops, Op::Cast(Cast::Truncate, v, ty)),
+        }
+    }
+
+    fn shift(&mut self, ops: &mut Vec<Op>, op: Binary, v: Value, bytes: i32) -> Value {
+        if bytes == 0 {
+            return v;
+        }
+        let by = Value::Literal(self.ty(v), 8 * bytes as u64);
+        self.emit(ops, Op::Binary(op, v, by))
+    }
+
+    /// Read a private slot. None if it has no value on some path here.
+    fn compose(&mut self, ops: &mut Vec<Op>, cells: &Cells, at: i32, ty: Type) -> Option<Slot> {
+        let end = at + ty.bits() as i32 / 8;
+        if let Some(c) = cells.get(&at)
+            && c.ty == ty
+        {
+            return Some((c.value, c.known));
+        }
+        let mut parts = Vec::new();
+        let mut next = at;
+        while next < end {
+            let (&start, &cell) = cells.range(..=next).next_back()?;
+            let stop = end.min(start + cell.bytes());
+            let part = match stop - next {
+                1 => Type::U8,
+                2 => Type::U16,
+                4 => Type::U32,
+                8 => Type::U64,
+                _ => return None,
+            };
+            parts.push((next, start, cell, part));
+            next = stop;
+        }
+        let mut whole = None;
+        for (next, start, cell, part) in parts {
+            let v = self.shift(ops, Binary::Shr, cell.value, next - start);
+            let v = self.cast(ops, v, part);
+            let v = self.cast(ops, v, ty);
+            let v = self.shift(ops, Binary::Shl, v, next - at);
+            whole = Some(match whole {
+                Some(low) => self.emit(ops, Op::Binary(Binary::Or, low, v)),
+                None => v,
+            });
+        }
+        whole.map(|v| (v, Other))
+    }
+
+    /// Read a slot that is private so far, or say that it has to be in memory.
+    fn fetch(&mut self, ops: &mut Vec<Op>, cells: &Cells, at: i32, ty: Type) -> Option<Slot> {
+        let bytes = ty.bits() as i32 / 8;
+        if ty == Type::F80 {
+            self.facts.spill(at, 10);
+        }
+        if !self.facts.private(at, bytes) {
+            return None;
+        }
+
+        if let Some(found) = self.compose(ops, cells, at, ty) {
+            return Some(found);
+        }
+        // An argument has no value yet the first time it is seen.
+        let words = at / 4..(at + bytes + 3) / 4;
+        let mut fresh = at >= 4;
+        for word in words.clone() {
+            fresh &= !self.facts.arguments.contains(&word) || self.learned.contains(&word);
+        }
+        if fresh && !self.facts.whole {
+            self.learned.extend(words.clone());
+            self.facts.arguments.extend(words);
+            self.facts.changed = true;
+        } else {
+            self.facts.spill(at, bytes);
+        }
+        // This attempt is void. Carry on to learn as much as possible.
+        Some((Value::Literal(ty, 0), Other))
+    }
+
+    /// Write a slot. False if it is in memory.
+    fn assign(&mut self, ops: &mut Vec<Op>, cells: &mut Cells, at: i32, v: Slot) -> bool {
+        let ty = self.ty(v.0);
+        let bytes = ty.bits() as i32 / 8;
+
+        if ty == Type::F80 {
+            self.facts.spill(at, 10);
+        }
+        if !self.facts.private(at, bytes) {
+            return false;
+        }
+        self.facts.writes_arguments |= at >= 4;
+        let end = at + bytes;
+        let old: Vec<_> = cells
+            .range(at - 9..end)
+            .filter(|&(&start, c)| start + c.bytes() > at)
+            .map(|(&start, &c)| (start, c))
+            .collect();
+        for &(start, c) in &old {
+            let stop = start + c.bytes();
+            if start >= at && stop <= end {
+                cells.remove(&start);
+            } else if start <= at && stop >= end {
+                // Part of a wider slot.
+                let hole = (u64::MAX >> (64 - 8 * bytes)) << (8 * (at - start));
+                let keep = Value::Literal(c.ty, !hole & (u64::MAX >> (64 - c.ty.bits())));
+                let rest = self.emit(ops, Op::Binary(Binary::And, c.value, keep));
+                let new = self.cast(ops, v.0, c.ty);
+                let new = self.shift(ops, Binary::Shl, new, at - start);
+                let value = self.emit(ops, Op::Binary(Binary::Or, rest, new));
+                let known = Other;
+                cells.insert(start, Cell { value, known, ..c });
+                return true;
+            } else {
+                self.facts
+                    .spill(at.min(start), end.max(stop) - at.min(start));
+                return true;
+            }
+        }
+        let (value, known) = (v.0, v.1);
+        cells.insert(at, Cell { ty, value, known });
+        true
+    }
+
+    fn known(&mut self, op: Op, env: &[Slot]) -> Known {
+        let get = |v: Value| match v {
+            Value::Slot(i) => env[i].1,
+            Value::Literal(..) => Other,
+        };
+        let add = |k: Known, by: Option<i32>| match (k, by) {
+            (Exact(at), Some(n)) => at.checked_add(n).map_or(Any, Exact),
+            (From(at), Some(n)) => at.checked_add(n.min(0)).map_or(Any, From),
+            (Exact(at) | From(at), None) => From(at),
+            (k, _) => k,
+        };
+        let number = |v: Value| match v {
+            Value::Slot(i) => match env[i].0 {
+                Value::Literal(_, n) => Some(n as u32 as i32),
+                Value::Slot(_) => None,
+            },
+            Value::Literal(_, n) => Some(n as u32 as i32),
+        };
+        match op {
+            Op::Binary(Binary::Add, a, b) => match (get(a), get(b)) {
+                (Other, Other) => Other,
+                (k, Other) => add(k, number(b)),
+                (Other, k) => add(k, number(a)),
+                _ => Any,
+            },
+            Op::Binary(Binary::Sub, a, b) => match (get(a), get(b)) {
+                (_, Other) if get(a) == Other => Other,
+                (k, Other) => match number(b).and_then(i32::checked_neg) {
+                    Some(n) => add(k, Some(n)),
+                    None => Any,
+                },
+                (Other, k) => {
+                    self.facts.escape(k);
+                    Other
+                }
+                // The distance between two frame addresses.
+                _ => Other,
+            },
+            Op::Binary(
+                Binary::Eq | Binary::Ne | Binary::Ult | Binary::Ule | Binary::Slt | Binary::Sle,
+                ..,
+            )
+            | Op::CheckFrame { .. }
+            | Op::CheckTarget { .. }
+            | Op::StoreFence => Other,
+            Op::Binary(Binary::And, a, b) if get(a) != Other || get(b) != Other => Any,
+            Op::Select { yes, no, .. } => get(yes).merge(get(no)),
+            mut op => {
+                op.map_values(&mut |v| {
+                    self.facts.escape(get(v));
+                    v
+                });
+                Other
+            }
+        }
+    }
+
+    fn op(&mut self, op: Op, env: &mut Vec<Slot>, cells: &mut Cells, ops: &mut Vec<Op>) {
+        let get = |v: Value| match v {
+            Value::Slot(i) => env[i],
+            v => (v, Other),
+        };
+        let mut new = op;
+        new.map_values(&mut |v| get(v).0);
+        let access = matches!(op, Op::Load { .. } | Op::Store { .. } | Op::Wide { .. })
+            || matches!(op, Op::Intrinsic(Intrinsic::Atomic(..), _));
+        let at = self.accesses;
+        self.accesses += usize::from(access);
+        let known = match op {
+            Op::Load { address, ty } => {
+                let place = get(address).1;
+                if let Exact(n) = place {
+                    if let Some((v, known)) = self.fetch(ops, cells, n, ty) {
+                        env.push((v, known));
+                        return;
+                    }
+                    self.facts.spill(n, ty.bits() as i32 / 8);
+                } else {
+                    self.facts.escape(place);
+                }
+                Other
+            }
+            Op::Store { address, value } => {
+                let (place, v) = (get(address).1, get(value));
+                if let Exact(n) = place {
+                    if self.assign(ops, cells, n, v) {
+                        return;
+                    }
+                    self.facts.spill(n, self.ty(v.0).bits() as i32 / 8);
+                } else {
+                    self.facts.escape(place);
+                }
+                self.facts.escape(v.1);
+                Other
+            }
+            Op::Wide {
+                address,
+                width,
+                store,
+                ..
+            } => {
+                let place = get(address).1;
+                if let Exact(n) = place {
+                    self.facts.spill(n, 4 * width.words() as i32);
+                } else {
+                    self.facts.escape(place);
+                }
+                if let Some(v) = store {
+                    self.facts.escape(get(v).1);
+                }
+                Other
+            }
+            Op::CheckTarget { expected, .. }
+                if matches!(new, Op::CheckTarget { actual: Value::Literal(Type::U32, n), .. }
+                    if n == u64::from(expected)) =>
+            {
+                return;
+            }
+            Op::CheckFrame { actual, expected }
+                if let Exact(n) = get(actual).1
+                    && get(expected).1 == Exact(n) =>
+            {
+                return;
+            }
+            _ => self.known(op, env),
+        };
+        if access {
+            self.kept.push(Some(at));
+        }
+        if new.produces_value() {
+            let v = self.emit(ops, new);
+            env.push((v, known));
+        } else {
+            ops.push(new);
+        }
+    }
+
+    /// Map a call. Returns the new arguments and what is known of each result.
+    fn call(
+        &mut self,
+        target: Slot,
+        arguments: &[Slot],
+        count: usize,
+        cells: &mut Cells,
+        ops: &mut Vec<Op>,
+    ) -> (Vec<Value>, Vec<Option<Slot>>) {
+        self.facts.escape(target.1);
+        let mut out: Vec<_> = arguments.iter().map(|a| a.0).collect();
+        if let Some(&sp) = arguments.get(4) {
+            out[4] = self.place(sp, ops);
+        }
+        let sp = arguments.get(4).map_or(Any, |a| a.1);
+        let callee = match target.0 {
+            Value::Literal(_, id) => Some(id as u32),
+            Value::Slot(_) => None,
+        };
+        let f = callee
+            .and_then(|id| self.functions.get(&id))
+            .filter(|f| f.inputs.len() == arguments.len());
+        let summary = callee
+            .filter(|_| f.is_some())
+            .and_then(|id| self.done.get(&id));
+        let mut same = vec![None; count];
+        if let Some(s) = summary {
+            for (n, same) in same.iter_mut().enumerate() {
+                *same = s.same.get(n).copied().flatten().map(|i| arguments[i]);
+            }
+            for (i, a) in arguments.iter().enumerate() {
+                if !s.used[i] {
+                    out[i] = Value::Literal(self.ty(a.0), 0);
+                } else if i == 5 && a.1 != Other {
+                    // The callee works in this frame.
+                    self.facts.share();
+                } else if i != 4 {
+                    self.facts.escape(a.1);
+                }
+            }
+            for (n, same) in same.iter_mut().enumerate() {
+                let Some(&r) = s.registers.get(n) else { break };
+                if same.is_none() && arguments[r].1 != Other {
+                    // It may still be a frame address, but at what offset?
+                    if r == 5 {
+                        self.facts.share();
+                    }
+                    *same = Some((NEW, Any));
+                }
+            }
+            for &word in &s.arguments {
+                let found = match sp {
+                    Exact(sp) => self.fetch(ops, cells, sp + 4 * word, Type::U32),
+                    _ => {
+                        self.facts.escape(sp);
+                        None
+                    }
+                };
+                let (v, known) = found.unwrap_or_else(|| {
+                    if let Exact(sp) = sp {
+                        self.facts.spill(sp + 4 * word, 4);
+                    }
+                    let by = (4 * word as u32).into();
+                    let address = self.emit(ops, Op::Binary(Binary::Add, arguments[4].0, by));
+                    let ty = Type::U32;
+                    self.kept.push(None);
+                    (self.emit(ops, Op::Load { address, ty }), Other)
+                });
+                self.facts.escape(known);
+                out.push(v);
+            }
+            if let Some((from, to)) = s.memory {
+                match sp {
+                    Exact(sp) if to == i32::MAX => self.facts.expose(sp + from),
+                    Exact(sp) => self.facts.spill(sp + from, to - from),
+                    sp => self.facts.escape(sp),
+                }
+            }
+            while out.len() > arguments.len() && ir::reserved_arity(out.len()) {
+                out.push(0u32.into());
+            }
+        } else {
+            match sp {
+                Exact(sp) => self.facts.expose(sp),
+                sp => self.facts.escape(sp),
+            }
+            // EBP and the stack pointer are frame addresses at every call.
+            let shared = if f.is_some() { arguments.len() } else { 3 };
+            for (i, a) in arguments.iter().enumerate().take(shared) {
+                if i != 4 && i != 5 {
+                    self.facts.escape(a.1);
+                }
+            }
+            if f.is_none() && count >= RESULTS.len() {
+                for n in 3..RESULTS.len() {
+                    same[n] = Some(arguments[RESULTS[n]]);
+                }
+            }
+        }
+        // The callee owns its return slot and everything below it.
+        if let Exact(sp) = sp {
+            let words = summary.filter(|s| s.writes_arguments);
+            let words = words.and_then(|s| s.arguments.iter().max());
+            let end = sp + 4 + 4 * words.copied().unwrap_or(0);
+            cells.retain(|&at, _| at >= end);
+        }
+        (out, same)
+    }
+
+    fn result(&mut self, ty: Type, same: Option<Slot>) -> Slot {
+        let new = Value::Slot(self.types.len());
+        self.types.push(ty);
+        match same {
+            Some((NEW, known)) => (new, known),
+            Some(same) => same,
+            None => (new, Other),
+        }
+    }
+
+    fn block(&mut self, body: &Block, mut env: Vec<Slot>, mut cells: Cells) -> Block {
+        // Exits with a continuation, waiting for it.
+        let mut waiting: Vec<(Vec<Op>, Exit)> = Vec::new();
+        let mut at = body;
+        let empty = || Box::new(Block::returning(0u32.into()));
+        let mut result = loop {
+            let mut ops = Vec::new();
+            for &op in &at.ops {
+                self.op(op, &mut env, &mut cells, &mut ops);
+            }
+            let get = |v: &Value| match *v {
+                Value::Slot(i) => env[i],
+                v => (v, Other),
+            };
+            let exit = match &at.exit {
+                Exit::Join {
+                    condition,
+                    yes,
+                    no,
+                    next,
+                } => {
+                    let condition = get(condition).0;
+                    let base = self.types.len();
+                    let [(mut yes, a), (mut no, b)] = [yes, no].map(|arm| {
+                        let arm = self.block(arm, env.clone(), cells.clone());
+                        self.types.truncate(base);
+                        (arm, self.arm.take().expect("both arms yield"))
+                    });
+                    for (i, &ty) in a.types.iter().enumerate() {
+                        env.push((Value::Slot(base + i), a.known[i].merge(b.known[i])));
+                        self.types.push(ty);
+                    }
+                    cells.clear();
+                    for (at, x) in a.cells {
+                        let Some(&y) = b.cells.get(&at).filter(|y| y.ty == x.ty) else {
+                            continue;
+                        };
+                        let mut cell = x;
+                        let inside = matches!(x.value, Value::Slot(i) if i >= base);
+                        if x.value != y.value || inside {
+                            terminal(&mut yes).push(x.value);
+                            terminal(&mut no).push(y.value);
+                            cell.value = Value::Slot(self.types.len());
+                            self.types.push(x.ty);
+                        }
+                        cell.known = x.known.merge(y.known);
+                        cells.insert(at, cell);
+                    }
+                    let (yes, no) = (Box::new(yes), Box::new(no));
+                    let exit = Exit::Join {
+                        condition,
+                        yes,
+                        no,
+                        next: empty(),
+                    };
+                    waiting.push((ops, exit));
+                    at = next;
+                    continue;
+                }
+                Exit::Call {
+                    target,
+                    arguments,
+                    next,
+                } => {
+                    let (target, list) =
+                        (get(target), arguments.iter().map(get).collect::<Vec<_>>());
+                    let (arguments, same) = self.call(target, &list, 1, &mut cells, &mut ops);
+                    env.push(self.result(Type::U32, same[0]));
+                    let (target, next_block) = (target.0, empty());
+                    let exit = Exit::Call {
+                        target,
+                        arguments,
+                        next: next_block,
+                    };
+                    waiting.push((ops, exit));
+                    at = next;
+                    continue;
+                }
+                Exit::CallMany {
+                    target,
+                    arguments,
+                    results,
+                    next,
+                } => {
+                    let (target, list) =
+                        (get(target), arguments.iter().map(get).collect::<Vec<_>>());
+                    let (arguments, same) =
+                        self.call(target, &list, results.len(), &mut cells, &mut ops);
+                    for (&ty, same) in results.iter().zip(same) {
+                        env.push(self.result(ty, same));
+                    }
+                    let exit = Exit::CallMany {
+                        target: target.0,
+                        arguments,
+                        results: results.clone(),
+                        next: empty(),
+                    };
+                    waiting.push((ops, exit));
+                    at = next;
+                    continue;
+                }
+                Exit::Branch { condition, yes, no } => {
+                    let condition = get(condition).0;
+                    let base = self.types.len();
+                    let yes = Box::new(self.block(yes, env.clone(), cells.clone()));
+                    self.types.truncate(base);
+                    let exit = Exit::Branch {
+                        condition,
+                        yes,
+                        no: empty(),
+                    };
+                    waiting.push((ops, exit));
+                    at = no;
+                    continue;
+                }
+                Exit::Loop { initial, body } => {
+                    let id = self.seen;
+                    self.seen += 1;
+                    let mut initial: Vec<_> = initial.iter().map(get).collect();
+                    let mut parameters = Vec::new();
+                    for (i, (v, known)) in initial.iter().enumerate() {
+                        let moving = self.facts.moving.contains(&(id, false, i as i32));
+                        let known = if moving { Any } else { *known };
+                        parameters.push(known);
+                        env.push((Value::Slot(self.types.len()), known));
+                        self.types.push(self.ty(*v));
+                    }
+                    cells.retain(|&at, _| !self.facts.lost.contains(&(id, at)));
+                    let mut carried = Vec::new();
+                    for (&at, cell) in &mut cells {
+                        if !self.facts.carried.contains(&(id, at)) {
+                            continue;
+                        }
+                        carried.push(at);
+                        initial.push((cell.value, cell.known));
+                        cell.value = Value::Slot(self.types.len());
+                        if self.facts.moving.contains(&(id, true, at)) {
+                            cell.known = Any;
+                        }
+                        self.types.push(cell.ty);
+                    }
+                    self.loops.push(Repeat {
+                        id,
+                        parameters,
+                        entry: cells.clone(),
+                        carried,
+                    });
+                    let body = Box::new(self.block(body, std::mem::take(&mut env), cells));
+                    self.loops.pop();
+                    let initial = initial.into_iter().map(|(v, _)| v).collect();
+                    break Block {
+                        ops,
+                        exit: Exit::Loop { initial, body },
+                    };
+                }
+                Exit::Continue(values) => {
+                    let mut values: Vec<_> = values.iter().map(get).collect();
+                    self.repeat(&mut values, &cells, &mut ops);
+                    let values = values.into_iter().map(|(v, _)| v).collect();
+                    break Block {
+                        ops,
+                        exit: Exit::Continue(values),
+                    };
+                }
+                Exit::Yield(values) => {
+                    let values: Vec<_> = values.iter().map(get).collect();
+                    self.arm = Some(Arm {
+                        types: values.iter().map(|v| self.ty(v.0)).collect(),
+                        known: values.iter().map(|v| v.1).collect(),
+                        cells: std::mem::take(&mut cells),
+                    });
+                    Exit::Yield(values.into_iter().map(|(v, _)| v).collect())
+                }
+                Exit::Return(v) => {
+                    self.leave(&[get(v)]);
+                    Exit::Return(get(v).0)
+                }
+                Exit::ReturnWithStack { value, pointer } => {
+                    self.leave(&[get(value)]);
+                    Exit::ReturnWithStack {
+                        value: get(value).0,
+                        pointer: self.place(get(pointer), &mut ops),
+                    }
+                }
+                Exit::ReturnMany { values, pointer } => {
+                    let values: Vec<_> = values.iter().map(get).collect();
+                    self.leave(&values);
+                    Exit::ReturnMany {
+                        values: values.into_iter().map(|(v, _)| v).collect(),
+                        pointer: pointer.as_ref().map(|v| self.place(get(v), &mut ops)),
+                    }
+                }
+                Exit::TailCall {
+                    target,
+                    arguments,
+                    pointer,
+                } => {
+                    let (target, list) =
+                        (get(target), arguments.iter().map(get).collect::<Vec<_>>());
+                    let pointer = pointer.as_ref().map(|v| get(v).0);
+                    let (arguments, _) = self.call(target, &list, 0, &mut cells, &mut ops);
+                    self.leave(&[]);
+                    Exit::TailCall {
+                        target: target.0,
+                        arguments,
+                        pointer,
+                    }
+                }
+            };
+            break Block { ops, exit };
+        };
+        while let Some((ops, mut exit)) = waiting.pop() {
+            match &mut exit {
+                Exit::Join { next, .. }
+                | Exit::Call { next, .. }
+                | Exit::CallMany { next, .. }
+                | Exit::Branch { no: next, .. } => **next = result,
+                _ => unreachable!("only exits with a continuation wait"),
+            }
+            result = Block { ops, exit };
+        }
+        result
+    }
+
+    fn repeat(&mut self, values: &mut Vec<Slot>, cells: &Cells, ops: &mut Vec<Op>) {
+        let Some(at) = self.loops.pop() else { return };
+        let changed = &mut self.facts.changed;
+        for (i, (_, known)) in values.iter().enumerate() {
+            if *known != at.parameters[i] && at.parameters[i] != Any {
+                Facts::learn(changed, &mut self.facts.moving, (at.id, false, i as i32));
+            }
+        }
+        for (&offset, entry) in &at.entry {
+            let carried = at.carried.contains(&offset);
+            let same = cells
+                .get(&offset)
+                .is_some_and(|c| (c.ty, c.value) == (entry.ty, entry.value));
+            if same && !carried {
+                continue;
+            }
+            let Some((value, known)) = self.compose(ops, cells, offset, entry.ty) else {
+                let lost = (at.id, offset);
+                Facts::learn(&mut self.facts.changed, &mut self.facts.lost, lost);
+                continue;
+            };
+            if !carried {
+                let new = (at.id, offset);
+                Facts::learn(&mut self.facts.changed, &mut self.facts.carried, new);
+            }
+            if known != entry.known && entry.known != Any {
+                let moving = (at.id, true, offset);
+                Facts::learn(&mut self.facts.changed, &mut self.facts.moving, moving);
+            }
+            values.push((value, known));
+        }
+        self.loops.push(at);
+    }
+
+    fn leave(&mut self, values: &[Slot]) {
+        for &(_, known) in values {
+            self.facts.escape(known);
+        }
+        let new: Vec<_> = values.iter().map(|v| Some(v.0)).collect();
+        match &mut self.returns {
+            None => self.returns = Some(new),
+            Some(old) => {
+                old.truncate(new.len());
+                for (a, b) in old.iter_mut().zip(new) {
+                    if *a != b {
+                        *a = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The values an arm yields, after any joins inside it.
+fn terminal(mut b: &mut Block) -> &mut Vec<Value> {
+    loop {
+        match &mut b.exit {
+            Exit::Join { next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
+                b = next;
+            }
+            Exit::Yield(values) => return values,
+            _ => unreachable!("an arm ends in a yield"),
+        }
+    }
+}
+
+fn each_return(b: &mut Block, change: &mut impl FnMut(&mut Vec<Value>)) {
+    let mut work = vec![b];
+    while let Some(b) = work.pop() {
+        match &mut b.exit {
+            Exit::Join { next, .. }
+            | Exit::Call { next, .. }
+            | Exit::CallMany { next, .. }
+            | Exit::Loop { body: next, .. } => work.push(next),
+            Exit::Branch { yes, no, .. } => work.extend([&mut **yes, &mut **no]),
+            Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => {
+                let mut one = vec![*v];
+                change(&mut one);
+                *v = one[0];
+            }
+            Exit::ReturnMany { values, .. } => change(values),
+            Exit::TailCall { .. } | Exit::Yield(_) | Exit::Continue(_) => {}
+        }
+    }
+}
+
+/// Attempts before a function keeps its frame. Each one learns something.
+const ATTEMPTS: usize = 200;
+
+type Recovered = (Function, Summary, Vec<Option<usize>>);
+
+fn recover(
+    f: &Function,
+    functions: &BTreeMap<u32, Function>,
+    done: &BTreeMap<u32, Summary>,
+    arguments: bool,
+    whole: bool,
+    layout: Option<ir::StackLayout>,
+) -> Option<Recovered> {
+    let mut facts = Facts::new(arguments && !whole);
+    facts.whole = whole;
+    for _ in 0..ATTEMPTS {
+        facts.changed = false;
+
+        facts.writes_arguments = false;
+        let mut inputs = f.inputs.clone();
+        let mut env: Vec<_> = (0..inputs.len()).map(|i| (Value::Slot(i), Other)).collect();
+        env[4].1 = Exact(0);
+        let mut cells = Cells::new();
+        for &word in &facts.arguments {
+            if facts.private(4 * word, 4) {
+                let cell = Cell {
+                    ty: Type::U32,
+                    value: Value::Slot(inputs.len()),
+                    known: Other,
+                };
+                cells.insert(4 * word, cell);
+            }
+            // An unused input is dropped later. Keep the numbering simple.
+            inputs.push((format!("arg_{word}"), Type::U32));
+        }
+        while inputs.len() > f.inputs.len() && ir::reserved_arity(inputs.len()) {
+            inputs.push((format!("unused_{}", inputs.len()), Type::U32));
+        }
+        let mut walk = Walk {
+            functions,
+            done,
+            facts,
+            learned: BTreeSet::new(),
+            types: inputs.iter().map(|(_, ty)| *ty).collect(),
+            loops: Vec::new(),
+            seen: 0,
+            accesses: 0,
+            kept: Vec::new(),
+            returns: None,
+            arm: None,
+        };
+        let body = walk.block(&f.body, env, cells);
+        facts = walk.facts;
+
+        if facts.changed {
+            continue;
+        }
+        let f = Function { inputs, body };
+        let same: Vec<_> = walk
+            .returns
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| match v {
+                Some(Value::Slot(i)) if i < REGISTERS && i != 4 => Some(i),
+                _ => None,
+            })
+            .collect();
+        // Callers use their own value, so returning it is not a use.
+        let mut bare = f.clone();
+        each_return(&mut bare.body, &mut |values| {
+            for (v, same) in values.iter_mut().zip(&same) {
+                if same.is_some() {
+                    *v = 0u32.into();
+                }
+            }
+        });
+        let used = match ir::checked_inputs(&bare, layout) {
+            Ok(used) => used,
+            Err(e) => {
+                if cfg!(test) {
+                    println!("unchecked: whole {whole} {e}");
+                }
+                return None;
+            }
+        };
+        let summary = Summary {
+            same,
+            used: used.iter().map(|&n| n != 0).collect(),
+            registers: Vec::new(),
+            arguments: facts.arguments.into_iter().collect(),
+            writes_arguments: facts.writes_arguments,
+            memory: facts.memory,
+        };
+        return Some((f, summary, walk.kept));
+    }
+    if cfg!(test) {
+        println!("unsettled: whole {whole}");
+    }
+    None
+}
+
+/// Rewrite every function it can, callees first. `fixed` functions run inside
+/// another frame and keep it. Of those, `unbalanced` ones return ESP. For each access left, `accesses` gets its
+/// original position. Returns how many never settled and kept their frame.
+pub(super) fn run(
+    functions: &mut BTreeMap<u32, Function>,
+    fixed: &BTreeSet<u32>,
+    unbalanced: &BTreeSet<u32>,
+    names: &BTreeMap<u32, Vec<&'static str>>,
+    accesses: &mut BTreeMap<u32, Vec<Option<usize>>>,
+) -> usize {
+    // Called by a body that cannot be rewritten, so the interface stays.
+    let mut closed = BTreeSet::new();
+    loop {
+        let before = closed.len();
+        let mut attempt = accesses.clone();
+        let (result, stuck) = pass(
+            functions,
+            fixed,
+            unbalanced,
+            names,
+            &mut attempt,
+            &mut closed,
+        );
+        if closed.len() == before {
+            *accesses = attempt;
+            functions.extend(result);
+            return stuck;
+        }
+    }
+}
+
+fn pass(
+    functions: &BTreeMap<u32, Function>,
+    fixed: &BTreeSet<u32>,
+    unbalanced: &BTreeSet<u32>,
+    names: &BTreeMap<u32, Vec<&'static str>>,
+    accesses: &mut BTreeMap<u32, Vec<Option<usize>>>,
+    closed: &mut BTreeSet<u32>,
+) -> (BTreeMap<u32, Function>, usize) {
+    let mut done = BTreeMap::new();
+    // Called before it was finished, so its interface can no longer change.
+    let mut called = closed.clone();
+    let mut result = BTreeMap::new();
+    let mut stuck = 0;
+    for id in super::regions::callee_first(functions) {
+        let f = &functions[&id];
+        let mut callees = Vec::new();
+        super::regions::callees(&f.body, functions, &mut callees);
+        called.extend(callees.iter().filter(|c| !done.contains_key(*c)));
+        let whole = fixed.contains(&id);
+        let layout = (!unbalanced.contains(&id)).then_some(STACK);
+        let open = !called.contains(&id);
+        let attempt = |whole| recover(f, functions, &done, open, whole, layout);
+        let found = attempt(whole).or_else(|| {
+            stuck += usize::from(!whole);
+            attempt(true)
+        });
+        if let Some((f, mut summary, kept)) = found {
+            let register = |name: &&str| INPUTS.iter().position(|n| n == name);
+            let extra = names.get(&id).into_iter().flatten().map_while(register);
+            summary.registers = std::iter::once(0).chain(extra).collect();
+            accesses.insert(id, kept);
+            result.insert(id, f);
+            if !whole {
+                done.insert(id, summary);
+            }
+        } else {
+            closed.extend(callees);
+        }
+    }
+    (result, stuck)
+}
+
+/// How many values a function returns. None if it never does.
+pub(super) fn results(b: &Block) -> Option<usize> {
+    let mut work = vec![b];
+    while let Some(b) = work.pop() {
+        match &b.exit {
+            Exit::Join { next, .. }
+            | Exit::Call { next, .. }
+            | Exit::CallMany { next, .. }
+            | Exit::Loop { body: next, .. } => work.push(next),
+            Exit::Branch { yes, no, .. } => work.extend([&**yes, &**no]),
+            Exit::Return(_) | Exit::ReturnWithStack { .. } => return Some(1),
+            Exit::ReturnMany { values, .. } => return Some(values.len()),
+            Exit::TailCall { .. } | Exit::Yield(_) | Exit::Continue(_) => {}
+        }
+    }
+    None
+}
+
+/// Remove results that no caller reads. `keep` has one flag per result.
+pub(super) fn drop_results(f: &mut Function, id: u32, keep: &BTreeMap<u32, Vec<bool>>) {
+    if let Some(keep) = keep.get(&id) {
+        shorten_returns(&mut f.body, keep);
+    }
+    let env = (0..f.inputs.len()).map(Value::Slot).collect();
+    let next = f.inputs.len();
+    renumber(&mut f.body, env, next, keep);
+}
+
+fn shorten_returns(b: &mut Block, keep: &[bool]) {
+    let mut work = vec![b];
+    while let Some(b) = work.pop() {
+        if let Exit::ReturnMany { values, pointer } = &mut b.exit {
+            let mut flags = keep.iter();
+            values.retain(|_| *flags.next().unwrap_or(&true));
+            if let [value] = values[..] {
+                b.exit = match *pointer {
+                    Some(pointer) => Exit::ReturnWithStack { value, pointer },
+                    None => Exit::Return(value),
+                };
+            }
+            continue;
+        }
+        match &mut b.exit {
+            Exit::Join { next, .. }
+            | Exit::Call { next, .. }
+            | Exit::CallMany { next, .. }
+            | Exit::Loop { body: next, .. } => work.push(next),
+            Exit::Branch { yes, no, .. } => work.extend([&mut **yes, &mut **no]),
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn renumber(
+    mut b: &mut Block,
+    mut env: Vec<Value>,
+    mut next: usize,
+    keep: &BTreeMap<u32, Vec<bool>>,
+) {
+    let push = |env: &mut Vec<Value>, next: &mut usize| {
+        env.push(Value::Slot(*next));
+        *next += 1;
+    };
+    loop {
+        for op in &mut b.ops {
+            op.map_values(&mut |v| match v {
+                Value::Slot(i) => env[i],
+                v => v,
+            });
+            if op.produces_value() {
+                push(&mut env, &mut next);
+            }
+        }
+        let map = |v: &mut Value| {
+            if let Value::Slot(i) = *v {
+                *v = env[i];
+            }
+        };
+        let added = b.exit.child_slots();
+        if matches!(b.exit, Exit::CallMany { .. }) {
+            let Exit::CallMany {
+                mut target,
+                mut arguments,
+                mut results,
+                next: mut after,
+            } = std::mem::replace(&mut b.exit, Exit::Return(0u32.into()))
+            else {
+                unreachable!()
+            };
+            map(&mut target);
+            arguments.iter_mut().for_each(map);
+            let flags = match target {
+                Value::Literal(_, id) if !ir::reserved_arity(arguments.len()) => {
+                    keep.get(&(id as u32))
+                }
+                _ => None,
+            };
+            if let Some(flags) = flags {
+                for &kept in flags {
+                    if kept {
+                        push(&mut env, &mut next);
+                    } else {
+                        // Nothing reads it.
+                        env.push(0u32.into());
+                    }
+                }
+                let mut flags = flags.iter();
+                results.retain(|_| *flags.next().unwrap());
+            } else {
+                (0..added).for_each(|_| push(&mut env, &mut next));
+            }
+            b.exit = if flags.is_some() && results.len() == 1 {
+                Exit::Call {
+                    target,
+                    arguments,
+                    next: std::mem::replace(&mut after, Box::new(Block::returning(0u32.into()))),
+                }
+            } else {
+                Exit::CallMany {
+                    target,
+                    arguments,
+                    results,
+                    next: after,
+                }
+            };
+            let (Exit::Call { next: after, .. } | Exit::CallMany { next: after, .. }) = &mut b.exit
+            else {
+                unreachable!()
+            };
+            b = after;
+            continue;
+        }
+        match &mut b.exit {
+            Exit::Return(v) => return map(v),
+            Exit::ReturnWithStack { value, pointer } => {
+                map(value);
+                return map(pointer);
+            }
+            Exit::ReturnMany { values, pointer } => {
+                values.iter_mut().for_each(map);
+                return pointer.iter_mut().for_each(map);
+            }
+            Exit::Continue(values) | Exit::Yield(values) => return values.iter_mut().for_each(map),
+            Exit::TailCall {
+                target,
+                arguments,
+                pointer,
+            } => {
+                map(target);
+                arguments.iter_mut().for_each(map);
+                return pointer.iter_mut().for_each(map);
+            }
+            Exit::Branch { condition, yes, no } => {
+                map(condition);
+                renumber(yes, env.clone(), next, keep);
+                b = no;
+            }
+            Exit::Join {
+                condition,
+                yes,
+                no,
+                next: after,
+            } => {
+                map(condition);
+                renumber(yes, env.clone(), next, keep);
+                renumber(no, env.clone(), next, keep);
+                (0..added).for_each(|_| push(&mut env, &mut next));
+                b = after;
+            }
+            Exit::Loop { initial, body } => {
+                initial.iter_mut().for_each(map);
+                (0..added).for_each(|_| push(&mut env, &mut next));
+                b = body;
+            }
+            Exit::Call {
+                target,
+                arguments,
+                next: after,
+            } => {
+                map(target);
+                arguments.iter_mut().for_each(map);
+                push(&mut env, &mut next);
+                b = after;
+            }
+            Exit::CallMany { .. } => unreachable!("handled above"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::calls::{self, Batch, replay};
+    use super::*;
+    use replay::{Event, Machine, World, differs, mix, word};
+
+    const STACK: u32 = 0x7000_0000;
+
+    /// Stack traffic is what the pass removes. Compare everything else.
+    fn visible(trace: Vec<Event>) -> Vec<Event> {
+        let stack = |at: u32| (STACK - 0x100_0000..STACK + 0x1_0000).contains(&at);
+        let keep =
+            |e: &Event| !matches!(*e, Event::Read(at, _) | Event::Write(at, ..) if stack(at));
+        trace.into_iter().filter(keep).collect()
+    }
+
+    /// The first stack read that found something else than it would have
+    /// before the pass, to explain a difference.
+    fn stale(before: &[Event], after: &[Event]) -> String {
+        let stack = |at: u32| (STACK - 0x100_0000..STACK + 0x1_0000).contains(&at);
+        let seen =
+            |e: &Event| !matches!(*e, Event::Read(at, _) | Event::Write(at, ..) if stack(at));
+        // Stack contents each time something visible happens.
+        let mut old = BTreeMap::<u32, Vec<(usize, u8)>>::new();
+        let mut now = 0;
+        for e in before {
+            now += usize::from(seen(e));
+            if let Event::Write(at, n, v) = *e
+                && stack(at)
+            {
+                for b in 0..n {
+                    let list = old.entry(at + b).or_default();
+                    list.push((now, (v >> (8 * b)) as u8));
+                }
+            }
+        }
+        let mut new = BTreeMap::new();
+        now = 0;
+        for e in after {
+            now += usize::from(seen(e));
+            match *e {
+                Event::Write(at, n, v) if stack(at) => {
+                    new.extend((0..n).map(|b| (at + b, (v >> (8 * b)) as u8)));
+                }
+                Event::Read(at, n) if stack(at) => {
+                    for at in at..at + n {
+                        let list = old.get(&at).map_or(&[][..], Vec::as_slice);
+                        let end = list.partition_point(|x| x.0 <= now);
+                        let start = list[..end].partition_point(|x| x.0 < now);
+                        let last = list[..start].last().map(|x| x.1);
+                        let here = new.get(&at).copied();
+                        let fits =
+                            here == last || list[start..end].iter().any(|x| Some(x.1) == here);
+                        if !fits {
+                            return format!("stale {at:x} at {now}: {last:x?} / {here:x?}");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        String::new()
+    }
+
+    /// Whether the stale address lies in one long sequential read. With a
+    /// made-up length, a copy runs out of its local and over the saved
+    /// registers and return address. No caller of the original does that.
+    fn overruns(after: &[Event], stale: &str) -> bool {
+        let Some(at) = stale.split(' ').nth(1) else {
+            return false;
+        };
+        let at = u32::from_str_radix(at, 16).unwrap();
+        let stack = |at: u32| (STACK - 0x100_0000..STACK + 0x1_0000).contains(&at);
+        let (mut low, mut high, mut words) = (0, 0, 0);
+        for e in after {
+            let Event::Read(here, n) = *e else { continue };
+            if !stack(here) {
+                continue;
+            }
+            (low, high, words) = if here == high {
+                (low, here + n, words + 1)
+            } else if here + n == low {
+                (here, high, words + 1)
+            } else {
+                (here, here + n, 1)
+            };
+            if words >= 16 && (low..high).contains(&at) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Run one function before and after, callees included. The sums count
+    /// returns, events, host calls that saw other private words, and overruns.
+    type Values = Option<Vec<replay::Word>>;
+
+    /// Run both forms on the same input, with the stack at `stack`.
+    fn run<'a>(
+        id: u32,
+        worlds: [&'a World; 2],
+        image: &'a (dyn Fn(u32) -> Option<u8> + Sync),
+        seed: u64,
+        stack: u32,
+        given: &BTreeMap<u32, u8>,
+    ) -> (Machine<'a>, Machine<'a>, Values, Values) {
+        let [mut a, mut b] = worlds.map(|w| {
+            let mut m = Machine::new(seed, image);
+            m.world = Some(w);
+            m.clears_frames = true;
+            m.given.clone_from(given);
+            m
+        });
+        let [old, new] = worlds.map(|w| &w.functions[&id]);
+        let mut inputs: Vec<_> = (0..old.inputs.len() as u64)
+            .map(|n| word(seed ^ n.wrapping_mul(0x1234_5678_9abc_def1)))
+            .collect();
+        inputs[4] = stack;
+        let left = a.run(old, &inputs);
+        for (name, _) in &new.inputs[old.inputs.len()..] {
+            inputs.push(b.argument(name, stack));
+        }
+        let right = b.run(new, &inputs);
+        (a, b, left, right)
+    }
+
+    fn events(m: &Machine<'_>) -> Vec<Event> {
+        let mut t = visible(m.trace.clone());
+        if let Some(Event::Return(v)) = t.last_mut() {
+            v.clear();
+        }
+        t
+    }
+
+    /// A made-up number can happen to point into the made-up stack. Move the
+    /// stack, with its contents, and only real frame addresses move along. A
+    /// fault of the pass is still there afterwards.
+    fn coincidence(
+        id: u32,
+        worlds: [&World; 2],
+        image: &(dyn Fn(u32) -> Option<u8> + Sync),
+        seed: u64,
+        first: &BTreeMap<u32, u8>,
+        reached: usize,
+    ) -> bool {
+        [0x12_3450, 0x65_4320].into_iter().all(|by| {
+            let moved = first
+                .range(STACK - 0x100_0000..STACK + 0x1_0000)
+                .map(|(&at, &b)| (at - by, b))
+                .collect();
+            let (a, b, ..) = run(id, worlds, image, seed, STACK - by, &moved);
+            let [x, y] = [events(&a), events(&b)];
+            x.len() > reached && differs(&x, &y).is_none()
+        })
+    }
+
+    /// The stale byte belongs to the return address of a finished call, so
+    /// the original reads a local that it never set.
+    fn return_address(before: &[Event], stale: &str, image: &dyn Fn(u32) -> Option<u8>) -> bool {
+        let mut words = stale.split(' ').skip(1);
+        let at = words.next().and_then(|w| u32::from_str_radix(w, 16).ok());
+        let now = words
+            .nth(1)
+            .and_then(|w| w.trim_end_matches(':').parse::<usize>().ok());
+        let (Some(at), Some(now)) = (at, now) else {
+            return false;
+        };
+        let stack = |at: u32| (STACK - 0x100_0000..STACK + 0x1_0000).contains(&at);
+        let (mut seen, mut last) = (0, None);
+        for e in before {
+            match *e {
+                Event::Write(to, n, v) if stack(to) => {
+                    if seen <= now && (to..to + n).contains(&at) {
+                        last = Some((n, v));
+                    }
+                }
+                Event::Read(from, _) if stack(from) => {}
+                _ => seen += 1,
+            }
+        }
+        // The bytes in front of it are a direct call.
+        last.is_some_and(|(n, v)| n == 4 && image((v as u32).wrapping_sub(5)) == Some(0xe8))
+    }
+
+    /// A call was made after the stale byte was last written, with its return
+    /// address above that byte. The byte was then below the stack pointer, so
+    /// the original reads a local that it never set.
+    fn dead(before: &[Event], stale: &str, image: &dyn Fn(u32) -> Option<u8>) -> bool {
+        let mut words = stale.split(' ').skip(1);
+        let at = words.next().and_then(|w| u32::from_str_radix(w, 16).ok());
+        let now = words
+            .nth(1)
+            .and_then(|w| w.trim_end_matches(':').parse::<usize>().ok());
+        let (Some(at), Some(now)) = (at, now) else {
+            return false;
+        };
+        let stack = |at: u32| (STACK - 0x100_0000..STACK + 0x1_0000).contains(&at);
+        let (mut seen, mut called) = (0, false);
+        for e in before {
+            match *e {
+                Event::Write(to, n, v) if stack(to) => {
+                    if (to..to + n).contains(&at) {
+                        called = false;
+                    } else if n == 4 && to > at {
+                        called |= image((v as u32).wrapping_sub(5)) == Some(0xe8);
+                    }
+                }
+                Event::Read(from, n) if stack(from) => {
+                    if seen == now && called && (from..from + n).contains(&at) {
+                        return true;
+                    }
+                }
+                _ => seen += 1,
+            }
+        }
+        false
+    }
+
+    /// The function wrote over its own return address before the difference.
+    /// The original could not have returned from there.
+    fn lost_return(before: &[Event], reached: usize) -> bool {
+        let stack = |at: u32| (STACK - 0x100_0000..STACK + 0x1_0000).contains(&at);
+        let mut seen = 0;
+        for e in before {
+            match *e {
+                Event::Write(at, n, _) if stack(at) => {
+                    if at < STACK + 4 && at + n > STACK {
+                        return true;
+                    }
+                }
+                Event::Read(at, _) if stack(at) => {}
+                _ => seen += 1,
+            }
+            if seen > reached {
+                break;
+            }
+        }
+        false
+    }
+
+    /// A loop over consecutive words ran across a return address before it
+    /// reached the stale byte. No working program does that, so its length
+    /// was made up.
+    fn smashes(before: &[Event], stale: &str, image: &dyn Fn(u32) -> Option<u8>) -> bool {
+        let at = stale.split(' ').nth(1);
+        let Some(at) = at.and_then(|w| u32::from_str_radix(w, 16).ok()) else {
+            return false;
+        };
+        let stack = |at: u32| (STACK - 0x100_0000..STACK + 0x1_0000).contains(&at);
+        let mut words = BTreeMap::new();
+        let (mut next, mut smashed) = (0, false);
+        for e in before {
+            let Event::Write(to, 4, v) = *e else { continue };
+            if !stack(to) {
+                continue;
+            }
+            smashed &= to == next;
+            let old = words.insert(to, v as u32);
+            smashed |=
+                to == next && old.is_some_and(|v: u32| image(v.wrapping_sub(5)) == Some(0xe8));
+            next = to + 4;
+            if smashed && (to..to + 4).contains(&at) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn compare(
+        id: u32,
+        worlds: [&World; 2],
+        cleanup: &BTreeMap<u32, u16>,
+        image: &(dyn Fn(u32) -> Option<u8> + Sync),
+        seeds: u64,
+    ) -> Result<[usize; 6], String> {
+        let mut sums = [0; 6];
+        for seed in 0..seeds {
+            let seed = mix(seed ^ u64::from(id) << 8);
+            let (a, b, left, right) = run(id, worlds, image, seed, STACK, &BTreeMap::new());
+            if std::env::var_os("OXIDISE_ONLY").is_some() {
+                println!("trace {id:08x} before {:x?}", a.trace);
+                println!("trace {id:08x} after {:x?}", b.trace);
+            }
+            let mut difference = None;
+            for (n, (x, y)) in a.stubs.iter().zip(&b.stubs).enumerate() {
+                let known = cleanup
+                    .get(&x.target)
+                    .map_or(0, |n| usize::from(n / 4).min(16));
+                if (x.target, x.registers) != (y.target, y.registers)
+                    || x.stack[..known] != y.stack[..known]
+                {
+                    difference = Some(format!("host call {n}: {x:x?} / {y:x?}"));
+                    break;
+                }
+                sums[2] += usize::from(x.stack[..4] != y.stack[..4]);
+            }
+            if let (Some(x), Some(y)) = (left, right) {
+                sums[0] += 1;
+                let [old, new] = worlds.map(|w| {
+                    let extra = w.extra.get(&id).cloned().unwrap_or_default();
+                    [vec!["eax"], extra].concat()
+                });
+                for (name, v) in new.iter().zip(&y) {
+                    let at = old.iter().position(|n| n == name);
+                    if at.is_none_or(|at| x[at].bits != v.bits) && !name.starts_with("st") {
+                        difference.get_or_insert(format!("result {name}: {x:x?} / {y:x?}"));
+                    }
+                }
+            }
+            let [x, y] = [events(&a), events(&b)];
+            sums[1] += x.len();
+            if let Some(at) = differs(&x, &y) {
+                difference = Some(format!("event {at}: {:x?} / {:x?}", x.get(at), y.get(at)));
+            }
+            let Some(difference) = difference else {
+                continue;
+            };
+            let stale = stale(&a.trace, &b.trace);
+            let reached = differs(&x, &y).unwrap_or(0);
+            if overruns(&b.trace, &stale)
+                || smashes(&a.trace, &stale, image)
+                || lost_return(&a.trace, reached)
+            {
+                sums[3] += 1;
+            } else if return_address(&a.trace, &stale, image) || dead(&a.trace, &stale, image) {
+                sums[4] += 1;
+            } else if coincidence(id, worlds, image, seed, &a.first, reached) {
+                sums[5] += 1;
+            } else {
+                return Err(format!("{stale} {difference}"));
+            }
+        }
+        Ok(sums)
+    }
+
+    fn worlds(batch: &mut Batch, profile: &super::super::Profile) -> [World; 2] {
+        let world = |b: &Batch| World {
+            functions: b.functions.clone(),
+            extra: b.extra_registers.clone(),
+        };
+        let before = world(batch);
+        calls::recover_frames(batch, profile, &BTreeSet::new()).unwrap();
+        [before, world(batch)]
+    }
+
+    /// OXIDISE_IMAGE=game.xbe OXIDISE_PROFILE=p.toml cargo test --release
+    /// private_frames -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs an image"]
+    fn private_frames_keep_the_behaviour_of_every_function() {
+        let var = |name| std::env::var_os(name);
+        let bytes = std::fs::read(var("OXIDISE_IMAGE").expect("OXIDISE_IMAGE")).unwrap();
+        let mut profile = super::super::Profile::default();
+        profile.analysis.bridge_calls = true;
+        if let Some(path) = var("OXIDISE_PROFILE") {
+            let text = std::fs::read_to_string(path).unwrap();
+            profile = super::super::Profile::from_toml(&text).unwrap();
+            profile.analysis.bridge_calls = true;
+        }
+        let image = super::super::image::Image::parse(&bytes).unwrap();
+        let slots = super::super::Externals::default()
+            .resolve(&image, &profile)
+            .unwrap();
+        let found = image.discover(&profile.analysis).unwrap();
+        let mut batch = calls::lower(&found, &profile, &slots, &image).unwrap();
+        let time = std::time::Instant::now();
+        let [before, after] = worlds(&mut batch, &profile);
+        println!("recovered in {:?}", time.elapsed());
+        let byte = |at: u32| {
+            let s = image.section(at)?;
+            s.bytes.get((at - s.base) as usize).copied()
+        };
+        let f80 = |id: &&u32| {
+            before.functions[id]
+                .inputs
+                .iter()
+                .all(|(_, t)| *t != Type::F80)
+        };
+        let mut ids: Vec<_> = before.functions.keys().filter(f80).copied().collect();
+        if let Ok(only) = std::env::var("OXIDISE_ONLY") {
+            let only: Vec<_> = only
+                .split(',')
+                .map(|s| u32::from_str_radix(s, 16))
+                .collect();
+            ids.retain(|id| only.contains(&Ok(*id)));
+            for id in &ids {
+                println!("before {id:08x} {:#?}", before.functions[id]);
+                println!("after {id:08x} {:#?}", after.functions[id]);
+            }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let (mut same, mut sums, mut bad) = (0, [0; 6], Vec::new());
+            while let Some(&id) = ids.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                match compare(id, [&before, &after], &batch.bridges, &byte, 12) {
+                    Ok(n) => {
+                        same += 1;
+                        (0..6).for_each(|i| sums[i] += n[i]);
+                    }
+                    Err(e) => bad.push((id, e)),
+                }
+            }
+            (same, sums, bad)
+        };
+        let parts: Vec<_> = std::thread::scope(|s| {
+            let spawn = |_| {
+                let deep = std::thread::Builder::new().stack_size(256 << 20);
+                deep.spawn_scoped(s, work).unwrap()
+            };
+            let threads: Vec<_> = (0..4).map(spawn).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let mut bad: Vec<_> = parts.iter().flat_map(|p| &p.2).collect();
+        bad.sort();
+        // Start with the ones that no other difference explains.
+        let failed: BTreeSet<_> = bad.iter().map(|b| b.0).collect();
+        // Differences that a person has traced to the made-up input.
+        let examined = std::env::var("OXIDISE_EXAMINED").unwrap_or_default();
+        let mut open = 0;
+        for (id, line) in &bad {
+            let mut below = Vec::new();
+            let body = &before.functions[id].body;
+            super::super::regions::callees(body, &before.functions, &mut below);
+            if !below.iter().any(|c| c != id && failed.contains(c)) {
+                println!("{id:08x} {}", &line[..line.len().min(900)]);
+                open += usize::from(!examined.contains(&format!("{id:08x}")));
+            }
+        }
+        let sum = |i: usize| parts.iter().map(|p| p.1[i]).sum::<usize>();
+        println!(
+            "{} functions match, {} returns, {} events, {} host calls see other private words, {} runs left out for running over a frame, {} for reading an old return address, {} for numbers that point into the stack, {} differ",
+            parts.iter().map(|p| p.0).sum::<usize>(),
+            sum(0),
+            sum(1),
+            sum(2),
+            sum(3),
+            sum(4),
+            sum(5),
+            bad.len()
+        );
+        let stack = |w: &World| {
+            let uses = |f: &&Function| ir::checked_inputs(f, super::STACK).is_ok_and(|u| u[4] != 0);
+            w.functions.values().filter(uses).count()
+        };
+        println!(
+            "stack inputs: {} before, {} after",
+            stack(&before),
+            stack(&after)
+        );
+        assert_eq!(open, 0);
+    }
+}

@@ -30,6 +30,7 @@ block_loops = false
 stack_results = false
 partial_cleanup = false
 access_sites = false
+recover_frames = false
 learned_islands = true
 jump_tables = true
 stack_helpers = true

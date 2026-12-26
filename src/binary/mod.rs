@@ -1,12 +1,14 @@
 //! Offline 32-bit x86 analysis. No execution, project symbols or plugins.
 //! Functions project EAX and ordered data memory accesses. See [Translation].
 mod calls;
+pub mod clean;
 mod coverage;
 pub use coverage::BoundaryTier;
 mod discover;
 pub use discover::{Boundary, BoundaryKind};
 mod externals;
 pub use externals::Externals;
+mod frames;
 mod image;
 mod lift;
 pub mod oracle;

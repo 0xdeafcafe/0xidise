@@ -207,6 +207,11 @@ pub(crate) fn state_arity(arity: usize) -> bool {
     matches!(arity, 14..=38 | 47..=71) && (arity - 14).is_multiple_of(3)
 }
 
+/// Argument counts that mark a host call. A linked signature must avoid them.
+pub(crate) fn reserved_arity(arity: usize) -> bool {
+    matches!(arity, 10..=12) || state_arity(arity)
+}
+
 type Definition<'a> = (Cow<'a, Function>, Option<StackLayout>);
 
 #[derive(Clone, Copy, PartialEq)]
