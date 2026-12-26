@@ -11,6 +11,7 @@ mod instructions;
 mod join;
 mod loops;
 mod machine;
+mod mmx;
 mod packed;
 mod probe;
 mod processor;
@@ -103,11 +104,18 @@ pub(super) struct Context<'a> {
     pub indirect: bool,
     // Set by a refusal that only a guest host can resolve.
     pub wants_host: bool,
+    /// An MMX instruction was lowered on some path.
+    mmx: bool,
     pub indirect_sites: BTreeMap<u32, u16>,
     pub pushed: BTreeMap<u32, u16>,
     pub push_starts: BTreeMap<u32, Option<u32>>,
     pub host_sites: Option<&'a BTreeMap<u32, u16>>,
     pub bridges: Option<&'a BTreeMap<u32, u16>>,
+    /// Calls made with two or more live x87 values.
+    pub operands: BTreeSet<u32>,
+    /// Callees that leave only through a jump nobody can follow. Each call
+    /// settles its own cleanup, as an indirect call does.
+    pub open: Option<&'a BTreeSet<u32>>,
     pub pc: u32,
     pub headers: Option<&'a BTreeMap<u32, u32>>,
     pub abi: Abi,
@@ -116,13 +124,27 @@ pub(super) struct Context<'a> {
     budget: usize,
 }
 
+/// The register that held an undefined value when the call at `pc` discarded it.
+/// A zero address means that no call did.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Loss {
+    pub pc: u32,
+    pub reg: u8,
+}
+
+impl Loss {
+    fn call(pc: u32) -> [Self; 8] {
+        std::array::from_fn(|reg| Self { pc, reg: reg as u8 })
+    }
+}
+
 /// Snapshot of missing floating-point state before the current instruction.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Lost {
     /// Lanes without a value.
     pub lanes: u32,
-    /// Call that last discarded each XMM register, or zero.
-    pub xmm: [u32; 8],
+    /// Where the undefined value of each XMM register came from.
+    pub xmm: [Loss; 8],
     /// Last call since entry, or zero.
     pub call: u32,
     pub depth: u8,
@@ -188,11 +210,14 @@ impl<'a> Context<'a> {
             depth_boundary: None,
             indirect: false,
             wants_host: false,
+            mmx: false,
             indirect_sites: BTreeMap::new(),
             pushed: BTreeMap::new(),
             push_starts: BTreeMap::new(),
             host_sites: None,
             bridges: None,
+            open: None,
+            operands: BTreeSet::new(),
             pc: 0,
             headers: None,
             abi: Abi {
@@ -265,11 +290,16 @@ impl<'a> Context<'a> {
             .unwrap_or(0)
     }
 
+    fn is_open(&self, target: u32) -> bool {
+        self.open.is_some_and(|open| open.contains(&target))
+    }
+
     fn bridge(&self, pc: u32, target: u32) -> Option<u16> {
         self.host_sites
             .and_then(|m| m.get(&pc))
             .or_else(|| self.bridges.and_then(|m| m.get(&target)))
             .copied()
+            .or_else(|| self.is_open(target).then_some(0))
     }
 
     // No cleanup means an exit through a target that nobody has inspected.
@@ -294,7 +324,7 @@ impl<'a> Context<'a> {
                 values.push(value);
             }
         }
-        for (lane, value) in state.xmm.iter().flatten().enumerate() {
+        for (lane, value) in state.xmm.iter().flatten().take(32).enumerate() {
             if self.xmm_outputs & (1 << lane) != 0 {
                 values.push(value.ok_or("unknown XMM input")?);
             }
@@ -410,6 +440,7 @@ pub(super) fn check_proposal(
         next.slots = cx.slots;
         next.headers = cx.headers;
         next.bridges = cx.bridges;
+        next.open = cx.open;
         next.indirect = cx.indirect;
         next.host_sites = cx.host_sites;
         next.blocks = cx.blocks;
@@ -485,6 +516,8 @@ impl Context<'_> {
             slots: self.slots,
             headers: self.headers,
             bridges: self.bridges,
+            open: self.open,
+            operands: std::mem::take(&mut self.operands),
             host_sites: self.host_sites,
             indirect: self.indirect,
             loop_exits: self.loop_exits,
@@ -514,7 +547,8 @@ impl Abi {
 
     fn append_inputs(&self, state: &State, arguments: &mut Vec<Value>) -> Result<()> {
         if let Some(mask) = self.extra_inputs {
-            let inputs = state.xmm.iter().flatten().chain(&state.segment_bases);
+            let lanes = state.xmm.iter().flatten().take(32);
+            let inputs = lanes.chain(&state.segment_bases);
             for (i, word) in inputs.enumerate() {
                 // Preserve IR slot positions. Dead operands are discarded by
                 // the linker. Never invent a value for a consumed lane.
@@ -540,11 +574,11 @@ fn lower(
     extended: bool,
 ) -> Result<Function> {
     let mut inputs: Vec<_> = INPUTS.map(|name| (name.into(), Type::U32)).into();
-    let mut xmm = [[None; 4]; 8];
+    let mut xmm = [[None; 4]; VECTORS];
     let mut segment_bases = [None; 2];
     if extended {
         cx.abi.extra_inputs = Some(0);
-        for (reg, lanes) in xmm.iter_mut().enumerate() {
+        for (reg, lanes) in xmm.iter_mut().enumerate().take(8) {
             for (lane, value) in lanes.iter_mut().enumerate() {
                 *value = cx
                     .profile
@@ -575,7 +609,7 @@ fn lower(
         regs: std::array::from_fn(Value::Slot),
         direction: cx.profile.target.direction,
         xmm,
-        lost: [0; 8],
+        lost: [Loss::default(); 8],
         fp,
         fp_peak: cx.fp_contract.0,
         fp_call: 0,
@@ -608,9 +642,15 @@ fn lower(
         body.ops.splice(0..0, ops);
         body
     };
+    if cx.mmx && !mmx::clean(entry, code, cx) {
+        return Err("live MMX state at boundary");
+    }
     cx.abi.xmm_preserved = xmm_input::preserved(entry, code, cx);
     Ok(Function { inputs, body })
 }
+
+/// Rows of four words in the vector state.
+const VECTORS: usize = 12;
 
 #[derive(Clone, Copy)]
 struct State {
@@ -619,9 +659,10 @@ struct State {
     regs: [Value; 8],
     segment_bases: [Option<Value>; 2],
     direction: Direction,
-    xmm: [[Option<Value>; 4]; 8],
-    // Instruction that left each register undefined.
-    lost: [u32; 8],
+    // XMM0 to XMM7, then two MMX registers a row.
+    xmm: [[Option<Value>; 4]; VECTORS],
+    // How each register became undefined.
+    lost: [Loss; 8],
     fp: x87::Stack,
     fp_peak: u8,
     fp_call: u32,
@@ -680,16 +721,31 @@ impl State {
             call: self.fp_call,
             depth: self.fp.depth(),
         };
-        for (n, lane) in self.xmm.iter().flatten().enumerate() {
+        for (n, lane) in self.xmm.iter().flatten().take(32).enumerate() {
             lost.lanes |= u32::from(lane.is_none()) << n;
         }
         lost
     }
 
+    /// An undefined value keeps its origin when it moves to another register.
+    fn trace_move(&mut self, i: &Instruction) {
+        let (to, from) = (i.op0_register(), i.op1_register());
+        if matches!(
+            i.mnemonic(),
+            M::Movaps | M::Movups | M::Movapd | M::Movdqa | M::Movdqu | M::Movss | M::Movsd
+        ) && to.is_xmm()
+            && from.is_xmm()
+            && to.number() < 8
+            && self.xmm[to.number()][0].is_none()
+        {
+            self.lost[to.number()] = self.lost[from.number()];
+        }
+    }
+
     /// An opaque call leaves every lane undefined.
     fn clobber(&mut self, pc: u32) {
-        self.xmm = [[None; 4]; 8];
-        self.lost = [pc; 8];
+        self.xmm = [[None; 4]; VECTORS];
+        self.lost = Loss::call(pc);
     }
 
     fn check_volatile(&mut self, i: &Instruction) -> Result<()> {
@@ -961,7 +1017,11 @@ impl State {
                     }
                     // Evaluate r/m32 *before* pushing the continuation.
                     // In particular CALL [esp] reads the old top of stack.
-                    let destination = if indirect {
+                    if b.state.fp.live()?.len() >= 2 {
+                        cx.operands.insert(pc);
+                    }
+                    let by_site = indirect || cx.is_open(target);
+                    if by_site {
                         cx.indirect_sites.insert(pc, cleanup);
                         if pushed > 0 {
                             cx.push_starts
@@ -996,6 +1056,8 @@ impl State {
                                 }
                             })
                             .or_insert(pushed);
+                    }
+                    let destination = if indirect {
                         if thunk.is_none() {
                             Some(b.operand(i, 0)?)
                         } else {
@@ -1023,11 +1085,11 @@ impl State {
                     let (results, resume) = b.host_call(
                         &mut arguments,
                         state,
-                        indirect.then_some(pc),
+                        by_site.then_some(pc),
                         cx.profile.target.preserve_host_ebp,
                     )?;
                     if !state.xmm {
-                        b.state.lost = [pc; 8];
+                        b.state.lost = Loss::call(pc);
                     }
                     b.state.fp_call = pc;
                     let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
@@ -1101,7 +1163,7 @@ impl State {
                         results.push(Type::U32);
                     }
                 }
-                for (n, lane) in b.state.xmm.iter_mut().flatten().enumerate() {
+                for (n, lane) in b.state.xmm.iter_mut().flatten().take(32).enumerate() {
                     if callee.xmm_outputs & (1 << n) != 0 {
                         *lane = Some(Value::Slot(b.state.next));
                         b.state.next += 1;
@@ -1211,7 +1273,9 @@ impl State {
                 break transfer.exit;
             }
             let before = b.state.regs[4];
+            cx.mmx |= mmx::uses(i);
             b.instruction(i, &cx.profile.target)?;
+            b.state.trace_move(i);
             // Only a debugger continues past the last decoded instruction.
             // Give the host the next address instead of guessing.
             if i.mnemonic() == M::Int3 && !code.contains_key(&i.next_ip32()) {
@@ -1692,6 +1756,7 @@ impl Builder {
             M::Cld => self.state.direction = Direction::Forward,
             M::Std => self.state.direction = Direction::Backward,
             M::Movmskps => self.movmskps(i)?,
+            _ if mmx::uses(i) => self.mmx(i)?,
             M::Movaps
             | M::Movups
             | M::Movhps

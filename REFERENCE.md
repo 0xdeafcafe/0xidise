@@ -150,7 +150,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.frame_blocks` | `--frame-blocks` also exports [continuations](#candidates) with a known stack depth. Off by default. |
 | `analysis.block_loops` | `--block-loops` emits [a loop over basic blocks](#control-flow) when no structured form is found, or when that form repeats too much code. Off by default. |
 | `analysis.stack_results` | `--stack-results` exports code that starts inside a frame and [returns ESP](#candidates). Off by default. |
-| `analysis.partial_cleanup` | `--partial-cleanup` bridges a callee using its known returns when it also has [an unknown exit](#guest-calls). Off by default. |
+| `analysis.partial_cleanup` | `--partial-cleanup` bridges a callee using its known returns when it also has [an unknown exit](#guest-calls). If it has no return at all, each call shows its own cleanup. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |
@@ -238,6 +238,8 @@ Legacy `cmpss` and `cmpps` select one of eight predicates with the low three imm
 [Packed SSE](src/binary/lift/packed.rs) tracks four lanes per XMM register. Moves, shuffles, unpacking, bitwise operations, arithmetic, min, max and square root preserve lane order and rounding. A scalar memory load clears the high lanes. A scalar register move preserves them. Each incoming lane used by the function becomes a `u32` argument carrying the original float bits. In `used_inputs`, slots 0–7 are the integer registers and `8 + 4 * register + lane` identifies an XMM word, low word first. For example, `xmm7_0` is slot 36. Linked callers forward only the required lanes. With `xmm_inputs` enabled, a [linked call](src/binary/lift/xmm_input.rs) preserves words that its body and nested callees leave untouched on every path. If the caller needs a computed word, [leaf recovery](src/binary/lift/float_call.rs) can replay the helper in the caller, including the return-address store and any memory faults. Imports, host calls and unresolved control flow invalidate all lanes. A loop carries only words preserved on every back edge. A store needs every lane it writes. [Examples and fault tests](tests/binary/packed.rs).
 
 [x87](src/binary/lift/x87.rs) starts with an empty stack. If the instructions read or leave up to two values, they become inputs or results of the function. Values can stay live across linked calls and around loops if every edge has the same depth. The lifter can [inline short direct helpers](src/binary/lift/float_call.rs) that read or return temporary x87 values. A branching helper must consume the live stack, restore ESP on every path and use a plain return. The continuation runs once after the join. Arithmetic requires masked exceptions, extended precision and round-to-nearest-even. Constant loads such as `fldpi` are exact 80-bit values. Runtime changes to the control word remain outside this model.
+
+[MMX](src/binary/lift/mmx.rs) registers hold two 32-bit halves each. A function can use them between its own entry and `emms`. If MMX state could reach a return, a call or an x87 instruction, the function is refused.
 
 [Locked operations](src/binary/lift/processor.rs), including `xchg` with memory, make one call to `Memory::atomic` per instruction. Its default does a read, then a write. Override it if other threads share the memory. Functions marked `uses_machine` also need the [Machine](src/ir/machine.rs) trait. It supplies `rdtsc`, `int3`, port access, MXCSR, the SSE reciprocal approximations, functions such as `fsin` and `fpatan`, and the status word bits that generated code doesn't track. An `int3` with no decoded code after it passes the next address to the host.
 
@@ -437,6 +439,8 @@ A signature supplies names, interface types and file placement. The [parser](src
 | `signatures.tsv` | What happened to every row. |
 | `renames.tsv` | The original spelling behind each Rust type, module and function. |
 | `types.tsv` | Each shared type with its crate, recovered fields and users. |
+| `placement.tsv` | The module and subsystem of each function, and what put it there. |
+| `spans.tsv` | Functions in a crate that had to hold two sides. Written with `--separate`. |
 
 Names follow Rust conventions:
 
@@ -445,11 +449,28 @@ Names follow Rust conventions:
 * `T const *` and `T const &` arrive as `&T`, other pointers as `&mut T`. These describe the C++ declaration. They don't prove the guest memory is unaliased. `char const *` is a `GuestCStr`, `wchar_t const *` a `GuestWideStr` and `void *` a `GuestPointer`.
 * Parameters are named after their type, with a number on repeats. A function name gets its address only when it would collide.
 
-Each lifted body keeps its machine registers and `stack` argument, so replay works as before. The [typed entry point](src/ir/project/typed.rs) next to it writes the arguments and return address into a `Frame`, as a guest caller would, and runs that body. Free functions have theirs in `<module>_api`. Functions with a known module are placed by that module and pooled by subsystem. Subsystems that call each other in a cycle share the `engine` crate, because Cargo can't build cyclic crates.
+Each lifted body keeps its machine registers and `stack` argument, so replay works as before. The [typed entry point](src/ir/project/typed.rs) next to it writes the arguments and return address into a `Frame`, as a guest caller would, and runs that body. Free functions have theirs in `<module>_api`. 
+
+Crates and modules follow the object files. Object files whose names start with the same word share a subsystem crate, and each class gets a module. A function without a symbol joins the module of its nearest named callers. If it has none, it joins the object file on both sides of it. Whatever is left goes in `unplaced`. `placement.tsv` records the reason for each. Subsystems that call each other in a cycle share the `engine` crate, with a directory each, because Cargo can't build cyclic crates. In large programs that can be most of the code.
+
+To keep parts of a program apart, add `--separate sides.txt`. Each line names a side and the words that start its object file names:
+
+```text
+drawing: render shader font
+rules: physics player ai
+```
+
+No crate then holds modules from two sides, except where Rust gives no choice. Modules often call each other in a circle even though their functions don't, so a module on such a circle can be cut across several crates, such as `drawing` and `drawing_2`. The methods of one class can't be cut. When those join two sides they go in the `spanning` crate, and `spans.tsv` lists each function with its module, side and reason.
 
 Every recovered view of one named type is merged into it as offset accessors. If bodies disagree about a field's width, the most common one gets the accessor and the rest stay plain reads and writes.
 
-No symbol reaches a bundled model. Field roles come from a separate recovery without signatures, and functions with a known module stay out of learned grouping. `--signatures` can't be combined with `--linux-runner`.
+No symbol reaches a bundled model. Field roles come from a separate recovery without signatures. `--signatures` can't be combined with `--linux-runner`.
+
+### Owner types
+
+Add `--owners DIR` to `--signatures` to name guest objects from your own tables. `owners.tsv` has the columns `type`, `original`, `size`, `crate`, `side` and `source`. `fields.tsv` has `type`, `field`, `offset`, `width`, `rust_type`, `pointee` and `source`. Extra trailing columns are ignored.
+
+The [pass](src/ir/views/flow.rs) follows each typed pointer through copies, spills, calls, globals, joins and loops. A value that could be two things stays untyped. An access inside a declared field, at its declared width, goes through an accessor. Every other access keeps its plain read or write. `rejects.tsv` in `DIR` lists those accesses with the reason, and `owner_sites.tsv` counts them per function. The bytes read and written never change.
 
 ### Reloading fallbacks
 
@@ -610,6 +631,8 @@ For a conditional with a shared tail, use `Exit::Join { condition, yes, no, next
 The [x86 lifter](src/binary/lift/join.rs) first looks up to 32 instructions down each straight path. At a nested conditional it can search a graph of up to 128 instructions. For each instruction it tracks which blocks every path must visit. The first block common to both arms becomes the shared tail. Calls, loop headers and unknown edges stop the search.
 
 The lifter can merge registers and defined XMM lanes. A balanced push and pop can rejoin the incoming stack pointer while preserving the actual load. A missing lane can rejoin only if the continuation never needs its old value. If the stack, x87 state or live flags prevent a join, it lifts the paths separately. Each search can lower up to six inner joins along a path. [Tests](tests/binary/joins.rs) cover nested loads, side returns, fault order, flags and a chain of 12 branches at depth one.
+
+A function with no structured form becomes a loop over its basic blocks. With structural recovery on, [the emitter](src/ir/emit/nest.rs) turns that loop back into nested loops, branches and early exits. Assignments that no path reads again go. It compares the flow graph of the result with the original and keeps the old loop if they differ, or if a loop has two entries.
 
 With `branch_joins` on, the first 24 continuations along a path after calls, joins or straight-line early returns don't consume `max_branch_depth`. Further continuations count towards that limit. The instruction budget counts a shared tail once. With the option off, each branch gets its own tail and each continuation consumes a level.
 

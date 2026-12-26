@@ -84,7 +84,7 @@ impl Builder {
             let entry = |n: usize| Some(Value::Slot(INPUTS.len() + n));
             let mut present = 0;
             let mut lanes = [0u32.into(); 32];
-            for (n, lane) in self.state.xmm.into_iter().flatten().enumerate() {
+            for (n, lane) in self.state.xmm.into_iter().flatten().take(32).enumerate() {
                 let needed = site.needs & (1 << n) != 0;
                 match lane {
                     Some(value) if needed || lane != entry(n) => {
@@ -111,13 +111,13 @@ impl Builder {
             })
             .collect();
         if site.xmm {
-            for lane in self.state.xmm.iter_mut().flatten() {
+            for lane in self.state.xmm.iter_mut().flatten().take(32) {
                 *lane = Some(Value::Slot(self.state.next));
                 self.state.next += 1;
             }
-            self.state.lost = [0; 8];
+            self.state.lost = [Loss::default(); 8];
         } else {
-            self.state.xmm = [[None; 4]; 8];
+            self.state.xmm = [[None; 4]; VECTORS];
         }
         let mut entry = Builder {
             state: self.state,

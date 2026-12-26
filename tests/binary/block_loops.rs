@@ -241,3 +241,58 @@ fn main() {
         &(blocks + &test.replace("ROOT", &symbol)),
     );
 }
+
+const PARTIAL: &str = "[analysis]\nbridge_calls=true\npartial_cleanup=true";
+
+#[test]
+fn a_bridge_reads_a_table_that_stands_right_before_its_cases() {
+    let code = [0x53, 0xe8, 26, 0, 0, 0, 0xc3]; // push ebx; call 1020; ret
+    let callee = [
+        0x0f, 0xa2, // cpuid
+        0xff, 0x24, 0x85, 0x2c, 0x10, 0, 0, // jmp [eax*4+102c]
+        0xcc, 0xcc, 0xcc, //
+        0x34, 0x10, 0, 0, 0x38, 0x10, 0, 0, // the table: 1034, 1038
+        0xc2, 4, 0, 0xcc, 0xc2, 4, 0, // ret 4; int3; ret 4
+    ];
+    let t = profiled(PARTIAL, &code, &callee);
+    assert_eq!(t.bridges.get(&0x1020), Some(&4), "{:?}", t.skipped);
+}
+
+#[test]
+fn a_callee_that_only_jumps_away_gets_its_cleanup_at_each_call() {
+    // push ebx; call 1020; ret
+    let code = [0x53, 0xe8, 26, 0, 0, 0, 0xc3];
+    // cpuid; jmp eax
+    let t = profiled(PARTIAL, &code, &[0x0f, 0xa2, 0xff, 0xe0]);
+    assert!(!t.bridges.contains_key(&0x1020));
+    assert_eq!(t.indirect_sites.get(&(0x1000, 0x1001)), Some(&4));
+    assert!(t.graph.functions[&0x1000].calls_word_host);
+    // call 1020; ret
+    let t = profiled(
+        PARTIAL,
+        &[0xe8, 27, 0, 0, 0, 0xc3],
+        &[0x0f, 0xa2, 0xff, 0xe0],
+    );
+    assert_eq!(t.indirect_sites.get(&(0x1000, 0x1000)), Some(&0));
+}
+
+#[test]
+fn a_callee_that_never_returns_needs_no_cleanup() {
+    let code = [0x53, 0xe8, 26, 0, 0, 0, 0x5b, 0xc3]; // push ebx; call 1020; pop ebx; ret
+    let t = profiled(PARTIAL, &code, &[0x0f, 0xa2, 0xcc]); // cpuid; int3
+    assert_eq!(t.bridges.get(&0x1020), Some(&0));
+    assert!(t.graph.functions.contains_key(&0x1000));
+}
+
+const RECOVER: &str = "[analysis]\nbridge_calls=true\npartial_cleanup=true\nblock_loops=true";
+
+#[test]
+fn a_call_that_combines_two_floats_leaves_one() {
+    // test eax,eax; je 1010; fld [ecx]; fld [ecx]; call 1020; fstp [ecx]; 1010: ret
+    let code = [
+        0x85, 0xc0, 0x74, 0x0c, 0xd9, 0x01, 0xd9, 0x01, 0xe8, 19, 0, 0, 0, 0xd9, 0x19, 0x90, 0xc3,
+    ];
+    let t = profiled(RECOVER, &code, &[0x0f, 0xa2, 0xc3]); // cpuid; ret
+    let f = t.graph.functions.get(&0x1000);
+    assert!(f.is_some_and(|f| f.calls_word_host), "{:?}", t.skipped);
+}

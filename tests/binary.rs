@@ -1381,6 +1381,46 @@ fn main(){
 }
 
 #[test]
+fn x87_moves_keep_the_condition_codes_of_a_comparison() {
+    let compare = [0xd9, 0x00, 0xd8, 0x19]; // fld [eax]; fcomp [ecx]
+    for (name, between) in [
+        ("load", &[0xd9, 0x00, 0xdf, 0xe0, 0xdd, 0xd8][..]), // fld [eax]; fnstsw ax; fstp st0
+        (
+            "exchange",
+            &[0xd9, 0x00, 0xd9, 0xee, 0xd9, 0xc9, 0xdf, 0xe0, 0xde, 0xd9],
+        ),
+    ] {
+        let code = [
+            &compare[..],
+            between,
+            &[0xf6, 0xc4, 0x41, 0xb8, 0, 0, 0, 0, 0x0f, 0x95, 0xc0, 0xc3],
+        ]
+        .concat();
+        compiled_leaf(
+            &format!("x87-status-after-{name}"),
+            &code,
+            r#"
+fn main(){
+    for (x,below) in [(-1f32,1),(0.,1),(1.,0),(f32::NAN,1)] {
+        let got=ROOT(4,8,|a,_|Ok::<_,()>(if a==4{x.to_bits()}else{0}));
+        assert_eq!(got,Ok(below));
+    }
+}"#,
+        );
+    }
+    // Arithmetic leaves them undefined: fld1; faddp
+    let code = [
+        &compare[..],
+        &[0xd9, 0xe8, 0xd9, 0xe8, 0xde, 0xc1, 0xdf, 0xe0, 0xc3],
+    ]
+    .concat();
+    assert_eq!(
+        profiled("", &code, &[]).skipped[&0x1000],
+        "unknown x87 comparison"
+    );
+}
+
+#[test]
 fn float_lahf_replaces_only_ah_and_includes_the_fixed_bit() {
     // movss xmm0,[eax]; ucomiss xmm0,[ecx]; lahf; ret
     compiled_leaf(
@@ -1663,6 +1703,8 @@ fn main(){
 mod divide;
 #[path = "binary/float_conversion.rs"]
 mod float_conversion;
+#[path = "binary/mmx.rs"]
+mod mmx;
 #[path = "binary/owners.rs"]
 mod owners;
 #[path = "binary/packed.rs"]

@@ -324,8 +324,33 @@ impl Builder {
             Ok(())
         };
         let mut stack = self.state.fp;
-        // Never reuse condition codes across an unmodelled status update.
-        if !matches!(i.code(), Fnstsw_AX | Fnstsw_m2byte | Fnstcw_m2byte | Wait) {
+        // Never reuse condition codes across an unmodelled status update. Moves
+        // only change C1, which the projected word leaves out, and compilers
+        // schedule them between a comparison and the read of its result.
+        if !matches!(
+            i.code(),
+            Fnstsw_AX
+                | Fnstsw_m2byte
+                | Fnstcw_m2byte
+                | Wait
+                | Fld_m32fp
+                | Fld_m64fp
+                | Fld_m80fp
+                | Fld_sti
+                | Fld1
+                | Fldz
+                | Fild_m16int
+                | Fild_m32int
+                | Fild_m64int
+                | Fst_m32fp
+                | Fst_m64fp
+                | Fst_sti
+                | Fstp_m32fp
+                | Fstp_m64fp
+                | Fstp_m80fp
+                | Fstp_sti
+                | Fxch_st0_sti
+        ) {
             stack.comparison = None;
         }
         match i.code() {

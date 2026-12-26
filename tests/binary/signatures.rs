@@ -165,6 +165,9 @@ fn a_workspace_groups_methods_by_class_and_runs_typed_entries() {
         renames.contains("function\tCart::Add\tcart::add\t00001020"),
         "{renames}"
     );
+    let placed = read("placement.tsv");
+    assert!(placed.contains("00001020\tcart\t"), "{placed}");
+    assert!(dir.join("crates/misc/src/misc/cart.rs").exists());
     let types = read("types.tsv");
     assert!(types.contains("Cart\tCart\thandle"), "{types}");
     assert!(types.contains("Item\tItem\thandle"), "{types}");

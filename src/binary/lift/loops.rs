@@ -226,7 +226,7 @@ pub(super) struct Region {
     // At discovery, all lanes of XMM registers written on any path. On entry, narrow
     // this to lanes with a known initial value. Others still require a
     // dominating definition in the body before every use.
-    xmm: u32,
+    xmm: u64,
     xmm_preserved: u32,
     // A call in the body that discards lanes of each register, or zero.
     clobber: [u32; 8],
@@ -652,7 +652,7 @@ pub(super) fn discover(
     let first = if order.is_some() { 0 } else { start as usize };
     let mut pending = BTreeMap::from([((first, start), (0u8, Stack::default()))]);
     let mut written = 0u8;
-    let mut xmm = 0u32;
+    let mut xmm = 0u64;
     let mut live = 0u8;
     let mut end = None;
     let mut inner = [0; 32];
@@ -746,7 +746,7 @@ pub(super) fn discover(
                 }
                 let target = i.near_branch32();
                 live |= !defined;
-                if let Some(cleanup) = if indirect {
+                if indirect || cx.is_open(target) {
                     if cx.profile.target.abi == profile::Abi::Auto
                         && cx.host_sites.is_none_or(|sites| !sites.contains_key(&pc))
                     {
@@ -755,6 +755,8 @@ pub(super) fn discover(
                             _ => Cleanup::Ambiguous,
                         };
                     }
+                }
+                if let Some(cleanup) = if indirect {
                     Some(cx.indirect_cleanup(pc))
                 } else {
                     cx.bridge(pc, target)
@@ -765,7 +767,7 @@ pub(super) fn discover(
                         cx.sites.insert(pc, state);
                     }
                     if state.xmm {
-                        xmm = u32::MAX;
+                        xmm |= u64::from(u32::MAX);
                     } else {
                         xmm_preserved = 0;
                         clobber = [pc; 8];
@@ -788,7 +790,7 @@ pub(super) fn discover(
                     };
                     cx.linked.insert(target);
                     // Returned lanes are defined after the call like any write.
-                    xmm |= abi.xmm_outputs;
+                    xmm |= u64::from(abi.xmm_outputs);
                     let known = abi.xmm_preserved | abi.xmm_outputs;
                     if known != u32::MAX {
                         xmm_preserved &= known;
@@ -829,6 +831,15 @@ pub(super) fn discover(
         let mut writes = 0u8;
         for reg in regs {
             let r = reg.register();
+            if r.is_mm() {
+                if !matches!(
+                    reg.access(),
+                    OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess
+                ) {
+                    xmm |= 0b11 << (32 + 2 * r.number());
+                }
+                continue;
+            }
             if r.is_xmm() {
                 if r.number() >= 8 {
                     return None;

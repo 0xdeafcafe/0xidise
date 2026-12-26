@@ -1,7 +1,7 @@
 //! Decide where missing floating-point state has to cross a call.
 //! Each decision only widens an interface. The function is lifted again and
 //! has to pass every ordinary check with the new contract.
-use super::super::lift::{Context, transfer::Site};
+use super::super::lift::{Context, Loss, transfer::Site};
 use iced_x86::{FlowControl, Instruction};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +19,21 @@ pub(super) enum Step {
     Stuck,
 }
 
+/// Which x87 calls of a function might combine two operands, last choice first,
+/// and what was known before the first attempt.
+struct Trial {
+    contract: Option<(u8, u8)>,
+    sites: Option<BTreeMap<u32, Site>>,
+    choices: Vec<Vec<u32>>,
+}
+
+fn restore<T>(map: &mut BTreeMap<u32, T>, id: u32, value: Option<T>) {
+    match value {
+        Some(value) => map.insert(id, value),
+        None => map.remove(&id),
+    };
+}
+
 /// Contracts outlive one lift of a function and its callers.
 #[derive(Default)]
 pub(super) struct Recovery {
@@ -28,6 +43,14 @@ pub(super) struct Recovery {
     /// Lanes that a caller reads after calling each function.
     pub lanes: BTreeMap<u32, u32>,
     refused: BTreeSet<u32>,
+    /// Contracts of functions before a caller asked for other x87 results.
+    asked: BTreeMap<u32, Option<(u8, u8)>>,
+    /// Functions that were asked once. Their answer stands.
+    settled: BTreeSet<u32>,
+    combined: BTreeMap<u32, Trial>,
+    /// Calls made with two live values in any lift so far. One lift may stop
+    /// on a path that does not reach them.
+    operands: BTreeMap<u32, BTreeSet<u32>>,
     first: BTreeMap<u32, &'static str>,
     changed: BTreeSet<u32>,
     pub frozen: bool,
@@ -50,6 +73,8 @@ impl Recovery {
 
     /// Forget choices made for another shape of this function.
     pub fn restart(&mut self, id: u32) {
+        self.combined.remove(&id);
+        self.operands.remove(&id);
         self.states.remove(&id);
         self.contracts.remove(&id);
         self.first.remove(&id);
@@ -66,12 +91,35 @@ impl Recovery {
     }
 
     pub fn step(&mut self, id: u32, reason: &'static str, cx: &Context<'_>, code: &Code) -> Step {
+        self.operands.entry(id).or_default().extend(&cx.operands);
         let step = match reason {
             "unknown XMM input" => self.vectors(id, cx, code),
-            "unknown x87 input" | "unavailable x87 argument" => self.operand(id, cx, code),
-            "live x87 stack at boundary" => self.result(id, cx, code),
+            "missing x87 result" => {
+                let step = self.supply(cx, code, id);
+                self.combine(id, cx, step)
+            }
+            "unexpected live x87 result" => self.combine(id, cx, Step::Stuck),
+            "unknown x87 input" | "unavailable x87 argument" => {
+                let step = self.operand(id, cx, code);
+                self.combine(id, cx, step)
+            }
+            "live x87 stack at boundary" => {
+                let step = self.result(id, cx, code);
+                self.combine(id, cx, step)
+            }
+            // A wrong x87 contract can also show up as another refusal.
+            _ if self.first.get(&id).is_some_and(|r| r.contains("x87")) => {
+                self.combine(id, cx, Step::Stuck)
+            }
             _ => return Step::Stuck,
         };
+        if matches!(step, Step::Stuck)
+            && let Some(contract) = self.asked.remove(&id)
+        {
+            // The callers have to manage without.
+            restore(&mut self.contracts, id, contract);
+            return Step::Retry;
+        }
         if !matches!(step, Step::Stuck) {
             self.first.entry(id).or_insert(reason);
         }
@@ -85,8 +133,9 @@ impl Recovery {
         let mut failed = missing == 0;
         let mut host = None;
         for reg in 0..8 {
-            let lanes = missing & (0xf << (4 * reg));
-            let pc = cx.lost.xmm[reg];
+            let Loss { pc, reg: from } = cx.lost.xmm[reg];
+            // Ask for the register that held the value at the call.
+            let lanes = (missing >> (4 * reg) & 0xf) << (4 * from);
             if lanes == 0 {
                 continue;
             }
@@ -137,6 +186,97 @@ impl Recovery {
         Step::Stuck
     }
 
+    // Runtime helpers such as pow take two x87 operands and leave one. If no
+    // other contract balances the stack, assume that once for every call made
+    // with two live values. The host has to return exactly that many.
+    fn combine(&mut self, id: u32, cx: &Context<'_>, step: Step) -> Step {
+        if !matches!(step, Step::Stuck) {
+            return step;
+        }
+        // One helper may be among other calls that leave the operands alone.
+        let mut trial = match self.combined.remove(&id) {
+            Some(trial) => {
+                // That was wrong too. Leave no trace for the next attempt.
+                restore(&mut self.contracts, id, trial.contract);
+                restore(&mut self.states, id, trial.sites.clone());
+                trial
+            }
+            None => {
+                // A linked callee can hide the same helper behind its own
+                // signature.
+                let mut asked = false;
+                for &target in &cx.linked {
+                    let two = (cx.callees.get(&target)).is_some_and(|c| c.fp_contract == (2, 2));
+                    asked |= two && self.ask(target, (2, 1));
+                }
+                if asked {
+                    self.contracts.remove(&id);
+                    return Step::Later;
+                }
+                let calls: Vec<_> = self
+                    .operands
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                let mut choices: Vec<_> = calls.iter().map(|&pc| vec![pc]).collect();
+                if calls.len() > 1 {
+                    choices.push(calls);
+                }
+                Trial {
+                    contract: self.contracts.get(&id).copied(),
+                    sites: self.states.get(&id).cloned(),
+                    choices,
+                }
+            }
+        };
+        let Some(calls) = trial.choices.pop() else {
+            return step;
+        };
+        self.combined.insert(id, trial);
+        if !self.asked.contains_key(&id) {
+            self.contracts.remove(&id);
+        }
+        for pc in calls {
+            self.site(id, pc).x87 = -1;
+        }
+        Step::Retry
+    }
+
+    /// Lift a callee again with the x87 results that a caller relies on.
+    fn ask(&mut self, target: u32, contract: (u8, u8)) -> bool {
+        if self.frozen || !self.settled.insert(target) {
+            return false;
+        }
+        let before = self.contracts.insert(target, contract);
+        self.asked.insert(target, before);
+        self.changed.insert(target);
+        true
+    }
+
+    /// A path without the promised result ends in a call that has to leave it.
+    fn supply(&mut self, cx: &Context<'_>, code: &Code, id: u32) -> Step {
+        let pc = cx.lost.call;
+        if pc == 0 || cx.is_import(code, pc) {
+            return Step::Stuck;
+        }
+        if let Some(target) = cx.linked_at(code, pc) {
+            let none = cx.callees[&target].fp_contract == (0, 0);
+            return if none && self.ask(target, (0, 1)) {
+                Step::Later
+            } else {
+                Step::Stuck
+            };
+        }
+        let site = self.site(id, pc);
+        if site.x87 != 0 {
+            return Step::Stuck;
+        }
+        site.x87 = 1;
+        Step::Retry
+    }
+
     // An underflow after a host call consumes that call's result. Without
     // one, the value came from this function's own caller.
     fn operand(&mut self, id: u32, cx: &Context<'_>, code: &Code) -> Step {
@@ -148,6 +288,12 @@ impl Recovery {
                 return Step::Retry;
             }
             return Step::Stuck;
+        }
+        if let Some(target) = cx.linked_at(code, pc)
+            && cx.callees[&target].fp_contract == (0, 0)
+            && self.ask(target, (0, 1))
+        {
+            return Step::Later;
         }
         let contract = self.contracts.entry(id).or_default();
         if contract.0 < 2 {

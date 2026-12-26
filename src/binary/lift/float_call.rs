@@ -214,7 +214,7 @@ pub(super) fn branched(
     }
     state.regs[4] = sp;
     state.flags = None;
-    state.xmm = [[None; 4]; 8];
+    state.xmm = [[None; 4]; VECTORS];
     state.fp = x87::Stack::default();
     state.direction = child.abi.direction;
     // Keep stack arithmetic outside the private arms. A nonzero cleanup

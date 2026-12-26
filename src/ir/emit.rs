@@ -1,4 +1,5 @@
 mod epilogue;
+mod nest;
 mod structured;
 use super::{validate::Plan, *};
 use std::fmt::Write;
@@ -937,6 +938,26 @@ fn guard_error(actual: &str, expected: &str, error: &str, indent: &str, out: &mu
     writeln!(out, "{indent}}}").unwrap();
 }
 
+/// Give the loop written since `at` its natural shape and drop the variable
+/// that held its state.
+fn nest_states(out: &mut String, at: usize, indent: &str) {
+    let declaration = |out: &str, name: &str| {
+        let start = out[..at].rfind(&format!("{indent}let mut {name} = "))?;
+        let end = start + out[start..at].find('\n')? + 1;
+        Some(start..end)
+    };
+    let declared = |name: &str| {
+        let line = out[declaration(out, name)?].trim_end();
+        Some(line.strip_suffix(';')?.rsplit_once(" = ")?.1.to_owned())
+    };
+    if let Some((text, name)) = nest::rebuild(&out[at..], indent.len() / 4, declared) {
+        let line = declaration(out, &name).unwrap();
+        out.truncate(at);
+        out.push_str(&text);
+        out.replace_range(line, "");
+    }
+}
+
 fn block(
     body: &Block,
     plan: &Plan,
@@ -1756,6 +1777,7 @@ fn block(
             let nested = format!("{indent}    ");
             if let Some(epilogue) = own_epilogue {
                 let (binding, names) = epilogue.binding(&scope);
+                let at = out.len();
                 writeln!(out, "{indent}{binding}loop {{").unwrap();
                 block(
                     inner,
@@ -1770,6 +1792,9 @@ fn block(
                     },
                 );
                 writeln!(out, "{indent}}};").unwrap();
+                if plan.structure {
+                    nest_states(out, at, indent);
+                }
                 let result = epilogue.finish(&names, &scope[..start], access, indent, out);
                 finish(out, &result);
                 return;
@@ -1804,9 +1829,13 @@ fn block(
                 let (after, p) = shape.after;
                 block(after, p, &scope, access, indent, out, end);
             } else {
+                let at = out.len();
                 writeln!(out, "{indent}loop {{").unwrap();
                 block(inner, header, &scope, access, &nested, out, End::Iteration);
                 writeln!(out, "{indent}}}").unwrap();
+                if plan.structure {
+                    nest_states(out, at, indent);
+                }
             }
         }
         Exit::Continue(values) => {

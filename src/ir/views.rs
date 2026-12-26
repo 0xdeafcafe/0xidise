@@ -344,7 +344,7 @@ impl Evidence {
                 let ((a, mut held), (b, other)) = a.zip(b).expect("join arms yield");
                 scope.extend(flow!().join(a, b, outer));
                 held.retain(|at, v| other.get(at).is_some_and(|w| v.same(w)));
-                self.scan(after, rest, &scope, next, reader, symbols, held);
+                return self.scan(after, rest, &scope, next, reader, symbols, held);
             }
             Exit::Loop { initial, body } => {
                 let start = list(&scope, initial);
@@ -379,7 +379,7 @@ impl Evidence {
                 let get = |v| known(&scope, v);
                 let results = flow!().call(*target, arguments, count, at, get, &mut spills, outer);
                 scope.extend(results);
-                self.scan(
+                return self.scan(
                     after,
                     &mut plan.children[0],
                     &scope,

@@ -11,14 +11,18 @@ use iced_x86::FlowControl;
 /// ECX is known to be nonzero there, unlike a jump to the instruction.
 type Head = (u32, bool);
 /// The parameters a block reads, then the sources of each value per edge.
-type Usage = (u64, Vec<(Head, Vec<u64>)>);
+type Usage = (u128, Vec<(Head, Vec<u128>)>);
 
 /// Leave room for the block selector and one switch under the IR depth limit.
 const MAX_LEVEL: usize = 24;
 const MAX_HEADS: usize = 4096;
 const CHAIN: usize = 16;
-/// Registers, XMM lanes, x87 registers and flags.
-const ANALYSIS_SLOTS: usize = 8 + 32 + 8 + 5;
+/// Words in the vector state.
+const LANES: usize = 4 * VECTORS;
+/// Registers, vector lanes, x87 registers and flags.
+const ANALYSIS_SLOTS: usize = FLAGS + 5;
+const FLOATS: usize = 8 + LANES;
+const FLAGS: usize = FLOATS + 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fact {
@@ -64,14 +68,14 @@ enum Cleanup {
 #[derive(Clone, Copy, PartialEq)]
 struct Facts {
     regs: [Fact; 8],
-    lanes: [Lane; 32],
+    lanes: [Lane; LANES],
     flags: [bool; 5],
     fp: x87::Stack,
     direction: Direction,
     volatile: u8,
     cleanup: Cleanup,
     /// Calls that may have discarded each XMM register, and the last call.
-    lost: [u32; 8],
+    lost: [Loss; 8],
     fp_call: u32,
 }
 
@@ -79,14 +83,14 @@ struct Facts {
 #[derive(Clone)]
 struct Layout {
     regs: [Option<usize>; 8],
-    lanes: [Option<usize>; 32],
+    lanes: [Option<usize>; LANES],
     flags: [Option<usize>; 5],
     fp: usize,
     fp_count: usize,
     zero: Value,
     selector: usize,
     order: BTreeMap<Head, u32>,
-    live: BTreeMap<Head, u64>,
+    live: BTreeMap<Head, u128>,
 }
 
 pub(super) struct Machine {
@@ -229,7 +233,7 @@ impl Machine {
         };
         for (n, slot) in layout.flags.iter().enumerate() {
             if slot.is_some() {
-                out.push(if facts.flags[n] && live(48 + n) {
+                out.push(if facts.flags[n] && live(FLAGS + n) {
                     bits[n].ok_or("unknown condition flags")?
                 } else {
                     Value::Literal(Type::Bool, 0)
@@ -341,7 +345,7 @@ impl Context<'_> {
 /// The parameters one block reads, as a mask over the analysis slots.
 struct Reads {
     first: usize,
-    mask: u64,
+    mask: u128,
 }
 
 impl Reads {
@@ -461,14 +465,14 @@ fn outgoing(state: &State) -> Vec<Option<Value>> {
 }
 
 /// Drop parameters that no path from a block reads.
-fn live(reads: &BTreeMap<Head, Usage>) -> BTreeMap<Head, u64> {
+fn live(reads: &BTreeMap<Head, Usage>) -> BTreeMap<Head, u128> {
     let mut live: BTreeMap<_, _> = reads.iter().map(|(&head, r)| (head, r.0)).collect();
     loop {
         let mut changed = false;
         for (head, (_, edges)) in reads.iter().rev() {
             let mut mask = live[head];
             for (to, sources) in edges {
-                let wanted = live.get(to).copied().unwrap_or(u64::MAX);
+                let wanted = live.get(to).copied().unwrap_or(u128::MAX);
                 for (n, source) in sources.iter().enumerate() {
                     if wanted & (1 << n) != 0 {
                         mask |= source;
@@ -595,13 +599,13 @@ impl Analysis<'_> {
         let slots = Layout {
             regs: std::array::from_fn(|r| Some(first + r)),
             lanes: std::array::from_fn(|n| Some(first + 8 + n)),
-            flags: std::array::from_fn(|n| Some(first + 48 + n)),
-            fp: first + 40,
+            flags: std::array::from_fn(|n| Some(first + FLAGS + n)),
+            fp: first + FLOATS,
             fp_count: 8,
             zero: 0u32.into(),
             selector: 0,
             order: BTreeMap::new(),
-            live: BTreeMap::from([(head, u64::MAX)]),
+            live: BTreeMap::from([(head, u128::MAX)]),
         };
         let m = cx.machine.as_mut().unwrap();
         m.edges.clear();
@@ -968,11 +972,22 @@ pub(super) fn lower(
     let mut confirming = false;
     let mut count = 0;
     let mut straight = true;
+    let mut after = BTreeMap::<Head, Vec<Head>>::new();
     loop {
         let Some(head) = queue.pop_first() else {
-            let m = cx.machine.as_ref().unwrap();
+            let m = cx.machine.as_mut().unwrap();
             if confirming && m.heads.len() == count {
-                break;
+                // Early assumptions can enter a block that no final edge does.
+                let mut reached = BTreeSet::from([start]);
+                let mut work = vec![start];
+                while let Some(head) = work.pop() {
+                    work.extend(after[&head].iter().filter(|&&to| reached.insert(to)));
+                }
+                if reached.len() == m.facts.len() {
+                    break;
+                }
+                m.facts.retain(|head, _| reached.contains(head));
+                m.reads.retain(|head, _| reached.contains(head));
             }
             confirming = true;
             count = m.heads.len();
@@ -982,7 +997,9 @@ pub(super) fn lower(
             cx.push_starts.clear();
             continue;
         };
-        for (to, facts) in analysis.edges(head, cx)? {
+        let edges = analysis.edges(head, cx)?;
+        after.insert(head, edges.iter().map(|edge| edge.0).collect());
+        for (to, facts) in edges {
             straight = false;
             let mut old = cx.machine.as_ref().unwrap().facts.get(&to).copied();
             let changed = match &mut old {
@@ -1036,7 +1053,7 @@ pub(super) fn lower(
     };
     let regs = std::array::from_fn(|r| slot(wanted(r, &|f| f.regs[r] == Fact::Carried)));
     let lanes = std::array::from_fn(|n| slot(wanted(8 + n, &|f| f.lanes[n] == Lane::Carried)));
-    let flags = std::array::from_fn(|n| slot(wanted(48 + n, &|f| f.flags[n])));
+    let flags = std::array::from_fn(|n| slot(wanted(FLAGS + n, &|f| f.flags[n])));
     let fp_count = facts
         .values()
         .map(|f| f.fp.values().len())

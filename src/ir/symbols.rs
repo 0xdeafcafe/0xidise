@@ -44,7 +44,11 @@ pub(super) fn local_name(name: &str) -> bool {
 
 /// Whether a name can be a getter beside the generated setters and readers.
 pub(crate) fn accessor_name(name: &str) -> bool {
-    local_name(name) && !name.starts_with("set_") && !name.starts_with("read_")
+    // A `_view` getter for a pointer gives way to a field of that name.
+    valid_name(name)
+        && !matches!(name.trim_end_matches('_'), "memory" | "host")
+        && !name.starts_with("set_")
+        && !name.starts_with("read_")
 }
 
 fn global(op: Op, symbols: &Symbols) -> Option<(&'static str, &'static str)> {

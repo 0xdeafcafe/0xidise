@@ -6,6 +6,7 @@
 mod cleanup;
 mod concepts;
 mod contracts;
+mod homes;
 pub use contracts::{Conflict, Nominal};
 mod counter;
 mod division;
@@ -40,7 +41,7 @@ pub const MACHINE_SOURCE: &str = include_str!("ir/machine.rs");
 mod memory;
 mod naming;
 mod project;
-pub use project::{Project, Wiring, check_project};
+pub use project::{Names, Project, Wiring, check_project};
 mod simplify;
 mod stack;
 mod suffix;

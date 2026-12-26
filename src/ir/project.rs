@@ -3,11 +3,13 @@
 mod clusters;
 mod domains;
 mod families;
+mod locals;
 mod ownership;
 mod typed;
 mod view_files;
 mod wiring;
 use super::{HOST_SOURCE, LinkedGraph, MEMORY_SOURCE, RecoveredStruct, RustFunction, symbols};
+pub use locals::Names;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -22,6 +24,8 @@ pub struct Project {
     pub functions: usize,
     /// Number of direct call sites across implementation crates.
     pub cross_crate_calls: usize,
+    /// Local variables named from evidence, and those left as generated.
+    pub names: Names,
 }
 
 #[derive(Default)]
@@ -261,6 +265,7 @@ impl LinkedGraph {
             crates: units.len(),
             functions: self.functions.len(),
             cross_crate_calls: 0,
+            names: Names::default(),
         };
         let mut files = Files::default();
         let host = self.functions.values().any(|f| f.calls_host);
@@ -317,6 +322,14 @@ impl LinkedGraph {
                 .any(|v| v.source.contains("table: GuestTable"))
             {
                 source.push_str("use super::GuestTable;\n");
+            }
+            let named: BTreeSet<_> = shared_views
+                .values()
+                .flat_map(|v| v.fields.iter().filter_map(|f| f.pointee.as_deref()))
+                .filter(|name| self.types.contains_key(*name))
+                .collect();
+            for name in named {
+                writeln!(source, "use super::types::{name};").unwrap();
             }
             for view in shared_views.values() {
                 writeln!(source, "\n{}", view_source(view, "pub")).unwrap();
@@ -466,6 +479,10 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
         if !self.types.is_empty() {
             let named = self.contracts.len();
             writeln!(readme, "\n{} of {named} functions with a confirmed C++ signature have a typed entry point: methods on the class handle, or functions in a module ending in `_api`. Each one lays out the guest call from a `Frame` and runs the lifted body. [Shared types](types.tsv) lists every handle and enumeration. [Conflicts](conflicts.tsv) lists signatures the code contradicts.", files.typed.len()).unwrap();
+            if !self.sides.is_empty() {
+                files.add("spans.tsv", clusters.spans.clone());
+            }
+            files.add("placement.tsv", super::homes::report(self));
             files.add("types.tsv", typed::report(self, &type_homes));
             let rows = files
                 .typed
@@ -618,6 +635,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             "/target/\n"
         };
         files.add(".gitignore", ignore.into());
+        project.names = files.name_locals();
         let wiring = wiring::verify(
             &files.source["index.tsv"],
             files.source.get("entries.tsv").map(String::as_str),
@@ -660,6 +678,44 @@ struct Files {
 impl Files {
     fn add(&mut self, path: &str, content: String) {
         assert!(self.source.insert(path.to_owned(), content).is_none());
+    }
+    /// Name the locals of every recovered function. Interfaces come first, so a
+    /// call can name its arguments whichever file defines the callee.
+    fn name_locals(&mut self) -> Names {
+        let mut files: Vec<_> = (self.source.iter_mut())
+            .filter(|(path, _)| {
+                path.starts_with("crates/")
+                    && !path.starts_with("crates/runtime/")
+                    && path.ends_with(".rs")
+            })
+            .map(|(_, text)| text)
+            .collect();
+        let mut interfaces = locals::Interfaces::default();
+        for text in &files {
+            interfaces.read(text);
+        }
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let size = files.len().div_ceil(workers).max(1);
+        let mut names = Names::default();
+        std::thread::scope(|scope| {
+            let running: Vec<_> = (files.chunks_mut(size))
+                .map(|part| {
+                    scope.spawn(|| {
+                        let mut names = Names::default();
+                        for text in part {
+                            let (renamed, found) = locals::apply(text, &interfaces);
+                            **text = renamed;
+                            names.add(found);
+                        }
+                        names
+                    })
+                })
+                .collect();
+            for part in running {
+                names.add(part.join().expect("naming worker"));
+            }
+        });
+        names
     }
     fn save(self, dir: &Path, runner: Option<&BTreeMap<String, Vec<u8>>>) -> io::Result<()> {
         // Never merge with a user's edited export or follow a pre-existing
@@ -764,6 +820,8 @@ impl Unit<'_> {
                     if graph.types.contains_key(child) {
                         writeln!(source, "use {};", typed::import(child, name, type_homes))
                             .unwrap();
+                    } else if self.shared_views.contains_key(child) {
+                        writeln!(source, "use ::ox_runtime::shared_views::{child};").unwrap();
                     } else if !chunk.iter().any(|v| v.name == child) {
                         writeln!(source, "use super::{child};").unwrap();
                     }
@@ -806,7 +864,10 @@ impl Unit<'_> {
                 } else {
                     part[0].0
                 };
-                let page = if section.is_some() {
+                let placed = topic.filter(|t| graph.homes.contains_key(*t));
+                let page = if let Some(topic) = placed {
+                    format!("{topic}_part_{}", pages.len() + 1)
+                } else if section.is_some() {
                     format!("__section_{:08x}", part[0].0)
                 } else {
                     format!("part_{head:08x}")

@@ -154,7 +154,7 @@ fn counter_steps_require_the_original_load_and_destination() {
     };
     let p = validate::analyse(&f, None, &Linker::default(), true).unwrap();
     let mut bodies = [(1, f, p)];
-    views::recover(&mut bodies, Some(&Symbols::default()));
+    views::recover(&mut bodies, Some(&Symbols::default()), &mut None);
     let [(_, f, plan)] = &bodies;
     let step = |i| step(&f.body, plan, i).map(|s| (s.load, s.action));
     assert_eq!(step(2), Some((1, Action::Increment)));

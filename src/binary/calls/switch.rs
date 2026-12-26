@@ -164,6 +164,31 @@ pub(in crate::binary) fn table(
 // without a local bound, scan up to 256 slots. The IR still loads the actual
 // destination and rejects anything outside the collected set. This partial
 // set is never evidence for a callee's return cleanup or for new entries.
+/// The cases of a jump table that belongs to the function at `start`. Compilers
+/// put the table after the code that uses it, or right before its first case.
+/// Entries outside those ranges belong to something else.
+pub(super) fn private_cases(
+    image: &Image<'_>,
+    start: u32,
+    base: u32,
+    budget: &mut usize,
+) -> Option<Vec<u32>> {
+    let cases = indexed_cases(image, base, None, budget)?;
+    let next = cases.iter().copied().find(|&case| case > base);
+    if let Some(next) = next
+        && (next - base).is_multiple_of(4)
+        && let Some(whole) = indexed_cases(image, base, Some((next - base) / 4 - 1), budget)
+        && whole.iter().all(|&case| case >= start)
+    {
+        return Some(whole);
+    }
+    let before: Vec<_> = cases
+        .into_iter()
+        .filter(|case| (start..base).contains(case))
+        .collect();
+    (!before.is_empty()).then_some(before)
+}
+
 pub(in crate::binary) fn indexed_cases(
     image: &Image<'_>,
     base: u32,

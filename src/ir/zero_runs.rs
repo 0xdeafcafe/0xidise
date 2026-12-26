@@ -189,7 +189,7 @@ mod tests {
         ]);
         assert_eq!(runs(&f.body, &p, 2).len(), 1);
         let mut bodies = [(1, f, p)];
-        views::recover(&mut bodies, None);
+        views::recover(&mut bodies, None, &mut None);
         let [(_, f, p)] = &bodies;
         assert!(p.fields.contains_key(&2));
         assert!(runs(&f.body, p, 2).is_empty());

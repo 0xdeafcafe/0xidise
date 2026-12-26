@@ -8,10 +8,13 @@ pub(super) fn retain(state: &mut State, preserved: u32, sites: [u32; 8]) {
     if preserved == u32::MAX {
         return;
     }
-    for (n, lane) in state.xmm.iter_mut().flatten().enumerate() {
+    for (n, lane) in state.xmm.iter_mut().flatten().take(32).enumerate() {
         if preserved & (1 << n) == 0 {
             *lane = None;
-            state.lost[n / 4] = sites[n / 4];
+            state.lost[n / 4] = Loss {
+                pc: sites[n / 4],
+                reg: (n / 4) as u8,
+            };
         }
     }
 }

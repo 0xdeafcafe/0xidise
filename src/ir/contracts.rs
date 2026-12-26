@@ -392,6 +392,7 @@ pub(super) fn define_types(graph: &mut LinkedGraph, symbols: &Symbols) {
         return;
     };
     graph.homes.clone_from(&table.subsystems);
+    graph.sides.clone_from(&table.sides);
     let mut views = BTreeMap::new();
     let mut rest = Vec::new();
     for view in std::mem::take(&mut graph.structs) {

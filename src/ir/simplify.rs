@@ -372,7 +372,8 @@ impl Scope {
         for op in self.definitions.drain(start..).flatten() {
             self.available.remove(&op);
         }
-        debug_assert!(!need_return || returns);
+        // A loop that never returned has no path to keep.
+        debug_assert!(!need_return || returns || plan.outputs.is_empty());
         returns
     }
 

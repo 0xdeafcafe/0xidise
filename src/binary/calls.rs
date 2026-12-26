@@ -93,6 +93,10 @@ pub(super) fn lower(
         }
     }
     let mut bridges = BTreeMap::new();
+    // Callees whose cleanup only their call sites can show.
+    let mut open = BTreeSet::new();
+    // The report keeps the first reason. This is what stopped the last lift.
+    let mut last = BTreeMap::<u32, &str>::new();
     let mut checked = BTreeSet::new();
     let mut sites = BTreeMap::<u32, BTreeMap<u32, u16>>::new();
     let mut retry_sites = BTreeSet::new();
@@ -174,6 +178,7 @@ pub(super) fn lower(
                     cx.blocks = blocks.contains(&id);
                     cx.slots = Some(slots);
                     cx.bridges = Some(&bridges);
+                    cx.open = Some(&open);
                     cx.headers = Some(&headers);
                     let mut retry = None;
                     let mut result = lift::lift(id, &d.code, &mut cx).and_then(|mut f| {
@@ -388,6 +393,11 @@ pub(super) fn lower(
                                 .insert((id, target), "callee leaves through a host jump");
                             batch.bridges.insert(target, n);
                             continue;
+                        } else if !open.contains(&target)
+                            && leaves_elsewhere(d, target, profile, image)
+                        {
+                            open.insert(target);
+                            continue;
                         }
                     }
                     if !bridge
@@ -414,12 +424,15 @@ pub(super) fn lower(
                             }
                             batch.skipped.insert(id, "missing call target");
                         } else if batch.skipped.contains_key(&target) {
-                            if bridge
-                                && checked.insert(target)
-                                && let Some(n) = return_cleanup(d, target, profile, image)
-                            {
-                                bridges.insert(target, n);
-                                continue;
+                            if bridge && checked.insert(target) {
+                                if let Some(n) = return_cleanup(d, target, profile, image) {
+                                    bridges.insert(target, n);
+                                    continue;
+                                }
+                                if leaves_elsewhere(d, target, profile, image) {
+                                    open.insert(target);
+                                    continue;
+                                }
                             }
                             batch.skipped.insert(id, "unsupported callee");
                             // The target has already failed. Reuse its first blocker
@@ -462,6 +475,7 @@ pub(super) fn lower(
                         other.indirect = cx.indirect;
                         other.slots = cx.slots;
                         other.bridges = cx.bridges;
+                        other.open = cx.open;
                         other.headers = cx.headers;
                         other.blocks = true;
                         if let Ok(mut g) = lift::lift(id, &d.code, &mut other)
@@ -548,6 +562,7 @@ pub(super) fn lower(
             cx.slots = Some(slots);
             cx.headers = Some(&headers);
             cx.bridges = Some(&bridges);
+            cx.open = Some(&open);
             // Do not reuse cleanup inferred under the rejected entry ABI.
             let Ok(f) = lift::lift(id, &d.code, &mut cx) else {
                 continue;
@@ -570,9 +585,13 @@ pub(super) fn lower(
 
     if profile.analysis.stack_results {
         let mut resolved = BTreeSet::new();
+        recovery.frozen = true;
         for (&id, evidence) in &d.evidence {
+            if !batch.skipped.contains_key(&id) {
+                continue;
+            }
             if !matches!(
-                batch.skipped.get(&id),
+                last.get(&id).or(batch.skipped.get(&id)),
                 Some(
                     &("cannot establish entry stack pointer at return" | "unknown condition flags")
                 )
@@ -584,12 +603,15 @@ pub(super) fn lower(
             let mut local = BTreeMap::new();
             // Each retry resolves at least one more call.
             for _ in 0..64 {
+                let states = recovery.states.get(&id).cloned();
                 let mut cx = Context::new(&abis, [true; 7], profile);
+                cx.states = states.as_ref();
                 cx.image = Some(image);
                 cx.host_sites = Some(&local);
                 cx.indirect = profile.analysis.bridge_calls;
                 cx.slots = Some(slots);
                 cx.bridges = Some(&bridges);
+                cx.open = Some(&open);
                 cx.headers = Some(&headers);
                 cx.vectors = Some(&vectors);
                 cx.blocks = true;
@@ -617,7 +639,9 @@ pub(super) fn lower(
                         }
                         blocks.insert(id);
                         guarded.remove(&id);
-                        settled.insert(id, cx.sites);
+                        let mut chosen = states.clone().unwrap_or_default();
+                        chosen.extend(cx.sites);
+                        settled.insert(id, chosen);
                         resolved.insert((id, outputs));
                         order.push(id);
                         sites.insert(id, local);
@@ -639,6 +663,19 @@ pub(super) fn lower(
                                 .host_reasons
                                 .insert((id, target), "stack result caller");
                             continue;
+                        }
+                        match recovery.step(id, reason, &cx, &d.code) {
+                            recover::Step::Retry => continue,
+                            recover::Step::Host { pc, target } if profile.analysis.bridge_calls => {
+                                let cleanup = abis[&target].cleanup().unwrap_or(0);
+                                local.insert(pc, cleanup);
+                                batch
+                                    .host_reasons
+                                    .insert((id, target), "unavailable XMM result");
+                                batch.bridges.insert(target, cleanup);
+                                continue;
+                            }
+                            _ => {}
                         }
                         batch.skipped.insert(id, reason);
                     }
@@ -736,6 +773,7 @@ pub(super) fn lower(
         cx.indirect = profile.analysis.bridge_calls;
         cx.slots = Some(slots);
         cx.bridges = Some(&bridges);
+        cx.open = Some(&open);
         cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
@@ -752,6 +790,7 @@ pub(super) fn lower(
             other.indirect = cx.indirect;
             other.slots = cx.slots;
             other.bridges = cx.bridges;
+            other.open = cx.open;
             other.headers = cx.headers;
             other.blocks = true;
             let mut plain = f.clone();
@@ -927,11 +966,35 @@ pub(super) fn return_cleanup(
     profile: &Profile,
     image: &Image<'_>,
 ) -> Option<u16> {
+    match exits(d, target, profile, image)? {
+        Exits::Returns(bytes) => Some(bytes),
+        Exits::Never => Some(0),
+        Exits::Elsewhere => None,
+    }
+}
+
+fn leaves_elsewhere(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> bool {
+    matches!(exits(d, target, profile, image), Some(Exits::Elsewhere))
+}
+
+/// How control leaves a callee that has no validated frame.
+enum Exits {
+    /// Every return seen removes this many argument bytes.
+    Returns(u16),
+    /// Every path ends at a trap, so no caller sees the stack again.
+    Never,
+    /// Only jumps to targets nobody can follow, such as kernel imports. Each
+    /// call site has to show how many bytes were removed.
+    Elsewhere,
+}
+
+fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<Exits> {
     use iced_x86::{Code, FlowControl};
     let mut seen = BTreeSet::new();
     let mut work = vec![target];
     let mut budget = profile.analysis.max_expanded_instructions;
     let mut result = None;
+    let mut elsewhere = false;
     while let Some(pc) = work.pop() {
         if !seen.insert(pc) {
             continue;
@@ -966,7 +1029,10 @@ pub(super) fn return_cleanup(
             }
         } else if matches!(
             i.flow_control(),
-            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
+            FlowControl::Next
+                | FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::Interrupt
         ) {
             work.push(i.next_ip32());
         } else if profile.analysis.partial_cleanup
@@ -974,25 +1040,30 @@ pub(super) fn return_cleanup(
                 || matches!(i.code(), Code::Int3 | Code::Hlt))
         {
             // This path never returns, so it needs no cleanup.
+        } else if i.code() == Code::Jmp_ptr1632 {
+            // Code reloads CS this way. The segments of the image are flat.
+            work.push(i.far_branch32());
         } else if profile.analysis.partial_cleanup && i.code() == Code::Jmp_rm32 {
-            // Compilers put a jump table after the code that uses it. Entries
-            // outside that range belong to something else. A tail jump must
-            // keep the cleanup of the other returns, so it adds no evidence.
+            // A tail jump must keep the cleanup of the other returns, so it adds
+            // no evidence.
             let base = i.memory_displacement32();
             if i.op0_kind() == iced_x86::OpKind::Memory
                 && i.memory_base() == iced_x86::Register::None
                 && i.memory_index_scale() == 4
-                && let Some(cases) = switch::indexed_cases(image, base, None, &mut budget)
+                && let Some(cases) = switch::private_cases(image, target, base, &mut budget)
             {
-                work.extend(
-                    cases
-                        .into_iter()
-                        .filter(|case| (target..base).contains(case)),
-                );
+                work.extend(cases);
+            } else {
+                elsewhere = true;
             }
         } else {
             return None;
         }
     }
-    result
+    Some(match result {
+        Some(bytes) => Exits::Returns(bytes),
+        None if elsewhere => Exits::Elsewhere,
+        None if profile.analysis.partial_cleanup => Exits::Never,
+        None => return None,
+    })
 }

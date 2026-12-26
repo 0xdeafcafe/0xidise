@@ -167,7 +167,7 @@ fn identifier(name: &str, upper: bool) -> bool {
         } else {
             c.is_ascii_lowercase()
         }
-    }) && chars.all(|c| c.is_ascii_digit() || c.is_ascii_alphabetic() || !upper && c == '_')
+    }) && chars.all(|c| c.is_ascii_digit() || c.is_ascii_alphabetic() || c == '_')
 }
 
 fn rows<'a, const N: usize>(
@@ -176,19 +176,23 @@ fn rows<'a, const N: usize>(
     header: [&str; N],
 ) -> Result<Vec<(usize, [&'a str; N])>, String> {
     let mut lines = text.lines().enumerate();
-    let first = lines.next().map(|l| l.1).unwrap_or_default();
-    if !first.split('\t').eq(header) {
+    let first: Vec<_> = lines.next().map_or(vec![], |l| l.1.split('\t').collect());
+    // Other tools may add columns after these.
+    if !first.starts_with(&header) {
         return Err(format!("{file}: expected columns {}", header.join(", ")));
     }
     lines
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(n, line)| {
             let cells: Vec<_> = line.split('\t').collect();
-            let count = cells.len();
-            cells
-                .try_into()
-                .map(|cells| (n + 1, cells))
-                .map_err(|_| format!("{file} line {}: {count} columns, expected {N}", n + 1))
+            if cells.len() != first.len() {
+                let (have, need) = (cells.len(), first.len());
+                return Err(format!(
+                    "{file} line {}: {have} columns, expected {need}",
+                    n + 1
+                ));
+            }
+            Ok((n + 1, std::array::from_fn(|i| cells[i])))
         })
         .collect()
 }
@@ -530,6 +534,18 @@ mod tests {
         assert_eq!(get(6, Type::U16), Err(Reject::Width));
         assert_eq!(get(16, Type::U32), Err(Reject::Undeclared));
         assert_eq!(get(30, Type::U32), Err(Reject::OutsideOwner));
+    }
+
+    #[test]
+    fn later_columns_are_ignored() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource\tstorage\nCrate\t\t8\t\t\t\tpool\n";
+        assert!(
+            Table::from_tsv(owners, FIELD)
+                .unwrap()
+                .types
+                .contains_key("Crate")
+        );
+        assert!(Table::from_tsv(&owners.replace("\tpool", ""), FIELD).is_err());
     }
 
     #[test]
