@@ -1,0 +1,23 @@
+name: Private export reader
+on:
+  push:
+    branches: [rush/rust-pairs-reader]
+permissions:
+  contents: read
+jobs:
+  reader:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          persist-credentials: false
+      - run: |
+          cargo build --locked --example train_pairs
+          tar -czf reader.tar.gz -C target/debug/examples train_pairs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-reader
+          path: reader.tar.gz
+          retention-days: 7
