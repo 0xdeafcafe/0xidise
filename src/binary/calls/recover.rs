@@ -48,6 +48,13 @@ impl Recovery {
         stale
     }
 
+    /// Forget choices made for another shape of this function.
+    pub fn restart(&mut self, id: u32) {
+        self.states.remove(&id);
+        self.contracts.remove(&id);
+        self.first.remove(&id);
+    }
+
     /// The reason to report if widening the interface did not help.
     pub fn original(&mut self, id: u32, reason: &'static str) -> &'static str {
         self.contracts.remove(&id);

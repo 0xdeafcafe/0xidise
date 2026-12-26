@@ -3,6 +3,8 @@
 mod depths;
 mod equations;
 mod recover;
+#[cfg(test)]
+pub(super) mod replay;
 pub(super) mod switch;
 use super::image::Image;
 use super::{
@@ -30,11 +32,16 @@ pub(super) struct Batch {
     pub blocked_by: BTreeMap<u32, super::BlockedCall>,
     pub blocked_at: BTreeMap<u32, (u32, String)>,
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
+    pub stack_results: BTreeSet<u32>,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
 // eight- or forty-two-word signatures of direct x86 calls.
-pub(super) fn linker(profile: &Profile, reasons: &BTreeMap<(u32, u32), &'static str>) -> Linker {
+pub(super) fn linker(
+    profile: &Profile,
+    reasons: &BTreeMap<(u32, u32), &'static str>,
+    stack_results: &BTreeSet<u32>,
+) -> Linker {
     let mut links = Linker::default();
     if profile.analysis.learned_cleanup {
         links = links.with_learned_cleanup();
@@ -42,7 +49,12 @@ pub(super) fn linker(profile: &Profile, reasons: &BTreeMap<(u32, u32), &'static 
     if profile.analysis.bridge_calls {
         links = links.with_word_calls();
         links.reserve_host_arity(12);
-        for &(_, target) in reasons.keys() {
+        // A caller cannot use an explicit ESP, so it still goes through the host.
+        for &target in reasons
+            .keys()
+            .map(|(_, target)| target)
+            .chain(stack_results)
+        {
             links.host_signature(
                 target,
                 lift::INPUTS.len() + 2 + usize::from(profile.target.preserve_host_ebp),
@@ -87,6 +99,9 @@ pub(super) fn lower(
     let mut retry_sites = BTreeSet::new();
     let mut guarded = BTreeSet::new();
     let mut host_frames = BTreeSet::new();
+    // Functions lowered as a loop over basic blocks. Used last, so it never
+    // replaces structured control flow that already converts.
+    let mut blocks = BTreeSet::new();
     // A longer search can choose different loop headers. Keep successful
     // short walks, and replay the same limits during signature compaction.
     let mut small = *profile;
@@ -107,6 +122,7 @@ pub(super) fn lower(
     };
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();
+    let mut explicit_outputs = BTreeMap::new();
     // Freeze the complete graph first. Exploring a previously blocked path
     // earlier can change which loop callees are available during discovery.
     for bridge in [false, true] {
@@ -155,6 +171,7 @@ pub(super) fn lower(
                     cx.xmm_outputs = recovery.lanes.get(&id).copied().unwrap_or(0);
                     cx.host_sites = sites.get(&id);
                     cx.indirect = bridge;
+                    cx.blocks = blocks.contains(&id);
                     cx.slots = Some(slots);
                     cx.bridges = Some(&bridges);
                     cx.headers = Some(&headers);
@@ -264,6 +281,9 @@ pub(super) fn lower(
                             .loop_cleanup
                             .map(|(pc, n)| (BTreeMap::from([(pc, n)]), "loop"));
                     }
+                    if result.is_err() && retry.is_none() && !cx.site_cleanups.is_empty() {
+                        retry = Some((std::mem::take(&mut cx.site_cleanups), "paths"));
+                    }
                     if let Some((contracts, source)) = retry {
                         for (pc, n) in contracts {
                             batch.cleanup_sources.insert((id, pc), source);
@@ -294,6 +314,25 @@ pub(super) fn lower(
                         )
                     {
                         if bridge && host_frames.insert(id) {
+                            continue;
+                        }
+                        retry_sites.insert(id);
+                    }
+                    if profile.analysis.block_loops
+                        && cx.missing.is_none()
+                        && cx.missing_lanes.is_none()
+                        && cx.depth_boundary.is_none()
+                        && result.as_ref().is_err_and(|reason| structural(reason))
+                        && !blocks.contains(&id)
+                    {
+                        if bridge || !profile.analysis.bridge_calls {
+                            blocks.insert(id);
+                            expanded.insert(id);
+                            // Contracts proposed for another shape of the same
+                            // function are not evidence for this one.
+                            sites.remove(&id);
+                            recovery.restart(id);
+                            batch.cleanup_sources.retain(|(caller, _), _| *caller != id);
                             continue;
                         }
                         retry_sites.insert(id);
@@ -481,13 +520,95 @@ pub(super) fn lower(
         }
     }
 
+    if profile.analysis.stack_results {
+        let mut resolved = BTreeSet::new();
+        for (&id, evidence) in &d.evidence {
+            if !matches!(
+                batch.skipped.get(&id),
+                Some(
+                    &("cannot establish entry stack pointer at return" | "unknown condition flags")
+                )
+            ) {
+                continue;
+            }
+            expanded.insert(id);
+            host_frames.remove(&id);
+            let mut local = BTreeMap::new();
+            // Each retry resolves at least one more call.
+            for _ in 0..64 {
+                let mut cx = Context::new(&abis, [true; 7], profile);
+                cx.image = Some(image);
+                cx.host_sites = Some(&local);
+                cx.indirect = profile.analysis.bridge_calls;
+                cx.slots = Some(slots);
+                cx.bridges = Some(&bridges);
+                cx.headers = Some(&headers);
+                cx.vectors = Some(&vectors);
+                cx.blocks = true;
+                cx.explicit_stack = true;
+                let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
+                    ir::checked_inputs(&f, None)
+                        .map(|_| f)
+                        .map_err(|e| e.message)
+                });
+                let pc = cx.pc;
+                match result {
+                    // A called function that does not balance more likely has a
+                    // wrong indirect contract than a deliberate stack effect.
+                    Ok(_) if evidence.call_site.is_some() && !cx.indirect_sites.is_empty() => {}
+                    Ok(f) => {
+                        let mut outputs = cx.abi.changed;
+                        outputs[0] = true;
+                        batch.functions.insert(id, f);
+                        batch.stack_results.insert(id);
+                        batch.skipped.remove(&id);
+                        batch.blocked_at.remove(&id);
+                        batch.cleanup_sources.retain(|(caller, _), _| *caller != id);
+                        for &pc in local.keys() {
+                            batch.cleanup_sources.insert((id, pc), "pushes");
+                        }
+                        blocks.insert(id);
+                        guarded.remove(&id);
+                        settled.insert(id, cx.sites);
+                        resolved.insert((id, outputs));
+                        order.push(id);
+                        sites.insert(id, local);
+                    }
+                    Err(_) if !cx.site_cleanups.is_empty() => {
+                        let found = std::mem::take(&mut cx.site_cleanups);
+                        local.extend(found);
+                        continue;
+                    }
+                    Err(reason) => {
+                        let target = cx.missing.or(cx.missing_lanes);
+                        if profile.analysis.bridge_calls
+                            && let Some(target) = target
+                            && let Some(n) = return_cleanup(d, target, profile, image)
+                        {
+                            local.insert(pc, n);
+                            batch.bridges.insert(target, n);
+                            batch
+                                .host_reasons
+                                .insert((id, target), "stack result caller");
+                            continue;
+                        }
+                        batch.skipped.insert(id, reason);
+                    }
+                }
+                break;
+            }
+        }
+        explicit_outputs.extend(resolved);
+    }
+
     // Every entry exposes EAX. A caller may also consume a changed register,
     // including via another call's inputs. Grow demands until none are new.
     let mut entry_outputs = PRIMARY;
     entry_outputs[2] = profile.target.result == ResultRegisters::EaxEdx;
     let mut needed: BTreeMap<_, _> = order.iter().map(|&id| (id, entry_outputs)).collect();
+    needed.extend(&explicit_outputs);
     loop {
-        let mut links = linker(profile, &batch.host_reasons);
+        let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
         let mut changed = false;
         for &id in &order {
             let outputs = needed[&id];
@@ -495,7 +616,7 @@ pub(super) fn lower(
                 .track_results(
                     id,
                     &batch.functions[&id],
-                    STACK,
+                    (!explicit_outputs.contains_key(&id)).then_some(STACK),
                     &outputs,
                     |callee, index| {
                         // Extended outputs follow the ordinary registers and
@@ -519,7 +640,7 @@ pub(super) fn lower(
     // assumption that a non-EAX register is preserved by a calling convention.
     for (&id, outputs) in &needed {
         if let Some(abi) = abis.get_mut(&id) {
-            abi.outputs = *outputs;
+            abi.outputs = if abi.diverges { PRIMARY } else { *outputs };
         }
         let mut extra: Vec<_> = lift::RESULTS
             .iter()
@@ -538,6 +659,9 @@ pub(super) fn lower(
             );
             extra.extend_from_slice(&["st0", "st1"][..usize::from(abi.fp_contract.1)]);
         }
+        if explicit_outputs.contains_key(&id) {
+            extra.push("esp");
+        }
         if !extra.is_empty() {
             batch.extra_registers.insert(id, extra);
         }
@@ -548,6 +672,8 @@ pub(super) fn lower(
             needed[id],
             settings(host_frames.contains(id), expanded.contains(id)),
         );
+        cx.blocks = blocks.contains(id);
+        cx.explicit_stack = explicit_outputs.contains_key(id);
         cx.host_sites = sites.get(id);
         if let Some(abi) = abis.get(id) {
             cx.fp_contract = abi.fp_contract;
@@ -565,6 +691,29 @@ pub(super) fn lower(
         cx.headers = Some(&headers);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
+        #[cfg(test)]
+        if !blocks.contains(id) && replay::TALLY.lock().unwrap().is_some() {
+            // Give the block form the same contracts, then compare the two.
+            let mut other = Context::new(&abis, needed[id], profile);
+            other.host_sites = cx.host_sites;
+            other.fp_contract = cx.fp_contract;
+            other.xmm_outputs = cx.xmm_outputs;
+            other.states = cx.states;
+            other.settled = cx.settled;
+            other.image = cx.image;
+            other.indirect = cx.indirect;
+            other.slots = cx.slots;
+            other.bridges = cx.bridges;
+            other.headers = cx.headers;
+            other.blocks = true;
+            let mut plain = f.clone();
+            guard_frame(&mut plain, &abis);
+            let read = |at: u32| {
+                let s = image.section(at)?;
+                s.bytes.get((at - s.base) as usize).copied()
+            };
+            replay::check(*id, &plain, lift::lift(*id, &d.code, &mut other), &read);
+        }
         if guarded.contains(id) && !guard_frame(f, &abis) {
             return Err(format!("lost stack check at {id:#x}"));
         }
@@ -574,6 +723,28 @@ pub(super) fn lower(
     }
     batch.bridges.extend(bridges);
     Ok(batch)
+}
+
+// Refusals that depend on how paths are split, not on what they execute.
+fn structural(reason: &str) -> bool {
+    matches!(
+        reason,
+        "cycle"
+            | "expanded instruction limit"
+            | "branch nesting limit"
+            | "control flow nesting exceeds 64"
+            | "cannot establish entry stack pointer at return"
+            | "missing instruction"
+            | "loop has no return path"
+            | "loop changes string direction"
+            | "nested string comparison"
+            | "untracked repeat header"
+            | "live x87 stack at boundary"
+            | "unavailable x87 status at loop boundary"
+            | "unknown XMM value at loop boundary"
+            | "unknown XMM input"
+            | "unknown condition flags"
+    )
 }
 
 // Some aligned frames keep the unaligned stack in a nonvolatile GPR.
@@ -716,6 +887,27 @@ fn return_cleanup(d: &Discovery, target: u32, profile: &Profile, image: &Image<'
             FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall
         ) {
             work.push(i.next_ip32());
+        } else if profile.analysis.partial_cleanup
+            && (i.flow_control() == FlowControl::Exception
+                || matches!(i.code(), Code::Int3 | Code::Hlt))
+        {
+            // This path never returns, so it needs no cleanup.
+        } else if profile.analysis.partial_cleanup && i.code() == Code::Jmp_rm32 {
+            // Compilers put a jump table after the code that uses it. Entries
+            // outside that range belong to something else. A tail jump must
+            // keep the cleanup of the other returns, so it adds no evidence.
+            let base = i.memory_displacement32();
+            if i.op0_kind() == iced_x86::OpKind::Memory
+                && i.memory_base() == iced_x86::Register::None
+                && i.memory_index_scale() == 4
+                && let Some(cases) = switch::indexed_cases(image, base, None, &mut budget)
+            {
+                work.extend(
+                    cases
+                        .into_iter()
+                        .filter(|case| (target..base).contains(case)),
+                );
+            }
         } else {
             return None;
         }

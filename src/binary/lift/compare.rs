@@ -79,11 +79,14 @@ impl Builder {
         if self.state.region.is_some() {
             return Err("nested string comparison");
         }
+        let resumed = cx.resumes();
         // Only the first iteration ignores ZF. A dynamic zero path keeps
         // all incoming flags, even when it must reject an undefined flag.
         let count = self.state.regs[1];
         let next = i.next_ip32();
-        let guard = if matches!(count, Value::Literal(_, _)) {
+        let guard = if resumed {
+            None
+        } else if matches!(count, Value::Literal(_, _)) {
             if count == 0u32.into() {
                 let mut tail = self.state.block(code, next, path, depth + 1, cx)?;
                 self.ops.append(&mut tail.ops);
@@ -106,34 +109,58 @@ impl Builder {
             state: self.state,
             ops: vec![],
         };
-        let initial = step.state.parameters(regs);
+        let initial = if cx.blocks {
+            Vec::new()
+        } else {
+            step.state.parameters(regs)
+        };
         step.compare_step(op);
         // Decrementing ECX here is implicit, so preserve the subtraction's flags.
         step.state.regs[1] = step.bin(B::Sub, step.state.regs[1], 1u32.into());
         let more = step.bin(B::Ne, step.state.regs[1], 0u32.into());
         let matches = step.condition(if i.has_repne_prefix() { C::ne } else { C::e })?;
         let condition = step.bin(B::And, more, matches);
+        // Only the next iteration drops the flags of this element.
+        let done = step.state;
         let again = Block {
             ops: vec![],
-            exit: Exit::Continue(regs.iter().map(|&r| step.state.regs[r]).collect()),
+            exit: if cx.blocks {
+                cx.enter_block(&mut step, code, (i.ip32(), true))?
+            } else {
+                Exit::Continue(regs.iter().map(|&r| step.state.regs[r]).collect())
+            },
         };
-        let tail = step.state.block(
+        let tail = done.block(
             code,
             next,
             path,
             depth + 1 + usize::from(guard.is_some()),
             cx,
         )?;
+        let body = Block {
+            ops: step.ops,
+            exit: Exit::Branch {
+                condition,
+                yes: Box::new(again),
+                no: Box::new(tail),
+            },
+        };
+        if cx.blocks {
+            return Ok(match guard {
+                Some((condition, skipped)) => Exit::Branch {
+                    condition,
+                    yes: Box::new(body),
+                    no: Box::new(skipped),
+                },
+                None => {
+                    self.ops.extend(body.ops);
+                    body.exit
+                }
+            });
+        }
         let exit = Exit::Loop {
             initial,
-            body: Box::new(Block {
-                ops: step.ops,
-                exit: Exit::Branch {
-                    condition,
-                    yes: Box::new(again),
-                    no: Box::new(tail),
-                },
-            }),
+            body: Box::new(body),
         };
         Ok(match guard {
             Some((condition, skipped)) => Exit::Branch {

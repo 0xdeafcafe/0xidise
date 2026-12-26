@@ -117,6 +117,33 @@ fn unwind_discovery_is_independent_of_review_and_rejects_bad_records() {
 }
 
 #[test]
+fn listed_entries_seed_starts_that_discovery_cannot_reach() {
+    use oxidise::binary::{Externals, Profile, translate_with_externals};
+    // 1006 follows a return and nothing refers to it.
+    let mut image = fixture(&[0x1000]);
+    image[0x100..0x10c].copy_from_slice(&[
+        0xb8, 1, 0, 0, 0, 0xc3, // mov eax,1; ret
+        0xb8, 2, 0, 0, 0, 0xc3, // mov eax,2; ret
+    ]);
+    let plain = translate(&image).unwrap();
+    assert!(plain.boundary(0x1006).is_none());
+    let mut known = Externals::default();
+    known
+        .add_entries("entry\tmodule\n# known starts\n\n00001006\tshell\n0x1000\n")
+        .unwrap();
+    let t = translate_with_externals(&image, &Profile::default(), &known).unwrap();
+    assert!(t.graph.functions.contains_key(&0x1006));
+    assert_eq!(
+        t.graph.functions[&0x1000].source,
+        plain.graph.functions[&0x1000].source
+    );
+    assert!(known.add_entries("1000\nentry\n").is_err());
+    let mut outside = Externals::default();
+    outside.add_entries("00900000\n").unwrap();
+    assert!(translate_with_externals(&image, &Profile::default(), &outside).is_err());
+}
+
+#[test]
 fn alignment_nops_ignore_segment_overrides_without_permitting_segmented_loads() {
     let code = [0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0, 0, 0, 0, 0xc3];
     let t = profiled("", &code, &[]);
@@ -1641,6 +1668,8 @@ mod packed;
 #[path = "binary/segments.rs"]
 mod segments;
 
+#[path = "binary/block_loops.rs"]
+mod block_loops;
 #[path = "binary/boundary_report.rs"]
 mod boundary_report;
 #[path = "binary/bridge.rs"]

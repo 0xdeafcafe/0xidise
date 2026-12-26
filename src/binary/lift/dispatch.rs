@@ -72,7 +72,10 @@ impl Builder {
         depth: usize,
         cx: &mut Context<'_>,
     ) -> Result<Block> {
-        if depth > cx.profile.analysis.max_branch_depth {
+        for &case in cases {
+            cx.require_block(case);
+        }
+        if depth > cx.profile.analysis.max_branch_depth && !cx.blocks {
             return Err("branch nesting limit");
         }
         if let [expected] = cases {

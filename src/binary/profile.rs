@@ -63,6 +63,12 @@ pub struct Analysis {
     pub nested_joins: bool,
     /// Retry cycles with control-flow based loop exit discovery.
     pub shared_loop_exits: bool,
+    /// Emit a loop over basic blocks when no structured form is found.
+    pub block_loops: bool,
+    /// Export code entered inside a frame with ESP as an explicit result.
+    pub stack_results: bool,
+    /// Bridge a callee using its known returns when another exit is unknown.
+    pub partial_cleanup: bool,
     /// Group related functions using the bundled island classifier.
     pub learned_islands: bool,
     /// Recover bounded indirect branches with a runtime destination check.
@@ -98,6 +104,9 @@ impl Default for Analysis {
             branch_joins: true,
             nested_joins: true,
             shared_loop_exits: true,
+            block_loops: false,
+            stack_results: false,
+            partial_cleanup: false,
             learned_islands: true,
             jump_tables: true,
             stack_helpers: true,

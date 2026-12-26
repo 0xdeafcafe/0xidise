@@ -11,6 +11,8 @@ pub(super) use stubs::workspace;
 #[serde(deny_unknown_fields)]
 pub struct Externals {
     external: Vec<Signature>,
+    #[serde(skip)]
+    entries: BTreeSet<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,6 +112,34 @@ impl Externals {
             }
         }
         Ok(config)
+    }
+
+    /// Add known function starts, one hexadecimal address per line. Only the
+    /// first tab-separated column is read. A leading `entry` header, blank
+    /// lines and `#` comments are skipped. Anything else is an error.
+    pub fn add_entries(&mut self, input: &str) -> Result<(), String> {
+        for (n, line) in input.lines().enumerate() {
+            let word = line.split('\t').next().unwrap_or_default().trim();
+            if word.is_empty() || word.starts_with('#') || (n == 0 && word == "entry") {
+                continue;
+            }
+            let digits = word.strip_prefix("0x").unwrap_or(word);
+            let addr = u32::from_str_radix(digits, 16)
+                .map_err(|_| format!("line {}: invalid entry address {word:?}", n + 1))?;
+            self.entries.insert(addr);
+        }
+        Ok(())
+    }
+
+    /// Seed the supplied starts. One outside file-backed code is an error,
+    /// since the list belongs to a different image.
+    pub(super) fn seed(&self, image: &mut Image<'_>) -> Result<(), String> {
+        for &addr in &self.entries {
+            if !image.seed(addr) {
+                return Err(format!("listed entry {addr:#x} outside file-backed code"));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn resolve(&self, image: &Image<'_>, profile: &Profile) -> Result<Slots, String> {

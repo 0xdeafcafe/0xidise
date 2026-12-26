@@ -1,0 +1,212 @@
+use super::*;
+use oxidise::binary::{Profile, translate_with_profile};
+
+fn block_form(name: &str, config: &str, code: &[u8], callee: &[u8], reason: &str, test: &str) {
+    let off = profiled(&format!("[analysis]\n{config}"), code, callee);
+    assert_eq!(off.skipped.get(&0x1000), Some(&reason));
+    let t = profiled(
+        &format!("[analysis]\nblock_loops=true\n{config}"),
+        code,
+        callee,
+    );
+    let entry = t.graph.functions.get(&0x1000);
+    let entry = entry.unwrap_or_else(|| panic!("{:?}", t.skipped));
+    common::compile_and_run(name, &(t.source() + &test.replace("ROOT", &entry.symbol)));
+}
+
+const BUS: &str = r#"
+struct Bus { step: usize, stop: usize, events: Vec<(bool, u32, u8, u32)> }
+impl Memory for Bus {
+    type Error = usize;
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, usize> {
+        let (write, at, width, value) = self.events[self.step];
+        assert_eq!((write, at, width), (false, a, w));
+        self.step += 1;
+        if self.step == self.stop { Err(self.step) } else { Ok(value) }
+    }
+    fn write(&mut self, a: u32, w: u8, value: u32) -> Result<(), usize> {
+        assert_eq!(self.events[self.step], (true, a, w, value));
+        self.step += 1;
+        if self.step == self.stop { Err(self.step) } else { Ok(()) }
+    }
+}
+"#;
+
+#[test]
+fn nested_transfers_keep_every_access_and_fault_in_order() {
+    // row: mov ecx,ebx; rep movsb; dec edx; jnz row; mov eax,edi; ret
+    let code = [0x89, 0xd9, 0xf3, 0xa4, 0x4a, 0x75, 0xf9, 0x89, 0xf8, 0xc3];
+    let test = r#"
+fn main() {
+    for width in [0u32, 1, 3] {
+        let events: Vec<_> = (0..3 * width)
+            .flat_map(|n| [(false, 10 + n, 1, n ^ 0x55), (true, 100 + n, 1, n ^ 0x55)])
+            .collect();
+        for stop in 1..=events.len() + 1 {
+            let mut bus = Bus { step: 0, stop, events: events.clone() };
+            let result = ROOT(3, width, 10, 100, &mut bus);
+            assert_eq!(result, if stop > events.len() { Ok(100 + 3 * width) } else { Err(stop) });
+            assert_eq!(bus.step, stop.min(events.len()));
+        }
+    }
+}
+"#;
+    block_form(
+        "block-transfers",
+        "shared_loop_exits=false",
+        &code,
+        &[],
+        "cycle",
+        &(BUS.to_owned() + test),
+    );
+}
+
+#[test]
+fn flags_cross_a_repeated_transfer_into_the_next_block() {
+    // test eax,eax; rep movsb; adc eax,ebx; dec edx; jnz start; ret
+    // CF is clear at ADC on every row, whatever ECX was.
+    let code = [0x85, 0xc0, 0xf3, 0xa4, 0x11, 0xd8, 0x4a, 0x75, 0xf7, 0xc3];
+    let test = r#"
+fn main() {
+    for (count, rows) in [(0u32, 1u32), (2, 1), (2, 4)] {
+        let events = (0..count)
+            .flat_map(|n| [(false, 10 + n, 1, n), (true, 100 + n, 1, n)])
+            .collect::<Vec<_>>();
+        let n = events.len();
+        let mut bus = Bus { step: 0, stop: 0, events };
+        assert_eq!(ROOT(u32::MAX, count, rows, 7, 10, 100, &mut bus), Ok(u32::MAX.wrapping_add(7 * rows)));
+        assert_eq!(bus.step, n);
+    }
+}
+"#;
+    let reason = profiled("", &code, &[]).skipped[&0x1000];
+    block_form(
+        "block-flags",
+        "",
+        &code,
+        &[],
+        reason,
+        &(BUS.to_owned() + test),
+    );
+}
+
+#[test]
+fn a_comparison_resumes_after_its_first_element_with_live_flags() {
+    // next: mov ecx,2; xor eax,eax; repe cmpsb; je out; dec edx; jnz next;
+    // out: mov eax,edx; ret
+    let code = [
+        0xb9, 2, 0, 0, 0, 0x31, 0xc0, 0xf3, 0xa6, 0x74, 3, 0x4a, 0x75, 0xf2, 0x89, 0xd0, 0xc3,
+    ];
+    let test = r#"
+fn main() {
+    // The first pair differs, then a full match on the second attempt.
+    let events = [
+        (false, 10, 1, 1), (false, 100, 1, 2),
+        (false, 11, 1, 5), (false, 101, 1, 5),
+        (false, 12, 1, 6), (false, 102, 1, 6),
+    ];
+    for stop in 0..=6 {
+        let mut step = 0;
+        let got = ROOT(3, 10, 100, |a, w| {
+            let (_, at, width, value) = events[step];
+            assert_eq!((a, w), (at, width));
+            step += 1;
+            if step == stop { Err(stop) } else { Ok(value) }
+        });
+        assert_eq!(got, if stop == 0 { Ok(2) } else { Err(stop) });
+    }
+}
+"#;
+    let reason = profiled("", &code, &[]).skipped[&0x1000];
+    block_form("block-compare", "", &code, &[], reason, test);
+}
+
+#[test]
+fn unexplained_stack_drift_stays_refused_in_block_form() {
+    for code in [
+        // start: push eax; dec ecx; jnz start; ret
+        &[0x50, 0x49, 0x75, 0xfc, 0xc3][..],
+        // Two indirect calls whose cleanup nothing determines.
+        &[0x53, 0xff, 0xd0, 0xff, 0xd2, 0x49, 0x75, 0xf8, 0xc3],
+    ] {
+        let t = profiled("[analysis]\nbridge_calls=true\nblock_loops=true", code, &[]);
+        assert!(t.skipped.contains_key(&0x1000), "{code:x?}");
+    }
+}
+
+#[test]
+fn a_function_that_never_returns_still_links_to_its_caller() {
+    // call 1020; ret / 1020: write [ecx] = eax; jmp 1020
+    let code = [0xe8, 27, 0, 0, 0, 0xc3];
+    let t = profiled(
+        "[analysis]\nblock_loops=true",
+        &code,
+        &[0x89, 0x01, 0xeb, 0xfc],
+    );
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!(f.linked_targets, [0x1020]);
+    let test = r#"
+struct Bus(u32);
+impl Memory for Bus {
+    type Error = u32;
+    fn read(&mut self, _: u32, _: u8) -> Result<u32, u32> { unreachable!() }
+    fn write(&mut self, a: u32, _: u8, v: u32) -> Result<(), u32> {
+        assert_eq!((a, v), if self.0 == 0 { (0xffc, 0x1005) } else { (8, 42) });
+        self.0 += 1;
+        if self.0 == 5 { Err(5) } else { Ok(()) }
+    }
+}
+fn main() { assert_eq!(ROOT(42, 8, 0x1000, &mut Bus(0)), Err(5)); }
+"#;
+    common::compile_and_run(
+        "block-diverges",
+        &(t.source() + &test.replace("ROOT", &f.symbol)),
+    );
+}
+
+#[test]
+fn code_inside_a_frame_returns_its_registers_flags_and_stack_pointer() {
+    // 1000: push ebx; cmp eax,ecx; 1003: jl 1007; mov eax,ecx; 1007: pop ebx; ret 4
+    let mut image = fixture(&[0x1000, 0x1003]);
+    image[0x100..0x10b].copy_from_slice(&[0x53, 0x39, 0xc8, 0x7c, 2, 0x89, 0xc8, 0x5b, 0xc2, 4, 0]);
+    let parse = |text| Profile::from_toml(text).unwrap();
+    let off = translate_with_profile(&image, &parse("")).unwrap();
+    assert!(off.skipped.contains_key(&0x1003));
+    let t = translate_with_profile(&image, &parse("[analysis]\nstack_results=true")).unwrap();
+    assert!(t.stack_results.contains(&0x1003), "{:?}", t.skipped);
+    assert!(!t.stack_results.contains(&0x1000));
+    assert_eq!(t.extra_registers[&0x1003], ["ebx", "esp"]);
+    let test = r#"
+fn main() {
+    let read = |a: u32, w: u8| {
+        assert_eq!((a, w), (0x1000, 4));
+        Ok::<_, ()>(77u32)
+    };
+    // JL tests SF != OF.
+    for (flags, value) in [(0u32, 9), (0x80, 5), (0x800, 5), (0x880, 9), (0x41, 9)] {
+        assert_eq!(ROOT(5, 9, 0x1000, flags, read), Ok((value, 77, 0x100c)));
+    }
+    assert_eq!(ROOT(5, 9, 0x1000, 0, |a, _| Err::<u32, _>(a)), Err(0x1000));
+}
+"#;
+    common::compile_and_run(
+        "stack-result",
+        &(t.source() + &test.replace("ROOT", &t.graph.functions[&0x1003].symbol)),
+    );
+}
+
+#[test]
+fn a_bridge_takes_its_cleanup_from_a_return_beside_a_tail_jump() {
+    let code = [0x53, 0xe8, 26, 0, 0, 0, 0xc3]; // push ebx; call 1020; ret
+    // cpuid; je 1026; jmp eax; 1026: ret 4
+    let callee = [0x0f, 0xa2, 0x74, 2, 0xff, 0xe0, 0xc2, 4, 0];
+    let strict = profiled("[analysis]\nbridge_calls=true", &code, &callee);
+    assert!(strict.skipped.contains_key(&0x1000));
+    let t = profiled(
+        "[analysis]\nbridge_calls=true\npartial_cleanup=true",
+        &code,
+        &callee,
+    );
+    assert_eq!(t.bridges.get(&0x1020), Some(&4));
+    assert!(t.graph.functions[&0x1000].calls_word_host);
+}
