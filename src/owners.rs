@@ -223,6 +223,22 @@ fn kind(text: &str) -> Option<Kind> {
     identifier(text, true).then(|| Kind::Owner(text.into()))
 }
 
+/// A field as the program stores it, when a package outside gives it a larger
+/// type. The width in the table is always the original one.
+fn stored(wide: Kind, width: u32) -> Kind {
+    let scalar = |bytes| match bytes {
+        1 | 2 | 4 => Kind::Scalar(format!("u{}", 8 * bytes)),
+        _ => Kind::Unknown,
+    };
+    match wide {
+        Kind::Array(_, count) if width.is_multiple_of(count) => match scalar(width / count) {
+            Kind::Unknown => Kind::Unknown,
+            element => Kind::Array(Box::new(element), count),
+        },
+        _ => scalar(width),
+    }
+}
+
 impl Table {
     /// Read `owners.tsv` and `fields.tsv` from a directory.
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
@@ -282,7 +298,7 @@ impl Table {
             if !crate::ir::accessor_name(name) {
                 return Err(fail(format!("invalid field name {name:?}")));
             }
-            let field = Field {
+            let mut field = Field {
                 name: name.into(),
                 offset: number(offset)?,
                 width: number(width)?,
@@ -292,6 +308,9 @@ impl Table {
                     .split(|c: char| !c.is_ascii_alphanumeric())
                     .any(|w| w == "union"),
             };
+            if source.starts_with("override:widen") {
+                field.kind = stored(field.kind, field.width);
+            }
             table
                 .types
                 .get_mut(ty)
@@ -534,6 +553,23 @@ mod tests {
         assert_eq!(get(6, Type::U16), Err(Reject::Width));
         assert_eq!(get(16, Type::U32), Err(Reject::Undeclared));
         assert_eq!(get(30, Type::U32), Err(Reject::OutsideOwner));
+    }
+
+    #[test]
+    fn an_extended_field_keeps_its_original_width() {
+        let t = table(
+            CRATE,
+            "Lid\tindex\t0\t2\tu32\t\toverride:widen a\n\
+             Crate\tedge\t4\t4\t[u32; 2]\t\toverride:widen a\n\
+             Crate\tpair\t8\t6\t[u32; 2]\t\toverride:widen a\n",
+        )
+        .unwrap();
+        assert!(t.resolve("Lid", 0, Type::U16).is_ok());
+        assert_eq!(t.resolve("Lid", 0, Type::U32), Err(Reject::Width));
+        assert_eq!(t.resolve("Crate", 6, Type::U16).unwrap().name, "edge_1");
+        // Two 24-bit numbers have no type of their own.
+        assert_eq!(t.resolve("Crate", 8, Type::U16), Err(Reject::Width));
+        assert!(table(CRATE, "Lid\tindex\t0\t2\tu32\t\ta\n").is_err());
     }
 
     #[test]
