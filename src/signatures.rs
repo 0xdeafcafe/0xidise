@@ -98,6 +98,13 @@ impl Table {
     }
 }
 
+/// `kilns` and `kiln_door` start with the same word.
+fn stem(word: &str) -> &str {
+    word.strip_suffix('s')
+        .filter(|s| s.len() > 2 && !s.ends_with(['s', 'i', 'u']))
+        .unwrap_or(word)
+}
+
 /// Object files share a subsystem when their names start with the same word.
 /// Longer common stems are kept, such as `paint_shop`.
 fn subsystems(contracts: &BTreeMap<u32, Contract>) -> BTreeMap<String, String> {
@@ -105,7 +112,7 @@ fn subsystems(contracts: &BTreeMap<u32, Contract>) -> BTreeMap<String, String> {
     let mut words = BTreeMap::<&str, Vec<Vec<&str>>>::new();
     for unit in &units {
         let parts: Vec<_> = unit.split('_').collect();
-        words.entry(parts[0]).or_default().push(parts);
+        words.entry(stem(parts[0])).or_default().push(parts);
     }
     // Libraries without separators still share a short tag.
     let mut tags = BTreeMap::<&str, usize>::new();
@@ -113,7 +120,7 @@ fn subsystems(contracts: &BTreeMap<u32, Contract>) -> BTreeMap<String, String> {
         *tags.entry(&word[..2]).or_default() += 1;
     }
     let area = |unit: &str| {
-        let first = unit.split('_').next().unwrap();
+        let first = stem(unit.split('_').next().unwrap());
         let group = &words[first];
         if group.len() == 1 {
             return match first.get(..2) {
@@ -121,12 +128,20 @@ fn subsystems(contracts: &BTreeMap<u32, Contract>) -> BTreeMap<String, String> {
                 _ => "misc".into(),
             };
         }
-        let mut stem = group[0].clone();
+        let mut shared = group[0].clone();
         for other in group {
-            let same = stem.iter().zip(other).take_while(|(a, b)| a == b).count();
-            stem.truncate(same);
+            let same = shared
+                .iter()
+                .zip(other)
+                .take_while(|(a, b)| stem(a) == stem(b))
+                .count();
+            shared.truncate(same);
         }
-        stem.join("_")
+        let at = shared.len() - 1;
+        if group.iter().any(|other| other[at] != shared[at]) {
+            shared[at] = stem(shared[at]);
+        }
+        shared.join("_")
     };
     // Inline members of one class can come from several object files.
     let mut votes = BTreeMap::<&str, BTreeMap<String, usize>>::new();

@@ -466,6 +466,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
         if !self.types.is_empty() {
             let named = self.contracts.len();
             writeln!(readme, "\n{} of {named} functions with a confirmed C++ signature have a typed entry point: methods on the class handle, or functions in a module ending in `_api`. Each one lays out the guest call from a `Frame` and runs the lifted body. [Shared types](types.tsv) lists every handle and enumeration. [Conflicts](conflicts.tsv) lists signatures the code contradicts.", files.typed.len()).unwrap();
+            files.add("placement.tsv", super::homes::report(self));
             files.add("types.tsv", typed::report(self, &type_homes));
             let rows = files
                 .typed
@@ -806,7 +807,10 @@ impl Unit<'_> {
                 } else {
                     part[0].0
                 };
-                let page = if section.is_some() {
+                let placed = topic.filter(|t| graph.homes.contains_key(*t));
+                let page = if let Some(topic) = placed {
+                    format!("{topic}_part_{}", pages.len() + 1)
+                } else if section.is_some() {
                     format!("__section_{:08x}", part[0].0)
                 } else {
                     format!("part_{head:08x}")

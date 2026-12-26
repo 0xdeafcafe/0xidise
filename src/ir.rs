@@ -6,6 +6,7 @@
 mod cleanup;
 mod concepts;
 mod contracts;
+mod homes;
 pub use contracts::{Conflict, Nominal};
 mod counter;
 mod division;

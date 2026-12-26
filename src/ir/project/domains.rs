@@ -208,6 +208,67 @@ fn levels<'a>(
     rank
 }
 
+/// One crate for each subsystem. Cargo needs an acyclic graph, so
+/// subsystems that call each other share `engine`, with a directory each. Code
+/// outside those cycles stays in its own crate, above or below it.
+fn crates<'a>(
+    parts: &[Vec<&'a str>],
+    edges: &Edges,
+    loose: &'a BTreeMap<String, String>,
+) -> BTreeMap<&'a str, &'a str> {
+    const ENGINE: &str = "engine";
+    let mut labels = BTreeMap::new();
+    for group in parts {
+        let label = pool(group, loose).unwrap_or(ENGINE);
+        labels.extend(group.iter().map(|&node| (node, label)));
+    }
+    loop {
+        let mut between: Edges = labels
+            .values()
+            .map(|l| ((*l).to_owned(), BTreeSet::new()))
+            .collect();
+        for (from, targets) in edges {
+            for to in targets {
+                let (from, to) = (labels[from.as_str()], labels[to.as_str()]);
+                if from != to {
+                    between.get_mut(from).unwrap().insert(to.to_owned());
+                }
+            }
+        }
+        let mut cyclic = BTreeMap::new();
+        for (i, group) in components(&between).iter().enumerate() {
+            if group.len() > 1 {
+                cyclic.extend(group.iter().map(|&label| (label.to_owned(), i)));
+            }
+        }
+        if cyclic.is_empty() {
+            return labels;
+        }
+        // Lift out whatever closes a cycle: code above engine in a subsystem
+        // that engine also uses, or the calls between two such subsystems.
+        let hub = cyclic.get(ENGINE).copied();
+        for group in parts.iter().rev() {
+            let closes = |node: &&str| {
+                let from = labels[*node];
+                if from == ENGINE {
+                    return true;
+                }
+                let Some(cycle) = cyclic.get(from) else {
+                    return false;
+                };
+                edges[*node].iter().any(|to| {
+                    let to = labels[to.as_str()];
+                    to == ENGINE
+                        || hub != Some(*cycle) && to != from && cyclic.get(to) == Some(cycle)
+                })
+            };
+            if group.iter().any(closes) {
+                labels.extend(group.iter().map(|&node| (node, ENGINE)));
+            }
+        }
+    }
+}
+
 pub(super) fn arrange<'a>(
     graph: &'a LinkedGraph,
     units: BTreeMap<String, Unit<'a>>,
@@ -462,13 +523,16 @@ pub(super) fn arrange<'a>(
     let mut taken = edges.keys().cloned().collect::<BTreeSet<_>>();
     let groups = components(&edges);
     let ranks = levels(&groups, &edges, &loose);
+    let named = (!graph.homes.is_empty()).then(|| crates(&groups, &edges, &loose));
     for parts in groups {
         let anchored = parts
             .iter()
             .copied()
             .filter(|&p| !loose.contains_key(p))
             .collect::<Vec<_>>();
-        let name = if let Some(pool) = pool(&parts, &loose) {
+        let name = if let Some(named) = &named {
+            named[parts[0]].to_owned()
+        } else if let Some(pool) = pool(&parts, &loose) {
             let rank = ranks[parts[0]];
             if rank == 0 {
                 pool.to_owned()

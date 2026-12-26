@@ -80,6 +80,8 @@ pub struct LinkedGraph {
     pub types: BTreeMap<String, Nominal>,
     /// Subsystem directory of each module named by a symbol.
     pub homes: BTreeMap<String, String>,
+    /// Module of each function and what settled it. Empty without signatures.
+    pub placements: BTreeMap<u32, (String, homes::Placement)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +476,11 @@ impl Linker {
                     tables::recover(&mut graph, &mut bodies, &pending.symbols);
                 }
                 contracts::define_types(&mut graph, &self.symbols);
+                if let Some(table) = &self.symbols.signatures {
+                    graph.placements = homes::place(&bodies, &graph, table);
+                    let extra = homes::UNPLACED.to_owned();
+                    graph.homes.entry(extra.clone()).or_insert(extra);
+                }
                 let mut used: BTreeSet<_> =
                     self.definitions.values().map(Signature::name).collect();
                 for (id, body, plan) in &mut bodies {
@@ -496,6 +503,18 @@ impl Linker {
                             unique
                         }
                         _ => format!("{prefix}_{id:08x}"),
+                    };
+                    let symbol = match graph.placements.get(id) {
+                        Some((module, _)) if !self.symbols.signed(*id) => {
+                            let stem = symbol.rsplit("::").next().unwrap();
+                            let mut name = format!("{module}::{stem}");
+                            if !used.insert(name.clone()) {
+                                name = format!("{name}_{id:08x}");
+                                used.insert(name.clone());
+                            }
+                            name
+                        }
+                        _ => symbol,
                     };
                     self.symbols
                         .annotate(&body.body, plan, symbol.contains("::"));

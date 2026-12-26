@@ -437,6 +437,7 @@ A signature supplies names, interface types and file placement. The [parser](src
 | `signatures.tsv` | What happened to every row. |
 | `renames.tsv` | The original spelling behind each Rust type, module and function. |
 | `types.tsv` | Each shared type with its crate, recovered fields and users. |
+| `placement.tsv` | The module and subsystem of each function, and what put it there. |
 
 Names follow Rust conventions:
 
@@ -445,11 +446,13 @@ Names follow Rust conventions:
 * `T const *` and `T const &` arrive as `&T`, other pointers as `&mut T`. These describe the C++ declaration. They don't prove the guest memory is unaliased. `char const *` is a `GuestCStr`, `wchar_t const *` a `GuestWideStr` and `void *` a `GuestPointer`.
 * Parameters are named after their type, with a number on repeats. A function name gets its address only when it would collide.
 
-Each lifted body keeps its machine registers and `stack` argument, so replay works as before. The [typed entry point](src/ir/project/typed.rs) next to it writes the arguments and return address into a `Frame`, as a guest caller would, and runs that body. Free functions have theirs in `<module>_api`. Functions with a known module are placed by that module and pooled by subsystem. Subsystems that call each other in a cycle share the `engine` crate, because Cargo can't build cyclic crates.
+Each lifted body keeps its machine registers and `stack` argument, so replay works as before. The [typed entry point](src/ir/project/typed.rs) next to it writes the arguments and return address into a `Frame`, as a guest caller would, and runs that body. Free functions have theirs in `<module>_api`. 
+
+Crates and modules follow the object files. Object files whose names start with the same word share a subsystem crate, and each class gets a module. A function without a symbol joins the module of its nearest named callers. If it has none, it joins the object file on both sides of it. Whatever is left goes in `unplaced`. `placement.tsv` records the reason for each. Subsystems that call each other in a cycle share the `engine` crate, with a directory each, because Cargo can't build cyclic crates. In large programs that can be most of the code.
 
 Every recovered view of one named type is merged into it as offset accessors. If bodies disagree about a field's width, the most common one gets the accessor and the rest stay plain reads and writes.
 
-No symbol reaches a bundled model. Field roles come from a separate recovery without signatures, and functions with a known module stay out of learned grouping. `--signatures` can't be combined with `--linux-runner`.
+No symbol reaches a bundled model. Field roles come from a separate recovery without signatures. `--signatures` can't be combined with `--linux-runner`.
 
 ### Reloading fallbacks
 
