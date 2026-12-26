@@ -145,6 +145,15 @@ impl Scope {
                     continue;
                 }
                 Op::StoreFence => continue,
+                Op::Intrinsic(kind, operands) => {
+                    let mapped = Op::Intrinsic(kind, operands.map(|v| self.resolve(v)));
+                    *op = mapped;
+                    if mapped.produces_value() {
+                        self.aliases.push(Slot(i));
+                        self.definitions.push(None);
+                    }
+                    continue;
+                }
                 Op::Store { address, value } => {
                     *op = Op::Store {
                         address: self.resolve(address),

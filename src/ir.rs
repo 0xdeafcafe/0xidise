@@ -32,6 +32,9 @@ mod islands;
 mod layouts;
 mod link;
 pub use layouts::{LayoutIndex, LayoutInference};
+include!("ir/machine.rs");
+/// Include after [MEMORY_SOURCE] for functions that use [Machine].
+pub const MACHINE_SOURCE: &str = include_str!("ir/machine.rs");
 mod memory;
 mod naming;
 mod project;
@@ -55,8 +58,9 @@ pub(crate) fn checked_inputs(f: &Function, stack: StackLayout) -> Result<Vec<usi
     Ok(uses)
 }
 pub use islands::Island;
+pub(crate) use link::state_arity;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
-pub use memory::{FrameError, Memory, TargetError, WideMemory};
+pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};
 
@@ -196,6 +200,10 @@ pub enum Unary {
     F80Abs,
     F80Neg,
     F80Sqrt,
+    /// The 64-bit significand, including its explicit leading bit.
+    F80Significand,
+    /// Sign and exponent in the low 16 bits of a u32.
+    F80SignExponent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -244,6 +252,9 @@ pub enum Binary {
     F80ReverseDiv,
     /// Return the binary32 encoding of -1, 0, +1 or NaN for comparison with zero.
     F80Relation,
+    /// Assemble the exact encoding from a u64 significand and a u32 holding
+    /// the sign and exponent.
+    F80FromParts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -267,6 +278,70 @@ impl Wide {
     }
     pub fn alignment(self) -> u8 {
         if self == Self::AlignedQuad { 16 } else { 1 }
+    }
+}
+
+/// Effects supplied by [Memory::atomic] or [Machine]. The comment on each
+/// gives its operands. Unused operands are zero words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Intrinsic {
+    /// Address, operand, then the expected value for a compare exchange.
+    /// Returns the previous value.
+    Atomic(AtomicKind, Type),
+    /// Returns a u64.
+    Timestamp,
+    /// Guest address of the instruction. Produces no slot.
+    Breakpoint,
+    /// One or two F80 operands. Returns an F80.
+    X87(X87Function),
+    /// Known condition bits in status word position, as u16. Returns the
+    /// complete u16. Reading it has no effect, so a dead result disappears.
+    X87Status,
+    /// Binary32 bits. The flag selects the reciprocal square root.
+    Reciprocal {
+        square_root: bool,
+    },
+    ReadMxcsr,
+    /// The new word. Produces no slot.
+    WriteMxcsr,
+    /// The port as u16. Returns this width.
+    PortRead(Type),
+    /// The port as u16, then the value. Produces no slot.
+    PortWrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AtomicKind {
+    Add,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    CompareExchange,
+}
+
+impl Intrinsic {
+    pub(crate) fn operands(self) -> usize {
+        match self {
+            Self::Atomic(AtomicKind::CompareExchange, _) => 3,
+            Self::Atomic(..) | Self::PortWrite => 2,
+            Self::X87(
+                X87Function::Arctangent
+                | X87Function::ScaledLog2
+                | X87Function::ScaledLog2Plus1
+                | X87Function::Scale,
+            ) => 2,
+            Self::Timestamp | Self::ReadMxcsr => 0,
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn produces_value(self) -> bool {
+        !matches!(self, Self::Breakpoint | Self::WriteMxcsr | Self::PortWrite)
+    }
+
+    pub(crate) fn uses_machine(self) -> bool {
+        !matches!(self, Self::Atomic(..))
     }
 }
 
@@ -324,10 +399,15 @@ pub enum Op {
     },
     /// Order prior guest stores before subsequent stores. Produces no slot.
     StoreFence,
+    /// Ordered with every other effect. See [Intrinsic].
+    Intrinsic(Intrinsic, [Value; 3]),
 }
 
 impl Op {
     pub fn produces_value(self) -> bool {
+        if let Self::Intrinsic(op, _) = self {
+            return op.produces_value();
+        }
         !matches!(
             self,
             Self::Store { .. }
@@ -339,6 +419,9 @@ impl Op {
     }
 
     fn has_effect(self) -> bool {
+        if let Self::Intrinsic(op, _) = self {
+            return op != Intrinsic::X87Status;
+        }
         matches!(
             self,
             Self::Divide { .. }
@@ -508,6 +591,8 @@ pub struct RustFunction {
     pub writes_memory: bool,
     /// Includes wide accesses through linked functions.
     pub uses_wide_memory: bool,
+    /// Includes [Machine] operations in linked functions.
+    pub uses_machine: bool,
     /// A division in this function or a callee can raise [DivideError].
     pub divides: bool,
     /// A return in the call tree can raise [FrameError].
@@ -529,6 +614,14 @@ impl RustFunction {
     /// Whether this function uses a typed guest index.
     pub fn uses_handle(&self) -> bool {
         self.source.contains("GuestHandle::<")
+    }
+
+    /// Enums named in calls to [Memory::atomic] and [Machine::x87].
+    pub(crate) fn support_types(&self) -> impl Iterator<Item = &'static str> + '_ {
+        ["Atomic", "X87Function"].into_iter().filter(|name| {
+            self.source.contains(&format!(" {name}::"))
+                || self.source.contains(&format!("({name}::"))
+        })
     }
 
     /// Whether this function needs [Extended] in scope.

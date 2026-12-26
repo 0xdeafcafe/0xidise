@@ -28,6 +28,22 @@ pub trait Host: Memory {
 /// If argument 10 exists, it is a register preservation mask (bit 5 for
 /// EBP). Reject any change to a masked register. Argument 11, if present,
 /// identifies the indirect call site. Resolve the runtime target or fail.
+///
+/// More than twelve arguments carry floating-point state explicitly. Then
+/// argument 10 is zero without a mask and argument 11 is zero for a direct
+/// call. Argument 12 holds the number of live x87 values on entry in bits
+/// 0-7 and on return in bits 8-15. Bit 16 announces XMM words and bit 17 a
+/// tail transfer. Argument 13 is the address of the return address that ends
+/// the transfer. Three words follow for each x87 value from ST(0) down:
+/// significand low and high, then sign and exponent. The XMM words come last.
+/// First a mask with bit `4 * register + lane` set for each word the caller
+/// knows, then XMM0 to XMM7 with the low word first. Fail if the target would
+/// read a word outside the mask. The seven results are followed by the x87
+/// values left on the stack, then all 32 XMM words, in the same layout.
+///
+/// A tail transfer is a jump. ESP is the current stack pointer, no
+/// continuation was pushed, argument 8 is zero and the cleanup is 0xffff,
+/// meaning unknown. Run until the function returns through argument 13.
 pub trait WordHost: Host {
     fn dispatch_words<const N: usize>(
         &mut self,

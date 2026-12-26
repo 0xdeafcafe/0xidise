@@ -140,6 +140,12 @@ impl Builder {
                 })
             }
             M::Sqrtss => self.emit(Op::Unary(Unary::F32QuietSqrt, right)),
+            M::Rcpss | M::Rsqrtss => self.intrinsic(
+                crate::ir::Intrinsic::Reciprocal {
+                    square_root: m == M::Rsqrtss,
+                },
+                &[right],
+            ),
             _ => {
                 let left = self.xmm(i.op0_register())?;
                 let op = match m {

@@ -20,6 +20,32 @@ impl From<TargetError> for () {
     fn from(_: TargetError) {}
 }
 
+/// Locked read-modify-write operations. `operand` is the other input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Atomic {
+    Add,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    CompareExchange { expected: u32 },
+}
+
+impl Atomic {
+    /// The word to store, before truncating it to the operand width.
+    pub fn apply(self, old: u32, operand: u32) -> u32 {
+        match self {
+            Self::Add => old.wrapping_add(operand),
+            Self::And => old & operand,
+            Self::Or => old | operand,
+            Self::Xor => old ^ operand,
+            Self::Exchange => operand,
+            Self::CompareExchange { expected } if old == expected => operand,
+            Self::CompareExchange { .. } => old,
+        }
+    }
+}
+
 /// Shared memory for generated functions that may write.
 ///
 /// Width is 1, 2 or 4 bytes. The adapter defines byte order, address mapping
@@ -90,6 +116,23 @@ pub trait Memory {
             self.write(start.wrapping_add(i.wrapping_mul(4)), 4, 0)?;
         }
         Ok(())
+    }
+
+    /// Apply one locked read-modify-write and return the previous word.
+    /// Store the result even if a comparison fails, as the processor does.
+    /// The default is indivisible only while `&mut self` is the sole access
+    /// to guest memory. Override it if other threads can reach that memory.
+    fn atomic(
+        &mut self,
+        address: u32,
+        width: u8,
+        operation: Atomic,
+        operand: u32,
+    ) -> Result<u32, Self::Error> {
+        let old = self.read(address, width)?;
+        let mask = u32::MAX >> (32 - 8 * u32::from(width));
+        self.write(address, width, operation.apply(old, operand) & mask)?;
+        Ok(old)
     }
 
     /// Order guest stores. Ordinary RAM uses a conservative host fence.

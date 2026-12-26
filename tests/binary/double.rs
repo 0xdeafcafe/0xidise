@@ -105,14 +105,11 @@ fn exact_double_moves_are_independent_of_rounding_but_narrowing_is_not() {
         profiled("[target.x87]\nexceptions='unmasked'", copy, &[]).skipped[&0x1000],
         "unsupported x87 exception mode"
     );
-    assert_eq!(
-        profiled("", &[0xdd, 0x19, 0xc3], &[]).skipped[&0x1000],
-        "unknown x87 input"
-    );
-    assert_eq!(
-        profiled("", &[0xdd, 0, 0xdd, 0x11, 0xc3], &[]).skipped[&0x1000],
-        "live x87 stack at boundary"
-    );
+    // fstp [ecx] takes ST(0) from the caller. fst [ecx] leaves it to return.
+    let t = profiled("", &[0xdd, 0x19, 0xc3], &[]);
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let t = profiled("", &[0xdd, 0, 0xdd, 0x11, 0xc3], &[]);
+    assert_eq!(t.extra_registers[&0x1000], ["st0"]);
 }
 
 #[test]
@@ -153,20 +150,15 @@ fn x87_leaf_calls_keep_extended_values_and_real_stack_accesses() {
     for helper in [&[0xff, 0xd0, 0xc3][..], &[0xd9, 0x28, 0xc3], &[0x50, 0xc3]] {
         assert_eq!(
             profiled("", &live, helper).skipped[&0x1000],
-            "live x87 stack at boundary"
+            "unsupported callee"
         );
     }
-    assert!(
-        profiled("[analysis]\nmax_call_depth=0", &live, &[0xc3])
-            .skipped
-            .contains_key(&0x1000)
-    );
     // The helper returns (2^24 + 1) in ST(0). Rounding at the boundary
     // would lose the 1 and produce zero after the caller's subtraction.
     let caller_code = [0xe8, 27, 0, 0, 0, 0xd8, 0x20, 0xd9, 0x19, 0xc3];
     let helper = [0xd9, 0x00, 0xd9, 0xe8, 0xde, 0xc1, 0xc3];
     let t = profiled("", &caller_code, &helper);
-    assert_eq!(t.skipped[&0x1020], "live x87 stack at boundary");
+    assert_eq!(t.extra_registers[&0x1020], ["st0"]);
     let entry = &t.graph.functions[&0x1000];
     let test = r#"
 struct Bus(usize,usize);
@@ -354,5 +346,5 @@ fn backward_edge_to_a_float_epilogue_does_not_create_a_loop_dependency() {
     let helper = [0xd9, 0x19, 0xc3]; // fstp [ecx]; ret
     let t = profiled("", &code, &helper);
     assert!(!t.graph.functions[&0x1000].calls_host);
-    assert_eq!(t.skipped[&0x1020], "unknown x87 input");
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
 }

@@ -153,7 +153,7 @@ impl Externals {
     }
 }
 
-pub(super) fn runtime(slots: &Slots, divides: bool, workspace: bool) -> String {
+pub(super) fn runtime(slots: &Slots, divides: bool, machine: bool, workspace: bool) -> String {
     let mut out = String::from(include_str!("hooks.rs"));
     if workspace {
         out.push_str("\nmod stubs;\nuse stubs::guest_stub;\n");
@@ -173,6 +173,9 @@ impl<E> From<DivideError> for HookError<E> {
 }
 "#,
         );
+    }
+    if machine {
+        out.push_str(include_str!("hooks_machine.rs"));
     }
     out.push_str("\npub struct Hooks<M: Memory, L: std::io::Write = std::io::Stderr> {\n    pub memory: M,\n    pub log: L,\n    guest: std::collections::BTreeMap<u32, GuestBinding<M>>,\n    configured_guest: std::collections::BTreeMap<u32, GuestBinding<M>>,\n");
     for sig in slots.values() {

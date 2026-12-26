@@ -42,6 +42,35 @@ impl Extended {
         Self::new(negative, 0x7fff, Self::ONE)
     }
 
+    pub fn from_parts(significand: u64, sign_exponent: u32) -> Self {
+        Self {
+            sign_exp: sign_exponent as u16,
+            significand,
+        }
+    }
+    pub fn significand(self) -> u64 {
+        self.significand
+    }
+    pub fn sign_exponent(self) -> u32 {
+        self.sign_exp.into()
+    }
+
+    /// The ten bytes FSTP m80 writes, in increasing address order.
+    pub fn to_bytes(self) -> [u8; 10] {
+        let mut bytes = [0; 10];
+        bytes[..8].copy_from_slice(&self.significand.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.sign_exp.to_le_bytes());
+        bytes
+    }
+    pub fn from_bytes(bytes: [u8; 10]) -> Self {
+        let mut significand = [0; 8];
+        significand.copy_from_slice(&bytes[..8]);
+        Self {
+            sign_exp: u16::from_le_bytes([bytes[8], bytes[9]]),
+            significand: u64::from_le_bytes(significand),
+        }
+    }
+
     pub fn abs(mut self) -> Self {
         self.sign_exp &= 0x7fff;
         self

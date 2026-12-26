@@ -12,11 +12,13 @@ mod join;
 mod loops;
 mod packed;
 mod probe;
+mod processor;
 mod scalar;
 mod stack_helper;
 mod thunk;
+pub(super) mod transfer;
 mod x87;
-mod xmm_input;
+pub(super) mod xmm_input;
 use super::profile::{self, ControlChange, Direction, Profile, Target};
 use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
 use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, OpKind, Register};
@@ -33,10 +35,17 @@ pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, 
 #[derive(Default)]
 pub(super) struct Abi {
     // Replay the same lowering when compacting the signature.
+    loop_exits: bool,
+    share_tails: bool,
     leaf_outputs: bool,
     pub(super) fp_contract: (u8, u8),
     volatile: u8,
     xmm_preserved: u32,
+    // Lanes returned after the integer registers, low bit first. Each one
+    // is defined on every exit.
+    pub xmm_outputs: u32,
+    // Highest number of live x87 slots, including inputs.
+    fp_peak: u8,
     // None uses the original eight-word signature. Otherwise bits select
     // demanded words in XMM0..7 (low word first), then FS and GS bases.
     extra_inputs: Option<u64>,
@@ -51,6 +60,18 @@ pub(super) struct Context<'a> {
     pub image: Option<&'a super::image::Image<'a>>,
     pub frame_bytes: u32,
     pub fp_contract: (u8, u8),
+    pub xmm_outputs: u32,
+    // Explicit state exchanged at individual host calls.
+    pub states: Option<&'a BTreeMap<u32, transfer::Site>>,
+    // XMM lanes that each function reads before writing them.
+    pub vectors: Option<&'a BTreeMap<u32, u32>>,
+    // Where the instruction at `pc` would have found its missing input.
+    pub lost: Lost,
+    // Set when `states` already holds every choice made by the first lift.
+    pub settled: bool,
+    pub sites: BTreeMap<u32, transfer::Site>,
+    // Direct callees, linked or not. A change to one invalidates this body.
+    pub linked: BTreeSet<u32>,
     pub loop_cleanup: Option<(u32, u16)>,
     in_case: bool,
     continuations: usize,
@@ -64,6 +85,8 @@ pub(super) struct Context<'a> {
     pub missing_lanes: Option<u32>,
     pub depth_boundary: Option<(u32, u16)>,
     pub indirect: bool,
+    // Set by a refusal that only a guest host can resolve.
+    pub wants_host: bool,
     pub indirect_sites: BTreeMap<u32, u16>,
     pub pushed: BTreeMap<u32, u16>,
     pub push_starts: BTreeMap<u32, Option<u32>>,
@@ -77,13 +100,61 @@ pub(super) struct Context<'a> {
     budget: usize,
 }
 
+/// Snapshot of missing floating-point state before the current instruction.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Lost {
+    /// Lanes without a value.
+    pub lanes: u32,
+    /// Call that last discarded each XMM register, or zero.
+    pub xmm: [u32; 8],
+    /// Last call since entry, or zero.
+    pub call: u32,
+    pub depth: u8,
+}
+
 impl<'a> Context<'a> {
+    /// A translated callee tells its host form which state matters. The
+    /// final lift replays the choice, since more callees are known by then.
+    fn exchange(&self, pc: u32, target: Option<u32>) -> transfer::Site {
+        let mut site = self.site(pc);
+        if !self.settled
+            && let Some(abi) = target.and_then(|t| self.callees.get(&t))
+        {
+            let (incoming, outgoing) = abi.fp_contract;
+            if incoming | outgoing != 0 {
+                site.x87 = outgoing as i8 - incoming as i8;
+            }
+            site.xmm |= abi.xmm_outputs != 0;
+        }
+        if !self.settled
+            && let Some(&needs) = target.and_then(|t| self.vectors?.get(&t))
+        {
+            site.needs = needs;
+            site.xmm |= needs != 0;
+        }
+        site
+    }
+
+    pub(super) fn site(&self, pc: u32) -> transfer::Site {
+        self.states
+            .and_then(|m| m.get(&pc))
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn new(callees: &'a BTreeMap<u32, Abi>, outputs: [bool; 7], profile: &'a Profile) -> Self {
         Self {
             image: None,
             loop_cleanup: None,
             frame_bytes: 0,
             fp_contract: (0, 0),
+            xmm_outputs: 0,
+            states: None,
+            vectors: None,
+            lost: Lost::default(),
+            settled: false,
+            sites: BTreeMap::new(),
+            linked: BTreeSet::new(),
             in_case: false,
             continuations: 0,
             loop_exits: false,
@@ -96,6 +167,7 @@ impl<'a> Context<'a> {
             missing_lanes: None,
             depth_boundary: None,
             indirect: false,
+            wants_host: false,
             indirect_sites: BTreeMap::new(),
             pushed: BTreeMap::new(),
             push_starts: BTreeMap::new(),
@@ -113,6 +185,52 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// The guest function linked at this call. None means that a host runs it.
+    pub fn linked_at(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<u32> {
+        let i = code.get(&pc)?;
+        let target = i.near_branch32();
+        (i.code() == Code::Call_rel32_32
+            && self.bridge(pc, target).is_none()
+            && self.callees.contains_key(&target))
+        .then_some(target)
+    }
+
+    /// Lanes this body already receives from a linked callee.
+    pub fn returned_lanes(&self, target: u32) -> u32 {
+        self.callees.get(&target).map_or(0, |abi| abi.xmm_outputs)
+    }
+
+    /// Declared imports return only EAX. Their other state stays unknown.
+    pub fn is_import(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> bool {
+        code.get(&pc)
+            .and_then(|i| import_slot(i, code))
+            .is_some_and(|slot| self.slots.is_some_and(|s| s.contains_key(&slot)))
+    }
+
+    /// Lanes that the instruction at `pc` needed and could not find.
+    pub fn missing_xmm(&self, code: &BTreeMap<u32, Instruction>) -> u32 {
+        let Some(i) = code.get(&self.pc) else {
+            return 0;
+        };
+        let needed = match i.flow_control() {
+            iced_x86::FlowControl::Return => self.xmm_outputs,
+            iced_x86::FlowControl::Next => {
+                xmm_input::reads(i, &mut iced_x86::InstructionInfoFactory::new())
+            }
+            _ => self
+                .linked_at(code, self.pc)
+                .and_then(|target| self.callees[&target].extra_inputs)
+                .map_or_else(
+                    || {
+                        let target = (i.code() == Code::Call_rel32_32).then(|| i.near_branch32());
+                        self.exchange(self.pc, target).needs
+                    },
+                    |mask| mask as u32,
+                ),
+        };
+        needed & self.lost.lanes
+    }
+
     fn indirect_cleanup(&self, pc: u32) -> u16 {
         self.host_sites
             .and_then(|m| m.get(&pc))
@@ -127,12 +245,13 @@ impl<'a> Context<'a> {
             .copied()
     }
 
-    fn finish(&mut self, state: State, cleanup: u16, fp: Vec<Value>) -> Exit {
+    // No cleanup means an exit through a target that nobody has inspected.
+    fn finish(&mut self, state: State, cleanup: Option<u16>, fp: Vec<Value>) -> Result<Exit> {
         self.abi.volatile |= state.volatile;
         self.abi.cleanup = if self.saw_return {
-            self.abi.cleanup.filter(|&n| n == cleanup)
+            self.abi.cleanup.filter(|&n| Some(n) == cleanup)
         } else {
-            Some(cleanup)
+            cleanup
         };
         self.abi.direction = if self.saw_return && self.abi.direction != state.direction {
             Direction::Unknown
@@ -148,9 +267,14 @@ impl<'a> Context<'a> {
                 values.push(value);
             }
         }
+        for (lane, value) in state.xmm.iter().flatten().enumerate() {
+            if self.xmm_outputs & (1 << lane) != 0 {
+                values.push(value.ok_or("unknown XMM input")?);
+            }
+        }
         values.extend(fp);
         let pointer = state.regs[4];
-        if values.len() == 1 {
+        Ok(if values.len() == 1 {
             Exit::ReturnWithStack {
                 value: values[0],
                 pointer,
@@ -160,7 +284,7 @@ impl<'a> Context<'a> {
                 values,
                 pointer: Some(pointer),
             }
-        }
+        })
     }
 }
 
@@ -169,7 +293,14 @@ pub(super) fn lift(
     code: &BTreeMap<u32, Instruction>,
     cx: &mut Context<'_>,
 ) -> Result<Function> {
-    cx.abi.leaf_outputs = cx.callees.get(&entry).is_some_and(|abi| abi.leaf_outputs);
+    // An accepted body has one known strategy. Trying the others first could
+    // stop at a different error now that more callees are known.
+    if let Some(known) = cx.callees.get(&entry) {
+        cx.abi.leaf_outputs = known.leaf_outputs;
+        cx.loop_exits = known.loop_exits;
+        cx.share_tails = known.share_tails;
+        return with_inputs(entry, code, cx);
+    }
     let mut result = with_inputs(entry, code, cx);
     // Resolve a known stack deficit first. Retrying with a fresh CFG here
     // would discard the call site's cleanup before the linker can check it.
@@ -206,6 +337,8 @@ pub(super) fn lift(
         cx.abi.leaf_outputs = true;
         result = with_inputs(entry, code, cx);
     }
+    cx.abi.loop_exits = cx.loop_exits;
+    cx.abi.share_tails = cx.share_tails;
     result
 }
 
@@ -225,6 +358,8 @@ pub(super) fn check_proposal(
     let trial = |shape| {
         let mut next = Context::new(cx.callees, cx.abi.outputs, cx.profile);
         next.fp_contract = shape;
+        next.xmm_outputs = cx.xmm_outputs;
+        next.states = cx.states;
         next.image = cx.image;
         next.slots = cx.slots;
         next.headers = cx.headers;
@@ -271,6 +406,11 @@ fn with_inputs(
     if let Some(known) = cx.callees.get(&entry) {
         return lower(entry, code, cx, known.extra_inputs.is_some());
     }
+    // A distinct argument count keeps these linked calls apart from the
+    // ten-word host form.
+    if cx.fp_contract.0 != 0 {
+        return lower(entry, code, cx, true);
+    }
     let result = lower(entry, code, cx, false);
     match result {
         Err("unknown XMM input") if cx.profile.analysis.xmm_inputs => {}
@@ -287,7 +427,14 @@ impl Context<'_> {
         *self = Context {
             image: self.image,
             frame_bytes: self.frame_bytes,
+            // A rejected attempt also depended on the callees it saw.
+            linked: std::mem::take(&mut self.linked),
+            sites: std::mem::take(&mut self.sites),
             fp_contract: self.fp_contract,
+            xmm_outputs: self.xmm_outputs,
+            states: self.states,
+            vectors: self.vectors,
+            settled: self.settled,
             slots: self.slots,
             headers: self.headers,
             bridges: self.bridges,
@@ -368,6 +515,7 @@ fn lower(
         }
     }
     cx.abi.fp_contract = cx.fp_contract;
+    cx.abi.xmm_outputs = cx.xmm_outputs;
     let fp = x87::Stack::entry(inputs.len(), cx.fp_contract.0)?;
     for n in 0..cx.fp_contract.0 {
         inputs.push((format!("st{n}"), Type::F80));
@@ -378,7 +526,10 @@ fn lower(
         regs: std::array::from_fn(Value::Slot),
         direction: cx.profile.target.direction,
         xmm,
+        lost: [0; 8],
         fp,
+        fp_peak: cx.fp_contract.0,
+        fp_call: 0,
         status_ax: None,
         region: None,
         next: inputs.len(),
@@ -408,9 +559,13 @@ struct State {
     segment_bases: [Option<Value>; 2],
     direction: Direction,
     xmm: [[Option<Value>; 4]; 8],
+    // Instruction that left each register undefined.
+    lost: [u32; 8],
     fp: x87::Stack,
-    // FNSTSW only exposes known condition bits. Other AX bits (e.g.
-    // sticky exceptions) must not be read before AX is redefined.
+    fp_peak: u8,
+    fp_call: u32,
+    // The comparison behind the condition bits in AH. EAX holds the whole
+    // word, but a direct test needs none of the host-supplied bits.
     status_ax: Option<(Value, Value)>,
     region: Option<loops::Region>,
     next: usize,
@@ -454,7 +609,28 @@ pub(super) fn direct_branch(i: &Instruction) -> bool {
         && i.op0_kind() == OpKind::NearBranch32
 }
 
+impl Abi {}
+
 impl State {
+    fn missing(&self) -> Lost {
+        let mut lost = Lost {
+            lanes: 0,
+            xmm: self.lost,
+            call: self.fp_call,
+            depth: self.fp.depth(),
+        };
+        for (n, lane) in self.xmm.iter().flatten().enumerate() {
+            lost.lanes |= u32::from(lane.is_none()) << n;
+        }
+        lost
+    }
+
+    /// An opaque call leaves every lane undefined.
+    fn clobber(&mut self, pc: u32) {
+        self.xmm = [[None; 4]; 8];
+        self.lost = [pc; 8];
+    }
+
     fn check_volatile(&mut self, i: &Instruction) -> Result<()> {
         if self.volatile == 0 && self.status_ax.is_none() {
             return Ok(());
@@ -463,17 +639,18 @@ impl State {
         let mut info = iced_x86::InstructionInfoFactory::new();
         for used in info.info(i).used_registers() {
             let bit = match used.register().full_register32() {
-                Register::EAX if self.status_ax.is_some() => {
-                    if x87::status_mask(i).is_some() || i.mnemonic() == M::Sahf {
-                        continue;
-                    }
-                    if matches!(used.register(), Register::AX | Register::EAX)
-                        && used.access() == iced_x86::OpAccess::Write
+                Register::EAX => {
+                    // AH keeps the projected condition bits until a write.
+                    if !matches!(
+                        used.access(),
+                        iced_x86::OpAccess::Read
+                            | iced_x86::OpAccess::CondRead
+                            | iced_x86::OpAccess::NoMemAccess
+                    ) && used.register() != Register::AL
                     {
-                        defined |= 1;
-                        continue;
+                        self.status_ax = None;
                     }
-                    return Err("unavailable x87 status bits");
+                    continue;
                 }
                 Register::ECX => 2,
                 Register::EDX => 4,
@@ -487,9 +664,6 @@ impl State {
             } else {
                 return Err("unavailable volatile register after external call");
             }
-        }
-        if defined & 1 != 0 {
-            self.status_ax = None;
         }
         self.volatile &= !defined;
         Ok(())
@@ -517,6 +691,8 @@ impl State {
         let mut receiver_at = None;
         let exit = loop {
             cx.pc = pc;
+            cx.abi.fp_peak = cx.abi.fp_peak.max(b.state.fp_peak);
+            cx.lost = b.state.missing();
             if let Some(region) = b.state.region {
                 if region.is_header(pc) && path.contains(&pc) {
                     break region.resume(b.state, pc)?;
@@ -549,7 +725,7 @@ impl State {
                 return Err("invalid 32-bit instruction");
             }
             let comparison = compare::decode(i);
-            if i.has_lock_prefix()
+            if (i.has_lock_prefix() && !processor::lockable(i))
                 || (i.has_repne_prefix() && comparison.is_none())
                 // Only explicit data operands go through Builder::address.
                 // Never reinterpret a segmented import slot as a flat address.
@@ -573,8 +749,9 @@ impl State {
                     return Err("unavailable callee");
                 }
             }
-            if let Some(reason) =
-                ControlChange::detect(i.mnemonic()).and_then(ControlChange::blocker)
+            if i.mnemonic() != M::Ldmxcsr
+                && let Some(reason) =
+                    ControlChange::detect(i.mnemonic()).and_then(ControlChange::blocker)
             {
                 return Err(reason);
             }
@@ -605,9 +782,6 @@ impl State {
             }
             // ReturnWithStack observes ESP immediately before the return.
             if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
-                if b.state.status_ax.is_some() {
-                    return Err("unavailable x87 status at return");
-                }
                 let cleanup = if i.code() == Code::Retnd {
                     0
                 } else {
@@ -622,12 +796,12 @@ impl State {
                 {
                     return Err("unavailable EDX result after external call");
                 }
-                break cx.finish(b.state, cleanup, fp);
+                break cx.finish(b.state, Some(cleanup), fp)?;
             }
             if i.mnemonic() == M::Call {
-                if b.state.status_ax.is_some() {
-                    return Err("unavailable x87 status at call");
-                }
+                // EAX already holds the complete word. Its known condition
+                // bits do not describe whatever the callee returns.
+                b.state.status_ax = None;
                 if float_call::inline(&mut b, i, code, cx) {
                     pushed = 0;
                     pc = i.next_ip32();
@@ -637,10 +811,10 @@ impl State {
                     let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
                     break arms.join(next);
                 }
-                b.state.fp.balanced()?;
                 if let Some(slot) = import_slot(i, code)
                     && let Some(sig) = cx.slots.and_then(|slots| slots.get(&slot))
                 {
+                    b.state.fp.balanced()?;
                     if b.state.direction != Direction::Forward {
                         return Err("external call requires forward direction");
                     }
@@ -657,7 +831,7 @@ impl State {
                         b.state.regs[4] = b.bin(B::Add, sp, sig.cleanup().into());
                     }
                     b.state.flags = None;
-                    b.state.xmm = [[None; 4]; 8];
+                    b.state.clobber(pc);
                     b.state.fp.comparison = None;
                     b.state.volatile = 6;
                     b.state.regs[0] = Value::Slot(b.state.next);
@@ -671,7 +845,10 @@ impl State {
                 }
                 let thunk = if cx.indirect
                     && i.code() == Code::Call_rel32_32
-                    && !cx.callees.contains_key(&i.near_branch32())
+                    && cx
+                        .callees
+                        .get(&i.near_branch32())
+                        .is_none_or(|abi| abi.cleanup.is_none())
                 {
                     thunk::forwarder(code, i.near_branch32())
                 } else {
@@ -702,13 +879,13 @@ impl State {
                     cx.bridge(pc, target)
                 };
                 if let Some(cleanup) = cleanup {
-                    if !indirect
-                        && cx
-                            .callees
-                            .get(&target)
-                            .is_some_and(|abi| abi.fp_contract != (0, 0))
-                    {
-                        return Err("guest bridge cannot carry x87 values");
+                    if !indirect {
+                        cx.linked.insert(target);
+                    }
+                    // A known callee fixes the state its host form exchanges.
+                    let state = cx.exchange(pc, (!indirect).then_some(target));
+                    if !indirect && !cx.settled {
+                        cx.sites.insert(pc, state);
                     }
                     // The host gets the actual register file at callee entry,
                     // the continuation and the checked stack delta. It must
@@ -776,23 +953,23 @@ impl State {
                     if cleanup != 0 {
                         b.state.regs[4] = b.bin(B::Add, sp, u32::from(cleanup).into());
                     }
-                    b.state.flags = None;
-                    b.state.xmm = [[None; 4]; 8];
-                    b.state.fp.comparison = None;
-                    frame::host_results(
-                        &mut b.state,
+                    // The callee's frame starts at the pushed address.
+                    let (results, resume) = b.host_call(
                         &mut arguments,
+                        state,
+                        indirect.then_some(pc),
                         cx.profile.target.preserve_host_ebp,
-                    );
-                    if indirect {
-                        arguments.resize(11, 0u32.into());
-                        arguments.push(pc.into());
+                    )?;
+                    if !state.xmm {
+                        b.state.lost = [pc; 8];
                     }
+                    b.state.fp_call = pc;
                     let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
+                    let next = resume.before(next);
                     break Exit::CallMany {
                         target: destination,
                         arguments,
-                        results: vec![Type::U32; RESULTS.len()],
+                        results,
                         next: Box::new(next),
                     };
                 }
@@ -800,10 +977,20 @@ impl State {
                     cx.missing = Some(target);
                     return Err("unavailable callee");
                 };
-                // Word calls cannot supply a missing extended input.
-                if callee.fp_contract.0 != 0 {
-                    return Err("unavailable x87 argument");
+                cx.linked.insert(target);
+                // The callee owns only its declared inputs. Values below them
+                // stay put if the physical stack cannot overflow.
+                let (incoming, outgoing) = callee.fp_contract;
+                let kept = b
+                    .state
+                    .fp
+                    .depth()
+                    .checked_sub(incoming)
+                    .ok_or("unavailable x87 argument")?;
+                if kept + callee.fp_peak.max(outgoing) > 8 {
+                    return Err("x87 stack overflow");
                 }
+                let live = b.state.fp.live()?;
                 // The linked callee was compiled under the same entry assumptions.
                 let expected = cx.profile.target.direction;
                 if expected != Direction::Unknown && b.state.direction != expected {
@@ -830,14 +1017,14 @@ impl State {
                             cx.missing_lanes = Some(target);
                         }
                     })?;
+                arguments.extend(&live[..usize::from(incoming)]);
                 // The callee balances its own frame. RET consumes the saved
                 // address, then optionally discards arguments on the stack.
                 if cleanup != 0 {
                     b.state.regs[4] = b.bin(B::Add, sp, u32::from(cleanup).into());
                 }
                 b.state.flags = None;
-                xmm_input::retain(&mut b.state, callee.xmm_preserved);
-                b.state.fp.comparison = None;
+                xmm_input::retain(&mut b.state, callee.xmm_preserved, [pc; 8]);
                 let mut results = Vec::new();
                 for (n, reg) in RESULTS.into_iter().enumerate() {
                     if callee.outputs[n] {
@@ -848,14 +1035,23 @@ impl State {
                         results.push(Type::U32);
                     }
                 }
-                if callee.fp_contract.1 != 0 {
-                    b.state.fp = x87::Stack::entry(b.state.next, callee.fp_contract.1)?;
-                    b.state.next += usize::from(callee.fp_contract.1);
-                    results.extend(std::iter::repeat_n(
-                        Type::F80,
-                        usize::from(callee.fp_contract.1),
-                    ));
+                for (n, lane) in b.state.xmm.iter_mut().flatten().enumerate() {
+                    if callee.xmm_outputs & (1 << n) != 0 {
+                        *lane = Some(Value::Slot(b.state.next));
+                        b.state.next += 1;
+                        results.push(Type::U32);
+                    }
                 }
+                let mut stack = Vec::new();
+                for _ in 0..outgoing {
+                    stack.push(Value::Slot(b.state.next));
+                    b.state.next += 1;
+                    results.push(Type::F80);
+                }
+                stack.extend(&live[usize::from(incoming)..]);
+                b.state.fp = x87::Stack::holding(&stack)?;
+                b.state.fp_peak = b.state.fp_peak.max(kept + callee.fp_peak.max(outgoing));
+                b.state.fp_call = pc;
                 let next = Box::new(b.state.continuation(code, i.next_ip32(), path, depth, cx)?);
                 let target = target.into();
                 break if results.len() == 1 {
@@ -933,11 +1129,34 @@ impl State {
                     no: Box::new(no),
                 };
             }
-            if i.code() == Code::Jmp_rm32 && cx.profile.analysis.jump_tables {
-                break b.indexed_dispatch(i, code, path, depth, cx)?;
+            if i.code() == Code::Jmp_rm32 {
+                if cx.profile.analysis.jump_tables
+                    && let Some(cases) = b.indexed_targets(i, &path, cx)
+                {
+                    break b.indexed_dispatch(i, &cases, code, path, depth, cx)?;
+                }
+                let target = b.operand(i, 0)?;
+                let transfer = Builder {
+                    state: b.state,
+                    ops: vec![],
+                }
+                .tail_transfer(target, pc, cx)?;
+                b.ops.extend(transfer.ops);
+                break transfer.exit;
             }
             let before = b.state.regs[4];
             b.instruction(i, &cx.profile.target)?;
+            // Only a debugger continues past the last decoded instruction.
+            // Give the host the next address instead of guessing.
+            if i.mnemonic() == M::Int3 && !code.contains_key(&i.next_ip32()) {
+                let transfer = Builder {
+                    state: b.state,
+                    ops: vec![],
+                }
+                .tail_transfer(i.next_ip32().into(), pc, cx)?;
+                b.ops.extend(transfer.ops);
+                break transfer.exit;
+            }
             receiver_at = (matches!(i.mnemonic(), M::Mov | M::Lea)
                 && i.op0_register() == Register::ECX
                 && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory))
@@ -1036,6 +1255,11 @@ enum Flags {
     Computed(carry::Computed),
     Multiply(Value),
     Carry(bool),
+    // BSF and BSR define ZF only. BT defines CF only.
+    Zero(Value),
+    Bit(Value),
+    // SAHF from an ordinary AH.
+    Low(Value),
 }
 
 #[derive(Clone, Copy)]
@@ -1228,6 +1452,32 @@ impl Builder {
                     _ => Err("undefined multiply flags"),
                 };
             }
+            Flags::Zero(set) | Flags::Bit(set) => {
+                let zero = matches!(self.state.flags, Some(Flags::Zero(_)));
+                return match (cc, zero) {
+                    (C::e, true) | (C::b, false) => Ok(set),
+                    (C::ne, true) | (C::ae, false) => Ok(self.emit(Op::Unary(Unary::Not, set))),
+                    _ => Err("undefined bit test flags"),
+                };
+            }
+            Flags::Low(bits) => {
+                let (mask, set) = match cc {
+                    C::b => (1, true),
+                    C::ae => (1, false),
+                    C::e => (0x40, true),
+                    C::ne => (0x40, false),
+                    C::be => (0x41, true),
+                    C::a => (0x41, false),
+                    C::p => (4, true),
+                    C::np => (4, false),
+                    C::s => (0x80, true),
+                    C::ns => (0x80, false),
+                    _ => return Err("unknown condition flags"),
+                };
+                let bits = self.bin(B::And, bits, Value::Literal(Type::U8, mask));
+                let op = if set { B::Ne } else { B::Eq };
+                return Ok(self.bin(op, bits, Value::Literal(Type::U8, 0)));
+            }
             Flags::Carry(carry) => {
                 return match cc {
                     C::b | C::ae => {
@@ -1313,11 +1563,29 @@ impl Builder {
 
     fn instruction(&mut self, i: &Instruction, target: &Target) -> Result<()> {
         let m = i.mnemonic();
+        if i.has_lock_prefix() || (m == M::Xchg && (0..2).any(|n| i.op_kind(n) == OpKind::Memory)) {
+            return self.locked(i);
+        }
         match m {
             // PREFETCHh is an ignorable cache hint. A guest memory read would
-            // introduce faults and device effects. LOCK is rejected above.
+            // introduce faults and device effects.
             M::Nop | M::Prefetchnta | M::Prefetcht0 | M::Prefetcht1 | M::Prefetcht2 => {}
             M::Xadd | M::Cmpxchg => self.exchange(i)?,
+            M::Rdtsc => self.timestamp(),
+            M::Int3 => self.effect(crate::ir::Intrinsic::Breakpoint, &[i.ip32().into()]),
+            M::In | M::Out => self.port(i)?,
+            M::Bsf | M::Bsr => self.bit_scan(i)?,
+            M::Bt | M::Bts | M::Btr | M::Btc => self.bit_test(i)?,
+            M::Stmxcsr | M::Ldmxcsr => {
+                let word = self.place(i, 0)?;
+                if m == M::Stmxcsr {
+                    let value = self.intrinsic(crate::ir::Intrinsic::ReadMxcsr, &[]);
+                    self.write(word, value);
+                } else {
+                    let value = self.read(word);
+                    self.effect(crate::ir::Intrinsic::WriteMxcsr, &[value]);
+                }
+            }
             M::Lodsb | M::Lodsw | M::Lodsd => self.load_string(i)?,
             M::Div | M::Idiv => self.divide(i)?,
             M::Sfence => self.ops.push(Op::StoreFence),
@@ -1338,8 +1606,15 @@ impl Builder {
                 );
             }
             M::Sahf => {
-                let (a, b) = self.state.status_ax.ok_or("unknown x87 comparison")?;
-                self.state.flags = Some(Flags::X87Status(a, b));
+                self.state.flags = Some(if let Some((a, b)) = self.state.status_ax {
+                    Flags::X87Status(a, b)
+                } else {
+                    Flags::Low(self.read(Place::Reg {
+                        index: 0,
+                        ty: Type::U8,
+                        shift: 8,
+                    }))
+                });
             }
             M::Clc | M::Stc => self.state.flags = Some(Flags::Carry(m == M::Stc)),
             M::Cld => self.state.direction = Direction::Forward,
@@ -1363,6 +1638,8 @@ impl Builder {
             | M::Mulps
             | M::Divps
             | M::Sqrtps
+            | M::Rcpps
+            | M::Rsqrtps
             | M::Cmpps
             | M::Minps
             | M::Maxps => self.packed(i, target.sse)?,
@@ -1378,6 +1655,8 @@ impl Builder {
             | M::Subss
             | M::Mulss
             | M::Divss
+            | M::Rcpss
+            | M::Rsqrtss
             | M::Sqrtss => self.scalar(i, target.sse)?,
             M::Pushad => {
                 // Snapshot all eight registers before the first decrement.
@@ -1553,23 +1832,11 @@ impl Builder {
                     _ => B::Sub,
                 };
                 let result = self.bin(op, left, right);
-                let flags = IntegerFlags {
-                    op,
-                    left,
-                    right,
-                    result,
-                    ty,
-                    preserves_carry: matches!(m, M::Inc | M::Dec),
-                };
-                self.state.flags = Some(
-                    if flags.preserves_carry
-                        && let Ok(carry) = self.condition(C::b)
-                    {
-                        Flags::Increment(flags, carry)
-                    } else {
-                        Flags::Integer(flags)
-                    },
-                );
+                if matches!(m, M::Inc | M::Dec) {
+                    self.step_flags(op, left, right, result, ty);
+                } else {
+                    self.integer_flags(op, left, right, result, ty);
+                }
                 if !matches!(m, M::Cmp | M::Test) {
                     self.write(dst, result);
                 }
@@ -1883,10 +2150,9 @@ mod tests {
             &[0xff, 0xe0],                      // indirect jump
             &[0x74, 0, 0xc3],                   // unknown entry flags
             &[0x85, 0xc0, 0x74, 1, 0xc3],       // missing taken path
-            &[0x85, 0xc0, 0x74, 1, 0xcc, 0xc3], // unsupported fallthrough
+            &[0x85, 0xc0, 0x74, 1, 0xf4, 0xc3], // unsupported fallthrough
             &[0x64, 0xa4, 0xc3],                // implicit FS string source
             &[0x67, 0x8b, 0x00, 0xc3],          // 16-bit addressing
-            &[0xf0, 0xff, 0x00, 0xc3],          // locked increment
             &[0x66, 0xc3],                      // 16-bit return
         ] {
             assert!(lower(bytes).is_err(), "{bytes:x?}");

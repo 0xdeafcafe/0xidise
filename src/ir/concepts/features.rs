@@ -91,6 +91,7 @@ impl Graph {
                 | Op::Wide { .. }
                 | Op::CheckFrame { .. }
                 | Op::CheckTarget { .. }
+                | Op::Intrinsic(..)
                 | Op::StoreFence => {
                     return None;
                 }

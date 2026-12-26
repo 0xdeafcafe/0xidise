@@ -263,6 +263,9 @@ impl LinkedGraph {
         if self.functions.values().any(RustFunction::uses_extended) {
             runtime.push_str(super::EXTENDED_SOURCE);
         }
+        if self.functions.values().any(|f| f.uses_machine) {
+            runtime.push_str(super::MACHINE_SOURCE);
+        }
         if host {
             runtime.push_str(HOST_SOURCE);
             if let Some((source, extra)) = hooks {
@@ -791,6 +794,12 @@ impl Unit<'_> {
                     }
                     if f.divides {
                         uses.insert("::ox_runtime::DivideError".to_owned());
+                    }
+                    if f.uses_machine {
+                        uses.insert("::ox_runtime::Machine".to_owned());
+                    }
+                    for name in f.support_types() {
+                        uses.insert(format!("::ox_runtime::{name}"));
                     }
                     if f.uses_wide_memory {
                         uses.insert("::ox_runtime::WideMemory".to_owned());

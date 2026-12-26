@@ -10,7 +10,8 @@ fn forwarding_jump_reads_the_live_slot_after_pushing_the_continuation() {
     assert!(profiled("", &code, &stub).skipped.contains_key(&0x1000));
     let t = profiled(HOST, &code, &stub);
     assert_eq!(t.indirect_sites.get(&(0x1000, 0x1002)), Some(&4));
-    assert!(t.skipped.contains_key(&0x1020));
+    // The forwarder itself also exports, as a tail transfer to the host.
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
     let test = r#"
 struct Bus { step:usize, stop:usize, saved:u32 }
 impl Bus {
@@ -111,8 +112,9 @@ fn forwarding_argument_write_back_stays_observable() {
     let t = profiled(HOST, &code, &stub);
     assert_eq!(t.indirect_sites.get(&(0x1000, 0x1002)), Some(&4));
     // Count actual translated stores, excluding the adapter's default methods.
+    // Two belong to the caller, one to its inlined stub and one to the stub.
     let source = t.graph.source();
-    assert_eq!(source.matches(".write(").count(), 3);
+    assert_eq!(source.matches(".write(").count(), 4);
     stub[7] = 0; // A store to the continuation cannot be ignored.
     assert!(profiled(HOST, &code, &stub).skipped.contains_key(&0x1000));
 }

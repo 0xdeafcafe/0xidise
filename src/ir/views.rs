@@ -173,6 +173,7 @@ impl Evidence {
                 | Op::CheckFrame { .. }
                 | Op::CheckTarget { .. }
                 | Op::StoreFence => continue,
+                Op::Intrinsic(op, _) if !op.produces_value() => continue,
                 Op::Load { ty: Type::U32, .. } => {
                     let s = Site {
                         typed_pointer: false,

@@ -14,8 +14,8 @@ fn x87_contracts_preserve_integer_results_memory_and_faults() {
     image[0x120..0x123].copy_from_slice(&[0xd9, 0x19, 0xc3]); // fstp [ecx]; ret
 
     let baseline = translate(&image).unwrap();
-    assert_eq!(baseline.skipped[&0x1000], "live x87 stack at boundary");
-    assert_eq!(baseline.skipped[&0x1020], "unknown x87 input");
+    // The stack depths alone already prove both contracts.
+    assert!(baseline.skipped.is_empty(), "{:?}", baseline.skipped);
 
     let t = translate_with_profile(&image, &Profile::from_toml(ON).unwrap()).unwrap();
     assert!(t.skipped.is_empty(), "{:?}", t.skipped);
@@ -109,7 +109,7 @@ fn unseen_interleaved_integer_and_x87_arithmetic() {
     let mut test = String::from("fn main(){ for x in [i32::MIN,-91,0,17,16777217,i32::MAX] {\n");
     let mut recovered = 0;
     for (i, id) in entries.iter().enumerate() {
-        assert_eq!(baseline.skipped[id], "live x87 stack at boundary");
+        assert_eq!(baseline.extra_registers[id], ["st0"]);
         let Some(f) = t.graph.functions.get(id) else {
             assert!(t.skipped.contains_key(id));
             continue;
@@ -151,17 +151,18 @@ fn unseen_interleaved_integer_and_x87_arithmetic() {
 }
 
 #[test]
-fn a_word_host_cannot_transport_an_extended_result() {
-    // At depth zero the call cannot inline or link. Falling back to a
-    // word-only host here would silently drop the producer's return.
+fn a_word_host_returns_an_extended_result_in_the_wide_form() {
+    // At depth zero the call cannot inline or link. The host form must
+    // carry the producer's ST(0) and never drop it.
     let t = profiled(
         &format!("{ON}\nbridge_calls=true\nmax_call_depth=0"),
         &[0xe8, 27, 0, 0, 0, 0xc3],
         &[0xd9, 0xe8, 0xc3],
     );
     assert!(t.graph.functions.contains_key(&0x1020));
-    assert!(t.skipped.contains_key(&0x1000));
-    assert!(t.graph.boundaries.is_empty());
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.extra_registers[&0x1000], ["st0"]);
+    assert!(t.source().contains("dispatch_words::<10>"));
 }
 
 #[test]

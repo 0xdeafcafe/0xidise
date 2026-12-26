@@ -14,7 +14,6 @@ pub struct Linker {
     pub(super) learned_cleanup: bool,
     pub(super) structure: Option<std::sync::Arc<StringIndex>>,
     tail_loops: bool,
-    extended_roots: bool,
     host_signatures: BTreeSet<(u32, usize)>,
     host_arity: Option<usize>,
     pub(super) word_calls: bool,
@@ -35,6 +34,7 @@ pub(super) struct Signature {
     pub calls: bool,
     pub word_calls: bool,
     pub wide: bool,
+    pub machine: bool,
     pub divides: bool,
     pub checks_frame: bool,
     pub checks_target: bool,
@@ -145,7 +145,11 @@ fn transfers(block: &Block, out: &mut Vec<Edge>) {
                 kind: Transfer::Call,
                 target: *target,
                 arity: arguments.len(),
-                last: arguments.last().copied(),
+                last: if state_arity(arguments.len()) {
+                    arguments.get(11).copied()
+                } else {
+                    arguments.last().copied()
+                },
                 many: matches!(block.exit, Exit::CallMany { .. }),
             });
             transfers(next, out);
@@ -161,6 +165,12 @@ fn transfers(block: &Block, out: &mut Vec<Edge>) {
         }),
         _ => {}
     }
+}
+
+/// Argument counts of the wide [WordHost] form. Linked x86 calls use 8 words,
+/// or 42 to 44 with vector lanes and x87 values.
+pub(crate) fn state_arity(arity: usize) -> bool {
+    matches!(arity, 14..=38 | 47..=71) && (arity - 14).is_multiple_of(3)
 }
 
 type Definition<'a> = (Cow<'a, Function>, Option<StackLayout>);
@@ -185,11 +195,6 @@ impl Linker {
         self
     }
 
-    /// Accept typed x87 inputs on roots. Word calls still cannot supply them.
-    pub(crate) fn allow_extended_roots(&mut self) {
-        self.extended_roots = true;
-    }
-
     /// A frontend can use a separate host ABI for individual calls to a
     /// translated target. Ordinary calls to that address still link.
     pub(crate) fn host_signature(&mut self, target: u32, arity: usize) {
@@ -202,8 +207,13 @@ impl Linker {
         self.host_arity = Some(arity);
     }
 
+    // The wide form starts with the same words and is always reserved too.
+    fn reserved(&self, arity: usize) -> bool {
+        self.host_arity == Some(arity) || (self.host_arity.is_some() && state_arity(arity))
+    }
+
     fn is_host(&self, id: u32, arity: usize) -> bool {
-        self.host_arity == Some(arity) || self.host_signatures.contains(&(id, arity))
+        self.reserved(arity) || self.host_signatures.contains(&(id, arity))
     }
 
     /// Allow unresolved calls with u32 tuple results through [WordHost].
@@ -369,7 +379,15 @@ impl Linker {
                     } in edges
                     {
                         let target = match v {
-                            _ if many && pending.host_arity == Some(arity) => {
+                            Value::Literal(_, n)
+                                if many
+                                    && state_arity(arity)
+                                    && pending.reserved(arity)
+                                    && last == Some(0u32.into()) =>
+                            {
+                                HostTarget::Explicit(n as u32)
+                            }
+                            _ if many && pending.reserved(arity) => {
                                 if let Some(Value::Literal(Type::U32, site)) = last {
                                     graph.host_sites.insert((id, site as u32));
                                 }
@@ -504,12 +522,13 @@ impl Linker {
             flow::tail_loops(&body.body, &mut plan, target, body.inputs.len())?;
         }
         if plan.outputs[0] != Type::U32
-            || body.inputs.iter().any(|(_, ty)| {
-                !(matches!(ty, Type::Bool | Type::U32) || self.extended_roots && *ty == Type::F80)
-            })
+            || body
+                .inputs
+                .iter()
+                .any(|(_, ty)| !matches!(ty, Type::Bool | Type::U32 | Type::F80))
         {
             return Err(error(
-                "linked functions require bool or u32 inputs and a u32 result",
+                "linked functions require bool, u32 or extended inputs and a u32 result",
             ));
         }
         let signature = Signature {
@@ -530,6 +549,7 @@ impl Linker {
             calls: plan.calls,
             word_calls: plan.word_calls,
             wide: plan.wide,
+            machine: plan.machine,
             divides: plan.divides,
             checks_frame: plan.checks_frame,
             checks_target: plan.checks_target,
@@ -603,9 +623,6 @@ impl Linker {
         let signature = self.definitions.get(&(n as u32));
         if signature.is_some_and(|s| s.arity != arity) {
             return Err("linked call argument count differs from callee inputs");
-        }
-        if signature.is_some_and(|s| s.parameters.iter().any(|&(_, ty)| ty == Type::F80)) {
-            return Err("word call cannot supply extended inputs");
         }
         Ok(signature)
     }

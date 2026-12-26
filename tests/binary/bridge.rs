@@ -105,9 +105,9 @@ fn shared_and_repeated_dependencies_count_once_but_mixed_callers_do_not() {
 }
 
 #[test]
-fn the_host_can_supply_one_call_without_replacing_the_rust_callee() {
-    // Both calls can forward XMM7 unless the first writes to it. Then
-    // the second needs state outside the word result contract.
+fn a_lane_overwritten_by_one_linked_call_reaches_the_next() {
+    // Both calls can forward XMM7 unless the first writes to it. Then the
+    // first has to return the new value.
     let twice = [0xe8, 27, 0, 0, 0, 0xe8, 22, 0, 0, 0, 0xc3];
     let leaf = [0xf3, 0x0f, 0x2c, 0xc7, 0xc3]; // cvttss2si eax,xmm7
     let linked = profiled(OPT_IN, &twice, &leaf);
@@ -116,57 +116,16 @@ fn the_host_can_supply_one_call_without_replacing_the_rust_callee() {
     let overwritten = [0xf3, 0x0f, 0x2c, 0xc7, 0x0f, 0x57, 0xff, 0xc3];
     let recovered = profiled(OPT_IN, &twice, &overwritten);
     assert!(!recovered.graph.functions[&0x1000].calls_host);
-    // Without leaf recovery, the second call still needs a host.
+    // Without leaf recovery, both calls stay linked and need no host.
     let t = profiled(
         &format!("{OPT_IN}\nmax_leaf_instructions=0"),
         &twice,
         &overwritten,
     );
     let root = &t.graph.functions[&0x1000];
-    assert_eq!(root.linked_targets, [0x1020]);
-    assert!(root.calls_word_host);
-    assert!(!t.graph.functions[&0x1020].calls_host);
-    assert_eq!(root.used_inputs, [1, 2, 3, 4, 5, 6, 7, 36]);
-    assert!(
-        t.bridge_report()
-            .contains("00001000\t00001020\t0\tunavailable XMM argument")
-    );
-    assert!(t.bridge_target_report().contains("00001020\t1\t1\t"));
-    let test = r#"
-struct Bus(usize,bool);
-impl Memory for Bus {
-    type Error=();
-    fn read(&mut self,_:u32,_:u8)->Result<u32,()>{unreachable!()}
-    fn write(&mut self,a:u32,w:u8,x:u32)->Result<(),()>{
-        assert_eq!((a,w,x),(60,4,[0x1005,0x100a][self.0]));
-        self.0+=1;
-        Ok(())
-    }
-}
-impl Host for Bus {
-    fn dispatch(&mut self,_:Transfer,_:u32,_:&[u32])->Result<u32,()>{unreachable!()}
-}
-impl WordHost for Bus {
-    fn dispatch_words<const N:usize>(&mut self,target:u32,args:&[u32])->Result<[u32;N],()>{
-        assert_eq!(target,0x1020);
-        assert_eq!(args,[23,1,2,3,60,5,6,7,0x100a,0]);
-        assert_eq!(self.0,2);
-        self.0+=1;
-        if self.1 { Err(()) } else { Ok([77;N]) }
-    }
-}
-fn main(){
-    for stop in [false,true] {
-        let mut bus=Bus(0,stop);
-        let got=ROOT(1,2,3,64,5,6,7,23.5f32.to_bits(),&mut bus);
-        assert_eq!(got,if stop { Err(()) } else { Ok(77) });
-        assert_eq!(bus.0,3);
-    }
-}"#;
-    common::compile_and_run(
-        "bridge-lane",
-        &(t.source() + &test.replace("ROOT", &root.symbol)),
-    );
+    // The first call returns the lane that the second reads.
+    assert_eq!(root.linked_targets, [0x1020, 0x1020]);
+    assert!(!root.calls_word_host);
 }
 
 #[test]

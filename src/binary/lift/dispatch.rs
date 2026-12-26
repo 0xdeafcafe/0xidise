@@ -135,23 +135,23 @@ impl Builder {
             .nth(distance)
     }
 
-    pub(super) fn indexed_dispatch(
-        &mut self,
+    /// Destinations of a switch whose selector and table are both evident.
+    /// None leaves the jump to the host.
+    pub(super) fn indexed_targets(
+        &self,
         jump: &Instruction,
-        code: &BTreeMap<u32, Instruction>,
-        path: BTreeSet<u32>,
-        depth: usize,
+        path: &BTreeSet<u32>,
         cx: &mut Context<'_>,
-    ) -> Result<Exit> {
+    ) -> Option<Vec<u32>> {
         let reg = jump.memory_index();
         if jump.op0_kind() != OpKind::Memory
             || jump.memory_base() != Register::None
             || !reg.is_gpr32()
             || jump.memory_index_scale() != 4
         {
-            return Err("unsupported instruction");
+            return None;
         }
-        let input = self.state.regs[index(reg)?];
+        let input = self.state.regs[index(reg).ok()?];
         let mask = match self.local_definition(input) {
             Some(Op::Binary(B::And, _, Value::Literal(Type::U32, mask))) => Some(mask as u32),
             // A narrow switch selector may be signed and may come from
@@ -184,23 +184,32 @@ impl Builder {
             {
                 None
             }
-            _ => return Err("unsupported instruction"),
+            _ => return None,
         };
-        let image = cx.image.ok_or("unsupported instruction")?;
-        let cases = super::super::calls::switch::indexed_cases(
-            image,
+        super::super::calls::switch::indexed_cases(
+            cx.image?,
             jump.memory_displacement32(),
             mask,
             &mut cx.budget,
         )
-        .ok_or("unsupported instruction")?;
+    }
+
+    pub(super) fn indexed_dispatch(
+        &mut self,
+        jump: &Instruction,
+        cases: &[u32],
+        code: &BTreeMap<u32, Instruction>,
+        path: BTreeSet<u32>,
+        depth: usize,
+        cx: &mut Context<'_>,
+    ) -> Result<Exit> {
         let target = self.operand(jump, 0)?;
         let arm = Builder {
             state: self.state,
             ops: vec![],
         };
         let outer = std::mem::replace(&mut cx.in_case, true);
-        let body = arm.cases(target, &cases, code, path, depth, cx);
+        let body = arm.cases(target, cases, code, path, depth, cx);
         cx.in_case = outer;
         let body = body?;
         self.ops.extend(body.ops);

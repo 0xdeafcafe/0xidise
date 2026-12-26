@@ -334,6 +334,8 @@ fn collect(
                 Unknown
             }
             Op::CheckFrame { .. } | Op::CheckTarget { .. } | Op::StoreFence => continue,
+            Op::Intrinsic(op, _) if !op.produces_value() => continue,
+            Op::Intrinsic(..) => Unknown,
             Op::Load { address, ty } => {
                 observe_address(loads, address, false);
                 let mut uses = Uses::default();

@@ -301,6 +301,12 @@ impl LinkedGraph {
                 if f.divides {
                     imports.insert("DivideError");
                 }
+                if f.uses_machine {
+                    imports.insert("Machine");
+                }
+                for name in f.support_types() {
+                    imports.insert(name);
+                }
                 if f.uses_wide_memory {
                     imports.insert("WideMemory");
                 }

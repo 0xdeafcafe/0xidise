@@ -348,8 +348,16 @@ fn main() {
         &(recovered.source() + &bus + &test.replace("ROOT", &root.symbol)),
     );
     let t = profiled("[analysis]\nmax_leaf_instructions=0", &twice, &overwritten);
-    assert_eq!(t.skipped[&0x1000], "unknown XMM input");
-    assert_eq!(t.blocked_at[&0x1000].0, 0x1005);
+    // Without inlining, the first call returns the lane it overwrote.
+    assert_eq!(t.extra_registers[&0x1020], ["xmm7_0"]);
+    common::compile_and_run(
+        "xmm-overwritten-linked",
+        &(t.source()
+            + &bus
+            + &test
+                .replace("ROOT(64,", "ROOT(64,23.5f32.to_bits(),")
+                .replace("ROOT", &t.graph.functions[&0x1000].symbol)),
+    );
 }
 
 #[test]

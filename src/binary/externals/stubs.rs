@@ -167,6 +167,7 @@ pub(in crate::binary) fn workspace(t: &Translation) -> (String, BTreeMap<String,
     let source = runtime(
         &t.slots,
         t.graph.functions.values().any(|f| f.divides),
+        t.graph.functions.values().any(|f| f.uses_machine),
         true,
     );
     (source, files)

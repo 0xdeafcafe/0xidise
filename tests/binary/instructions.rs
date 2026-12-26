@@ -92,14 +92,6 @@ fn main() {
 }
 "#,
     );
-
-    for code in [
-        &[0xf0, 0x0f, 0xc1, 9, 0xc3][..], // lock xadd
-        &[0xf0, 0x0f, 0xb1, 0x11, 0xc3],  // lock cmpxchg
-        &[0x87, 1, 0xc3],                 // implicitly locked memory xchg
-    ] {
-        assert!(profiled("", code, &[]).skipped.contains_key(&0x1000));
-    }
 }
 
 #[test]

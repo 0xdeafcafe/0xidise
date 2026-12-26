@@ -24,6 +24,7 @@ pub(super) struct Plan {
     pub calls: bool,
     pub word_calls: bool,
     pub wide: bool,
+    pub machine: bool,
     pub divides: bool,
     pub checks_frame: bool,
     pub checks_target: bool,
@@ -168,6 +169,40 @@ fn ty(v: Value, scope: &[Type]) -> Check {
     }
 }
 
+fn intrinsic(
+    op: Intrinsic,
+    operands: [Value; 3],
+    scope: &[Type],
+) -> Result<Option<Type>, &'static str> {
+    use Type::*;
+    let mut types = [U32; 3];
+    for (t, v) in types.iter_mut().zip(operands) {
+        *t = ty(v, scope)?;
+    }
+    let (used, unused) = types.split_at(op.operands());
+    if unused.iter().any(|&t| t != U32) {
+        return Err("unused intrinsic operand must be a u32");
+    }
+    let (valid, result) = match op {
+        Intrinsic::Atomic(_, t) => (
+            matches!(t, U8 | U16 | U32) && used[0] == U32 && used[1..].iter().all(|&u| u == t),
+            Some(t),
+        ),
+        Intrinsic::Timestamp => (true, Some(U64)),
+        Intrinsic::Breakpoint | Intrinsic::WriteMxcsr => (used == [U32], None),
+        Intrinsic::X87(_) => (used.iter().all(|&t| t == F80), Some(F80)),
+        Intrinsic::X87Status => (used == [U16], Some(U16)),
+        Intrinsic::Reciprocal { .. } => (used == [U32], Some(U32)),
+        Intrinsic::ReadMxcsr => (true, Some(U32)),
+        Intrinsic::PortRead(t) => (used == [U16] && matches!(t, U8 | U16 | U32), Some(t)),
+        Intrinsic::PortWrite => (used[0] == U16 && matches!(used[1], U8 | U16 | U32), None),
+    };
+    if !valid {
+        return Err("incorrect intrinsic operand type");
+    }
+    Ok(result)
+}
+
 fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
     use Binary::*;
     use Type::*;
@@ -200,6 +235,7 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
             Ok(None)
         }
         Op::StoreFence => Ok(None),
+        Op::Intrinsic(op, operands) => intrinsic(op, operands, scope),
         Op::Store { address, value } => {
             let t = get(value)?;
             if get(address)? != U32 || !matches!(t, U8 | U16 | U32) {
@@ -233,6 +269,8 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
                 Unary::F80ToF64 | Unary::F80RoundToI64 | Unary::F80TruncToI64 if t == F80 => {
                     return Ok(Some(U64));
                 }
+                Unary::F80Significand if t == F80 => return Ok(Some(U64)),
+                Unary::F80SignExponent if t == F80 => return Ok(Some(U32)),
                 Unary::F32ToF80 | Unary::I32ToF80 if t == U32 => return Ok(Some(F80)),
                 Unary::F80ToF32 | Unary::F80RoundToI32 | Unary::F80TruncToI32 if t == F80 => {
                     return Ok(Some(U32));
@@ -253,6 +291,8 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
                 | Unary::F80Quiet
                 | Unary::F80Abs
                 | Unary::F80Neg
+                | Unary::F80Significand
+                | Unary::F80SignExponent
                 | Unary::F80Sqrt => return Err("incorrect extended operand type"),
                 _ if t == F80 => return Err("invalid extended unary operation"),
                 _ => {}
@@ -281,6 +321,12 @@ fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
                     return Err("extended operation needs two extended operands");
                 }
                 return Ok(Some(if op == F80Relation { U32 } else { F80 }));
+            }
+            if op == F80FromParts {
+                if x != U64 || y != U32 {
+                    return Err("extended parts need a u64 and a u32");
+                }
+                return Ok(Some(F80));
             }
             if x == F80 || y == F80 {
                 return Err("invalid extended binary operation");
@@ -365,6 +411,7 @@ fn block(
         (_, true) => return Err(error(None, "join arm must end in yield")),
     }
     let mut wide = false;
+    let mut machine = false;
     let mut checks_frame = body
         .ops
         .iter()
@@ -417,15 +464,30 @@ fn block(
         target, arguments, ..
     } = &body.exit
     {
-        for &v in std::iter::once(target).chain(arguments) {
-            if ty(v, &types).map_err(|why| error(None, why))? != Type::U32 {
-                return Err(error(None, "call target and arguments must be u32"));
-            }
-        }
+        let words = arguments
+            .iter()
+            .map(|&v| ty(v, &types))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|why| error(None, why))?;
         let signature = links
             .linker
             .resolve(*target, arguments.len())
             .map_err(|why| error(None, why))?;
+        // Only a definition can declare an extended input.
+        let extended = |i: usize| {
+            signature.is_some_and(|s| s.parameters.contains(&(i, Type::F80)))
+                // Argument elimination drops an unused parameter's type.
+                || signature.is_some_and(|s| !s.parameters.iter().any(|&(n, _)| n == i))
+                    && words[i] == Type::F80
+        };
+        if ty(*target, &types).map_err(|why| error(None, why))? != Type::U32
+            || words
+                .iter()
+                .enumerate()
+                .any(|(i, &t)| t != if extended(i) { Type::F80 } else { Type::U32 })
+        {
+            return Err(error(None, "call target and arguments must be u32"));
+        }
         if let Exit::CallMany { results, .. } = &body.exit {
             if results.len() < 2 {
                 return Err(error(None, "tuple call requires at least two results"));
@@ -446,6 +508,7 @@ fn block(
             calls = signature.calls;
             word_calls = signature.word_calls;
             wide |= signature.wide;
+            machine |= signature.machine;
             divides |= signature.divides;
             checks_frame |= signature.checks_frame;
             checks_target |= signature.checks_target;
@@ -626,6 +689,7 @@ fn block(
         calls |= child.calls;
         word_calls |= child.word_calls;
         wide |= child.wide;
+        machine |= child.machine;
         divides |= child.divides;
         checks_frame |= child.checks_frame;
         checks_target |= child.checks_target;
@@ -652,6 +716,7 @@ fn block(
         calls,
         word_calls,
         wide,
+        machine,
         divides,
         checks_frame,
         checks_target,
@@ -850,6 +915,11 @@ impl Plan {
                     mark(actual);
                 }
                 Op::StoreFence => self.writes = true,
+                Op::Intrinsic(op, operands) => {
+                    self.writes = true;
+                    self.machine |= op.uses_machine();
+                    operands.into_iter().for_each(mark);
+                }
                 Op::Store { address, value } => {
                     self.writes = true;
                     mark(base(address));

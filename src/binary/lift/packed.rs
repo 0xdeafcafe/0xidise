@@ -86,6 +86,13 @@ impl Builder {
                         out[n] = Some(self.emit(Op::Unary(Unary::F32QuietSqrt, b)));
                         continue;
                     }
+                    if matches!(m, Rcpps | Rsqrtps) {
+                        let op = crate::ir::Intrinsic::Reciprocal {
+                            square_root: m == Rsqrtps,
+                        };
+                        out[n] = Some(self.intrinsic(op, &[b]));
+                        continue;
+                    }
                     let Some(a) = left[n] else { continue };
                     out[n] = Some(match m {
                         Cmpps => self.comparison_mask(a, b, i.immediate8()),

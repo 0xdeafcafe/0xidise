@@ -69,10 +69,7 @@ pub(super) fn inline(
             // A linked helper must return balanced. An unlinked x87
             // producer is useful only when it leaves a value on the stack.
             let balanced = trial.state.fp.balanced().is_ok();
-            if trial.state.regs[4] != saved
-                || trial.state.status_ax.is_some()
-                || (!live && balanced != recover)
-            {
+            if trial.state.regs[4] != saved || (!live && balanced != recover) {
                 return false;
             }
             let cleanup = if i.code() == Code::Retnd {

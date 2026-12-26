@@ -377,6 +377,7 @@ impl Runner {
                 || f.calls_word_host
                 || !f.linked_targets.is_empty()
                 || f.uses_wide_memory
+                || f.uses_machine
                 || f.uses_extended()
                 || f.divides
                 || f.checks_frame

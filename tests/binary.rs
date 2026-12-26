@@ -791,11 +791,15 @@ fn main() {
 #[test]
 fn x87_rejects_unmodelled_stack_effects() {
     for (code, reason) in [
-        (&[0xd9, 0x19, 0xc3][..], "unknown x87 input"),
-        (&[0xd9, 0, 0xc3], "live x87 stack at boundary"),
+        // fxch st(7) and three live results exceed the two-value contract.
+        (&[0xd9, 0xcf, 0xc3][..], "unknown x87 input"),
+        (
+            &[0xd9, 0xe8, 0xd9, 0xe8, 0xd9, 0xe8, 0xc3],
+            "live x87 stack at boundary",
+        ),
         (
             &[0xd9, 0xe8, 0x49, 0x75, 0xfb, 0xd9, 0x19, 0xc3],
-            "live x87 stack at boundary",
+            "x87 depth changes in loop",
         ),
         (&[0xd9, 0xe8].repeat(9), "x87 stack overflow"),
     ] {
@@ -928,9 +932,10 @@ fn runtime_control_changes_are_reported_even_after_an_earlier_blocker() {
         t.control_report()
             .contains("00001002\tLdmxcsr_m32\truntime MXCSR change")
     );
+    // LDMXCSR runs through the host, which rejects an incompatible mode.
     let t = profiled("", &[0xe8, 27, 0, 0, 0, 0xc3], &[0x0f, 0xae, 0x10, 0xc3]);
-    assert_eq!(t.skipped[&0x1020], "runtime MXCSR change");
-    assert_eq!(t.skipped[&0x1000], "unsupported callee");
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert!(t.graph.functions[&0x1000].uses_machine);
 }
 
 #[test]
@@ -1284,7 +1289,7 @@ fn main(){
 }
 
 #[test]
-fn x87_status_masks_preserve_parity_and_reject_unobserved_status_bits() {
+fn x87_status_masks_preserve_parity_and_ask_the_host_for_other_bits() {
     let compare = [0xd9, 0, 0xd8, 0x19, 0xdf, 0xe0]; // fld [eax]; fcomp [ecx]; fnstsw ax
     for mask in [1, 5, 0x41, 0x44] {
         let code = [
@@ -1323,16 +1328,26 @@ fn main(){
     }
 }"#,
     );
+    // SAHF; JS consumes SF, the busy bit.
+    let code = [&compare[..], &[0x9e, 0x78, 0, 0x31, 0xc0, 0xc3]].concat();
+    assert_eq!(
+        profiled("", &code, &[]).skipped[&0x1000],
+        "unknown x87 status flags"
+    );
     for tail in [
-        &[0xc3][..],                           // return with unknown status
+        &[0xc3][..],                           // return the whole word
         &[0x89, 0x02, 0xc3],                   // store EAX
         &[0xf6, 0xc4, 0x80, 0x31, 0xc0, 0xc3], // test AH busy bit
-        &[0x9e, 0x78, 0, 0x31, 0xc0, 0xc3],    // SAHF; JS consumes SF
         &[0xe8, 21, 0, 0, 0, 0xc3],            // call before redefining AX
     ] {
         let code = [&compare[..], tail].concat();
-        assert!(
-            profiled("", &code, &[0xc3]).skipped[&0x1000].contains("x87 status"),
+        // Only the host knows TOP and the sticky bits.
+        let t = profiled("", &code, &[0xc3]);
+        assert!(t.skipped.is_empty(), "{tail:x?} {:?}", t.skipped);
+        // XOR discards AX, so nothing observes the word in one of these.
+        assert_eq!(
+            t.graph.functions[&0x1000].uses_machine,
+            !tail.contains(&0x31),
             "{tail:x?}"
         );
     }
@@ -1607,10 +1622,9 @@ fn main(){
             .functions
             .contains_key(&0x1000)
     );
-    assert_eq!(
-        profiled("", &code, &[0x0f, 0x57, 0xc0, 0xc3]).skipped[&0x1000],
-        "unknown XMM input"
-    );
+    // The helper returns XMM0, and the loop carries it.
+    let t = profiled("", &code, &[0x0f, 0x57, 0xc0, 0xc3]);
+    assert_eq!(t.extra_registers[&0x1020], ["xmm0_0"]);
     let missing = [0xf3, 0x0f, 0x58, 2, 0x49, 0x75, 0xf9, 0xc3];
     assert_eq!(
         profiled("[analysis]\nxmm_inputs=false", &missing, &[]).skipped[&0x1000],
@@ -1643,6 +1657,8 @@ mod joins;
 mod jump_table;
 #[path = "binary/loop_flow.rs"]
 mod loop_flow;
+#[path = "binary/machine.rs"]
+mod machine;
 #[path = "binary/proposals.rs"]
 mod proposals;
 #[path = "binary/stack_contracts.rs"]

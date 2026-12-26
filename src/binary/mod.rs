@@ -274,10 +274,13 @@ impl Translation {
                 .graph
                 .functions
                 .values()
-                .any(|f| f.writes_memory || f.uses_wide_memory)
+                .any(|f| f.writes_memory || f.uses_wide_memory || f.uses_machine)
         {
             out.push_str(MEMORY_SOURCE);
             out.push('\n');
+        }
+        if self.graph.functions.values().any(|f| f.uses_machine) {
+            out.push_str(crate::ir::MACHINE_SOURCE);
         }
         if host {
             out.push_str(crate::ir::HOST_SOURCE);
@@ -285,6 +288,7 @@ impl Translation {
                 out.push_str(&externals::runtime(
                     &self.slots,
                     self.graph.functions.values().any(|f| f.divides),
+                    self.graph.functions.values().any(|f| f.uses_machine),
                     false,
                 ));
             }

@@ -194,6 +194,10 @@ pub(super) struct Region {
     // dominating definition in the body before every use.
     xmm: u32,
     xmm_preserved: u32,
+    // A call in the body that discards lanes of each register, or zero.
+    clobber: [u32; 8],
+    // x87 values live around the loop. Every edge needs the same depth.
+    fp: u8,
     direction: Direction,
 }
 
@@ -229,12 +233,12 @@ impl Region {
     }
 
     pub fn resume(self, state: State, pc: u32) -> Result<Exit> {
-        state.fp.balanced()?;
+        let live = state.fp.live()?;
+        if live.len() != usize::from(self.fp) {
+            return Err("x87 depth changes in loop");
+        }
         if state.direction != self.direction {
             return Err("loop changes string direction");
-        }
-        if state.status_ax.is_some() {
-            return Err("unavailable x87 status at loop boundary");
         }
         let mut values: Vec<_> = self.registers().iter().map(|&r| state.regs[r]).collect();
         for (r, lane) in state.xmm.iter().flatten().enumerate() {
@@ -242,6 +246,7 @@ impl Region {
                 values.push(lane.ok_or("unknown XMM value at loop boundary")?);
             }
         }
+        values.extend(live);
         if self.count != 0 {
             values.push(self.selector(pc)?);
         }
@@ -256,10 +261,8 @@ impl Region {
         depth: usize,
         cx: &mut Context<'_>,
     ) -> Result<Exit> {
-        state.fp.balanced()?;
-        if state.status_ax.is_some() {
-            return Err("unavailable x87 status at loop boundary");
-        }
+        let live = state.fp.live()?;
+        self.fp = live.len() as u8;
         let regs = self.registers();
         let mut initial = state.parameters(&regs);
         // A counter set by the outer body is live on inner iterations but
@@ -271,9 +274,10 @@ impl Region {
             }
         }
         state.flags = None;
+        state.status_ax = None;
         state.fp.comparison = None;
         // Carry only lanes untouched by every call on a possible back edge.
-        xmm_input::retain(&mut state, self.xmm_preserved);
+        xmm_input::retain(&mut state, self.xmm_preserved, self.clobber);
         for (r, lane) in state.xmm.iter_mut().flatten().enumerate() {
             if self.xmm & (1 << r) == 0 {
                 continue;
@@ -286,6 +290,13 @@ impl Region {
                 self.xmm &= !(1 << r);
             }
         }
+        let mut held = Vec::new();
+        for value in live {
+            initial.push(value);
+            held.push(Value::Slot(state.next));
+            state.next += 1;
+        }
+        state.fp = x87::Stack::holding(&held)?;
         state.region = Some(self);
         // A preheader may jump straight to the test at the bottom of the
         // loop. Emit that test again after the first actual body, this time
@@ -615,6 +626,7 @@ pub(super) fn discover(
     let mut balanced_headers = BTreeMap::new();
     let mut incoming = BTreeMap::new();
     let mut xmm_preserved = u32::MAX;
+    let mut clobber = [0; 8];
     let mut remaining = cx.budget + 1;
     let mut exit_fuel = remaining;
     let mut linear = true;
@@ -713,7 +725,17 @@ pub(super) fn discover(
                 } else {
                     cx.bridge(pc, target)
                 } {
-                    xmm_preserved = 0;
+                    let state = cx.exchange(pc, (!indirect).then_some(target));
+                    if !indirect && !cx.settled {
+                        cx.linked.insert(target);
+                        cx.sites.insert(pc, state);
+                    }
+                    if state.xmm {
+                        xmm = u32::MAX;
+                    } else {
+                        xmm_preserved = 0;
+                        clobber = [pc; 8];
+                    }
                     // A host call replaces every register except the checked ESP.
                     for reg in RESULTS {
                         if reg != 5 || !cx.profile.target.preserve_host_ebp {
@@ -730,7 +752,18 @@ pub(super) fn discover(
                         cx.pc = pc;
                         return None;
                     };
-                    xmm_preserved &= abi.xmm_preserved;
+                    cx.linked.insert(target);
+                    // Returned lanes are defined after the call like any write.
+                    xmm |= abi.xmm_outputs;
+                    let known = abi.xmm_preserved | abi.xmm_outputs;
+                    if known != u32::MAX {
+                        xmm_preserved &= known;
+                        for (reg, site) in clobber.iter_mut().enumerate() {
+                            if (known >> (4 * reg)) & 0xf != 0xf {
+                                *site = pc;
+                            }
+                        }
+                    }
                     if abi.volatile != 0 {
                         return None;
                     }
@@ -889,6 +922,8 @@ pub(super) fn discover(
             live_in: live,
             xmm,
             xmm_preserved,
+            clobber,
+            fp: 0,
             direction,
         },
     })

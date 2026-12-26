@@ -139,6 +139,76 @@ impl Access {
     }
 }
 
+fn intrinsic(
+    op: Intrinsic,
+    operands: [Value; 3],
+    host: &str,
+    get: impl Fn(Value) -> Expr,
+) -> String {
+    let word = |n: usize| {
+        let v = get(operands[n]);
+        if v.ty == Type::U32 {
+            v.text
+        } else {
+            format!("u32::from({})", v.text)
+        }
+    };
+    let narrow = |call: String, ty: Type| {
+        if ty == Type::U32 {
+            call
+        } else {
+            format!("({call} as {})", ty.rust())
+        }
+    };
+    match op {
+        Intrinsic::Atomic(kind, ty) => {
+            let operation = match kind {
+                AtomicKind::CompareExchange => {
+                    format!("CompareExchange {{ expected: {} }}", word(2))
+                }
+                kind => format!("{kind:?}"),
+            };
+            let call = format!(
+                "{host}.atomic({}, {}, Atomic::{operation}, {})?",
+                word(0),
+                ty.bits() / 8,
+                word(1)
+            );
+            narrow(call, ty)
+        }
+        Intrinsic::Timestamp => format!("{host}.timestamp()?"),
+        Intrinsic::Breakpoint => format!("{host}.breakpoint({})?", word(0)),
+        Intrinsic::X87(function) => {
+            let operands = operands[..op.operands()]
+                .iter()
+                .map(|&v| format!("{}.to_bytes()", get(v).atom()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Extended::from_bytes({host}.x87(X87Function::{function:?}, &[{operands}])?)")
+        }
+        Intrinsic::X87Status => format!("{host}.x87_status({})?", get(operands[0]).text),
+        Intrinsic::Reciprocal { square_root } => {
+            format!("{host}.reciprocal({square_root}, {})?", word(0))
+        }
+        Intrinsic::ReadMxcsr => format!("{host}.mxcsr()?"),
+        Intrinsic::WriteMxcsr => format!("{host}.set_mxcsr({})?", word(0)),
+        Intrinsic::PortRead(ty) => narrow(
+            format!(
+                "{host}.port_read({}, {})?",
+                get(operands[0]).text,
+                ty.bits() / 8
+            ),
+            ty,
+        ),
+        Intrinsic::PortWrite => format!(
+            "{host}.port_write({}, {}, {})?",
+            get(operands[0]).text,
+            get(operands[1]).ty.bits() / 8,
+            word(1)
+        ),
+    }
+}
+
 fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
     use Binary::*;
     let mut signed = None;
@@ -163,6 +233,12 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
         | Op::Store { .. }
         | Op::StoreFence => {
             unreachable!("memory effect has no result")
+        }
+        Op::Intrinsic(op, operands) => {
+            let Access::Memory(name) = access else {
+                unreachable!()
+            };
+            (intrinsic(op, operands, name, get), true)
         }
         Op::Divide {
             high,
@@ -212,6 +288,8 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 Unary::F80Quiet => (format!("{x}.quiet()"), true),
                 Unary::F80Neg => (format!("{x}.flipped()"), true),
                 Unary::F80Abs => (format!("{x}.abs()"), true),
+                Unary::F80Significand => (format!("{x}.significand()"), true),
+                Unary::F80SignExponent => (format!("{x}.sign_exponent()"), true),
                 Unary::F80Sqrt => (format!("{x}.sqrt()"), true),
                 Unary::F80ToF32 => (format!("{x}.to_f32()"), true),
                 Unary::F80TruncToI32 => (format!("{x}.trunc_i32()"), true),
@@ -290,6 +368,10 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
                 F80Div => method("over"),
                 F80ReverseDiv => method("reverse_over"),
                 F80Relation => method("relation"),
+                F80FromParts => (
+                    format!("Extended::from_parts({}, {})", left.text, right.text),
+                    true,
+                ),
                 Add => method("wrapping_add"),
                 Sub => method("wrapping_sub"),
                 Mul => method("wrapping_mul"),
@@ -1144,6 +1226,16 @@ fn block(
             writeln!(out, "{indent}{name}.store_fence()?;").unwrap();
             continue;
         }
+        if let Op::Intrinsic(intrinsic_op, operands) = op
+            && !op.produces_value()
+        {
+            let Access::Memory(name) = access else {
+                unreachable!()
+            };
+            let call = intrinsic(intrinsic_op, operands, name, |v| resolve(v, &scope));
+            writeln!(out, "{indent}{call};").unwrap();
+            continue;
+        }
         if let Op::Store { address, value } = op {
             if plan
                 .steps
@@ -1237,8 +1329,8 @@ fn block(
             scope.push(scope[step.load].clone());
             continue;
         }
-        let load = matches!(op, Op::Load { .. } | Op::Divide { .. });
-        if !load && plan.uses[i] == 0 {
+        let load = matches!(op, Op::Load { .. } | Op::Divide { .. } | Op::Intrinsic(..));
+        if (!load || !op.has_effect()) && plan.uses[i] == 0 {
             scope.push(None);
             continue;
         }
@@ -2161,10 +2253,15 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         while plan.transform.is_none() && f.inputs.iter().any(|(param, _)| param == &name) {
             name.push('_');
         }
+        let mut extra = String::new();
         if plan.calls && plan.wide {
-            args.push(format!(
-                "{name}: &mut (impl {interface}<Error = E> + WideMemory)"
-            ));
+            extra.push_str(" + WideMemory");
+        }
+        if plan.machine {
+            extra.push_str(" + Machine");
+        }
+        if !extra.is_empty() {
+            args.push(format!("{name}: &mut (impl {interface}<Error = E>{extra})"));
         } else {
             args.push(format!("{name}: &mut impl {interface}<Error = E>"));
         }
@@ -2294,6 +2391,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         reads_memory: plan.reads,
         writes_memory: plan.writes,
         uses_wide_memory: plan.wide,
+        uses_machine: plan.machine,
         divides: plan.divides,
         checks_frame: plan.checks_frame,
         checks_target: plan.checks_target,

@@ -38,8 +38,25 @@ fn main(){
     // The branch that clears XMM0 must invalidate it through both callers.
     image[0x140..0x148].copy_from_slice(&[0x85, 0xc9, 0x74, 3, 0x0f, 0x57, 0xc0, 0xc3]);
     let t = translate(&image).unwrap();
-    assert!(t.graph.functions.contains_key(&0x1020));
-    assert_eq!(t.skipped[&0x1000], "unknown XMM input");
+    // Both callees then return the lane on every path.
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.extra_registers[&0x1020], ["xmm0_0"]);
+    assert_eq!(t.extra_registers[&0x1040], ["xmm0_0"]);
+    let test = r#"
+struct Bus;
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,_:u32,_:u8)->Result<u32,()>{unreachable!()}
+    fn write(&mut self,_:u32,_:u8,_:u32)->Result<(),()>{Ok(())}
+}
+fn main(){
+    for (ecx,value) in [(0,-23i32),(1,0)] {
+        assert_eq!(ROOT(9,ecx,0x1000,(-23.75f32).to_bits(),&mut Bus),Ok(value as u32));
+    }
+}
+"#
+    .replace("ROOT", &t.graph.functions[&0x1000].symbol);
+    common::compile_and_run("nested-xmm-result", &(t.source() + &test));
 }
 
 #[test]
@@ -87,7 +104,8 @@ fn leaf_budget_includes_return_and_frame_accesses_are_observable() {
         0x55, 0x89, 0xe5, 0x83, 0xe4, 0xf0, 0xf3, 0x0f, 0x10, 0x00, 0xc9, 0xc3,
     ];
     let limited = profiled("[analysis]\nmax_leaf_instructions=5", READ_LOW, leaf);
-    assert_eq!(limited.skipped[&0x1000], "unknown XMM input");
+    // Above the budget the helper stays a linked call and returns the lane.
+    assert_eq!(limited.extra_registers[&0x1020], ["xmm0_0"]);
     let t = profiled("[analysis]\nmax_leaf_instructions=6", READ_LOW, leaf);
     let root = &t.graph.functions[&0x1000];
     assert_eq!(root.used_inputs, [0, 4, 5]);
@@ -170,7 +188,12 @@ fn a_partial_write_only_invalidates_the_affected_words() {
             if preserved {
                 assert!(t.graph.functions[&0x1000].used_inputs.contains(&slot));
             } else {
-                assert_eq!(t.skipped[&0x1000], "unknown XMM input");
+                if slot == 8 {
+                    assert_eq!(t.extra_registers[&0x1020], ["xmm0_0"]);
+                } else {
+                    // MOVHLPS moved the missing word to another register.
+                    assert_eq!(t.skipped[&0x1000], "unknown XMM input");
+                }
                 let recovered = profiled("", code, callee);
                 assert!(
                     !recovered.graph.functions[&0x1000]
@@ -194,8 +217,9 @@ fn a_private_switch_arm_can_clobber_a_lane() {
     put(&mut image, 0x184, 0x1050);
     image[0x140..0x144].copy_from_slice(&[0x0f, 0x57, 0xc0, 0xc3]);
     let t = translate(&image).unwrap();
-    assert!(t.graph.functions.contains_key(&0x1020), "{:?}", t.skipped);
-    assert_eq!(t.skipped[&0x1000], "unknown XMM input");
+    // The helper returns the lane from both arms, cleared or not.
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.extra_registers[&0x1020], ["xmm0_0"]);
 }
 
 #[test]
@@ -206,7 +230,10 @@ fn a_nested_host_call_cannot_prove_xmm_preservation() {
         &[0xff, 0xd0, 0xc3],
     );
     assert!(t.graph.functions[&0x1020].calls_word_host);
-    assert_eq!(t.skipped[&0x1000], "unknown XMM input");
+    // The host returns the vector state that the outer caller reads.
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.extra_registers[&0x1020], ["xmm0_0"]);
+    assert!(t.source().contains("dispatch_words::<39>"));
 }
 
 #[test]

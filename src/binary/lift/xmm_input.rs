@@ -4,13 +4,14 @@
 use super::*;
 use iced_x86::{FlowControl, InstructionInfoFactory, OpAccess};
 
-pub(super) fn retain(state: &mut State, preserved: u32) {
+pub(super) fn retain(state: &mut State, preserved: u32, sites: [u32; 8]) {
     if preserved == u32::MAX {
         return;
     }
     for (n, lane) in state.xmm.iter_mut().flatten().enumerate() {
         if preserved & (1 << n) == 0 {
             *lane = None;
+            state.lost[n / 4] = sites[n / 4];
         }
     }
 }
@@ -38,6 +39,8 @@ fn writes(i: &Instruction, info: &mut InstructionInfoFactory) -> u32 {
             | M::Mulss
             | M::Divss
             | M::Sqrtss
+            | M::Rcpss
+            | M::Rsqrtss
             | M::Minss
             | M::Maxss
             | M::Cmpss
@@ -47,6 +50,101 @@ fn writes(i: &Instruction, info: &mut InstructionInfoFactory) -> u32 {
             _ => 0b1111,
         };
         mask |= lanes << (4 * reg.number());
+    }
+    mask
+}
+
+/// Lanes that each function reads before any write or call, including reads by
+/// its first direct callees. This only decides what to request from a caller.
+/// Every call still reports the lanes that it could not provide.
+pub(in crate::binary) fn consumed(
+    entries: &BTreeSet<u32>,
+    code: &BTreeMap<u32, Instruction>,
+) -> BTreeMap<u32, u32> {
+    let mut known = BTreeMap::new();
+    let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
+    let mut work: Vec<_> = entries.iter().copied().collect();
+    while let Some(entry) = work.pop() {
+        let mut mask = 0;
+        let mut paths = vec![(entry, 0u32)];
+        let mut seen = BTreeMap::<u32, u32>::new();
+        while let Some((mut pc, mut written)) = paths.pop() {
+            while let Some(i) = code.get(&pc) {
+                match seen.get_mut(&pc) {
+                    Some(before) if *before & !written == 0 => break,
+                    Some(before) => {
+                        written &= *before;
+                        *before = written;
+                    }
+                    None => {
+                        seen.insert(pc, written);
+                    }
+                }
+                let target = i.near_branch32();
+                match i.flow_control() {
+                    FlowControl::Next => {
+                        if i.op_count() != 0 {
+                            let mut info = InstructionInfoFactory::new();
+                            mask |= reads(i, &mut info) & !written;
+                            written |= writes(i, &mut info);
+                        }
+                    }
+                    FlowControl::Call if i.code() == Code::Call_rel32_32 => {
+                        callers.entry(target).or_default().insert(entry);
+                        mask |= known.get(&target).copied().unwrap_or(0) & !written;
+                        break;
+                    }
+                    FlowControl::ConditionalBranch => paths.push((target, written)),
+                    FlowControl::UnconditionalBranch if target != 0 => {
+                        pc = target;
+                        continue;
+                    }
+                    _ => break,
+                }
+                pc = i.next_ip32();
+            }
+        }
+        if known.insert(entry, mask) != Some(mask) {
+            work.extend(callers.get(&entry).into_iter().flatten());
+        }
+    }
+    known.retain(|_, mask| *mask != 0);
+    known
+}
+
+/// Lanes an instruction may consume. Scalar operations use the low word.
+pub(super) fn reads(i: &Instruction, info: &mut InstructionInfoFactory) -> u32 {
+    let scalar = matches!(
+        i.mnemonic(),
+        M::Movss
+            | M::Addss
+            | M::Subss
+            | M::Mulss
+            | M::Divss
+            | M::Sqrtss
+            | M::Rcpss
+            | M::Rsqrtss
+            | M::Minss
+            | M::Maxss
+            | M::Cmpss
+            | M::Comiss
+            | M::Ucomiss
+            | M::Cvttss2si
+            | M::Cvtss2si
+    );
+    let mut mask = 0;
+    // The upper lanes of CVTSI2SS pass through, and its source is not a vector.
+    if i.mnemonic() == M::Cvtsi2ss {
+        return 0;
+    }
+    for operand in info.info(i).used_registers() {
+        let reg = operand.register();
+        if reg.is_xmm()
+            && reg.number() < 8
+            && !matches!(operand.access(), OpAccess::Write | OpAccess::NoMemAccess)
+        {
+            mask |= if scalar { 1 } else { 0xf } << (4 * reg.number());
+        }
     }
     mask
 }

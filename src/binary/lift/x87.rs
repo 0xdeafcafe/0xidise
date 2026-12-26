@@ -1,7 +1,7 @@
 //! Keep stack slots in extended precision. A store projects a copy of
 //! ST(0) and leaves the original intact unless the instruction also pops.
 use super::*;
-use crate::ir::Wide;
+use crate::ir::{Wide, X87Function};
 
 // An exact copy does not depend on the rounding-control field. Track
 // the smallest format guaranteed to represent every possible input.
@@ -75,6 +75,34 @@ impl Stack {
         self.slots[..n]
             .iter()
             .map(|slot| slot.map(|s| s.value).ok_or("missing x87 result"))
+            .collect()
+    }
+
+    /// Contiguous values, ST(0) first.
+    pub(super) fn holding(values: &[Value]) -> Result<Self> {
+        let mut stack = Self::default();
+        if values.len() > stack.slots.len() {
+            return Err("x87 stack overflow");
+        }
+        for (slot, &value) in stack.slots.iter_mut().zip(values) {
+            *slot = Some(Slot {
+                value,
+                format: Format::Extended,
+            });
+        }
+        Ok(stack)
+    }
+
+    pub(super) fn depth(&self) -> u8 {
+        self.slots.iter().flatten().count() as u8
+    }
+
+    /// Every live value in ST order. FFREE is not lifted, so there is no gap.
+    pub(super) fn live(&self) -> Result<Vec<Value>> {
+        let depth = usize::from(self.depth());
+        self.slots[..depth]
+            .iter()
+            .map(|slot| slot.map(|s| s.value).ok_or("unknown x87 input"))
             .collect()
     }
 
@@ -263,12 +291,78 @@ impl Builder {
         };
         let mut stack = self.state.fp;
         // Never reuse condition codes across an unmodelled status update.
-        if i.code() != Fnstsw_AX {
+        if !matches!(i.code(), Fnstsw_AX | Fnstsw_m2byte) {
             stack.comparison = None;
         }
         match i.code() {
-            Fnstsw_AX => {
-                self.state.status_ax = Some(stack.comparison.ok_or("unknown x87 comparison")?);
+            Fnstsw_AX | Fnstsw_m2byte => {
+                let (a, b) = stack.comparison.ok_or("unknown x87 comparison")?;
+                let dst = self.place(i, 0)?;
+                let word = self.status_word(a, b);
+                self.write(dst, word);
+                if i.code() == Fnstsw_AX {
+                    self.state.status_ax = Some((a, b));
+                }
+            }
+            Wait if mode.exceptions == profile::Exceptions::Masked => {}
+            Fldpi | Fldl2e | Fldl2t | Fldlg2 | Fldln2 => {
+                if mode.exceptions != profile::Exceptions::Masked
+                    || mode.rounding != profile::Rounding::NearestEven
+                {
+                    return Err("unsupported x87 constant mode");
+                }
+                // The processor rounds these from a wider internal value.
+                let (significand, exponent) = match i.code() {
+                    Fldpi => (0xc90f_daa2_2168_c235, 0x4000),
+                    Fldl2e => (0xb8aa_3b29_5c17_f0bc, 0x3fff),
+                    Fldl2t => (0xd49a_784b_cd1b_8afe, 0x4000),
+                    Fldlg2 => (0x9a20_9a84_fbcf_f799, 0x3ffd),
+                    _ => (0xb172_17f7_d1cf_79ac, 0x3ffe),
+                };
+                let value = self.bin(
+                    B::F80FromParts,
+                    Value::Literal(Type::U64, significand),
+                    exponent.into(),
+                );
+                stack.push(Slot {
+                    value,
+                    format: Format::Extended,
+                })?;
+            }
+            Fsin | Fcos | Fptan | F2xm1 | Frndint | Fpatan | Fyl2x | Fyl2xp1 | Fscale => {
+                if mode.exceptions != profile::Exceptions::Masked {
+                    return Err("unsupported x87 exception mode");
+                }
+                let (function, two, pops) = match i.code() {
+                    Fsin => (X87Function::Sine, false, false),
+                    Fcos => (X87Function::Cosine, false, false),
+                    Fptan => (X87Function::Tangent, false, false),
+                    F2xm1 => (X87Function::Exp2Minus1, false, false),
+                    Frndint => (X87Function::RoundToInteger, false, false),
+                    Fpatan => (X87Function::Arctangent, true, true),
+                    Fyl2x => (X87Function::ScaledLog2, true, true),
+                    Fyl2xp1 => (X87Function::ScaledLog2Plus1, true, true),
+                    _ => (X87Function::Scale, true, false),
+                };
+                let mut operands = vec![stack.get(0)?];
+                if two {
+                    operands.push(stack.get(1)?);
+                }
+                let value = self.x87_function(function, &operands);
+                if pops {
+                    stack.pop();
+                }
+                stack.slots[0] = Some(Slot {
+                    value,
+                    format: Format::Extended,
+                });
+                if i.code() == Fptan {
+                    let one = self.emit(Op::Unary(Unary::I32ToF80, 1u32.into()));
+                    stack.push(Slot {
+                        value: one,
+                        format: Format::Single,
+                    })?;
+                }
             }
             Fcom_m32fp | Fcomp_m32fp | Fcom_m64fp | Fcomp_m64fp | Fcom_st0_sti | Fcomp_st0_sti
             | Fucom_st0_sti | Fucomp_st0_sti | Fcompp | Fucompp => {
@@ -426,6 +520,7 @@ impl Builder {
             _ => return Err("unsupported instruction"),
         }
         self.state.fp = stack;
+        self.state.fp_peak = self.state.fp_peak.max(stack.depth());
         Ok(())
     }
 }

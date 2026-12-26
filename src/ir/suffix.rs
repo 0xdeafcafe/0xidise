@@ -216,6 +216,7 @@ pub(super) fn renumber(
                 replace(divisor);
             }
             Op::StoreFence => {}
+            Op::Intrinsic(_, operands) => operands.iter_mut().for_each(replace),
             Op::Unary(_, x)
             | Op::Cast(_, x, _)
             | Op::Load { address: x, .. }
