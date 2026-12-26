@@ -201,44 +201,7 @@ pub(super) fn renumber(
 ) -> Option<()> {
     let replace = |v: &mut Value| *v = map(*v);
     for op in &mut block.ops {
-        match op {
-            Op::Wide { address, store, .. } => {
-                replace(address);
-                if let Some(v) = store {
-                    replace(v);
-                }
-            }
-            Op::Divide {
-                high, low, divisor, ..
-            } => {
-                replace(high);
-                replace(low);
-                replace(divisor);
-            }
-            Op::StoreFence => {}
-            Op::Intrinsic(_, operands) => operands.iter_mut().for_each(replace),
-            Op::Unary(_, x)
-            | Op::Cast(_, x, _)
-            | Op::Load { address: x, .. }
-            | Op::CheckTarget { actual: x, .. } => replace(x),
-            Op::Binary(_, x, y)
-            | Op::CheckFrame {
-                actual: x,
-                expected: y,
-            }
-            | Op::Store {
-                address: x,
-                value: y,
-            } => {
-                replace(x);
-                replace(y);
-            }
-            Op::Select { condition, yes, no } => {
-                replace(condition);
-                replace(yes);
-                replace(no);
-            }
-        }
+        op.map_values(&mut |v| map(v));
     }
     match &mut block.exit {
         Exit::Return(value) => replace(value),

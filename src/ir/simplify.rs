@@ -23,6 +23,23 @@ pub(super) fn run(input: &Function, plan: &Plan) -> Function {
     output
 }
 
+/// A loop can run until something faults. Then there is no return to keep.
+fn can_return(body: &Block) -> bool {
+    let mut work = vec![body];
+    while let Some(b) = work.pop() {
+        match &b.exit {
+            Exit::Join { next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
+                work.push(next);
+            }
+            Exit::Branch { yes, no, .. } => work.extend([&**yes, &**no]),
+            Exit::Loop { body, .. } => work.push(body),
+            Exit::Continue(_) | Exit::Yield(_) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 fn simplify(input: &Function, plan: &Plan, structure: bool) -> (Function, bool) {
     let count = input.inputs.len();
     let mut scope = Scope {
@@ -35,7 +52,7 @@ fn simplify(input: &Function, plan: &Plan, structure: bool) -> (Function, bool) 
         guards: HashMap::new(),
     };
     let mut output = input.clone();
-    scope.block(&mut output.body, plan, true, 0);
+    scope.block(&mut output.body, plan, can_return(&input.body), 0);
     (output, scope.recovered)
 }
 
@@ -219,7 +236,7 @@ impl Scope {
                 if optimise {
                     self.keep_loop_constants(body, nested, initial, depth + 1);
                 }
-                self.block(body, nested, true, depth + 1);
+                self.block(body, nested, can_return(body), depth + 1);
                 if optimise {
                     let mut start = plan.types.len();
                     if let Some(setup) = peel_loop_setup(start, initial, body) {
@@ -402,7 +419,7 @@ impl Scope {
             }
             let mut probe = body.clone();
             self.aliases[slot] = value;
-            self.block(&mut probe, plan, true, depth);
+            self.block(&mut probe, plan, can_return(body), depth);
             self.aliases[slot] = Slot(slot);
             if preserves_latches(&probe, i, preserve) {
                 proved.push((slot, value));

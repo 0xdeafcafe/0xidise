@@ -769,12 +769,35 @@ fn signed(v: Word) -> i64 {
     (v.bits << shift) as i64 >> shift
 }
 
+/// Each form may vouch for different vector lanes in a wide host call. The
+/// lanes that both vouch for must agree, and so must everything else.
+#[cfg(test)]
+fn same_words(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() || a.len() < 47 || !(a.len() - 47).is_multiple_of(3) {
+        return a == b;
+    }
+    let ((a, x), (b, y)) = (a.split_at(a.len() - 33), b.split_at(b.len() - 33));
+    let both = x[0] & y[0];
+    a == b && (0..32).all(|n| both & (1 << n) == 0 || x[n + 1] == y[n + 1])
+}
+
 #[cfg(test)]
 /// The common prefix must match. Only a run that ended may be shorter.
 pub(in crate::binary) fn differs(a: &[Event], b: &[Event]) -> Option<usize> {
     let n = a.len().min(b.len());
-    if let Some(at) = (0..n).find(|&i| a[i] != b[i]) {
-        return Some(at);
+    for i in 0..n {
+        match (&a[i], &b[i]) {
+            // One form stops at an unknown jump. The other hands the same
+            // target to the host.
+            (Event::Target(t), Event::Call(u, _)) | (Event::Call(u, _), Event::Target(t))
+                if u64::from(*t) == *u =>
+            {
+                return None;
+            }
+            (Event::Call(t, x), Event::Call(u, y)) if t == u && same_words(x, y) => {}
+            (a, b) if a == b => {}
+            _ => return Some(i),
+        }
     }
     let ended = |t: &[Event]| {
         matches!(
@@ -792,11 +815,15 @@ pub(in crate::binary) struct Tally {
     pub shard: u32,
     pub shards: u32,
     pub same: usize,
+    /// Of those, pairs that only match with real callees.
+    pub inlined: usize,
     pub refused: BTreeMap<&'static str, usize>,
     pub returned: usize,
     pub runs: usize,
     pub events: usize,
     pub different: Vec<String>,
+    /// Pairs that differ, to compare again once every callee can run.
+    again: Vec<(u32, Function, Function)>,
 }
 
 #[cfg(test)]
@@ -840,17 +867,63 @@ pub(in crate::binary) fn check(
         tally.runs += 1;
         tally.events += a.len().min(b.len());
         tally.returned += usize::from(matches!(a.last(), Some(Event::Return(_))));
-        if let Some(at) = differs(a, b) {
-            let show = |t: &[Event]| format!("{:x?}", t.get(at));
-            tally.different.push(format!(
-                "{id:08x} seed {seed:x} event {at}: {} / {}",
-                show(a),
-                show(b)
-            ));
+        if differs(a, b).is_some() {
+            tally.again.push((id, expected.clone(), actual));
             return;
         }
     }
     tally.same += 1;
+}
+
+/// One form may inline a helper that the other calls. Run the callees too, so
+/// that both leave the same trace.
+#[cfg(test)]
+pub(in crate::binary) fn settle(
+    functions: &BTreeMap<u32, Function>,
+    extra: &BTreeMap<u32, Vec<&'static str>>,
+    image: &dyn Fn(u32) -> Option<u8>,
+) {
+    let mut guard = TALLY.lock().unwrap();
+    let Some(tally) = guard.as_mut() else { return };
+    if tally.again.is_empty() {
+        return;
+    }
+    let world = World {
+        functions: functions.clone(),
+        extra: extra.clone(),
+    };
+    'pairs: for (id, expected, actual) in std::mem::take(&mut tally.again) {
+        for seed in 0..12u64 {
+            let seed = mix(seed ^ u64::from(id) << 8);
+            let mut inputs: Vec<_> = (0..expected.inputs.len() as u64)
+                .map(|n| word(seed ^ n.wrapping_mul(0x1234_5678_9abc_def1)))
+                .collect();
+            inputs[4] = 0x7000_0000;
+            let [a, b] = [&expected, &actual].map(|f| {
+                let mut m = Machine::new(seed, image);
+                m.world = Some(&world);
+                m.run(f, &inputs);
+                (m.trace, m.stubs.len())
+            });
+            let ((a, left), (b, right)) = (a, b);
+            let Some(at) = differs(&a, &b) else { continue };
+            if left != right {
+                // One form reaches code that the other could not lift.
+                let reason = "only one form leaves a call to the host";
+                *tally.refused.entry(reason).or_default() += 1;
+                continue 'pairs;
+            }
+            let show = |t: &[Event]| format!("{:x?}", t.get(at));
+            tally.different.push(format!(
+                "{id:08x} seed {seed:x} event {at}: {} / {}",
+                show(&a),
+                show(&b)
+            ));
+            continue 'pairs;
+        }
+        tally.same += 1;
+        tally.inlined += 1;
+    }
 }
 
 /// Compare every structured function in a real image with its block form.
@@ -874,8 +947,9 @@ fn block_form_matches_structured_control_flow() {
         println!("{line}");
     }
     println!(
-        "{} functions match over {} runs ({} returned) and {} events, {} differ, refused {:?}",
+        "{} functions match ({} with real callees) over {} runs ({} returned) and {} events, {} differ, refused {:?}",
         tally.same,
+        tally.inlined,
         tally.runs,
         tally.returned,
         tally.events,

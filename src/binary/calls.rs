@@ -20,6 +20,8 @@ const XMM_LANES: [&str; 32] = ["xmm0_0", "xmm0_1", "xmm0_2", "xmm0_3", "xmm1_0",
 
 #[derive(Default)]
 pub(super) struct Batch {
+    /// With `access_sites`, whether each access stores, and its instruction.
+    pub instructions: BTreeMap<u32, Vec<(bool, u32)>>,
     pub functions: BTreeMap<u32, Function>,
     pub proposals: BTreeMap<u32, super::Proposal>,
     pub frame_blocks: BTreeMap<u32, (u32, u32)>,
@@ -515,6 +517,7 @@ pub(super) fn lower(
                             abis.insert(id, cx.abi);
                         }
                         Err(reason) => {
+                            last.insert(id, reason);
                             batch.skipped.insert(id, recovery.original(id, reason));
                         }
                     }
@@ -752,31 +755,43 @@ pub(super) fn lower(
         }
     }
     for (id, f) in &mut batch.functions {
-        let mut cx = Context::new(
-            &abis,
-            needed[id],
-            settings(host_frames.contains(id), expanded.contains(id)),
-        );
-        cx.blocks = blocks.contains(id);
-        cx.explicit_stack = explicit_outputs.contains_key(id);
-        cx.host_sites = sites.get(id);
-        if let Some(abi) = abis.get(id) {
-            cx.fp_contract = abi.fp_contract;
-            cx.xmm_outputs = abi.xmm_outputs;
-        }
-        if !batch.frame_blocks.contains_key(id) {
-            cx.states = settled.get(id);
-            cx.settled = true;
-        }
-        cx.frame_bytes = batch.frame_blocks.get(id).map_or(0, |&(_, depth)| depth);
-        cx.image = Some(image);
-        cx.indirect = profile.analysis.bridge_calls;
-        cx.slots = Some(slots);
-        cx.bridges = Some(&bridges);
-        cx.open = Some(&open);
-        cx.headers = Some(&headers);
+        let context = |mark| {
+            let mut cx = Context::new(
+                &abis,
+                needed[id],
+                settings(host_frames.contains(id), expanded.contains(id)),
+            );
+            cx.blocks = blocks.contains(id);
+            cx.explicit_stack = explicit_outputs.contains_key(id);
+            cx.host_sites = sites.get(id);
+            if let Some(abi) = abis.get(id) {
+                cx.fp_contract = abi.fp_contract;
+                cx.xmm_outputs = abi.xmm_outputs;
+            }
+            if !batch.frame_blocks.contains_key(id) {
+                cx.states = settled.get(id);
+                cx.settled = true;
+            }
+            cx.frame_bytes = batch.frame_blocks.get(id).map_or(0, |&(_, depth)| depth);
+            cx.image = Some(image);
+            cx.indirect = profile.analysis.bridge_calls;
+            cx.slots = Some(slots);
+            cx.bridges = Some(&bridges);
+            cx.open = Some(&open);
+            cx.headers = Some(&headers);
+            cx.mark = mark;
+            cx
+        };
+        let mut cx = context(false);
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
+        if profile.analysis.access_sites
+            && let Ok(marked) = lift::lift(*id, &d.code, &mut context(true))
+        {
+            batch
+                .instructions
+                .insert(*id, super::regions::instructions(&marked.body));
+        }
         #[cfg(test)]
         if (!blocks.contains(id) || split.contains(id)) && replay::TALLY.lock().unwrap().is_some() {
             // Give the block form the same contracts, then compare the two.
@@ -801,11 +816,12 @@ pub(super) fn lower(
                 other.blocks = true;
             }
             guard_frame(&mut plain, &abis);
-            let read = |at: u32| {
-                let s = image.section(at)?;
-                s.bytes.get((at - s.base) as usize).copied()
-            };
-            replay::check(*id, &plain, lift::lift(*id, &d.code, &mut other), &read);
+            let inlined = cx.abi.leaf_outputs;
+            let mut block = lift::lift(*id, &d.code, &mut other);
+            if block.is_ok() && other.abi.leaf_outputs != inlined {
+                block = Err("only one form inlines a helper");
+            }
+            replay::check(*id, &plain, block, &|at| image_byte(image, at));
         }
         if guarded.contains(id) && !guard_frame(f, &abis) {
             return Err(format!("lost stack check at {id:#x}"));
@@ -814,8 +830,18 @@ pub(super) fn lower(
             batch.indirect_sites.insert((*id, site), cleanup);
         }
     }
+    #[cfg(test)]
+    replay::settle(&batch.functions, &batch.extra_registers, &|at| {
+        image_byte(image, at)
+    });
     batch.bridges.extend(bridges);
     Ok(batch)
+}
+
+#[cfg(test)]
+fn image_byte(image: &Image<'_>, at: u32) -> Option<u8> {
+    let s = image.section(at)?;
+    s.bytes.get((at - s.base) as usize).copied()
 }
 
 // Structured functions with more operations than this also try block form.

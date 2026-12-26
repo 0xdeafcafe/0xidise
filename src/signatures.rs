@@ -24,7 +24,9 @@ pub struct Table {
     pub types: BTreeMap<String, Origin>,
     /// Directory for each Rust module, from its original object file.
     pub subsystems: BTreeMap<String, String>,
-    /// Side of each module that must not share a crate with another side.
+    /// Crate chosen for each module by a layout file.
+    pub crates: BTreeMap<String, String>,
+    /// Side of each chosen crate, such as `renderer`.
     pub sides: BTreeMap<String, String>,
     /// Rows whose text could not be parsed, with the reason.
     pub rejected: BTreeMap<u32, String>,
@@ -100,49 +102,78 @@ impl Table {
         Ok(table)
     }
 
-    /// Read lines of `side: word word`. An object file belongs to the side whose
-    /// word appears first in its name. Words may contain underscores.
-    pub fn separate(&mut self, text: &str) -> Result<(), String> {
-        let mut words = Vec::new();
-        for (n, line) in text.lines().enumerate() {
-            let line = line.split('#').next().unwrap().trim();
-            if line.is_empty() {
+    /// Read tab-separated rows with the columns `module` and `crate`, and
+    /// optionally `side` and `folder`. Other columns, such as the evidence for
+    /// a choice, are ignored. A module without a crate stays unplaced.
+    pub fn lay_out(&mut self, text: &str) -> Result<(), String> {
+        let mut lines = text.lines();
+        let header: Vec<_> = lines.next().unwrap_or("").split('\t').collect();
+        let column = |name| header.iter().position(|c| *c == name);
+        let (Some(module), Some(name)) = (column("module"), column("crate")) else {
+            return Err("expected the columns `module` and `crate`".into());
+        };
+        let (side, folder) = (column("side"), column("folder"));
+        // Folders come from the rows alone.
+        self.subsystems.values_mut().for_each(String::clear);
+        for (n, line) in lines.enumerate() {
+            let fields: Vec<_> = line.split('\t').collect();
+            let error = |what: &str| format!("line {}: {what}", n + 2);
+            let get = |at: Option<usize>| at.and_then(|i| fields.get(i)).map_or("", |s| s.trim());
+            if fields.len() <= module.max(name) {
+                return Err(error("expected a module and a crate"));
+            }
+            let (module, name) = (get(Some(module)), get(Some(name)));
+            if name.is_empty() {
                 continue;
             }
-            let (side, list) = line
-                .split_once(':')
-                .filter(|(side, _)| snake(side) == *side)
-                .ok_or_else(|| format!("line {}: expected `side: words`", n + 1))?;
-            words.extend(list.split_whitespace().map(|word| {
-                let word: Vec<_> = word.split('_').map(stem).collect();
-                (word, side)
-            }));
+            let name = snake(&name.replace('-', "_"));
+            if matches!(name.as_str(), "runtime" | "unplaced") {
+                return Err(error(&format!("the crate name {name} is reserved")));
+            }
+            if let Some(old) = self.crates.insert(module.to_owned(), name.clone())
+                && old != name
+            {
+                return Err(error(&format!("{module} already has a crate")));
+            }
+            // A crate serving several sides counts as the highest.
+            let height = |side: &str| match side {
+                "renderer" => 2,
+                "simulation" => 1,
+                _ => 0,
+            };
+            let old = self.sides.entry(name).or_default();
+            if height(get(side)) >= height(old) {
+                *old = get(side).to_owned();
+            }
+            let path: Vec<_> = get(folder).split('/').filter(|s| !s.is_empty()).collect();
+            let path = path.iter().map(|s| snake(&s.replace('-', "_")));
+            let path = path.collect::<Vec<_>>().join("/");
+            self.subsystems.insert(module.to_owned(), path);
         }
-        let side = |unit: &str| {
-            let parts: Vec<_> = unit.split('_').map(stem).collect();
-            (0..parts.len()).find_map(|at| {
-                words
-                    .iter()
-                    .filter(|(word, _)| parts[at..].starts_with(word))
-                    .max_by_key(|(word, _)| word.len())
-                    .map(|(_, side)| *side)
-            })
-        };
-        let mut votes = BTreeMap::<&str, BTreeMap<&str, usize>>::new();
+        // A class without a row goes with the object files that define it.
+        let mut files = BTreeMap::<&str, BTreeSet<Option<&str>>>::new();
         for c in self.contracts.values() {
-            // A class says more than the file that instantiated an inline member.
-            if let Some(side) = side(&c.module).or_else(|| side(&snake(&c.unit))) {
-                *votes.entry(&c.module).or_default().entry(side).or_default() += 1;
+            if !self.crates.contains_key(&c.module) {
+                let unit = self.crates.get_key_value(&snake(&c.unit));
+                files
+                    .entry(&c.module)
+                    .or_default()
+                    .insert(unit.map(|(unit, _)| unit.as_str()));
             }
         }
-        self.sides = votes
-            .into_iter()
-            .map(|(module, sides)| {
-                let most = sides.values().max().copied();
-                let side = sides.into_iter().find(|(_, n)| Some(*n) == most).unwrap().0;
-                (module.to_owned(), side.to_owned())
-            })
-            .collect();
+        let mut found = Vec::new();
+        for (module, units) in files {
+            let homes: BTreeSet<_> = units.iter().map(|u| self.crates.get((*u)?)).collect();
+            let unit = units.iter().flatten().next();
+            if let (1, Some(unit)) = (homes.len(), unit) {
+                let folder = self.subsystems[*unit].clone();
+                found.push((module.to_owned(), self.crates[*unit].clone(), folder));
+            }
+        }
+        for (module, name, folder) in found {
+            self.subsystems.insert(module.clone(), folder);
+            self.crates.insert(module, name);
+        }
         Ok(())
     }
 }
@@ -239,13 +270,36 @@ mod tests {
         assert!(table.types["Gloss"].enumeration && !table.types["Tone"].enumeration);
         let mut table = table;
         table
-            .separate("# apart\nwet: paint\ndry: tool paint_tool\n")
+            .lay_out("module\tcrate\tside\tfolder\npaint\twall-art\trenderer\twalls\npaint_tools\twall-art\tshared\t\nloose\t\t\n")
             .unwrap();
-        assert_eq!(table.sides["paint"], "wet");
-        // The longer word wins at the same place.
-        assert_eq!(table.sides["paint_tools"], "dry");
-        assert!(table.separate("no colon").is_err());
+        assert_eq!(table.crates["paint"], "wall_art");
+        assert_eq!(table.sides["wall_art"], "renderer");
+        assert_eq!(table.subsystems["paint"], "walls");
+        assert_eq!(table.subsystems["paint_tools"], "");
+        assert!(table.lay_out("module\tcrate\nkiln\truntime\n").is_err());
+        assert!(!table.crates.contains_key("loose"));
+        assert!(table.lay_out("module\tcrate\npaint\tother\n").is_err());
+        assert!(table.lay_out("paint\tother\n").is_err());
         assert!(Table::from_tsv("1000\tpaint\t?a\n").is_err());
         assert!(Table::from_tsv("zz\tpaint\t?a\tvoid __cdecl a(void)").is_err());
+    }
+
+    #[test]
+    fn classes_without_a_row_follow_their_object_files() {
+        let mut table = Table::from_tsv(
+            "00000010\tpaint\t?a\tpublic: void __thiscall c_brush::dip(void)\n\
+             00000020\tpaint\t?b\tpublic: void __thiscall c_cloth::wipe(void)\n\
+             00000030\tkiln\t?c\tpublic: void __thiscall c_cloth::fold(void)\n\
+             00000040\tpaint\t?d\tpublic: void __thiscall c_pan::rinse(void)\n\
+             00000050\tsink\t?e\tpublic: void __thiscall c_pan::drain(void)\n",
+        )
+        .unwrap();
+        let rows = "module\tcrate\tfolder\npaint\tart\twalls\nkiln\theat\t\n";
+        table.lay_out(rows).unwrap();
+        assert_eq!(table.crates["brush"], "art");
+        assert_eq!(table.subsystems["brush"], "walls");
+        // One has files in two crates, the other has a file without a row.
+        assert!(!table.crates.contains_key("cloth"));
+        assert!(!table.crates.contains_key("pan"));
     }
 }

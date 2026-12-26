@@ -70,6 +70,7 @@ fn run(
         profile,
         signatures: None,
         function: None,
+        bind: None,
         cases: 64,
         inputs: None,
     };
@@ -214,7 +215,7 @@ fn mistakes_are_reported_before_any_comparison() {
     let fail = |source: &str, change: fn(&mut Options)| {
         run(&image, "mistake", source, change).err().unwrap()
     };
-    assert!(fail("pub fn f(x: Vec<u8>) {}", |_| ()).contains("x: expected"));
+    assert!(fail("pub fn f(x: Vec<u8>) {}", |_| ()).contains("x: cannot bind this type"));
     assert!(fail("pub fn f() -> u32 { missing }", |_| ()).contains("does not compile"));
     assert!(fail("pub fn f(this: u32) {}", signatures).contains("the signature is (this: Player"));
     assert!(fail("pub fn f() {}", |o| o.entry = 0x9000).contains("outside"));
@@ -240,4 +241,41 @@ fn locked_operations_update_memory_and_processor_state_is_left_out() {
     let clock = run(&clock, "clock", "pub fn clock() -> u32 { 0 }", |_| ()).unwrap();
     assert_eq!(clock.verdict, Verdict::Undecided, "{}", clock.text);
     assert!(clock.text.contains("processor state"), "{}", clock.text);
+}
+
+#[test]
+fn an_adapter_binds_a_method_with_private_state() {
+    let image = image(&[(0, ADD_SCORE)]);
+    let source = "//! Scores.
+pub struct Score { value: i32, reported: Option<i32> }
+impl Score {
+    pub fn add(&mut self, points: i32) -> bool {
+        let total = self.value.wrapping_add(points);
+        self.value = total.min(100);
+        self.reported = Some(self.value.wrapping_mul(2));
+        total > 100
+    }
+}";
+    let adapter = "
+pub fn bound(this: u32, points: i32, guest: &mut Guest) -> Result<bool, Stop> {
+    let value = guest.read(this.wrapping_add(8), 4)? as i32;
+    let mut score = Score { value, reported: None };
+    let clamped = score.add(points);
+    guest.write(this.wrapping_add(8), 4, score.value as u32)?;
+    if let Some(value) = score.reported {
+        guest.write(0x4000, 4, value as u32)?;
+    }
+    Ok(clamped)
+}";
+    let path = std::env::temp_dir().join(format!("oxidise-bind-{}.rs", std::process::id()));
+    std::fs::write(&path, adapter).unwrap();
+    let bind = |o: &mut Options| o.bind = Some(path.clone());
+    let right = run(&image, "method", source, bind).unwrap();
+    assert_eq!(right.verdict, Verdict::Equal, "{}", right.text);
+    let wrong = source.replace("min(100)", "min(99)");
+    let wrong = run(&image, "method-wrong", &wrong, bind).unwrap();
+    assert_eq!(wrong.verdict, Verdict::Different);
+    let unbound = run(&image, "method-unbound", source, |_| ());
+    assert!(unbound.err().unwrap().contains("--bind"));
+    std::fs::remove_file(path).unwrap();
 }

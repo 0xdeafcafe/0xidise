@@ -1,6 +1,9 @@
 use super::*;
 use oxidise::{
-    binary::{Externals, Profile, Translation, translate_with_signatures},
+    binary::{
+        Externals, Profile, Translation, translate_with_knowledge, translate_with_signatures,
+    },
+    facts::{Facts, annotations},
     signatures::Table,
 };
 use std::fs;
@@ -51,8 +54,8 @@ fn translate_with(rows: &str) -> Translation {
     .unwrap()
 }
 
-const PLAIN: u64 = 0x10f4_818d_b544_a237;
-const LEARNED: u64 = 0x96ef_dcb3_58c2_54c2;
+const PLAIN: u64 = 0x628f_5f2a_3eee_9c29;
+const LEARNED: u64 = 0x2a2_2314_fd4d_c66e;
 
 const BUS: &str = r#"
 #[derive(Default, Clone, PartialEq, Debug)]
@@ -267,4 +270,71 @@ fn without_signatures_an_export_is_unchanged() {
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(hash, expected, "{hash:#x} for {config:?}");
     }
+}
+
+#[test]
+fn facts_name_code_with_or_without_signatures() {
+    let translate = |rows: Option<&str>| {
+        let mut facts = Facts::default();
+        let table = annotations(
+            "entry\tname\tmodule\n1000\tKiln_Open\tdoor\n1020\tkiln_heat\t\n1040\tkiln_close_00001040\tdoor\n",
+            "notes",
+        );
+        facts.add(&table.unwrap()).unwrap();
+        translate_with_knowledge(
+            &image(),
+            &Profile::default(),
+            &Externals::default(),
+            rows.map(|r| Table::from_tsv(r).unwrap()),
+            None,
+            facts,
+        )
+        .unwrap()
+    };
+    let alone = translate(None);
+    let name = |t: &Translation, id| t.graph.functions[&id].symbol.clone();
+    assert_eq!(name(&alone, 0x1000), "kiln_open");
+    assert_eq!(name(&alone, 0x1040), "kiln_close");
+    // A signature wins, and the rest take a name from the facts.
+    let rows: String = ROWS.lines().take(3).map(|l| format!("{l}\n")).collect();
+    let both = translate(Some(&rows));
+    assert_eq!(name(&both, 0x1000), "shop::checkout");
+    assert_eq!(name(&both, 0x1040), "door::kiln_close");
+    let plain = super::translate(&image()).unwrap();
+    for (id, f) in &plain.graph.functions {
+        assert_eq!(f.linked_targets, alone.graph.functions[id].linked_targets);
+    }
+}
+
+#[test]
+fn a_layout_makes_one_package_per_crate_and_lists_wrong_uses() {
+    let mut table = Table::from_tsv(ROWS).unwrap();
+    table
+        .lay_out("module\tcrate\tside\tfolder\nshop\ttill\trenderer\tcounter/front\ncart\tstock\tsimulation\t\n")
+        .unwrap();
+    let t = translate_with_signatures(&image(), &Profile::default(), &Externals::default(), table)
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-layout-{}", std::process::id()));
+    t.write_project(&dir, false).unwrap();
+    let mut crates: Vec<_> = fs::read_dir(dir.join("crates"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    crates.sort();
+    assert_eq!(crates, ["runtime", "stock", "till"]);
+    assert!(dir.join("crates/till/src/counter/front/shop.rs").exists());
+    assert!(dir.join("crates/stock/src/cart.rs").exists());
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    assert_eq!(read("layout-conflicts.tsv").lines().count(), 1);
+    assert_eq!(read("unplaced.tsv").lines().count(), 1);
+    oxidise::ir::check_project(&dir).unwrap();
+    assert!(
+        std::process::Command::new(env!("CARGO"))
+            .args(["check", "--quiet", "--offline", "--workspace"])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(&dir).unwrap();
 }

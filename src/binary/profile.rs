@@ -69,6 +69,8 @@ pub struct Analysis {
     pub stack_results: bool,
     /// Bridge a callee using its known returns when another exit is unknown.
     pub partial_cleanup: bool,
+    /// Write one row per guest memory access with its instruction and view.
+    pub access_sites: bool,
     /// Group related functions using the bundled island classifier.
     pub learned_islands: bool,
     /// Recover bounded indirect branches with a runtime destination check.
@@ -107,6 +109,7 @@ impl Default for Analysis {
             block_loops: false,
             stack_results: false,
             partial_cleanup: false,
+            access_sites: false,
             learned_islands: true,
             jump_tables: true,
             stack_helpers: true,

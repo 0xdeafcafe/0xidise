@@ -381,11 +381,17 @@ pub(super) fn write(
     let mut add = |module: &str, suffix: &str, text: &str, public: bool| {
         let area = graph.homes.get(module).map_or("misc", String::as_str);
         let page = format!("{module}_{suffix}");
-        let file = format!("{area}/{page}.rs");
-        if public {
-            writeln!(lib, "#[path = {file:?}]\npub mod {page};").unwrap();
+        let file = if area.is_empty() {
+            format!("{page}.rs")
         } else {
-            writeln!(lib, "#[path = {file:?}]\nmod {page};\npub use {page}::*;").unwrap();
+            let file = format!("{area}/{page}.rs");
+            writeln!(lib, "#[path = {file:?}]").unwrap();
+            file
+        };
+        if public {
+            writeln!(lib, "pub mod {page};").unwrap();
+        } else {
+            writeln!(lib, "mod {page};\npub use {page}::*;").unwrap();
         }
         let header = imports(text, name, graph, homes);
         files.add(
@@ -420,8 +426,14 @@ pub(super) fn shared(graph: &LinkedGraph, homes: &Homes<'_>, files: &mut Files) 
             .or_else(|| ty.functions.first())
             .and_then(|id| graph.functions.get(id))
             .and_then(|f| f.symbol.split_once("::"))
-            .and_then(|(module, _)| graph.homes.get(module))
-            .map_or("misc", String::as_str);
+            .and_then(|(module, _)| {
+                let area = graph.homes.get(module)?;
+                Some(match area.rsplit('/').next() {
+                    Some("") | None => module,
+                    Some(area) => area,
+                })
+            })
+            .unwrap_or("misc");
         pages.entry(area).or_default().push(ty);
     }
     let mut root = String::from("//! Shared guest types. A handle grants no exclusive access.\n");

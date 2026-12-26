@@ -20,6 +20,7 @@ pub mod teacher;
 use profile::ControlChange;
 pub use profile::Profile;
 
+use crate::facts::{Facts, Kind};
 use crate::ir::{LinkedGraph, MEMORY_SOURCE, StackLayout, Symbols};
 use image::Image;
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +66,7 @@ pub struct Translation {
     host_reasons: BTreeMap<(u32, u32), &'static str>,
     /// Address, instruction and effect of decoded execution-mode writes.
     pub controls: BTreeMap<u32, (String, ControlChange)>,
+    entries: BTreeSet<u32>,
     /// Guest memory accesses by region, and references to each image global.
     pub regions: Regions,
     pub format: &'static str,
@@ -87,6 +89,9 @@ pub struct Translation {
     pub skipped: BTreeMap<u32, &'static str>,
     /// Symbol table used for names, interface types and file placement.
     pub signatures: Option<std::sync::Arc<crate::signatures::Table>>,
+    pub facts: Facts,
+    /// Functions that already exist in handwritten Rust.
+    pub native: crate::native::Native,
 }
 
 impl Translation {
@@ -120,6 +125,10 @@ impl Translation {
             ("globals.tsv", self.regions.global_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
         ];
+        if self.profile.analysis.access_sites {
+            let rows = self.regions.site_report(&self.graph, &self.entries);
+            reports.push(("region_sites.tsv", rows));
+        }
         if self.profile.analysis.learned_reconstruction {
             let mut rows = String::from("entry\tx87_in\tx87_out\tverdict\n");
             for (&id, proposal) in &self.proposals {
@@ -129,6 +138,20 @@ impl Translation {
                 writeln!(rows, "{id:08x}\t{counts}\t{}", proposal.verdict).unwrap();
             }
             reports.push(("proposals.tsv", rows));
+        }
+        if !self.facts.names.is_empty() {
+            let signed = |id: &u32| {
+                let table = self.signatures.as_ref();
+                table.is_some_and(|t| t.contracts.contains_key(id))
+            };
+            let emitted = self.graph.functions.keys().filter(|id| !signed(id));
+            let used = emitted.copied().collect();
+            reports.push(("facts.tsv", self.facts.report(&used)));
+        }
+        if !self.native.entries.is_empty() {
+            let functions = &self.graph.functions;
+            let rows = self.native.report(|id| functions.contains_key(&id));
+            reports.push(("aliases.tsv", rows));
         }
         if let Some(table) = &self.signatures {
             reports.push(("conflicts.tsv", self.graph.conflict_report(table)));
@@ -552,7 +575,15 @@ pub fn translate_linux(
 ) -> Result<Translation, String> {
     let mut runner = runner::generate(bytes)?;
     let mut eligible = BTreeSet::new();
-    let mut result = translate_impl(bytes, profile, external, Some(&mut eligible), None, None)?;
+    let mut result = translate_impl(
+        bytes,
+        profile,
+        external,
+        Some(&mut eligible),
+        None,
+        None,
+        Facts::default(),
+    )?;
     runner.add_checks(&result, &eligible);
     result.runner = Some(runner);
     Ok(result)
@@ -565,7 +596,7 @@ pub fn translate_with_externals(
     profile: &Profile,
     external: &Externals,
 ) -> Result<Translation, String> {
-    translate_impl(bytes, profile, external, None, None, None)
+    translate_impl(bytes, profile, external, None, None, None, Facts::default())
 }
 
 /// Name and type the interfaces using static symbols. The lifted behaviour is
@@ -576,28 +607,27 @@ pub fn translate_with_signatures(
     external: &Externals,
     signatures: crate::signatures::Table,
 ) -> Result<Translation, String> {
-    translate_impl(
-        bytes,
-        profile,
-        external,
-        None,
-        Some(signatures.into()),
-        None,
-    )
+    let (signatures, facts) = (Some(signatures), Facts::default());
+    translate_with_knowledge(bytes, profile, external, signatures, None, facts)
 }
 
-/// Also rewrite accesses to declared [owners](crate::owners) as methods on
-/// their types. See the graph's `owners` report for those it refused.
-pub fn translate_with_owners(
+/// Like [translate_with_signatures], with names from any other source. Accesses
+/// to declared [owners](crate::owners) become methods on their types. See the
+/// graph's `owners` report for those it refused.
+pub fn translate_with_knowledge(
     bytes: &[u8],
     profile: &Profile,
     external: &Externals,
-    mut signatures: crate::signatures::Table,
-    owners: crate::owners::Table,
+    mut signatures: Option<crate::signatures::Table>,
+    owners: Option<crate::owners::Table>,
+    facts: Facts,
 ) -> Result<Translation, String> {
-    owners.register(&mut signatures)?;
-    let (signatures, owners) = (Some(signatures.into()), Some(owners.into()));
-    translate_impl(bytes, profile, external, None, signatures, owners)
+    if let Some(owners) = &owners {
+        let signatures = signatures.as_mut().ok_or("owners need signatures")?;
+        owners.register(signatures)?;
+    }
+    let (signatures, owners) = (signatures.map(Into::into), owners.map(Into::into));
+    translate_impl(bytes, profile, external, None, signatures, owners, facts)
 }
 
 /// Discovery and lowering without linking or naming.
@@ -616,6 +646,7 @@ fn translate_impl(
     replay: Option<&mut BTreeSet<u32>>,
     signatures: Option<std::sync::Arc<crate::signatures::Table>>,
     owners: Option<std::sync::Arc<crate::owners::Table>>,
+    facts: Facts,
 ) -> Result<Translation, String> {
     profile.validate()?;
     let mut image = Image::parse(bytes)?;
@@ -630,6 +661,7 @@ fn translate_impl(
     let slots = external.resolve(&image, profile)?;
     let discovery = image.discover(&profile.analysis)?;
     let calls::Batch {
+        instructions,
         mut functions,
         frame_blocks,
         proposals,
@@ -643,7 +675,13 @@ fn translate_impl(
         extra_registers,
         stack_results,
     } = calls::lower(&discovery, profile, &slots, &image)?;
-    let regions = regions::measure(&image, &functions, &skipped, &discovery.code);
+    let regions = regions::measure(
+        &image,
+        &functions,
+        &skipped,
+        &discovery.code,
+        profile.analysis.access_sites.then_some(instructions),
+    );
     let controls = discovery
         .code
         .iter()
@@ -679,6 +717,8 @@ fn translate_impl(
         symbols.signatures = Some(table.clone());
         symbols.owners = owners;
     }
+    symbols.names = facts.all(Kind::Function);
+    symbols.units = facts.all(Kind::Module);
     for (base, words) in image.data() {
         symbols
             .layouts
@@ -698,6 +738,9 @@ fn translate_impl(
     }
     let roots = functions.keys().copied().collect::<Vec<_>>();
     let mut linker = calls::linker(profile, &host_reasons, &stack_results);
+    if profile.analysis.access_sites {
+        linker.trace_views();
+    }
     if profile.analysis.structural_recovery {
         linker = linker.with_structural_recovery(&discovery.index);
     }
@@ -744,6 +787,7 @@ fn translate_impl(
         host_reasons,
         slots,
         profile: *profile,
+        entries: external.entries.clone(),
         regions,
         controls,
         format: image.format,
@@ -758,5 +802,7 @@ fn translate_impl(
         stack_results,
         skipped,
         signatures,
+        facts,
+        native: Default::default(),
     })
 }

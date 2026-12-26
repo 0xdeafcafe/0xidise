@@ -213,7 +213,7 @@ fn intrinsic(
     Ok(result)
 }
 
-fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
+pub(crate) fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str> {
     use Binary::*;
     use Type::*;
     let get = |v| ty(v, scope);

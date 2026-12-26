@@ -26,6 +26,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | `controls.tsv` | Decoded instructions that change the execution mode. |
 | `regions.tsv` | Loads and stores in each function by where the address leads. `frame` is stack relative, `global` starts from a constant image address, and `object` starts from a loaded, passed or returned word. A field adds only a constant and an element adds something computed. The last column is the weakest host the function needs. |
 | `globals.tsv` | Each run of overlapping writable image bytes and how instructions refer to it. `ownable` means only exported functions use it, always at a constant address. An array accessed from a lower base can still overlap it. |
+| `region_sites.tsv` | With `--sites`, every access counted in `regions.tsv`: the function, x86 instruction, region, view and field if one was recovered, width and direction. `offset` is relative to the view, or to the entry stack pointer for a frame, or is the address of a global. A read-modify-write has two rows. Code repeated in branches repeats its rows. `target` is 1 for functions listed with `--entries`. |
 | `profile.txt` | Effective target settings and analysis limits. |
 
 For a single Rust stream use `--stdout` instead of `--out`. Both modes accept `--report FILE` and `--controls FILE` for separate copies of the reports at new paths.
@@ -64,6 +65,18 @@ answer 0011c2a0 00000001 00000000 00000000
 write 004cd86a 480069000000
 return 00000000 00000000 -
 outcome returned
+```
+
+Methods, traits, closures, `Option` and enums have no fixed place in a register. Pass `--bind FILE.rs` with an adapter: one `pub fn` with the raw interface that builds the arguments, calls the rewrite and encodes its result. It is compiled inside the rewrite's module, so private fields are in reach. An adapter can hide a mistake in the rewrite, so review it as part of the claim.
+
+```rust
+pub fn bound(eax: u32, guest: &mut Guest) -> Result<bool, Stop> {
+    let authority = match guest.read(eax.wrapping_add(60), 4)? {
+        0 => None,
+        at => Some(guest.read(at.wrapping_add(48), 1)? as u8),
+    };
+    Ok(simulation_is_authority(authority))
+}
 ```
 
 An error from the rewrite matches only a division fault in the original. A case is left out if the original reaches a limit, one of its own stack or jump checks, or processor state that a case cannot hold, such as the time stamp counter. Locked operations run as a read and a write. Reads aren't compared, nor are writes to the stack. Any memory a case doesn't mention comes from the image, or is made up from the case number. When the rewrite calls an original function, only the registers and stack arguments it supplies are compared. An entry without a lifted body can't be replayed.
@@ -151,6 +164,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.block_loops` | `--block-loops` emits [a loop over basic blocks](#control-flow) when no structured form is found, or when that form repeats too much code. Off by default. |
 | `analysis.stack_results` | `--stack-results` exports code that starts inside a frame and [returns ESP](#candidates). Off by default. |
 | `analysis.partial_cleanup` | `--partial-cleanup` bridges a callee using its known returns when it also has [an unknown exit](#guest-calls). If it has no return at all, each call shows its own cleanup. Off by default. |
+| `analysis.access_sites` | `--sites` writes `region_sites.tsv`, one row per guest memory access. It lifts each function a second time. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |
@@ -440,7 +454,8 @@ A signature supplies names, interface types and file placement. The [parser](src
 | `renames.tsv` | The original spelling behind each Rust type, module and function. |
 | `types.tsv` | Each shared type with its crate, recovered fields and users. |
 | `placement.tsv` | The module and subsystem of each function, and what put it there. |
-| `spans.tsv` | Functions in a crate that had to hold two sides. Written with `--separate`. |
+| `layout-conflicts.tsv` | Calls and type uses that point the wrong way between chosen crates. Written with `--layout`. |
+| `unplaced.tsv` | Functions without a crate, with the reason and any crates that call them. Written with `--layout`. |
 
 Names follow Rust conventions:
 
@@ -453,14 +468,19 @@ Each lifted body keeps its machine registers and `stack` argument, so replay wor
 
 Crates and modules follow the object files. Object files whose names start with the same word share a subsystem crate, and each class gets a module. A function without a symbol joins the module of its nearest named callers. If it has none, it joins the object file on both sides of it. Whatever is left goes in `unplaced`. `placement.tsv` records the reason for each. Subsystems that call each other in a cycle share the `engine` crate, with a directory each, because Cargo can't build cyclic crates. In large programs that can be most of the code.
 
-To keep parts of a program apart, add `--separate sides.txt`. Each line names a side and the words that start its object file names:
+To choose the crates yourself, add `--layout modules.tsv`. Its header needs the columns `module` and `crate`. `side` and `folder` are optional and other columns are ignored.
 
 ```text
-drawing: render shader font
-rules: physics player ai
+module	crate	side	folder	evidence
+canvas	drawing	renderer	surface	docs/plan.md
+clock	rules	simulation		docs/plan.md
 ```
 
-No crate then holds modules from two sides, except where Rust gives no choice. Modules often call each other in a circle even though their functions don't, so a module on such a circle can be cut across several crates, such as `drawing` and `drawing_2`. The methods of one class can't be cut. When those join two sides they go in the `spanning` crate, and `spans.tsv` lists each function with its module, side and reason.
+Each crate in the table becomes one package, and code never moves to another crate to break a cycle. A module goes in its folder, or straight in `src` when that is blank. A class without a row goes with its object files if they all share a crate. A function without a symbol joins a crate only when every path to it starts there, or when it sits inside an object file of that crate. Everything else goes in `unplaced`, and `unplaced.tsv` says why.
+
+Dependencies run one way. `simulation` can't use `renderer`, other sides can't use either, and nothing chosen can use `unplaced`. Between crates of one side, the direction with fewer sites loses. Uses that point the wrong way are left out of the manifests and listed in `layout-conflicts.tsv`, so **a workspace with conflicts doesn't build**. Export without `--layout` to type-check the same bodies.
+
+If some functions already have handwritten Rust, list them with `--native native.tsv`. The columns are `entry`, `crate`, `rust_path` and `evidence`, which starts with `proved` or `unproved`. `aliases.tsv` marks a proved one as `alias` and any other as `candidate`. The lifted body is still exported either way.
 
 Every recovered view of one named type is merged into it as offset accessors. If bodies disagree about a field's width, the most common one gets the accessor and the rest stay plain reads and writes.
 
@@ -471,6 +491,18 @@ No symbol reaches a bundled model. Field roles come from a separate recovery wit
 Add `--owners DIR` to `--signatures` to name guest objects from your own tables. `owners.tsv` has the columns `type`, `original`, `size`, `crate`, `side` and `source`. `fields.tsv` has `type`, `field`, `offset`, `width`, `rust_type`, `pointee` and `source`. Extra trailing columns are ignored.
 
 The [pass](src/ir/views/flow.rs) follows each typed pointer through copies, spills, calls, globals, joins and loops. A value that could be two things stays untyped. An access inside a declared field, at its declared width, goes through an accessor. Every other access keeps its plain read or write. `rejects.tsv` in `DIR` lists those accesses with the reason, and `owner_sites.tsv` counts them per function. The bytes read and written never change.
+
+### Names from other tools
+
+Pass `--facts names.tsv` as often as you like to name functions that have no signature. It works without `--signatures` too. Convert a list from another tool first:
+
+```sh
+cargo run --release -- facts annotations.csv --source notes > names.tsv
+```
+
+The [converter](src/facts.rs) accepts commas or tabs and needs a header with `address` or `entry`, and `name`. A `kind` column separates functions from data. A `module` column gives the object file, which places a function that has no signature. Placeholders such as `sub_1000` are dropped. When two files name the same address, the first one wins. `facts.tsv` in the export lists each name, its source, whether it was used, and any disagreement.
+
+Facts only name things. They never change a body, and no bundled model sees them.
 
 ### Reloading fallbacks
 
@@ -632,7 +664,9 @@ The [x86 lifter](src/binary/lift/join.rs) first looks up to 32 instructions down
 
 The lifter can merge registers and defined XMM lanes. A balanced push and pop can rejoin the incoming stack pointer while preserving the actual load. A missing lane can rejoin only if the continuation never needs its old value. If the stack, x87 state or live flags prevent a join, it lifts the paths separately. Each search can lower up to six inner joins along a path. [Tests](tests/binary/joins.rs) cover nested loads, side returns, fault order, flags and a chain of 12 branches at depth one.
 
-A function with no structured form becomes a loop over its basic blocks. With structural recovery on, [the emitter](src/ir/emit/nest.rs) turns that loop back into nested loops, branches and early exits. Assignments that no path reads again go. It compares the flow graph of the result with the original and keeps the old loop if they differ, or if a loop has two entries.
+A function with no structured form becomes a loop over its basic blocks. With structural recovery on, [the emitter](src/ir/emit/nest.rs) turns that loop back into nested loops, branches and early exits. Assignments that no path reads again go. It compares the flow graph of the result with the original and keeps the old loop if they differ, if a loop has two entries, or if an unreached block still makes a direct call.
+
+The workspace writer then [names locals](src/ir/project/locals.rs) after the field they are read from or stored to, the parameter they are passed as, or the function that returned them. Conflicting evidence or a name already in use leaves the generated name. Every name must still refer to the same binding afterwards.
 
 With `branch_joins` on, the first 24 continuations along a path after calls, joins or straight-line early returns don't consume `max_branch_depth`. Further continuations count towards that limit. The instruction budget counts a shared tail once. With the option off, each branch gets its own tail and each continuation consumes a level.
 

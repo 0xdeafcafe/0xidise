@@ -94,7 +94,7 @@ fn main() {
             .map(|w| u32::from_str_radix(w, 16).unwrap())
             .collect();
         line.clear();
-        let call = std::panic::AssertUnwindSafe(|| rewrite::replay_entry(&mut Guest(()), &words));
+        let call = std::panic::AssertUnwindSafe(|| rewrite::replay_adapter::replay_entry(&mut Guest(()), &words));
         match std::panic::catch_unwind(call) {
             Ok(Some(answer)) => println!("\n\u{1}d {answer:x}"),
             Ok(None) => println!("\n\u{1}e"),

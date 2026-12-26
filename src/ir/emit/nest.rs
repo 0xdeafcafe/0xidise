@@ -338,6 +338,21 @@ fn contained(node: &Node, mut looped: bool) -> bool {
     }
 }
 
+fn links(nodes: &[Node]) -> bool {
+    let text = |s: &str| s.contains("self::") || s.contains("super::");
+    nodes.iter().any(|node| match node {
+        Line(s) | Exit(s) => text(s),
+        If {
+            condition, yes, no, ..
+        } => text(condition) || links(yes) || links(no),
+        Opaque(parts, close) => {
+            text(close) || parts.iter().any(|(head, body)| text(head) || links(body))
+        }
+        Loop(_, body) | Block(_, body) => links(body),
+        Jump(_) | Continue(_) | Break(_) => false,
+    })
+}
+
 fn targets(nodes: &[Node], out: &mut Vec<State>) {
     for node in nodes {
         match node {
@@ -1181,6 +1196,11 @@ pub(super) fn rebuild(
     }
     prune(&mut arms);
     let graph = Graph::new(arms, start)?;
+    // The index still lists the calls of an arm that nothing reaches.
+    let dead = |n: &State| !graph.order.contains(n);
+    if (graph.arms.iter()).any(|(n, body)| dead(n) && links(body)) {
+        return None;
+    }
     let nodes = Builder::default().write(&graph, start, 0)?;
     let nodes = tidy(nodes, &[]);
     if !check(&graph, start, &nodes) {
@@ -1404,6 +1424,30 @@ loop {
 }
 "
         );
+    }
+
+    #[test]
+    fn an_unreached_arm_with_a_call_keeps_the_loop() {
+        let body = |dead: &str| {
+            format!(
+                "loop {{
+    match state {{
+        0u32 => {{
+            {dead}
+            state = 1u32;
+            continue;
+        }}
+        _ => {{
+            return 7;
+        }}
+    }}
+}}
+"
+            )
+        };
+        let start = |_: &str| Some("1u32".to_owned());
+        assert!(rebuild(&body("f();"), 0, start).is_some());
+        assert!(rebuild(&body("self::f();"), 0, start).is_none());
     }
 
     #[test]

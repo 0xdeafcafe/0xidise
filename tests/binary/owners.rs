@@ -1,6 +1,7 @@
 //! Owner tables name accesses. They must never change one.
 use super::*;
-use oxidise::binary::{Externals, Profile, Translation, translate_with_owners};
+use oxidise::binary::{Externals, Profile, Translation, translate_with_knowledge};
+use oxidise::facts::Facts;
 use oxidise::{owners, signatures};
 
 const ROWS: &str = "\
@@ -54,12 +55,13 @@ fn translate_with(owners: &str, fields: &str) -> Translation {
         0xc3,
     ];
     image[0x140..0x140 + tail.len()].copy_from_slice(&tail);
-    translate_with_owners(
+    translate_with_knowledge(
         &image,
         &Profile::default(),
         &Externals::default(),
-        signatures::Table::from_tsv(ROWS).unwrap(),
-        owners::Table::from_tsv(owners, fields).unwrap(),
+        Some(signatures::Table::from_tsv(ROWS).unwrap()),
+        Some(owners::Table::from_tsv(owners, fields).unwrap()),
+        Facts::default(),
     )
     .unwrap()
 }

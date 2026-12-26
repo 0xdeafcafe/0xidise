@@ -3,6 +3,8 @@
 //! Slots start with function parameters. Stores and fences produce no slot.
 //! Branches inherit the enclosing slots and have separate local scopes.
 //! Loads, stores, fences and calls execute in order, even when their results are dead.
+mod accesses;
+pub(crate) use accesses::AccessView;
 mod cleanup;
 mod concepts;
 mod contracts;
@@ -70,6 +72,7 @@ pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};
+pub(crate) use validate::infer;
 
 /// Follow a failed validation path to recover its concrete frame imbalance.
 /// A frontend may propose a different call contract, then validate again.
@@ -414,6 +417,49 @@ pub enum Op {
 }
 
 impl Op {
+    /// Change every operand in place.
+    pub(crate) fn map_values(&mut self, map: &mut impl FnMut(Value) -> Value) {
+        let mut replace = |v: &mut Value| *v = map(*v);
+        match self {
+            Op::Wide { address, store, .. } => {
+                replace(address);
+                if let Some(v) = store {
+                    replace(v);
+                }
+            }
+            Op::Divide {
+                high, low, divisor, ..
+            } => {
+                replace(high);
+                replace(low);
+                replace(divisor);
+            }
+            Op::StoreFence => {}
+            Op::Intrinsic(_, operands) => operands.iter_mut().for_each(&mut replace),
+            Op::Unary(_, x)
+            | Op::Cast(_, x, _)
+            | Op::Load { address: x, .. }
+            | Op::CheckTarget { actual: x, .. } => replace(x),
+            Op::Binary(_, x, y)
+            | Op::CheckFrame {
+                actual: x,
+                expected: y,
+            }
+            | Op::Store {
+                address: x,
+                value: y,
+            } => {
+                replace(x);
+                replace(y);
+            }
+            Op::Select { condition, yes, no } => {
+                replace(condition);
+                replace(yes);
+                replace(no);
+            }
+        }
+    }
+
     pub fn produces_value(self) -> bool {
         if let Self::Intrinsic(op, _) = self {
             return op.produces_value();
