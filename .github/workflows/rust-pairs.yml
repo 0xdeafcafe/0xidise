@@ -23,6 +23,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y gcc-multilib
           rustc -Vv
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: pair-tool-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'src/**', 'examples/train_pairs/*.rs') }}
+
       - name: Check pair extraction and training
         run: cargo test --locked --example train_pairs
       - name: Build converter and trainer

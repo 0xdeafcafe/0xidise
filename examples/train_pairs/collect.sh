@@ -12,21 +12,20 @@ while IFS=$'\t' read -r split name version checksum; do
   curl -fsSL --retry 3 "https://static.crates.io/crates/$name/$name-$version.crate" -o "$project/archive"
   echo "$checksum  $project/archive" | sha256sum -c -
   tar xzf "$project/archive" -C "$project/src" --strip-components=1
-  crate=${name//-/_}
   for opt in 2 s; do
     out="$project/$opt"
     mkdir "$out"
     (
       cd "$project/src"
       CARGO_TARGET_DIR="$out/build" cargo rustc --lib --locked --release --target "$target" \
-        -- --emit=obj -C codegen-units=1 -C link-dead-code=yes -C debuginfo=2 \
+        -- --emit=obj="$out/project.o" -C codegen-units=1 -C link-dead-code=yes -C debuginfo=2 \
         -C opt-level="$opt" -C relocation-model=static
     )
     (
       cd "$out"
-      deps="build/$target/release/deps"
+      shopt -s globstar nullglob
       # Keep the project object and resolve its imports with the matching Rust runtime.
-      echo "int main(void){return 0;}" | gcc -m32 -no-pie -x c - -x none "$deps/$crate"-*.o  -Wl,--start-group "$deps"/*.rlib "$root/support.a" -Wl,--end-group -lm -ldl -lpthread -o labeled
+      echo "int main(void){return 0;}" | gcc -m32 -no-pie -x c - -x none project.o -Wl,--start-group build/**/*.rlib "$root/support.a" -Wl,--end-group -lm -ldl -lpthread -o labeled
       nm -n --defined-only labeled | awk '$2 ~ /^[tT]$/ {print $1}' | uniq -u > addresses
       addr2line -e labeled -f -C < addresses | paste - - | paste addresses - > locations.tsv
       awk -F '\t' -v root="$project/src/" 'index($3,root)==1 {print $1}' locations.tsv > entries
