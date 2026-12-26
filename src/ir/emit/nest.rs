@@ -319,6 +319,16 @@ impl Reader<'_> {
     }
 }
 
+/// Whether any path leaves the whole loop with a break.
+fn exits(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Exit(_) => true,
+        If { yes, no, .. } => exits(yes) || exits(no),
+        Loop(_, body) | Block(_, body) => exits(body),
+        _ => false,
+    })
+}
+
 /// Whether every unlabelled jump in these braces belongs to a loop in them.
 fn contained(node: &Node, mut looped: bool) -> bool {
     match node {
@@ -886,7 +896,8 @@ fn label(nodes: &[Node], inner: Option<Label>, need: &mut Vec<Label>) {
                 if !need.contains(l) {
                     need.push(*l);
                 }
-                label(body, inner, need);
+                // Nor does the compiler accept one inside a labelled block.
+                label(body, None, need);
             }
             _ => {}
         }
@@ -970,12 +981,9 @@ fn print(nodes: &[Node], depth: usize, names: &Names, out: &mut String) {
                 writeln!(out, "{indent}{close}").unwrap();
             }
             Exit(value) => {
-                let exit = names
-                    .exit
-                    .as_ref()
-                    .map_or(String::new(), |n| format!(" '{n}"));
+                let exit = names.exit.as_ref().expect("a label for every exit");
                 let gap = if value.is_empty() { "" } else { " " };
-                writeln!(out, "{indent}break{exit}{gap}{value};").unwrap();
+                writeln!(out, "{indent}break '{exit}{gap}{value};").unwrap();
             }
             Continue(l) => writeln!(out, "{indent}continue{};", name(l)).unwrap(),
             Break(l) => writeln!(out, "{indent}break{};", name(l)).unwrap(),
@@ -1108,11 +1116,116 @@ impl Steps {
                 (Step::Test(s, a, c), Step::Test(t, b, d)) if s == t => {
                     work.extend([(*a, *b), (*c, *d)]);
                 }
+                (Step::Test(s, a, c), Step::Test(t, b, d))
+                    if negate(s) == *t || *s == negate(t) =>
+                {
+                    work.extend([(*a, *d), (*c, *b)]);
+                }
                 (Step::End(s), Step::End(t)) if s == t => {}
                 _ => return false,
             }
         }
         true
+    }
+}
+
+/// Read loops and labelled blocks back from emitted text, with jumps resolved
+/// the way the compiler would. The proof then covers the text itself, not
+/// only the tree it was printed from.
+#[derive(Default)]
+struct Text {
+    count: usize,
+    /// Open loops and blocks from the outside in.
+    open: Vec<(Option<String>, Label, bool)>,
+    /// The label that stands for leaving the original loop.
+    exit: Option<String>,
+}
+
+impl Text {
+    fn read(&mut self, nodes: Vec<Node>) -> Option<Vec<Node>> {
+        nodes.into_iter().map(|node| self.node(node)).collect()
+    }
+
+    fn node(&mut self, node: Node) -> Option<Node> {
+        Some(match node {
+            Line(s) if s.starts_with("break") || s.starts_with("continue") => self.jump(&s)?,
+            If {
+                condition,
+                inverted,
+                yes,
+                no,
+            } => If {
+                condition,
+                inverted,
+                yes: self.read(yes)?,
+                no: self.read(no)?,
+            },
+            Opaque(mut parts, close) => {
+                let (name, kind) = match parts[0].0.strip_prefix('\'') {
+                    Some(head) => {
+                        let (name, kind) = head.split_once(": ")?;
+                        (Some(name.to_owned()), kind.to_owned())
+                    }
+                    None => (None, parts[0].0.clone()),
+                };
+                let test = kind
+                    .strip_prefix("while ")
+                    .and_then(|s| s.strip_suffix(" {"));
+                let looped = kind == "loop {" || test.is_some();
+                if parts.len() != 1 || close != "}" || !(looped || kind == "{") {
+                    return Some(Opaque(parts, close));
+                }
+                self.count += 1;
+                let label = self.count;
+                self.open.push((name, label, looped));
+                let mut body = self.read(parts.pop()?.1)?;
+                self.open.pop();
+                if let Some(test) = test {
+                    let leave = If {
+                        condition: test.to_owned(),
+                        inverted: true,
+                        yes: vec![Break(label)],
+                        no: Vec::new(),
+                    };
+                    body.insert(0, leave);
+                }
+                if looped {
+                    Loop(label, body)
+                } else {
+                    Block(label, body)
+                }
+            }
+            node => node,
+        })
+    }
+
+    fn jump(&self, line: &str) -> Option<Node> {
+        let (word, rest) = line.strip_suffix(';')?.split_at(line.find([' ', ';'])?);
+        let rest = rest.trim_start();
+        let label = match rest.strip_prefix('\'') {
+            Some(rest) => {
+                let (name, value) = rest.split_once(' ').unwrap_or((rest, ""));
+                if word == "break" && self.exit.as_deref() == Some(name) {
+                    return Some(Exit(value.to_owned()));
+                }
+                let found = self.open.iter().rev();
+                let (_, label, _) = found
+                    .into_iter()
+                    .find(|(n, ..)| n.as_deref() == Some(name))
+                    .filter(|_| value.is_empty())?;
+                *label
+            }
+            None => {
+                // The compiler refuses a plain jump across a labelled block.
+                let (_, label, looped) = self.open.last()?;
+                (*looped && rest.is_empty()).then_some(*label)?
+            }
+        };
+        match word {
+            "break" => Some(Break(label)),
+            "continue" => Some(Continue(label)),
+            _ => None,
+        }
     }
 }
 
@@ -1195,7 +1308,7 @@ pub(super) fn rebuild(
         arms.insert(guess, body);
     }
     prune(&mut arms);
-    let graph = Graph::new(arms, start)?;
+    let mut graph = Graph::new(arms, start)?;
     // The index still lists the calls of an arm that nothing reaches.
     let dead = |n: &State| !graph.order.contains(n);
     if (graph.arms.iter()).any(|(n, body)| dead(n) && links(body)) {
@@ -1203,9 +1316,6 @@ pub(super) fn rebuild(
     }
     let nodes = Builder::default().write(&graph, start, 0)?;
     let nodes = tidy(nodes, &[]);
-    if !check(&graph, start, &nodes) {
-        return None;
-    }
 
     let mut need = Vec::new();
     label(&nodes, None, &mut need);
@@ -1228,7 +1338,8 @@ pub(super) fn rebuild(
     }
     let indent = "    ".repeat(depth);
     let mut out = String::new();
-    if binding.is_empty() {
+    // A plain break could only leave the innermost of the new loops.
+    if binding.is_empty() && !exits(&nodes) {
         print(&nodes, depth, &names, &mut out);
     } else {
         let exit = fresh("done", &names.labels);
@@ -1237,7 +1348,26 @@ pub(super) fn rebuild(
         print(&nodes, depth + 1, &names, &mut out);
         writeln!(out, "{indent}{close}").unwrap();
     }
-    Some((out, name))
+    let mut lines = out.lines().peekable();
+    let mut nodes = tree(&mut lines, depth)?;
+    let mut text = Text::default();
+    if let Some(exit) = names.exit {
+        let Some(Opaque(mut parts, _)) = nodes.pop() else {
+            return None;
+        };
+        nodes = parts.pop()?.1;
+        text.exit = Some(exit);
+    }
+    let nodes = text.read(nodes)?;
+    // Loops that an arm already had compare the same way.
+    let mut arms = Text {
+        count: text.count,
+        ..Text::default()
+    };
+    for body in graph.arms.values_mut() {
+        *body = arms.read(std::mem::take(body))?;
+    }
+    check(&graph, start, &nodes).then_some((out, name))
 }
 
 fn headers(nodes: &[Node], out: &mut BTreeSet<Label>) {
@@ -1448,6 +1578,53 @@ loop {
         let start = |_: &str| Some("1u32".to_owned());
         assert!(rebuild(&body("f();"), 0, start).is_some());
         assert!(rebuild(&body("self::f();"), 0, start).is_none());
+    }
+
+    #[test]
+    fn a_loop_without_a_value_is_left_by_name() {
+        let source = "\
+loop {
+    match state {
+        0u32 => {
+            f(i);
+            if i == 3u32 {
+                break;
+            }
+            i = g(i);
+            if i == 9u32 {
+                continue;
+            }
+            state = 1u32;
+        }
+        _ => {
+            h(i);
+            break;
+        }
+    }
+}
+";
+        let new = nest(source).unwrap();
+        assert!(new.starts_with("'done: {\n"), "{new}");
+        assert_eq!(new.matches("break 'done;").count(), 2, "{new}");
+        // The plain one leaves the inner loop only.
+        assert!(new.contains("if i != 9u32 {\n            break;"), "{new}");
+    }
+
+    #[test]
+    fn the_text_is_read_as_the_compiler_reads_it() {
+        let read = |source: &str| {
+            let nodes = tree(&mut source.lines().peekable(), 0).unwrap();
+            Text::default().read(nodes)
+        };
+        let inner = |jump: &str| {
+            read(&format!(
+                "'a: loop {{\n    loop {{\n        {jump}\n    }}\n}}\n"
+            ))
+        };
+        assert_ne!(inner("break;"), inner("break 'a;"));
+        assert!(inner("break 'b;").is_none());
+        assert!(read("break;\n").is_none());
+        assert!(read("loop {\n    'a: {\n        break;\n    }\n}\n").is_none());
     }
 
     #[test]
