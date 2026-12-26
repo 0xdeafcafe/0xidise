@@ -310,9 +310,15 @@ fn learned(field: &crate::facts::Field) -> Kind {
     }
 }
 
-impl Field {
-    fn end(&self) -> u32 {
-        self.offset + self.width
+impl Owner {
+    /// Whether a new field fits, with a name and bytes nothing else has.
+    fn takes(&self, new: &Field) -> bool {
+        let Some(end) = new.offset.checked_add(new.width) else {
+            return false;
+        };
+        let apart = |f: &Field| f.offset >= end || f.offset + f.width <= new.offset;
+        end <= self.size.unwrap_or(i32::MAX as u32)
+            && self.fields.iter().all(|f| f.name != new.name && apart(f))
     }
 }
 
@@ -551,6 +557,26 @@ impl Table {
             }
             types.insert(root, ty);
         }
+        for (root, at, inner, name) in layouts.embedded() {
+            let (Some(ty), Some(inner)) = (types.get(root), types.get(inner)) else {
+                continue;
+            };
+            let Some(width) = self.types[inner].size.filter(|_| ty != inner) else {
+                continue;
+            };
+            let owner = self.types.get_mut(ty).expect("just added");
+            let field = Field {
+                name: crate::signatures::snake(&name),
+                offset: at,
+                width,
+                kind: Kind::Owner(inner.clone()),
+                pointee: None,
+                union: false,
+            };
+            if crate::ir::accessor_name(&field.name) && owner.takes(&field) {
+                owner.fields.push(field);
+            }
+        }
         for (root, ty) in &types {
             let record = &records[root];
             let owner = self.types.get_mut(ty).expect("just added");
@@ -574,21 +600,16 @@ impl Table {
                 if owner.fields.iter().any(|f| f.name == name) {
                     name += &format!("_{:02x}", field.offset);
                 }
-                let end = field.offset.checked_add(field.width);
-                let fits = end.is_some_and(|end| {
-                    end <= owner.size.unwrap_or(i32::MAX as u32)
-                        && (owner.fields.iter())
-                            .all(|f| f.name != name && (f.offset >= end || f.end() <= field.offset))
-                });
-                if fits && crate::ir::accessor_name(&name) {
-                    owner.fields.push(Field {
-                        name,
-                        offset: field.offset,
-                        width: field.width,
-                        kind: learned(field),
-                        pointee: pointee.cloned(),
-                        union: false,
-                    });
+                let field = Field {
+                    name,
+                    offset: field.offset,
+                    width: field.width,
+                    kind: learned(field),
+                    pointee: pointee.cloned(),
+                    union: false,
+                };
+                if crate::ir::accessor_name(&field.name) && owner.takes(&field) {
+                    owner.fields.push(field);
                 }
             }
             owner.fields.sort_by_key(|f| (f.offset, f.width));

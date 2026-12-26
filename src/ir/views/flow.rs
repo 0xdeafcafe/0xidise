@@ -51,6 +51,8 @@ pub(super) struct Known {
     entry: Option<usize>,
     /// The value is a multiple of this.
     step: u32,
+    /// The value is this slot, so many times over.
+    times: Option<(usize, u32)>,
 }
 
 impl Known {
@@ -59,6 +61,7 @@ impl Known {
             site,
             entry: None,
             step: 1,
+            times: None,
         }
     }
 
@@ -244,6 +247,11 @@ impl Flow {
         if let Some(at) = frame {
             spills.retain(|&held, _| held + 4 <= at || held >= at + bytes as i32);
             if bytes == 4 {
+                // The slot can be gone by the time this is read back.
+                let value = Known {
+                    times: None,
+                    ..value
+                };
                 spills.insert(at, value);
             }
         } else if let Value::Literal(_, at) = address
@@ -290,7 +298,33 @@ impl Flow {
             Shl => literal(b).map_or(1, |n| step(a).checked_shl(n).unwrap_or(1)),
             _ => gcd(step(a), step(b)),
         };
-        if kind == Add {
+        // Compilers build a stride from sums, such as (i + i * 2) * 4.
+        let times = |v| match v {
+            Value::Slot(i) => Some(get(v).times.unwrap_or((i, 1))),
+            Value::Literal(..) => None,
+        };
+        known.times = match (kind, times(a), times(b)) {
+            (Add, Some((x, n)), Some((y, m))) if x == y => n.checked_add(m).map(|n| (x, n)),
+            (Sub, Some((x, n)), Some((y, m))) if x == y && n > m => Some((x, n - m)),
+            (Mul, Some((x, n)), None) => (step(b) > 0)
+                .then(|| n.checked_mul(step(b)))
+                .flatten()
+                .map(|n| (x, n)),
+            (Mul, None, Some((x, n))) => (step(a) > 0)
+                .then(|| n.checked_mul(step(a)))
+                .flatten()
+                .map(|n| (x, n)),
+            (Shl, Some((x, n)), None) => literal(b)
+                .and_then(|by| 1u32.checked_shl(by))
+                .and_then(|by| n.checked_mul(by))
+                .map(|n| (x, n)),
+            _ => None,
+        };
+        if let Some((slot, n)) = known.times {
+            let whole = get(Value::Slot(slot)).step.checked_mul(n);
+            known.step = known.step.max(whole.unwrap_or(1));
+        }
+        if kind == Add && known.times.is_none() {
             let (pointer, index) = match (get(a).site, get(b).site) {
                 (Some(s), None) => (s, b),
                 (None, Some(s)) => (s, a),
@@ -412,6 +446,7 @@ impl Flow {
                     .map(|(_, site)| site),
                 entry: a.entry.filter(|_| a.entry == b.entry),
                 step: gcd(a.step, b.step),
+                times: None,
             })
             .collect()
     }
@@ -713,7 +748,9 @@ impl Solver<'_> {
 
     /// Keep the first two ways that disagree about a node.
     fn clash(&mut self, rules: &[Dense], nodes: &[Node], to: u32, ways: [(u32, u32); 2]) {
-        if !self.clashes.contains_key(&to) {
+        // Two places in one record are a walk through it, not two types.
+        let [one, other] = ways.map(|(_, ty)| self.place(ty).0);
+        if one != other && !self.clashes.contains_key(&to) {
             let [first, second] = ways.map(|(from, ty)| self.chain(rules, nodes, from, ty));
             let row = [nodes[to as usize].describe(), first, second];
             self.clashes.insert(to, row);
@@ -740,8 +777,12 @@ impl Solver<'_> {
             {
                 types.insert(ty, to);
             }
-            let mut types = types.iter();
-            if let (Some((&a, &x)), Some((&b, &y))) = (types.next(), types.next()) {
+            let Some((&a, &x)) = types.first_key_value() else {
+                continue;
+            };
+            let record = self.place(a).0;
+            let other = types.iter().find(|(ty, _)| self.place(**ty).0 != record);
+            if let Some((&b, &y)) = other {
                 self.clash(rules, nodes, to, [(x, a), (y, b)]);
             }
         }

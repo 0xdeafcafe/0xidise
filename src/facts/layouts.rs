@@ -336,3 +336,60 @@ impl Layouts {
         out + &body
     }
 }
+
+/// Fewer matching fields than this could be chance.
+const ALIKE: usize = 4;
+
+impl Layouts {
+    /// Records stored whole inside another: record, offset, inner record and
+    /// the name of the part. Sources often list the inner fields one by one
+    /// under a prefix, so `lid_size` and `lid_color` at 8 and 12 are a record
+    /// with `size` at 0 and `color` at 4. All of its fields have to match, and
+    /// one must be a pointer. Where two records match alike, neither is used.
+    pub fn embedded(&self) -> Vec<(&str, u32, &str, String)> {
+        let records = self.records();
+        let mut starts = BTreeMap::<(&str, u32), Vec<(&str, &Record)>>::new();
+        for (&root, record) in &records {
+            let mut fields = record.fields.values();
+            if let Some(first) = fields.next()
+                && record.size.is_some()
+                && record.fields.len() >= ALIKE
+                && record.fields.values().any(|f| f.pointee.is_some())
+            {
+                let key = (first.name.as_str(), first.width);
+                starts.entry(key).or_default().push((root, record));
+            }
+        }
+        let alike = |a: &Field, prefix: &str, b: &Field| {
+            a.name.strip_prefix(prefix) == Some(&b.name)
+                && (a.width, a.pointee.is_some()) == (b.width, b.pointee.is_some())
+        };
+        let mut out = Vec::new();
+        for (&root, record) in &records {
+            for field in record.fields.values() {
+                let cuts = field.name.match_indices('_').map(|(at, _)| at + 1);
+                let mut found = Vec::new();
+                for cut in cuts {
+                    let (prefix, rest) = field.name.split_at(cut);
+                    for &(inner, part) in starts.get(&(rest, field.width)).into_iter().flatten() {
+                        let first = *part.fields.keys().next().expect("has fields");
+                        let Some(at) = field.offset.checked_sub(first) else {
+                            continue;
+                        };
+                        let whole = part.fields.values().all(|b| {
+                            let a = record.fields.get(&(at + b.offset));
+                            a.is_some_and(|a| alike(a, prefix, b))
+                        });
+                        if whole && inner != root {
+                            found.push((root, at, inner, prefix.trim_end_matches('_').to_owned()));
+                        }
+                    }
+                }
+                if found.len() == 1 {
+                    out.append(&mut found);
+                }
+            }
+        }
+        out
+    }
+}

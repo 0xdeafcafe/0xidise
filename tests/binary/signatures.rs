@@ -445,3 +445,37 @@ fn a_pointer_into_a_record_still_finds_its_fields() {
     let source = &t.graph.functions[&0x1020].source;
     assert!(source.contains(".read_index("), "{source}");
 }
+
+#[test]
+fn a_stride_made_of_sums_still_moves_by_whole_records() {
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x49, 4, // mov ecx,[ecx+4]
+            0x8d, 0x04, 0x40, // lea eax,[eax+eax*2]
+            0x0f, 0xb7, 0x44, 0x81, 2, // movzx eax,word ptr [ecx+eax*4+2]
+            0xc2, 4, 0, // ret 4
+        ],
+        &[0xc3],
+    );
+    let rows = "00001000\tshelf\t?a\tpublic: int __thiscall Shelf::Tile(long)\n";
+    let accesses = |size: u32| {
+        let mut facts = Facts::default();
+        facts
+            .add(&format!(
+                "type\toriginal\tsize\tsource\nshelf_tile\t\t{size}\tnotes\nShelf\t\t32\tnotes\n"
+            ))
+            .unwrap();
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\n\
+                      Shelf\ttiles\t4\t4\tpointer\tshelf_tile\tnotes\n";
+        facts.add(fields).unwrap();
+        let table = Some(Table::from_tsv(rows).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let t = translate_with_knowledge(&image, &profile, &external, table, None, facts).unwrap();
+        t.graph.owners.as_ref().unwrap().accesses_tsv()
+    };
+    let row = "00001000\tShelfTile\t2\t2\tr\telement\n";
+    assert!(accesses(12).contains(row), "{}", accesses(12));
+    // It would land inside a larger record.
+    assert!(!accesses(24).contains("ShelfTile"), "{}", accesses(24));
+}

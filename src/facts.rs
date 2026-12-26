@@ -345,6 +345,29 @@ mod tests {
     }
 
     #[test]
+    fn a_record_listed_field_by_field_inside_another_is_found() {
+        let part = "part\tsize\t0\t4\tu32\t\tb\npart\tcolor\t4\t2\tu16\t\tb\n\
+                    part\tkind\t6\t2\tu16\t\tb\npart\tnext\t8\t4\tpointer\tpart\tb\n";
+        let whole = "crate\tid\t0\t4\tu32\t\tb\ncrate\tlid_size\t8\t4\tu32\t\tb\n\
+                     crate\tlid_color\t12\t2\tu16\t\tb\ncrate\tlid_kind\t14\t2\tu16\t\tb\n\
+                     crate\tlid_next\t16\t4\tpointer\tpart\tb\n";
+        let read = |whole: &str| {
+            let mut facts = Facts::default();
+            facts
+                .add(&format!("{TYPES}\npart\t\t12\tb\ncrate\t\t32\tb\n"))
+                .unwrap();
+            facts.add(&format!("{FIELDS}\n{part}{whole}")).unwrap();
+            let found = facts.layouts.embedded().into_iter();
+            found
+                .map(|(a, at, b, name)| format!("{a} {at} {b} {name}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(whole), ["crate 8 part lid"]);
+        assert!(read(&whole.replace("lid_kind\t14", "lid_kind\t20")).is_empty());
+        assert!(read(&whole.replace("lid_color", "color")).is_empty());
+    }
+
+    #[test]
     fn malformed_tables_are_rejected() {
         let mut facts = Facts::default();
         assert!(facts.add("something else\n").is_err());
