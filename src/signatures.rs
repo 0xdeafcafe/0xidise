@@ -23,6 +23,8 @@ pub struct Table {
     pub types: BTreeMap<String, Origin>,
     /// Directory for each Rust module, from its original object file.
     pub subsystems: BTreeMap<String, String>,
+    /// Side of each module that must not share a crate with another side.
+    pub sides: BTreeMap<String, String>,
     /// Rows whose text could not be parsed, with the reason.
     pub rejected: BTreeMap<u32, String>,
 }
@@ -95,6 +97,52 @@ impl Table {
         }
         table.subsystems = subsystems(&table.contracts);
         Ok(table)
+    }
+
+    /// Read lines of `side: word word`. An object file belongs to the side whose
+    /// word appears first in its name. Words may contain underscores.
+    pub fn separate(&mut self, text: &str) -> Result<(), String> {
+        let mut words = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (side, list) = line
+                .split_once(':')
+                .filter(|(side, _)| snake(side) == *side)
+                .ok_or_else(|| format!("line {}: expected `side: words`", n + 1))?;
+            words.extend(list.split_whitespace().map(|word| {
+                let word: Vec<_> = word.split('_').map(stem).collect();
+                (word, side)
+            }));
+        }
+        let side = |unit: &str| {
+            let parts: Vec<_> = unit.split('_').map(stem).collect();
+            (0..parts.len()).find_map(|at| {
+                words
+                    .iter()
+                    .filter(|(word, _)| parts[at..].starts_with(word))
+                    .max_by_key(|(word, _)| word.len())
+                    .map(|(_, side)| *side)
+            })
+        };
+        let mut votes = BTreeMap::<&str, BTreeMap<&str, usize>>::new();
+        for c in self.contracts.values() {
+            // A class says more than the file that instantiated an inline member.
+            if let Some(side) = side(&c.module).or_else(|| side(&snake(&c.unit))) {
+                *votes.entry(&c.module).or_default().entry(side).or_default() += 1;
+            }
+        }
+        self.sides = votes
+            .into_iter()
+            .map(|(module, sides)| {
+                let most = sides.values().max().copied();
+                let side = sides.into_iter().find(|(_, n)| Some(*n) == most).unwrap().0;
+                (module.to_owned(), side.to_owned())
+            })
+            .collect();
+        Ok(())
     }
 }
 
@@ -188,6 +236,14 @@ mod tests {
         assert_eq!(table.subsystems["paint_tools"], "paint");
         assert!(table.rejected.contains_key(&0x1030));
         assert!(table.types["Gloss"].enumeration && !table.types["Tone"].enumeration);
+        let mut table = table;
+        table
+            .separate("# apart\nwet: paint\ndry: tool paint_tool\n")
+            .unwrap();
+        assert_eq!(table.sides["paint"], "wet");
+        // The longer word wins at the same place.
+        assert_eq!(table.sides["paint_tools"], "dry");
+        assert!(table.separate("no colon").is_err());
         assert!(Table::from_tsv("1000\tpaint\t?a\n").is_err());
         assert!(Table::from_tsv("zz\tpaint\t?a\tvoid __cdecl a(void)").is_err());
     }

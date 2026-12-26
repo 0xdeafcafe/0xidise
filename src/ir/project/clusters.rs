@@ -10,6 +10,8 @@ use std::fmt::Write as _;
 #[derive(Default)]
 pub(super) struct Clusters {
     entries: Vec<Cluster>,
+    /// Functions whose crate had to mix modules from different sides.
+    pub(super) spans: String,
 }
 
 pub(super) struct Assignment {

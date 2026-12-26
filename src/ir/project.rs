@@ -318,6 +318,14 @@ impl LinkedGraph {
             {
                 source.push_str("use super::GuestTable;\n");
             }
+            let named: BTreeSet<_> = shared_views
+                .values()
+                .flat_map(|v| v.fields.iter().filter_map(|f| f.pointee.as_deref()))
+                .filter(|name| self.types.contains_key(*name))
+                .collect();
+            for name in named {
+                writeln!(source, "use super::types::{name};").unwrap();
+            }
             for view in shared_views.values() {
                 writeln!(source, "\n{}", view_source(view, "pub")).unwrap();
             }
@@ -466,6 +474,9 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
         if !self.types.is_empty() {
             let named = self.contracts.len();
             writeln!(readme, "\n{} of {named} functions with a confirmed C++ signature have a typed entry point: methods on the class handle, or functions in a module ending in `_api`. Each one lays out the guest call from a `Frame` and runs the lifted body. [Shared types](types.tsv) lists every handle and enumeration. [Conflicts](conflicts.tsv) lists signatures the code contradicts.", files.typed.len()).unwrap();
+            if !self.sides.is_empty() {
+                files.add("spans.tsv", clusters.spans.clone());
+            }
             files.add("placement.tsv", super::homes::report(self));
             files.add("types.tsv", typed::report(self, &type_homes));
             let rows = files
@@ -765,6 +776,8 @@ impl Unit<'_> {
                     if graph.types.contains_key(child) {
                         writeln!(source, "use {};", typed::import(child, name, type_homes))
                             .unwrap();
+                    } else if self.shared_views.contains_key(child) {
+                        writeln!(source, "use ::ox_runtime::shared_views::{child};").unwrap();
                     } else if !chunk.iter().any(|v| v.name == child) {
                         writeln!(source, "use super::{child};").unwrap();
                     }

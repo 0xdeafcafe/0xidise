@@ -68,7 +68,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--separate FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -78,7 +78,7 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--separate FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
@@ -93,6 +93,7 @@ fn binary() -> Result<(), String> {
     let mut linux_runner = false;
     let mut unwind = false;
     let mut signatures = None;
+    let mut separate = None;
     let (mut external, mut hooks, mut bridge) = (None, false, false);
     while let Some(flag) = args.next() {
         let slot = if flag == "--stdout" && !stdout {
@@ -142,6 +143,8 @@ fn binary() -> Result<(), String> {
             continue;
         } else if flag == "--signatures" {
             &mut signatures
+        } else if flag == "--separate" {
+            &mut separate
         } else if flag == "--externals" {
             &mut external
         } else if flag == "--profile" {
@@ -225,14 +228,24 @@ fn binary() -> Result<(), String> {
     } else {
         None
     };
+    if separate.is_some() && signatures.is_none() {
+        return Err("--separate requires --signatures".into());
+    }
     let result = if let Some(file) = signatures {
         if linux_runner {
             return Err("--signatures cannot be combined with --linux-runner".into());
         }
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let table = oxidise::signatures::Table::from_tsv(&text)
+        let mut table = oxidise::signatures::Table::from_tsv(&text)
             .map_err(|e| format!("{}: {e}", file.display()))?;
+        if let Some(file) = separate {
+            let text =
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            table
+                .separate(&text)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+        }
         oxidise::binary::translate_with_signatures(&bytes, &profile, &external, table)?
     } else if linux_runner {
         oxidise::binary::translate_linux(&bytes, &profile, &external)?

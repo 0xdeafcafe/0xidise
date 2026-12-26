@@ -438,6 +438,7 @@ A signature supplies names, interface types and file placement. The [parser](src
 | `renames.tsv` | The original spelling behind each Rust type, module and function. |
 | `types.tsv` | Each shared type with its crate, recovered fields and users. |
 | `placement.tsv` | The module and subsystem of each function, and what put it there. |
+| `spans.tsv` | Functions in a crate that had to hold two sides. Written with `--separate`. |
 
 Names follow Rust conventions:
 
@@ -449,6 +450,15 @@ Names follow Rust conventions:
 Each lifted body keeps its machine registers and `stack` argument, so replay works as before. The [typed entry point](src/ir/project/typed.rs) next to it writes the arguments and return address into a `Frame`, as a guest caller would, and runs that body. Free functions have theirs in `<module>_api`. 
 
 Crates and modules follow the object files. Object files whose names start with the same word share a subsystem crate, and each class gets a module. A function without a symbol joins the module of its nearest named callers. If it has none, it joins the object file on both sides of it. Whatever is left goes in `unplaced`. `placement.tsv` records the reason for each. Subsystems that call each other in a cycle share the `engine` crate, with a directory each, because Cargo can't build cyclic crates. In large programs that can be most of the code.
+
+To keep parts of a program apart, add `--separate sides.txt`. Each line names a side and the words that start its object file names:
+
+```text
+drawing: render shader font
+rules: physics player ai
+```
+
+No crate then holds modules from two sides, except where Rust gives no choice. Modules often call each other in a circle even though their functions don't, so a module on such a circle can be cut across several crates, such as `drawing` and `drawing_2`. The methods of one class can't be cut. When those join two sides they go in the `spanning` crate, and `spans.tsv` lists each function with its module, side and reason.
 
 Every recovered view of one named type is merged into it as offset accessors. If bodies disagree about a field's width, the most common one gets the accessor and the rest stay plain reads and writes.
 

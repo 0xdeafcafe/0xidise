@@ -80,6 +80,8 @@ pub struct LinkedGraph {
     pub types: BTreeMap<String, Nominal>,
     /// Subsystem directory of each module named by a symbol.
     pub homes: BTreeMap<String, String>,
+    /// Modules on different sides stay in different crates if they can.
+    pub sides: BTreeMap<String, String>,
     /// Module of each function and what settled it. Empty without signatures.
     pub placements: BTreeMap<u32, (String, homes::Placement)>,
 }
