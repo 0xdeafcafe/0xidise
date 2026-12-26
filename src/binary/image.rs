@@ -16,6 +16,8 @@ pub(super) struct Image<'a> {
     pub format: &'static str,
     pub entry: u32,
     pub sections: Vec<Section<'a>>,
+    /// Every mapped range, including zero-filled storage with no file bytes.
+    pub spans: Vec<Span>,
     pub seeds: BTreeSet<u32>,
     import_directory: Option<ImportDirectory>,
 }
@@ -24,6 +26,16 @@ pub(super) struct Section<'a> {
     pub base: u32,
     pub bytes: &'a [u8],
     pub code: bool,
+    pub size: u32,
+    pub writable: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    pub base: u32,
+    pub size: u32,
+    pub code: bool,
+    pub writable: bool,
 }
 
 type Parse<T> = Result<T, String>;
@@ -70,6 +82,16 @@ impl<'a> Image<'a> {
     }
 
     fn new(format: &'static str, mut sections: Vec<Section<'a>>) -> Parse<Self> {
+        let mut spans: Vec<_> = sections
+            .iter()
+            .map(|s| Span {
+                base: s.base,
+                size: s.size.max(s.bytes.len() as u32),
+                code: s.code,
+                writable: s.writable,
+            })
+            .collect();
+        spans.sort_unstable_by_key(|s| s.base);
         sections.retain(|s| !s.bytes.is_empty());
         sections.sort_unstable_by_key(|s| s.base);
         let mut end = 0;
@@ -86,9 +108,15 @@ impl<'a> Image<'a> {
             format,
             entry: 0,
             sections,
+            spans,
             seeds: BTreeSet::new(),
             import_directory: None,
         })
+    }
+
+    pub(super) fn span(&self, addr: u32) -> Option<&Span> {
+        let i = self.spans.partition_point(|s| s.base <= addr);
+        self.spans[..i].last().filter(|s| addr - s.base < s.size)
     }
 
     pub(super) fn section(&self, addr: u32) -> Option<&Section<'a>> {
@@ -151,6 +179,8 @@ impl<'a> Image<'a> {
                 base: va,
                 bytes: raw,
                 code: !data && dword(row, 0)? & 4 != 0,
+                size,
+                writable: dword(row, 0)? & 1 != 0,
             });
         }
         let mut image = Self::new("XBE", sections)?;
@@ -203,6 +233,8 @@ impl<'a> Image<'a> {
                 base: va,
                 bytes: &raw[..n],
                 code: dword(row, 36)? & 0x2000_0000 != 0,
+                size,
+                writable: dword(row, 36)? & 0x8000_0000 != 0,
             });
         }
         let mut image = Self::new("PE32", sections)?;
@@ -390,6 +422,8 @@ impl<'a> Image<'a> {
                     base,
                     bytes: raw,
                     code: dword(row, 24)? & 1 != 0,
+                    size,
+                    writable: dword(row, 24)? & 2 != 0,
                 });
             }
         } else {
@@ -398,10 +432,14 @@ impl<'a> Image<'a> {
             }
             for row in table(bytes, offset, count, 40)?.as_chunks::<40>().0 {
                 let ty = dword(row, 4)?;
-                if matches!(ty, 0 | 8) {
+                if ty == 0 {
                     continue;
-                } // SHT_NULL, SHT_NOBITS
-                let raw = span(bytes, dword(row, 16)?, dword(row, 20)?)?;
+                } // SHT_NULL
+                let raw = if ty == 8 {
+                    &[][..] // SHT_NOBITS
+                } else {
+                    span(bytes, dword(row, 16)?, dword(row, 20)?)?
+                };
                 let flags = dword(row, 8)?;
                 if flags & 2 != 0 {
                     // SHF_ALLOC
@@ -409,6 +447,8 @@ impl<'a> Image<'a> {
                         base: dword(row, 12)?,
                         bytes: raw,
                         code: flags & 4 != 0,
+                        size: dword(row, 20)?,
+                        writable: flags & 1 != 0,
                     });
                 }
                 if matches!(ty, 2 | 11) {

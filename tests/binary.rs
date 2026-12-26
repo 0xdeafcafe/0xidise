@@ -1665,6 +1665,8 @@ mod divide;
 mod float_conversion;
 #[path = "binary/packed.rs"]
 mod packed;
+#[path = "binary/regions.rs"]
+mod regions;
 #[path = "binary/segments.rs"]
 mod segments;
 #[path = "binary/signatures.rs"]

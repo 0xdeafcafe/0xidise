@@ -11,6 +11,8 @@ mod image;
 mod lift;
 pub mod profile;
 mod proposals;
+mod regions;
+pub use regions::Regions;
 mod runner;
 #[cfg(feature = "proposal-study")]
 pub mod teacher;
@@ -62,6 +64,8 @@ pub struct Translation {
     host_reasons: BTreeMap<(u32, u32), &'static str>,
     /// Address, instruction and effect of decoded execution-mode writes.
     pub controls: BTreeMap<u32, (String, ControlChange)>,
+    /// Guest memory accesses by region, and references to each image global.
+    pub regions: Regions,
     pub format: &'static str,
     pub entry: u32,
     pub instructions: usize,
@@ -111,6 +115,8 @@ impl Translation {
             ("coverage_blockers.tsv", self.coverage_blocker_report()),
             ("blockers.tsv", self.blocker_report()),
             ("controls.tsv", self.control_report()),
+            ("regions.tsv", self.regions.function_report(&self.graph)),
+            ("globals.tsv", self.regions.global_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
         ];
         if self.profile.analysis.learned_reconstruction {
@@ -614,6 +620,7 @@ fn translate_impl(
         extra_registers,
         stack_results,
     } = calls::lower(&discovery, profile, &slots, &image)?;
+    let regions = regions::measure(&image, &functions, &skipped, &discovery.code);
     let controls = discovery
         .code
         .iter()
@@ -713,6 +720,7 @@ fn translate_impl(
         host_reasons,
         slots,
         profile: *profile,
+        regions,
         controls,
         format: image.format,
         entry: image.entry,
