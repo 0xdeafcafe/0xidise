@@ -498,6 +498,8 @@ pub(super) struct Trace {
     pub clashes: BTreeSet<Base>,
     /// A value, then two types that reach it, each with its way back.
     pub conflicts: Vec<[String; 3]>,
+    /// Bases that point into a record, where no field has a type to name.
+    pub interior: BTreeMap<Base, (String, u32)>,
 }
 
 impl Node {
@@ -516,6 +518,8 @@ impl Node {
 struct Solver<'a> {
     table: &'a Table,
     names: Vec<String>,
+    /// Record and offset of a name that stands for a place inside it.
+    interior: HashMap<u32, (u32, u32)>,
     ids: HashMap<String, u32>,
     facts: Vec<Fact>,
     fixed: Vec<bool>,
@@ -549,14 +553,34 @@ impl Solver<'_> {
         id
     }
 
+    /// Record a type belongs to, and how far into it the type starts.
+    fn place(&self, ty: u32) -> (u32, u32) {
+        self.interior.get(&ty).copied().unwrap_or((ty, 0))
+    }
+
     /// Type of an address inside an owner.
     fn at(&mut self, ty: u32, offset: u32, step: u32) -> Option<u32> {
-        let name = &self.names[ty as usize];
         if offset == 0 && step == 0 {
             return Some(ty);
         }
-        let inner = self.table.inside(name, offset, step)?.to_owned();
-        Some(self.name(&inner))
+        let (record, start) = self.place(ty);
+        let offset = start.wrapping_add(offset);
+        if offset == 0 && step == 0 {
+            return Some(record);
+        }
+        let name = &self.names[record as usize];
+        if let Some(inner) = self.table.inside(name, offset, step) {
+            let inner = inner.to_owned();
+            return Some(self.name(&inner));
+        }
+        // Keep the way back to the record when nothing names this part.
+        let size = self.table.types.get(name)?.size?;
+        if step != 0 || offset >= size {
+            return None;
+        }
+        let ty = self.name(&format!("{name}+{offset}"));
+        self.interior.insert(ty, (record, offset));
+        Some(ty)
     }
 
     fn eval(&mut self, rule: &Dense) -> Option<(u32, Fact)> {
@@ -584,7 +608,9 @@ impl Solver<'_> {
             Dense::Same(from, to) => (to, Some((fact(self, from)?.0, false))),
             Dense::Field(parent, offset, to) => {
                 let (ty, direct) = fact(self, parent)?;
-                let pointee = self.table.pointee(&self.names[ty as usize], offset)?;
+                let (record, start) = self.place(ty);
+                let offset = start.wrapping_add(offset);
+                let pointee = self.table.pointee(&self.names[record as usize], offset)?;
                 let ty = self.name(&pointee);
                 (to, Some((ty, direct)))
             }
@@ -744,6 +770,11 @@ impl Solver<'_> {
                 },
             };
             trace.rules.insert(*base, rule);
+            let (ty, _) = self.facts[at].expect("checked above");
+            if let Some(&(record, offset)) = self.interior.get(&ty) {
+                let record = self.names[record as usize].clone();
+                trace.interior.insert(*base, (record, offset));
+            }
         }
         trace
     }
@@ -809,6 +840,7 @@ impl Flow {
         let mut solver = Solver {
             table,
             names: Vec::new(),
+            interior: HashMap::new(),
             ids: HashMap::new(),
             facts: Vec::new(),
             fixed: vec![false; count],
@@ -876,7 +908,9 @@ impl Flow {
             .iter()
             .zip(&solver.facts)
             .filter_map(|(node, fact)| match (node, fact) {
-                (Node::Base(b), Some((ty, _))) => Some((*b, solver.names[*ty as usize].clone())),
+                (Node::Base(b), Some((ty, _))) if !solver.interior.contains_key(ty) => {
+                    Some((*b, solver.names[*ty as usize].clone()))
+                }
                 _ => None,
             })
             .collect();

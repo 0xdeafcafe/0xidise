@@ -84,6 +84,8 @@ pub struct Sites {
     pub untyped: u32,
     /// The address could not be followed to any word.
     pub unknown: u32,
+    /// The address is inside an owner, at a part without a type of its own.
+    pub interior: u32,
 }
 
 /// One access through a known word.
@@ -169,11 +171,12 @@ impl Report {
 
     /// One row per function, to add up over any set of entries.
     pub fn sites_tsv(&self) -> String {
-        let mut out = String::from("entry\ttyped\trejected\tundeclared\tuntyped\tunknown\n");
+        let mut out =
+            String::from("entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\n");
         for (id, s) in &self.sites {
             out += &format!(
-                "{id:08x}\t{}\t{}\t{}\t{}\t{}\n",
-                s.typed, s.rejected, s.undeclared, s.untyped, s.unknown
+                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                s.typed, s.rejected, s.undeclared, s.untyped, s.unknown, s.interior
             );
         }
         out
@@ -562,7 +565,15 @@ impl Table {
                     let key = (ty.clone(), field.offset);
                     self.pointers.entry(key).or_insert(to.clone());
                 }
-                let name = crate::signatures::snake(&field.name);
+                let mut name = crate::signatures::snake(&field.name);
+                // Sources give a list and its length one name.
+                let next = record.fields.get(&(field.offset + field.width));
+                if next.is_some_and(|next| next.name == field.name && next.pointee.is_some()) {
+                    name += "_count";
+                }
+                if owner.fields.iter().any(|f| f.name == name) {
+                    name += &format!("_{:02x}", field.offset);
+                }
                 let end = field.offset.checked_add(field.width);
                 let fits = end.is_some_and(|end| {
                     end <= owner.size.unwrap_or(i32::MAX as u32)
@@ -831,6 +842,30 @@ mod tests {
         let both = owners.replace("file_tile", "Row");
         let mut t = table(&both, &fields("u32\t\toverride:widen a")).unwrap();
         assert!(t.register(&mut symbols()).is_err());
+    }
+
+    #[test]
+    fn learned_fields_give_way_to_declared_ones() {
+        let mut facts = crate::facts::Facts::default();
+        facts
+            .add("type\toriginal\tsize\tsource\nCrate\t\t32\tb\nbox_lid\t\t8\tb\n")
+            .unwrap();
+        facts
+            .add(&format!(
+                "{FIELD}Crate\tlids\t0\t4\tu32\t\tb\nCrate\tlids\t4\t4\tpointer\tbox_lid\tb\n\
+                 Crate\tother\t8\t4\tu32\t\tb\nCrate\tedge\t30\t4\tu32\t\tb\n"
+            ))
+            .unwrap();
+        let mut t = table(CRATE, "Crate\tmine\t8\t4\tu32\t\ta\n").unwrap();
+        t.learn(&facts.layouts, &crate::signatures::Table::default());
+        t.check().unwrap();
+        let get = |offset| t.resolve("Crate", offset, Type::U32);
+        assert_eq!(get(0).unwrap().name, "lids_count");
+        assert_eq!(get(4).unwrap().name, "lids");
+        assert_eq!(get(8).unwrap().name, "mine");
+        assert_eq!(t.pointee("Crate", 4).as_deref(), Some("BoxLid"));
+        // It would end after the crate does.
+        assert!(!t.types["Crate"].fields.iter().any(|f| f.name == "edge"));
     }
 
     #[test]

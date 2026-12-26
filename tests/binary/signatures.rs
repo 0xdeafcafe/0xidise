@@ -406,3 +406,42 @@ fn uses_that_assume_the_old_size_of_a_widened_field_are_listed() {
         "{source}"
     );
 }
+
+#[test]
+fn a_pointer_into_a_record_still_finds_its_fields() {
+    let image = caller(
+        &[
+            0x8d, 0x49, 8, // lea ecx,[ecx+8]
+            0xe8, 0x18, 0, 0, 0,    // call 1020
+            0xc3, // ret
+        ],
+        &[
+            0x8b, 0x41, 4, // mov eax,[ecx+4]
+            0x0f, 0xb7, 0x40, 2,    // movzx eax,word ptr [eax+2]
+            0xc3, // ret
+        ],
+    );
+    let rows = "00001000\tshelf\t?b\tpublic: int __thiscall Shelf::Ends(void)\n";
+    let mut facts = Facts::default();
+    let types = "type\toriginal\tsize\tsource\nshelf_tile\t\t8\tnotes\nShelf\t\t32\tnotes\n";
+    facts.add(types).unwrap();
+    // The length and the list go by one name.
+    let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\n\
+                  Shelf\ttiles\t8\t4\tu32\t\tnotes\nShelf\ttiles\t12\t4\tpointer\tshelf_tile\tnotes\n\
+                  shelf_tile\tindex\t2\t2\tu16\t\tnotes\n";
+    facts.add(fields).unwrap();
+    let table = Some(Table::from_tsv(rows).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let t = translate_with_knowledge(&image, &profile, &external, table, None, facts).unwrap();
+    let report = t.graph.owners.as_ref().unwrap();
+    let text = report.accesses_tsv();
+    for row in [
+        "00001020\tShelf\t12\t4\tr\targument\n",
+        "00001020\tShelfTile\t2\t2\tr\tfield\n",
+    ] {
+        assert!(text.contains(row), "missing {row}in\n{text}");
+    }
+    assert_eq!(report.sites[&0x1020].interior, 1);
+    let source = &t.graph.functions[&0x1020].source;
+    assert!(source.contains(".read_index("), "{source}");
+}

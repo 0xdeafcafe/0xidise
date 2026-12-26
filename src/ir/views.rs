@@ -466,7 +466,7 @@ impl Evidence {
         }
         self.types = types;
         if !table.extended.is_empty() {
-            report.extended = self.extended(table, bodies, visits);
+            report.extended = self.extended(table, bodies, visits, &trace.interior);
         }
         for (&id, &n) in &self.unknown {
             report.sites.entry(id).or_default().unknown += n;
@@ -476,10 +476,11 @@ impl Evidence {
             let root = self.root(site.base);
             let row = report.sites.entry(site.base.0).or_default();
             let ty = self.types.get(&root);
+            let inner = trace.interior.get(&root).filter(|_| ty.is_none());
             report.accesses.push(crate::owners::Access {
                 function: site.base.0,
-                ty: ty.cloned(),
-                offset: site.offset,
+                ty: ty.or(inner.map(|i| &i.0)).cloned(),
+                offset: inner.map_or(0, |i| i.1).wrapping_add(site.offset),
                 width: access.bits() / 8,
                 store,
                 rule: match (trace.rules.get(&root), ty) {
@@ -490,7 +491,11 @@ impl Evidence {
                 },
             });
             let Some(ty) = ty else {
-                row.untyped += 1;
+                *if inner.is_some() {
+                    &mut row.interior
+                } else {
+                    &mut row.untyped
+                } += 1;
                 return site.base.1 < DERIVED;
             };
             if !table.declares(ty) {
@@ -519,6 +524,7 @@ impl Evidence {
         table: &crate::owners::Table,
         bodies: &[(u32, Function, Plan)],
         visits: BTreeMap<u32, flow::Visits>,
+        interior: &BTreeMap<Base, (String, u32)>,
     ) -> widen::Widened {
         let types: BTreeMap<_, _> = (table.types.keys())
             .enumerate()
@@ -530,7 +536,11 @@ impl Evidence {
             flow::Spot::Unknown => widen::Place::Unknown,
             flow::Spot::At(base, offset) => {
                 let root = self.root(base);
-                let ty = self.types.get(&root);
+                let (ty, start) = match interior.get(&root) {
+                    Some((ty, start)) => (Some(ty), *start),
+                    None => (self.types.get(&root), 0),
+                };
+                let offset = start.wrapping_add(offset);
                 match ty.and_then(|ty| Some((*types.get(ty.as_str())?, table.types[ty].size))) {
                     // An index known in advance moves by whole records.
                     Some((ty, Some(size))) => {
