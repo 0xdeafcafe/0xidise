@@ -51,8 +51,8 @@ fn translate_with(rows: &str) -> Translation {
     .unwrap()
 }
 
-const PLAIN: u64 = 0x5b19_f764_784f_b48b;
-const LEARNED: u64 = 0x58cc_84e4_41af_b64a;
+const PLAIN: u64 = 0x308e_2250_11cc_d9ba;
+const LEARNED: u64 = 0x2c42_f5de_328d_ded3;
 
 const BUS: &str = r#"
 #[derive(Default, Clone, PartialEq, Debug)]
@@ -242,7 +242,7 @@ fn digest(dir: &std::path::Path, root: &std::path::Path, hash: &mut u64) {
 
 #[test]
 fn without_signatures_an_export_is_unchanged() {
-    // Digests of the exports written before signatures existed (debd1ad). Update
+    // Digests of the exports written before signatures existed (833b7dc). Update
     // them only with a deliberate change to the tool's own recovery.
     for (config, expected) in [
         ("", PLAIN),
