@@ -397,3 +397,33 @@ The [topic reader](src/ir/topics.rs) expects these networks concatenated in **fi
 | Local string evidence | 16 → 12 → 2 | 920 |
 
 The separate [expression](src/synth.rs), [hybrid](src/hybrid.rs) and [guided trace](src/trace.rs) searches train small operation rankers in memory from synthetic observations. They don't read or update the bundled weights.
+
+## Paired Rust structure experiment
+
+The Rust pair experiment workflow builds the checksum-pinned projects in
+[projects.tsv](examples/train_pairs/projects.tsv) for i686 Linux at speed
+and size optimisation. Each family belongs to one split. The collector
+uses debug locations and function names as labels, rejects ambiguous source
+ranges and repeated text addresses, then joins those labels to the stripped
+binary export by entry. It never executes the linked binaries. The runner
+keeps the paired syntax trees locally for the job only. No game inputs are
+used to train or tune this model.
+
+The trainer removes identical clean block token streams crossing splits
+and counts each remaining block once per optimisation. Nine binary models
+predict source constructs from recovered syntax, with thresholds selected
+on the validation project. A threshold of 2 disables a label with too
+little support. The test table compares predictions to simply detecting
+the construct in recovered Rust. Neither classifier F1 nor a source match
+establishes semantic equivalence. The data measures LLVM x86 recovery,
+not generalisation to other compilers. Only exported, matched functions
+contribute to the scores.
+
+Use the artifact's checkpoint on a separate local export for suggestions.
+Keep private inputs and suggestions outside the repository.
+
+```sh
+target/release/examples/train_pairs suggest "$checkpoint" "$export" > "$private/suggestions.tsv"
+```
+
+The output is advisory. It never edits Rust or replaces bundled models.

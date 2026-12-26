@@ -58,3 +58,7 @@ test = true
 name = "train_encoder"
 required-features = ["domain-training"]
 test = true
+
+[dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"

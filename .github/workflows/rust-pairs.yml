@@ -1,0 +1,43 @@
+name: Rust pair experiment
+on:
+  workflow_dispatch:
+  push:
+    branches: [rush/rust-pairs]
+permissions:
+  contents: read
+concurrency:
+  group: rust-pairs-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          persist-credentials: false
+      - name: Prepare x86 tools
+        run: |
+          rustup target add i686-unknown-linux-gnu
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-multilib
+          rustc -Vv
+      - name: Check pair extraction and training
+        run: cargo test --locked --example train_pairs
+      - name: Build converter and trainer
+        run: cargo build --locked --release --bin oxidise --example train_pairs
+      - name: Recover stripped functions from pinned projects
+        run: bash examples/train_pairs/collect.sh "$RUNNER_TEMP/corpus"
+      - name: Train and measure on separate projects
+        run: |
+          mkdir -p report
+          target/release/examples/train_pairs train "$RUNNER_TEMP/corpus" report | tee report/metrics.tsv
+          cp examples/train_pairs/projects.tsv report/
+          rustc -Vv > report/compiler.txt
+          git rev-parse HEAD > report/revision.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: structure-model
+          path: report/
+          retention-days: 14
