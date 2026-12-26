@@ -3,7 +3,6 @@
 mod depths;
 mod equations;
 mod recover;
-#[cfg(test)]
 pub(super) mod replay;
 pub(super) mod switch;
 use super::image::Image;

@@ -512,7 +512,11 @@ pub(super) fn measure(
     result
 }
 
-fn reach(image: &Image<'_>, code: &BTreeMap<u32, Instruction>, roots: Vec<u32>) -> BTreeSet<u32> {
+pub(super) fn reach(
+    image: &Image<'_>,
+    code: &BTreeMap<u32, Instruction>,
+    roots: Vec<u32>,
+) -> BTreeSet<u32> {
     let mut seen = BTreeSet::new();
     let mut work = roots;
     while let Some(pc) = work.pop() {

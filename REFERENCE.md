@@ -50,6 +50,24 @@ The check parses the indexed Rust pages, follows the generated module exports an
 
 Keep the generated layout and reports intact. This check understands the emitter's import and call syntax. It compares counts, so it cannot tell whether two calls exchanged branches, whether arguments changed, or where a runtime pointer goes. Use [execution checks](#running-a-static-linux-executable) for observed paths.
 
+### Replaying one function
+
+`oxidise replay IMAGE ENTRY REWRITE.rs` checks a [hand-written function](README.md#rewriting-a-function-by-hand). The [replay](src/binary/oracle.rs) lifts the entry and everything it calls directly, then runs that in an [interpreter](src/binary/calls/replay.rs) with the arithmetic of the emitted Rust. The rewrite is compiled by `rustc` with overflow checks and runs in its own process, so a crash or an endless loop is reported as a difference. Only replay code you trust. It isn't sandboxed.
+
+A case is plain text with hexadecimal values. `memory` lists bytes from an address up. `answer` gives EAX, ECX and EDX for each call that has no lifted body, in order. The lines after those hold the original's results and are ignored on input.
+
+```text
+case 043c5b04b7c33ae0
+register eax 01002000
+memory 01002000 480069000000
+answer 0011c2a0 00000001 00000000 00000000
+write 004cd86a 480069000000
+return 00000000 00000000 -
+outcome returned
+```
+
+An error from the rewrite matches only a division fault in the original. A case is left out if the original reaches a limit, one of its own stack or jump checks, or processor state that a case cannot hold, such as the time stamp counter. Locked operations run as a read and a write. Reads aren't compared, nor are writes to the stack. Any memory a case doesn't mention comes from the image, or is made up from the case number. When the rewrite calls an original function, only the registers and stack arguments it supplies are compared. An entry without a lifted body can't be replayed.
+
 ### Running a static Linux executable
 
 For a trusted, statically linked i386 ELF (`ET_EXEC`), add an executable to the workspace.
