@@ -25,8 +25,8 @@ for opt in 2 s i586; do
   mkdir "$out"
   (
     cd "$project/src"
-    CARGO_TARGET_DIR="$out/build" cargo rustc --lib --locked --release --target "$target" \
-      -- --emit=obj="$out/project.o" -C codegen-units=1 -C link-dead-code=yes -C debuginfo=2 \
+    CARGO_PROFILE_RELEASE_LTO=false CARGO_TARGET_DIR="$out/build" cargo rustc --lib --locked --release --target "$target" \
+      -- --emit=obj="$out/project.o" -C codegen-units=1 -C link-dead-code -C debuginfo=2 \
       -C opt-level="$level" -C force-frame-pointers="$frame" -C relocation-model=static
   )
   (
