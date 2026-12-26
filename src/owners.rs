@@ -86,6 +86,18 @@ pub struct Sites {
     pub unknown: u32,
 }
 
+/// One access through a known word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    pub function: u32,
+    pub ty: Option<String>,
+    pub offset: u32,
+    pub width: u32,
+    pub store: bool,
+    /// What gave the address its type, or why it has none.
+    pub rule: &'static str,
+}
+
 /// What the pass did with each access and each row of the table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -94,6 +106,10 @@ pub struct Report {
     pub rejects: BTreeMap<(String, u32, u32, Reject), (usize, usize, BTreeSet<u32>)>,
     /// Original name, owner and reason.
     pub unmatched: Vec<(String, String, &'static str)>,
+    /// In the order each function makes them.
+    pub accesses: Vec<Access>,
+    /// A value, then two types that reach it, each with its way back.
+    pub conflicts: Vec<[String; 3]>,
 }
 
 impl Report {
@@ -125,6 +141,27 @@ impl Report {
         }
         for (original, ty, why) in &self.unmatched {
             out += &format!("{ty}\t{original}\t\t\t\t\t{why}\t\n");
+        }
+        out
+    }
+
+    pub fn conflicts_tsv(&self) -> String {
+        let mut out = String::from("value\tfirst\tsecond\n");
+        for row in &self.conflicts {
+            out += &format!("{}\n", row.join("\t"));
+        }
+        out
+    }
+
+    pub fn accesses_tsv(&self) -> String {
+        let mut out = String::from("entry\ttype\toffset\twidth\taccess\trule\n");
+        for a in &self.accesses {
+            let ty = a.ty.as_deref().unwrap_or_default();
+            let access = if a.store { "w" } else { "r" };
+            out += &format!(
+                "{:08x}\t{ty}\t{}\t{}\t{access}\t{}\n",
+                a.function, a.offset as i32, a.width, a.rule
+            );
         }
         out
     }

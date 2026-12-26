@@ -511,6 +511,8 @@ No symbol reaches a bundled model. Field roles come from a separate recovery wit
 
 Add `--owners DIR` to `--signatures` to name guest objects from your own tables. `owners.tsv` has the columns `type`, `original`, `size`, `crate`, `side` and `source`. `fields.tsv` has `type`, `field`, `offset`, `width`, `rust_type`, `pointee` and `source`. Extra trailing columns are ignored. A field whose source starts with `override:widen` is read at its original width, and its owner is named after its symbol or original record, never after the package that extends it.
 
+The export also writes two lists into `DIR`. `owner_accesses.tsv` has each access through a followed address, with its type and the rule that found it: `declared`, `argument`, `result`, `global`, `field`, `element`, `join` or `use`. An address without a type says `none`, or `conflict` when two types reach it. `owner_conflicts.tsv` shows both of those types and the way each one came. The export never picks one.
+
 The [pass](src/ir/views/flow.rs) follows each typed pointer through copies, spills, calls, globals, joins and loops. A value that could be two things stays untyped. An access inside a declared field, at its declared width, goes through an accessor. Every other access keeps its plain read or write. `rejects.tsv` in `DIR` lists those accesses with the reason, and `owner_sites.tsv` counts them per function. The bytes read and written never change.
 
 ### Names from other tools

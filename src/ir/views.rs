@@ -436,7 +436,9 @@ impl Evidence {
                 .push((original.clone(), owner.clone(), why));
         }
         let flow = self.flow.take().unwrap();
-        for (base, ty) in flow.solve(table, &types, |b| self.root(b)) {
+        let (found, trace) = flow.solve(table, &types, |b| self.root(b));
+        report.conflicts = trace.conflicts;
+        for (base, ty) in found {
             types.entry(base).or_insert(ty);
         }
         self.types = types;
@@ -447,7 +449,21 @@ impl Evidence {
         accesses.retain(|&(site, access, store, _)| {
             let root = self.root(site.base);
             let row = report.sites.entry(site.base.0).or_default();
-            let Some(ty) = self.types.get(&root) else {
+            let ty = self.types.get(&root);
+            report.accesses.push(crate::owners::Access {
+                function: site.base.0,
+                ty: ty.cloned(),
+                offset: site.offset,
+                width: access.bits() / 8,
+                store,
+                rule: match (trace.rules.get(&root), ty) {
+                    (Some(rule), _) => rule,
+                    (None, Some(_)) => "declared",
+                    (None, None) if trace.clashes.contains(&root) => "conflict",
+                    (None, None) => "none",
+                },
+            });
+            let Some(ty) = ty else {
                 row.untyped += 1;
                 return site.base.1 < DERIVED;
             };

@@ -8,6 +8,7 @@
 use super::*;
 use crate::owners::Table;
 use std::collections::HashMap;
+use std::fmt::Write;
 
 /// Bases numbered from here exist only for the owner pass.
 pub(super) const DERIVED: usize = 1 << 32;
@@ -449,6 +450,29 @@ pub(super) fn written(body: &Block, plan: &Plan, words: &mut BTreeSet<i32>, low:
 /// A type, and whether a declaration or a use shows it directly.
 type Fact = Option<(u32, bool)>;
 
+/// Why each base has its type, and what kept others from having one.
+#[derive(Default)]
+pub(super) struct Trace {
+    pub rules: BTreeMap<Base, &'static str>,
+    /// Bases left untyped because their sources disagree.
+    pub clashes: BTreeSet<Base>,
+    /// A value, then two types that reach it, each with its way back.
+    pub conflicts: Vec<[String; 3]>,
+}
+
+impl Node {
+    fn describe(self) -> String {
+        match self {
+            Node::Base(b) if b.1 < DERIVED => b.name(),
+            Node::Base(b) => format!("{:08x} value {}", b.0, b.1 - DERIVED),
+            Node::Register(id, i) => format!("{id:08x} register {i}"),
+            Node::Stack(id, n) => format!("{id:08x} argument {n}"),
+            Node::Result(id, n) => format!("{id:08x} result {n}"),
+            Node::Global(at) => format!("global {at:08x}"),
+        }
+    }
+}
+
 struct Solver<'a> {
     table: &'a Table,
     names: Vec<String>,
@@ -457,6 +481,11 @@ struct Solver<'a> {
     fixed: Vec<bool>,
     /// Nodes that may be more than one thing.
     blocked: Vec<bool>,
+    /// Rule that gave each fact.
+    why: Vec<Option<u32>>,
+    /// Both ways to a node, from when it was blocked. A loop can feed itself,
+    /// and then the evidence goes with its type.
+    clashes: BTreeMap<u32, [String; 3]>,
     dependents: Vec<Vec<u32>>,
 }
 
@@ -530,7 +559,7 @@ impl Solver<'_> {
         })
     }
 
-    fn propagate(&mut self, rules: &[Dense]) {
+    fn propagate(&mut self, rules: &[Dense], nodes: &[Node]) {
         let mut work: Vec<u32> = (0..rules.len() as u32).rev().collect();
         let mut queued = vec![true; rules.len()];
         while let Some(n) = work.pop() {
@@ -544,11 +573,21 @@ impl Solver<'_> {
             }
             self.facts[at] = match self.facts[at] {
                 Some((old, _)) if old != ty => {
+                    let way = |s: &mut Self, n: u32, ty| {
+                        let given = s.given(&rules[n as usize]);
+                        (given.iter().find(|g| g.1 == ty).map_or(to, |g| g.0), ty)
+                    };
+                    let first = self.why[at].map_or((to, old), |n| way(self, n, old));
+                    let second = way(self, n, ty);
+                    self.clash(rules, nodes, to, [first, second]);
                     self.blocked[at] = true;
                     None
                 }
                 Some((_, old)) if old || !direct => continue,
-                _ => Some((ty, direct)),
+                _ => {
+                    self.why[at] = Some(n);
+                    Some((ty, direct))
+                }
             };
             for &d in &self.dependents[at] {
                 if !std::mem::replace(&mut queued[d as usize], true) {
@@ -559,6 +598,120 @@ impl Solver<'_> {
     }
 }
 
+impl Solver<'_> {
+    /// Nodes a rule reads, with the type each one gives its target.
+    fn given(&mut self, rule: &Dense) -> Vec<(u32, u32)> {
+        match *rule {
+            Dense::All(_, ref from) => {
+                let known: Vec<_> = from
+                    .iter()
+                    .flatten()
+                    .filter_map(|&(node, offset)| Some((node, offset, self.facts[node as usize]?)))
+                    .collect();
+                known
+                    .into_iter()
+                    .filter_map(|(node, offset, (ty, _))| Some((node, self.at(ty, offset, 0)?)))
+                    .collect()
+            }
+            Dense::Use(from, _)
+            | Dense::Same(from, _)
+            | Dense::Field(from, ..)
+            | Dense::Element(from, ..) => match self.eval(rule) {
+                Some((_, Some((ty, _)))) => vec![(from, ty)],
+                _ => vec![],
+            },
+        }
+    }
+
+    /// The nodes a type came through, nearest first.
+    fn chain(&mut self, rules: &[Dense], nodes: &[Node], mut node: u32, mut ty: u32) -> String {
+        let mut out = self.names[ty as usize].clone();
+        let mut seen = BTreeSet::new();
+        while seen.insert(node) && seen.len() <= 12 {
+            write!(out, " < {}", nodes[node as usize].describe()).unwrap();
+            let Some((held, _)) = self.facts[node as usize] else {
+                break;
+            };
+            if held != ty {
+                write!(out, " in {}", self.names[held as usize]).unwrap();
+                ty = held;
+            }
+            let Some(n) = self.why[node as usize] else {
+                break;
+            };
+            let given = self.given(&rules[n as usize]);
+            let Some(&(from, _)) = given.iter().find(|g| g.1 == ty) else {
+                break;
+            };
+            node = from;
+        }
+        out
+    }
+
+    /// Keep the first two ways that disagree about a node.
+    fn clash(&mut self, rules: &[Dense], nodes: &[Node], to: u32, ways: [(u32, u32); 2]) {
+        if !self.clashes.contains_key(&to) {
+            let [first, second] = ways.map(|(from, ty)| self.chain(rules, nodes, from, ty));
+            let row = [nodes[to as usize].describe(), first, second];
+            self.clashes.insert(to, row);
+        }
+    }
+
+    fn trace(&mut self, rules: &[Dense], nodes: &[Node]) -> Trace {
+        let mut trace = Trace::default();
+        let mut reaching = BTreeMap::<u32, BTreeMap<u32, u32>>::new();
+        for rule in rules {
+            let (Dense::All(to, _)
+            | Dense::Use(_, to)
+            | Dense::Same(_, to)
+            | Dense::Field(.., to)
+            | Dense::Element(.., to)) = *rule;
+            for (from, ty) in self.given(rule) {
+                reaching.entry(to).or_default().entry(ty).or_insert(from);
+            }
+        }
+        for (&to, types) in &mut reaching {
+            // A declared type is a source of its own.
+            if self.fixed[to as usize]
+                && let Some((ty, _)) = self.facts[to as usize]
+            {
+                types.insert(ty, to);
+            }
+            let mut types = types.iter();
+            if let (Some((&a, &x)), Some((&b, &y))) = (types.next(), types.next()) {
+                self.clash(rules, nodes, to, [(x, a), (y, b)]);
+            }
+        }
+        for (to, row) in std::mem::take(&mut self.clashes) {
+            if let (Node::Base(base), None) = (nodes[to as usize], self.facts[to as usize]) {
+                trace.clashes.insert(base);
+            }
+            trace.conflicts.push(row);
+        }
+        trace.conflicts.sort();
+        for (at, node) in nodes.iter().enumerate() {
+            let (Node::Base(base), Some(_)) = (node, self.facts[at]) else {
+                continue;
+            };
+            let rule = match self.why[at].map(|n| &rules[n as usize]) {
+                None => "declared",
+                Some(Dense::All(..)) => "join",
+                Some(Dense::Use(..)) => "use",
+                Some(Dense::Field(..)) => "field",
+                Some(Dense::Element(..)) => "element",
+                Some(Dense::Same(from, _)) => match nodes[*from as usize] {
+                    Node::Register(..) | Node::Stack(..) => "argument",
+                    Node::Result(..) => "result",
+                    Node::Global(_) => "global",
+                    Node::Base(_) => "join",
+                },
+            };
+            trace.rules.insert(*base, rule);
+        }
+        trace
+    }
+}
+
 impl Flow {
     /// Types reached from the seeds in `types`, for every base.
     pub fn solve(
@@ -566,7 +719,7 @@ impl Flow {
         table: &Table,
         types: &BTreeMap<Base, String>,
         mut root: impl FnMut(Base) -> Base,
-    ) -> Vec<(Base, String)> {
+    ) -> (Vec<(Base, String)>, Trace) {
         for (node, from) in std::mem::take(&mut self.arriving) {
             self.rules.push(Rule::All(node, from));
             if let Node::Register(id, i) = node {
@@ -621,6 +774,8 @@ impl Flow {
             facts: Vec::new(),
             fixed: vec![false; count],
             blocked: vec![false; count],
+            why: vec![None; count],
+            clashes: BTreeMap::new(),
             dependents: vec![Vec::new(); count],
         };
         for (n, rule) in rules.iter().enumerate() {
@@ -646,7 +801,8 @@ impl Flow {
             // until a round blocks nothing.
             let before = solver.blocked.iter().filter(|b| **b).count();
             solver.facts.clone_from(&start);
-            solver.propagate(&rules);
+            solver.why.fill(None);
+            solver.propagate(&rules, &nodes);
             for rule in &rules {
                 let Dense::All(to, from) = rule else { continue };
                 let at = *to as usize;
@@ -663,6 +819,12 @@ impl Flow {
                     }) == Some(ty)
                 });
                 if !agrees {
+                    let given = solver.given(rule);
+                    if let Some(other) = given.iter().find(|g| g.1 != ty)
+                        && let Some(one) = given.iter().find(|g| g.1 == ty)
+                    {
+                        solver.clash(&rules, &nodes, *to, [*one, *other]);
+                    }
                     solver.blocked[at] = true;
                 }
             }
@@ -670,13 +832,15 @@ impl Flow {
                 break;
             }
         }
-        nodes
+        let trace = solver.trace(&rules, &nodes);
+        let types = nodes
             .iter()
             .zip(&solver.facts)
             .filter_map(|(node, fact)| match (node, fact) {
                 (Node::Base(b), Some((ty, _))) => Some((*b, solver.names[*ty as usize].clone())),
                 _ => None,
             })
-            .collect()
+            .collect();
+        (types, trace)
     }
 }

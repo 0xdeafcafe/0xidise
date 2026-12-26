@@ -159,3 +159,28 @@ fn undeclared_accesses_stay_plain_and_are_listed() {
     assert!(!t.source().contains("set_total("));
     assert_eq!(run(&translate_with(OWNERS, FIELDS), "a"), run(&t, "b"));
 }
+
+#[test]
+fn each_access_names_its_rule_and_disagreeing_types_are_listed() {
+    let t = translate_with(OWNERS, FIELDS);
+    let report = t.graph.owners.as_ref().unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    let text = report.accesses_tsv();
+    for rule in ["declared", "join", "element"] {
+        let ends = |l: &str| l.ends_with(&format!("\t{rule}"));
+        assert!(text.lines().any(ends), "{rule}\n{text}");
+    }
+    // The walk starts at a cart's item, then follows items to something else.
+    let owners = format!("{OWNERS}Label\t\t16\tshop\tshared\ttest\n");
+    let fields = FIELDS.replace("next\t0\t4\tu32\tItem", "next\t0\t4\tu32\tLabel");
+    let t = translate_with(&owners, &fields);
+    let report = t.graph.owners.as_ref().unwrap();
+    let [value, first, second] = &report.conflicts[0];
+    assert!(value.starts_with("00001020"), "{:?}", report.conflicts);
+    assert!(
+        first.starts_with("Item < ") && second.starts_with("Label < "),
+        "{first}\n{second}"
+    );
+    let text = report.accesses_tsv();
+    assert!(text.contains("\tconflict\n"), "{text}");
+}
