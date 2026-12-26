@@ -412,7 +412,7 @@ used to train or tune this model.
 The trainer removes identical clean block token streams crossing splits
 and counts each remaining block once per optimisation. Nine binary models
 predict source constructs from recovered syntax, with thresholds selected
-on the validation project. A threshold of 2 disables a label with too
+on the validation projects. A threshold of 2 disables a label with too
 little support. The test table compares predictions to simply detecting
 the construct in recovered Rust. Neither classifier F1 nor a source match
 establishes semantic equivalence. The data measures LLVM x86 recovery,
