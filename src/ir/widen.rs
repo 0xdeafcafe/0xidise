@@ -57,11 +57,30 @@ enum Key {
 
 type Node = usize;
 
+/// How a link relates to the function a value is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Within,
+    Into,
+    Out,
+}
+
+/// One call, to match what it passes with what comes back.
+struct Call {
+    /// Value here, and where the callee receives it.
+    passed: Vec<(Node, Node)>,
+    /// Result of the callee, and the value it becomes here.
+    results: Vec<(Node, Node)>,
+}
+
+type Links = Vec<Vec<(Node, Route, Turn)>>;
+
 #[derive(Default)]
 struct Flow {
     count: Node,
     keys: HashMap<Key, Node>,
-    links: Vec<(Node, Node, Route)>,
+    links: Vec<(Node, Node, Route, Turn)>,
+    calls: Vec<Call>,
     /// A read or write of memory: value, function, position, bytes, is write.
     accesses: Vec<(Option<Node>, u32, usize, Place, u32, bool)>,
     uses: Vec<(Node, u32, Option<usize>, String)>,
@@ -84,7 +103,64 @@ impl Flow {
 
     fn link(&mut self, from: Option<Node>, to: Node, route: Route) {
         if let Some(from) = from {
-            self.links.push((from, to, route));
+            self.links.push((from, to, route, Turn::Within));
+        }
+    }
+
+    fn call(&mut self, call: Call) {
+        for &(from, to) in &call.passed {
+            self.links.push((from, to, Route::Call, Turn::Into));
+        }
+        for &(from, to) in &call.results {
+            self.links.push((from, to, Route::Call, Turn::Out));
+        }
+        self.calls.push(call);
+    }
+
+    /// Links by source. A callee that returns what it was given adds a link
+    /// across each of its calls, so no value has to leave by another one.
+    fn links(&self) -> Links {
+        let mut next = vec![Vec::new(); self.count];
+        for &(from, to, route, turn) in &self.links {
+            next[from].push((to, route, turn));
+        }
+        let mut entries = BTreeMap::<Node, Vec<(Node, usize)>>::new();
+        for (n, call) in self.calls.iter().enumerate() {
+            for &(from, entry) in &call.passed {
+                entries.entry(entry).or_default().push((from, n));
+            }
+        }
+        let results = self.calls.iter().flat_map(|c| &c.results);
+        let outputs: BTreeSet<_> = results.map(|r| r.0).collect();
+        let mut known = BTreeSet::new();
+        loop {
+            let before = known.len();
+            for (&entry, sites) in &entries {
+                let mut seen = BTreeSet::from([entry]);
+                let mut work = vec![entry];
+                while let Some(from) = work.pop() {
+                    for &(to, route, turn) in &next[from] {
+                        if turn == Turn::Within && route != Route::Memory && seen.insert(to) {
+                            work.push(to);
+                        }
+                    }
+                }
+                for &output in seen.intersection(&outputs) {
+                    if !known.insert((entry, output)) {
+                        continue;
+                    }
+                    for &(from, call) in sites {
+                        for &(out, to) in &self.calls[call].results {
+                            if out == output {
+                                next[from].push((to, Route::Call, Turn::Within));
+                            }
+                        }
+                    }
+                }
+            }
+            if known.len() == before {
+                return next;
+            }
         }
     }
 }
@@ -250,29 +326,26 @@ impl Walk<'_> {
         let Some((id, inputs)) = callee else {
             return vec![None; count];
         };
+        let mut passed = Vec::new();
         for (i, &value) in arguments.iter().enumerate().take(inputs) {
-            if value.is_some() {
-                let to = self.flow.at(Key::Input(id, i));
-                self.flow.link(value, to, Route::Call);
+            if let Some(value) = value {
+                passed.push((value, self.flow.at(Key::Input(id, i))));
             }
         }
-        for n in stack
+        for (s, n) in stack
             .into_iter()
             .flat_map(|s| (1..=16).map(move |n| (s, n)))
         {
             // Only slots something wrote or will write have a node to follow.
-            let from = self.flow.at(Key::Local(self.id, n.0 + 4 * n.1));
-            let to = self.flow.at(Key::Local(id, 4 * n.1));
-            self.flow.link(Some(from), to, Route::Call);
+            let from = self.flow.at(Key::Local(self.id, s + 4 * n));
+            passed.push((from, self.flow.at(Key::Local(id, 4 * n))));
         }
-        (0..count)
-            .map(|n| {
-                let from = self.flow.at(Key::Output(id, n));
-                let to = self.flow.node();
-                self.flow.link(Some(from), to, Route::Call);
-                Some(to)
-            })
-            .collect()
+        let results: Vec<_> = (0..count)
+            .map(|n| (self.flow.at(Key::Output(id, n)), self.flow.node()))
+            .collect();
+        let values = results.iter().map(|r| Some(r.1)).collect();
+        self.flow.call(Call { passed, results });
+        values
     }
 
     fn leave(&mut self, values: impl Iterator<Item = Option<Node>>) {
@@ -404,7 +477,42 @@ impl Walk<'_> {
     }
 }
 
-/// List what depends on the original size of each widened field.
+/// Everything the starting values get to, by the shortest kind of route. A
+/// value that entered a function as an argument cannot return to a caller that
+/// did not pass it. One that went through memory can be anywhere.
+fn reach<S: Copy>(next: &Links, start: &BTreeMap<Node, S>) -> BTreeMap<Node, (Route, S)> {
+    // The flag tells whether the value is inside a call that passed it.
+    let mut reached: BTreeMap<(Node, bool), (Route, S)> = start
+        .iter()
+        .map(|(&n, &s)| ((n, false), (Route::Direct, s)))
+        .collect();
+    for level in [Route::Direct, Route::Stack, Route::Call, Route::Memory] {
+        let mut work: VecDeque<_> = reached.keys().copied().collect();
+        while let Some((from, inside)) = work.pop_front() {
+            let (route, source) = reached[&(from, inside)];
+            for &(to, step, turn) in &next[from] {
+                let inside = match turn {
+                    Turn::Out if inside => continue,
+                    Turn::Into => true,
+                    _ => inside && step != Route::Memory,
+                };
+                if step <= level && !reached.contains_key(&(to, inside)) {
+                    reached.insert((to, inside), (route.max(step), source));
+                    work.push_back((to, inside));
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::<Node, (Route, S)>::new();
+    for ((node, _), found) in reached {
+        let held = out.entry(node).or_insert(found);
+        if found.0 < held.0 {
+            *held = found;
+        }
+    }
+    out
+}
+
 /// Functions that use a record with a parameter, so must take it as well.
 /// The value tells whether they touch the extended field itself.
 pub(super) fn takers(
@@ -432,6 +540,7 @@ pub(super) fn takers(
     out
 }
 
+/// List what depends on the original size of each widened field.
 pub(super) fn find(
     bodies: &[(u32, Function, Plan)],
     places: &BTreeMap<u32, Body>,
@@ -459,10 +568,7 @@ pub(super) fn find(
         };
         walk.block(&f.body, plan, &scope);
     }
-    let mut next = vec![Vec::new(); flow.count];
-    for &(from, to, route) in &flow.links {
-        next[from].push((to, route));
-    }
+    let next = flow.links();
     let mut out = BTreeSet::new();
     for (name, ty, field) in fields {
         let (start, end) = (field.offset, field.offset + field.width);
@@ -471,8 +577,7 @@ pub(super) fn find(
             (Some(why), _) => format!("held: {why}"),
             (None, parameter) => parameter.clone().unwrap_or_default(),
         };
-        let mut reached = BTreeMap::<Node, (Route, (u32, usize))>::new();
-        let mut work = VecDeque::new();
+        let mut reads = BTreeMap::<Node, (u32, usize)>::new();
         for &(value, function, access, place, bytes, store) in &flow.accesses {
             let Place::Field(owner, at) = place else {
                 continue;
@@ -497,25 +602,10 @@ pub(super) fn find(
                 source: None,
             });
             if let (Some(value), false) = (value, store) {
-                reached.entry(value).or_insert_with(|| {
-                    work.push_back(value);
-                    (Route::Direct, (function, access))
-                });
+                reads.entry(value).or_insert((function, access));
             }
         }
-        // Shortest kind of route first, so a direct use is never shown as less.
-        for level in [Route::Direct, Route::Stack, Route::Call, Route::Memory] {
-            work.extend(reached.keys().copied());
-            while let Some(from) = work.pop_front() {
-                let (route, source) = reached[&from];
-                for &(to, step) in &next[from] {
-                    if step <= level && !reached.contains_key(&to) {
-                        reached.insert(to, (route.max(step), source));
-                        work.push_back(to);
-                    }
-                }
-            }
-        }
+        let reached = reach(&next, &reads);
         for (value, function, access, assumes) in &flow.uses {
             if let Some(&(route, source)) = reached.get(value) {
                 out.insert(Use {
@@ -531,4 +621,41 @@ pub(super) fn find(
         }
     }
     out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_value_returns_only_to_the_call_that_passed_it() {
+        // An identity function with two callers, reached through a wrapper.
+        let mut flow = Flow::default();
+        let [a, b, wrap, wrapped, input, output] = std::array::from_fn(|_| flow.node());
+        let [inner, from_a, from_b, stored, loaded] = std::array::from_fn(|_| flow.node());
+        for (given, result) in [(a, from_a), (b, from_b)] {
+            flow.call(Call {
+                passed: vec![(given, wrap)],
+                results: vec![(wrapped, result)],
+            });
+        }
+        flow.call(Call {
+            passed: vec![(wrap, input)],
+            results: vec![(output, inner)],
+        });
+        flow.link(Some(input), output, Route::Direct);
+        flow.link(Some(inner), wrapped, Route::Direct);
+        flow.link(Some(input), stored, Route::Memory);
+        flow.link(Some(stored), loaded, Route::Memory);
+        let next = flow.links();
+        let from = |node| reach(&next, &BTreeMap::from([(node, ())]));
+        let reached = from(a);
+        assert_eq!(reached[&from_a].0, Route::Call);
+        assert_eq!(reached[&input].0, Route::Call);
+        assert_eq!(reached[&loaded].0, Route::Memory);
+        assert!(!reached.contains_key(&from_b));
+        // What a function reads itself goes back to every caller.
+        let reached = from(output);
+        assert!(reached.contains_key(&from_a) && reached.contains_key(&from_b));
+    }
 }
