@@ -1,0 +1,159 @@
+//! Owner tables name accesses. They must never change one.
+use super::*;
+use oxidise::binary::{Externals, Profile, Translation, translate_with_owners};
+use oxidise::{owners, signatures};
+
+const ROWS: &str = "\
+entry\tmodule\tmangled\tsignature
+00001000\tshop\t?checkout\tint __cdecl checkout(struct s_cart *, long)
+";
+const OWNERS: &str = "\
+type\toriginal\tsize\tcrate\tside\tsource
+Cart\ts_cart\t64\tshop\tshared\tsymbol
+Item\t\t16\tshop\tshared\ttest
+";
+const FIELDS: &str = "\
+type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Cart\tfirst\t4\t4\tu32\tItem\ttest
+Cart\ttotal\t12\t4\tu32\t\ttest
+Item\tnext\t0\t4\tu32\tItem\ttest
+Item\tprice\t8\t4\tf32\t\ttest
+";
+
+fn image() -> Vec<u8> {
+    caller(
+        &[
+            0x56, // push esi
+            0x8b, 0x74, 0x24, 8, // mov esi,[esp+8]
+            0xff, 0x76, 4, // push [esi+4]
+            0xe8, 19, 0, 0, 0, // call 1020
+            0x89, 0x46, 12, // mov [esi+12],eax
+            0x8b, 0x46, 16, // mov eax,[esi+16]
+            0xeb, 0x2b, // jmp 1040
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x50, 8, // mov edx,[eax+8]
+            0x8b, 0x00, // mov eax,[eax]
+            0x85, 0xc0, // test eax,eax
+            0x75, 0xf7, // jnz 1024
+            0x89, 0xd0, // mov eax,edx
+            0xc2, 4, 0, // ret 4
+        ],
+    )
+}
+
+fn translate_with(owners: &str, fields: &str) -> Translation {
+    let mut image = image();
+    let tail = [
+        0x8b, 0x4e, 4, // mov ecx,[esi+4]
+        0x8b, 0x44, 0x24, 12, // mov eax,[esp+12]
+        0xc1, 0xe0, 4, // shl eax,4
+        0x8b, 0x44, 0x01, 8,    // mov eax,[ecx+eax+8]
+        0x5e, // pop esi
+        0xc3,
+    ];
+    image[0x140..0x140 + tail.len()].copy_from_slice(&tail);
+    translate_with_owners(
+        &image,
+        &Profile::default(),
+        &Externals::default(),
+        signatures::Table::from_tsv(ROWS).unwrap(),
+        owners::Table::from_tsv(owners, fields).unwrap(),
+    )
+    .unwrap()
+}
+
+const BUS: &str = r#"
+#[derive(Default)]
+struct Bus { words: std::collections::BTreeMap<u32, u32>, log: Vec<(u32, u8, Option<u32>)> }
+impl Memory for Bus {
+    type Error = ();
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, ()> {
+        self.log.push((a, w, None));
+        Ok(self.words.get(&a).copied().unwrap_or(0))
+    }
+    fn write(&mut self, a: u32, w: u8, x: u32) -> Result<(), ()> {
+        self.log.push((a, w, Some(x)));
+        self.words.insert(a, x);
+        Ok(())
+    }
+}
+"#;
+
+fn run(t: &Translation, name: &str) -> String {
+    let f = &t.graph.functions[&0x1000];
+    let main = r#"
+fn main() {
+    let mut bus = Bus::default();
+    for (a, x) in [(0x9004, 0x200), (0x9008, 1), (0x204, 0x300), (0x300, 0x400), (0x308, 5),
+        (0x318, 6), (0x408, 7)] {
+        bus.words.insert(a, x);
+    }
+    let result = ROOT(ARGS, &mut bus).unwrap();
+    let text = format!("{result:?} {:x?} {:x?}", bus.words, bus.log);
+    std::fs::write(std::env::temp_dir().join("NAME"), text).unwrap();
+}"#;
+    let name = format!("oxidise-owners-{name}-{}", std::process::id());
+    let args: Vec<_> = f
+        .used_inputs
+        .iter()
+        .map(|&n| if n == 4 { "0x9000" } else { "0x77" })
+        .collect();
+    let main = main
+        .replace("ROOT", &f.symbol)
+        .replace("ARGS", &args.join(", "))
+        .replace("NAME", &name);
+    common::compile_and_run(&name, &(t.source() + BUS + &main));
+    let out = std::env::temp_dir().join(&name);
+    let text = std::fs::read_to_string(&out).unwrap();
+    std::fs::remove_file(out).unwrap();
+    text
+}
+
+#[test]
+fn types_follow_calls_loops_saved_registers_and_elements() {
+    let empty = translate_with(
+        OWNERS.lines().next().unwrap(),
+        FIELDS.lines().next().unwrap(),
+    );
+    let t = translate_with(OWNERS, FIELDS);
+    let source = |id: u32| t.graph.functions[&id].source.clone();
+    let report = t.graph.owners.as_ref().unwrap();
+    // The argument on the stack, then the list walk in the loop.
+    let walk = source(0x1020);
+    assert!(walk.contains(".read_price("), "{walk}\n{report:?}");
+    assert!(walk.contains(".read_next("), "{walk}");
+    // ESI survives the call, and an index moves by whole items.
+    let root = source(0x1000);
+    for method in [".first", ".set_total(", ".price("] {
+        assert!(root.contains(method), "{method}\n{root}\n{report:?}");
+    }
+    assert!(!t.source().contains("struct View"), "{}", t.source());
+    let expected = run(&empty, "plain");
+    assert!(expected.contains("(318, 4, None)"), "{expected}");
+    assert_eq!(expected, run(&t, "typed"));
+}
+
+#[test]
+fn undeclared_accesses_stay_plain_and_are_listed() {
+    let narrow = FIELDS.replace("Cart\ttotal\t12\t4\tu32", "Cart\ttotal\t12\t2\tu16");
+    let owners = format!("{OWNERS}Shelf\tView00001000Base99\t\t\t\ttest\n");
+    let t = translate_with(&owners, &narrow);
+    let rejects = t.graph.owners.as_ref().unwrap().rejects_tsv();
+    let row = |text: &str| rejects.lines().any(|l| l == text);
+    assert!(
+        row("Cart\t\t12\t4\t0\t1\twidth disagrees\t00001000"),
+        "{rejects}"
+    );
+    assert!(
+        row("Cart\t\t16\t4\t1\t0\tno declared field\t00001000"),
+        "{rejects}"
+    );
+    assert!(
+        row("Shelf\tView00001000Base99\t\t\t\t\tno such view in this export\t"),
+        "{rejects}"
+    );
+    assert!(!t.source().contains("set_total("));
+    assert_eq!(run(&translate_with(OWNERS, FIELDS), "a"), run(&t, "b"));
+}

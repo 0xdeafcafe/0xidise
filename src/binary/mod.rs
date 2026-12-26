@@ -552,7 +552,7 @@ pub fn translate_linux(
 ) -> Result<Translation, String> {
     let mut runner = runner::generate(bytes)?;
     let mut eligible = BTreeSet::new();
-    let mut result = translate_impl(bytes, profile, external, Some(&mut eligible), None)?;
+    let mut result = translate_impl(bytes, profile, external, Some(&mut eligible), None, None)?;
     runner.add_checks(&result, &eligible);
     result.runner = Some(runner);
     Ok(result)
@@ -565,7 +565,7 @@ pub fn translate_with_externals(
     profile: &Profile,
     external: &Externals,
 ) -> Result<Translation, String> {
-    translate_impl(bytes, profile, external, None, None)
+    translate_impl(bytes, profile, external, None, None, None)
 }
 
 /// Name and type the interfaces using static symbols. The lifted behaviour is
@@ -576,7 +576,28 @@ pub fn translate_with_signatures(
     external: &Externals,
     signatures: crate::signatures::Table,
 ) -> Result<Translation, String> {
-    translate_impl(bytes, profile, external, None, Some(signatures.into()))
+    translate_impl(
+        bytes,
+        profile,
+        external,
+        None,
+        Some(signatures.into()),
+        None,
+    )
+}
+
+/// Also rewrite accesses to declared [owners](crate::owners) as methods on
+/// their types. See the graph's `owners` report for those it refused.
+pub fn translate_with_owners(
+    bytes: &[u8],
+    profile: &Profile,
+    external: &Externals,
+    mut signatures: crate::signatures::Table,
+    owners: crate::owners::Table,
+) -> Result<Translation, String> {
+    owners.register(&mut signatures)?;
+    let (signatures, owners) = (Some(signatures.into()), Some(owners.into()));
+    translate_impl(bytes, profile, external, None, signatures, owners)
 }
 
 /// Discovery and lowering without linking or naming.
@@ -594,6 +615,7 @@ fn translate_impl(
     external: &Externals,
     replay: Option<&mut BTreeSet<u32>>,
     signatures: Option<std::sync::Arc<crate::signatures::Table>>,
+    owners: Option<std::sync::Arc<crate::owners::Table>>,
 ) -> Result<Translation, String> {
     profile.validate()?;
     let mut image = Image::parse(bytes)?;
@@ -655,6 +677,7 @@ fn translate_impl(
     if let Some(table) = &signatures {
         symbols.cleanups = cleanups;
         symbols.signatures = Some(table.clone());
+        symbols.owners = owners;
     }
     for (base, words) in image.data() {
         symbols

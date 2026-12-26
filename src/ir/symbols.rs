@@ -30,6 +30,8 @@ pub struct Symbols {
     pub modules: BTreeMap<u32, String>,
     /// Settled C++ signatures. Names, types and file placement only.
     pub signatures: Option<std::sync::Arc<crate::signatures::Table>>,
+    /// Declared owner types, already registered with the signatures.
+    pub owners: Option<std::sync::Arc<crate::owners::Table>>,
     /// Bytes popped by each decoded return, where they agree.
     pub cleanups: BTreeMap<u32, u16>,
 }
@@ -38,6 +40,11 @@ pub(super) fn local_name(name: &str) -> bool {
     valid_name(name)
         && !matches!(name.trim_end_matches('_'), "memory" | "host")
         && !name.ends_with("_view")
+}
+
+/// Whether a name can be a getter beside the generated setters and readers.
+pub(crate) fn accessor_name(name: &str) -> bool {
+    local_name(name) && !name.starts_with("set_") && !name.starts_with("read_")
 }
 
 fn global(op: Op, symbols: &Symbols) -> Option<(&'static str, &'static str)> {

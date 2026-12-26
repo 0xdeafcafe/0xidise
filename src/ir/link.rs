@@ -78,6 +78,8 @@ pub struct LinkedGraph {
     pub conflicts: BTreeMap<u32, Conflict>,
     /// Shared types named by signatures, with accessors recovered from uses.
     pub types: BTreeMap<String, Nominal>,
+    /// What the owner table reached, if there was one.
+    pub owners: Option<crate::owners::Report>,
     /// Subsystem directory of each module named by a symbol.
     pub homes: BTreeMap<String, String>,
 }
@@ -467,6 +469,7 @@ impl Linker {
             graph.structs = views::recover(
                 &mut bodies,
                 (style == Style::Named).then_some(&self.symbols),
+                &mut graph.owners,
             );
             if style == Style::Named {
                 if let Some(context) = &self.structure {

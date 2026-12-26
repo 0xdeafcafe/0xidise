@@ -3,6 +3,7 @@
 //! always wins over a symbol. See [Table].
 mod contract;
 mod parse;
+pub(crate) use contract::reserved_type;
 pub use contract::{
     Access, Contract, Evidence, PRIMITIVES, Parameter, Place, REGISTERS, Shape, snake,
 };

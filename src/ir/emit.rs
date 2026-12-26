@@ -1167,6 +1167,12 @@ fn block(
                 } else {
                     let base = base.text;
                     let stem = base.strip_suffix(".0").unwrap_or(&base);
+                    // An element address can be an expression with no name.
+                    let stem = if validate::valid_name(stem) {
+                        stem
+                    } else {
+                        "element"
+                    };
                     let name = fresh_name(&format!("{stem}_view"), &scope);
                     let ty = label
                         .and_then(|l| l.owner.clone())

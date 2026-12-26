@@ -3,6 +3,8 @@
 use super::{validate::Plan, *};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+mod flow;
+use flow::{DERIVED, Flow, Known};
 
 /// A proposed grouping of accesses, without assumptions about alignment,
 /// ownership, padding, disjointness or the original source language.
@@ -36,10 +38,16 @@ pub struct RecoveredField {
 
 // An input or a particular load, identified independently of branch-local
 // slot numbering. A new load always starts a new base, even at the same address.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Base(u32, usize);
 
 impl Base {
+    fn parse(name: &str) -> Option<Self> {
+        let (id, n) = name.strip_prefix("View")?.split_once("Base")?;
+        let base = Self(u32::from_str_radix(id, 16).ok()?, n.parse().ok()?);
+        (base.name() == name).then_some(base)
+    }
+
     fn name(self) -> String {
         format!("View{:08x}Base{}", self.0, self.1)
     }
@@ -105,6 +113,10 @@ struct Evidence {
     pointers: Vec<(Site, Option<Base>)>,
     // Named guest type of a base. Never join bases of different types.
     types: BTreeMap<Base, String>,
+    /// Present only with an owner table.
+    flow: Option<Flow>,
+    /// Accesses per function whose address has no base at all.
+    unknown: BTreeMap<u32, u32>,
 }
 
 impl Evidence {
@@ -141,15 +153,22 @@ impl Evidence {
         &mut self,
         body: &Block,
         plan: &mut Plan,
-        outer: &[Option<Site>],
+        outer: &[Known],
         next: &mut Base,
         reader: bool,
         symbols: Option<&Symbols>,
-    ) {
+        mut spills: BTreeMap<i32, Known>,
+    ) -> Option<(Vec<Known>, BTreeMap<i32, Known>)> {
+        fn known(scope: &[Known], v: Value) -> Known {
+            match v {
+                Value::Slot(i) => scope[i],
+                Value::Literal(_, n) => Known::literal(n as u32),
+            }
+        }
         let mut scope = outer.to_vec();
         for (index, &op) in body.ops.iter().enumerate() {
             let get = |v| match v {
-                Value::Slot(i) => scope[i],
+                Value::Slot(i) => scope[i].site,
                 _ => None,
             };
             let site = match op {
@@ -178,6 +197,25 @@ impl Evidence {
                         self.pointers.push((s, None));
                     }
                     _ => {}
+                }
+            }
+            let offset = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
+            if let Some(flow) = &mut self.flow {
+                if let Op::Store { address, value } = op {
+                    let ty = match value {
+                        Value::Slot(i) => plan.types[i],
+                        Value::Literal(ty, _) => ty,
+                    };
+                    let value = known(&scope, value);
+                    let bytes = ty.bits() / 8;
+                    flow.store(address, offset(address), bytes, value, &mut spills);
+                }
+                if let Op::Load { address, .. } | Op::Store { address, .. } = op
+                    && site.is_none()
+                    && offset(address).is_none()
+                    && matches!(address, Value::Slot(_))
+                {
+                    *self.unknown.entry(next.0).or_default() += 1;
                 }
             }
             let value = match op {
@@ -209,6 +247,11 @@ impl Evidence {
                         offset: 0,
                     };
                     next.1 += 1;
+                    if let Some(flow) = &mut self.flow {
+                        let argument = plan.frame.as_ref().and_then(|f| f.argument(address, 4));
+                        scope.push(flow.load(address, offset(address), argument, site, s, &spills));
+                        continue;
+                    }
                     Some(s)
                 }
                 Op::Binary(Binary::Add, v, Value::Literal(Type::U32, n))
@@ -220,6 +263,12 @@ impl Evidence {
                 }
                 _ => None,
             };
+            let value = match &mut self.flow {
+                Some(flow) if value.is_none() => {
+                    flow.arithmetic(op, |v| known(&scope, v), scope.len())
+                }
+                _ => Known::new(value),
+            };
             scope.push(value);
         }
         if let Exit::Return(Value::Slot(slot))
@@ -229,7 +278,8 @@ impl Evidence {
         } = body.exit
             && let Some(Site {
                 base, offset: 0, ..
-            }) = scope[slot]
+            }) = scope[slot].site
+            && base.1 < DERIVED
         {
             self.returned.insert(base);
         }
@@ -245,17 +295,180 @@ impl Evidence {
                     && let Value::Slot(slot) = args[i]
                     && let Some(Site {
                         base, offset: 0, ..
-                    }) = scope[slot]
+                    }) = scope[slot].site
+                    && base.1 < DERIVED
                 {
                     self.forward(base, Base(link.target, i));
                 }
             }
         }
         let outer = scope.len();
-        children_with_slots(body, plan, |child, p, slots| {
-            scope.resize(outer + slots, None);
-            self.scan(child, p, &scope, next, reader, symbols)
+        if self.flow.is_none() {
+            children_with_slots(body, plan, |child, p, slots| {
+                scope.resize(outer + slots, Known::new(None));
+                self.scan(child, p, &scope, next, reader, symbols, BTreeMap::new());
+            });
+            return None;
+        }
+        let list = |scope: &[Known], values: &[Value]| -> Vec<Known> {
+            values.iter().map(|&v| known(scope, v)).collect()
+        };
+        let stack =
+            |plan: &Plan, arguments: &[Value]| plan.frame.as_ref()?.offset(*arguments.get(4)?);
+        macro_rules! flow {
+            () => {
+                self.flow.as_mut().unwrap()
+            };
+        }
+        match &body.exit {
+            Exit::Branch { yes, no, .. } => {
+                let [left, right] = &mut plan.children[..] else {
+                    unreachable!()
+                };
+                let held = spills.clone();
+                self.scan(yes, left, &scope, next, reader, symbols, held);
+                self.scan(no, right, &scope, next, reader, symbols, spills);
+            }
+            Exit::Join {
+                yes,
+                no,
+                next: after,
+                ..
+            } => {
+                let [left, right, rest] = &mut plan.children[..] else {
+                    unreachable!()
+                };
+                let held = spills.clone();
+                let a = self.scan(yes, left, &scope, next, reader, symbols, held);
+                let b = self.scan(no, right, &scope, next, reader, symbols, spills);
+                let ((a, mut held), (b, other)) = a.zip(b).expect("join arms yield");
+                scope.extend(flow!().join(a, b, outer));
+                held.retain(|at, v| other.get(at).is_some_and(|w| v.same(w)));
+                self.scan(after, rest, &scope, next, reader, symbols, held);
+            }
+            Exit::Loop { initial, body } => {
+                let start = list(&scope, initial);
+                scope.extend(flow!().start(start, outer));
+                let (mut words, mut low) = (BTreeSet::new(), i32::MIN);
+                flow::written(body, &plan.children[0], &mut words, &mut low);
+                spills.retain(|at, _| *at > low && !words.contains(at));
+                self.scan(
+                    body,
+                    &mut plan.children[0],
+                    &scope,
+                    next,
+                    reader,
+                    symbols,
+                    spills,
+                );
+                flow!().finish();
+            }
+            Exit::Call {
+                target,
+                arguments,
+                next: after,
+            }
+            | Exit::CallMany {
+                target,
+                arguments,
+                next: after,
+                ..
+            } => {
+                let count = body.exit.child_slots();
+                let at = stack(plan, arguments);
+                let get = |v| known(&scope, v);
+                let results = flow!().call(*target, arguments, count, at, get, &mut spills, outer);
+                scope.extend(results);
+                self.scan(
+                    after,
+                    &mut plan.children[0],
+                    &scope,
+                    next,
+                    reader,
+                    symbols,
+                    spills,
+                );
+            }
+            Exit::TailCall {
+                target, arguments, ..
+            } => {
+                let at = stack(plan, arguments);
+                let get = |v| known(&scope, v);
+                flow!().call(*target, arguments, 0, at, get, &mut spills, outer);
+                flow!().returned([Known::new(None)].into_iter());
+            }
+            Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
+                flow!().returned([known(&scope, *value)].into_iter());
+            }
+            Exit::ReturnMany { values, .. } => {
+                flow!().returned(values.iter().map(|&v| known(&scope, v)));
+            }
+            Exit::Continue(values) => {
+                flow!().repeat(values.iter().map(|&v| known(&scope, v)));
+            }
+            Exit::Yield(values) => return Some((list(&scope, values), spills)),
+        }
+        None
+    }
+
+    /// Spread owner types, then drop every access the table does not declare.
+    fn apply_owners(&mut self, table: &crate::owners::Table) -> crate::owners::Report {
+        let mut report = crate::owners::Report::default();
+        let mut types = BTreeMap::new();
+        for (base, ty) in std::mem::take(&mut self.types) {
+            types.entry(self.root(base)).or_insert(ty);
+        }
+        for (original, owner) in &table.originals {
+            let Some(base) = Base::parse(original) else {
+                continue;
+            };
+            let root = self.root(base);
+            let why = if !self.parents.contains_key(&base) {
+                "no such view in this export"
+            } else if types.get(&root).is_some_and(|ty| ty != owner) {
+                "the view already has another type"
+            } else {
+                types.insert(root, owner.clone());
+                continue;
+            };
+            report
+                .unmatched
+                .push((original.clone(), owner.clone(), why));
+        }
+        let flow = self.flow.take().unwrap();
+        for (base, ty) in flow.solve(table, &types, |b| self.root(b)) {
+            types.entry(base).or_insert(ty);
+        }
+        self.types = types;
+        for (&id, &n) in &self.unknown {
+            report.sites.entry(id).or_default().unknown += n;
+        }
+        let mut accesses = std::mem::take(&mut self.accesses);
+        accesses.retain(|&(site, access, store, _)| {
+            let root = self.root(site.base);
+            let row = report.sites.entry(site.base.0).or_default();
+            let Some(ty) = self.types.get(&root) else {
+                row.untyped += 1;
+                return site.base.1 < DERIVED;
+            };
+            if !table.declares(ty) {
+                row.undeclared += 1;
+                return true;
+            }
+            match table.resolve(ty, site.offset, access) {
+                Ok(_) => {
+                    row.typed += 1;
+                    true
+                }
+                Err(why) => {
+                    row.rejected += 1;
+                    report.reject(ty, site.offset, access, why, store, site.base.0);
+                    false
+                }
+            }
         });
+        self.accesses = accesses;
+        report
     }
 
     fn resolve_pointers(&mut self, layouts: &mut BTreeMap<Base, Layout>) {
@@ -394,6 +607,8 @@ struct Layout {
     conflict: bool,
     record: Option<Record>,
     nominal: Option<String>,
+    /// Field names come from an owner table.
+    declared: bool,
 }
 
 impl Layout {
@@ -549,6 +764,7 @@ impl Layout {
 pub(super) fn recover(
     bodies: &mut [(u32, Function, Plan)],
     symbols: Option<&Symbols>,
+    report: &mut Option<crate::owners::Report>,
 ) -> Vec<RecoveredStruct> {
     // Learned roles come from the tool's own recovery alone. Run it without
     // signatures, so no symbol can reach a network, then carry them over.
@@ -556,19 +772,24 @@ pub(super) fn recover(
         let mut copy = bodies.to_vec();
         let symbols = Symbols {
             signatures: None,
+            owners: None,
             ..s.clone()
         };
-        recover(&mut copy, Some(&symbols));
+        recover(&mut copy, Some(&symbols), &mut None);
         copy
     });
-    let mut evidence = Evidence::default();
+    let owners = symbols.and_then(|s| s.owners.as_deref());
+    let mut evidence = Evidence {
+        flow: owners.map(|_| Flow::default()),
+        ..Evidence::default()
+    };
     // Discovery supplies callee-first order, so forwarding can follow any
     // number of direct links without traversing the guest graph recursively.
     for (id, f, plan) in bodies.iter_mut() {
         if plan.transform.is_some() {
             continue;
         }
-        let inputs: Vec<_> = f
+        let mut inputs: Vec<_> = f
             .inputs
             .iter()
             .enumerate()
@@ -587,12 +808,16 @@ pub(super) fn recover(
                     offset: 0,
                 })
             })
+            .map(Known::new)
             .collect();
+        if let Some(flow) = &mut evidence.flow {
+            flow.enter(*id, &mut inputs);
+        }
         if let Some(symbols) = symbols
             && let Some(contract) = &plan.contract
         {
             for (slot, input) in inputs.iter().enumerate() {
-                if input.is_some()
+                if input.site.is_some()
                     && let Some(p) = contract.register(slot)
                     && let Some(ty) = contracts::record_handle(&p.shape, symbols)
                 {
@@ -608,12 +833,28 @@ pub(super) fn recover(
             &mut Base(*id, inputs.len()),
             reader,
             symbols,
+            BTreeMap::new(),
         );
+        if let Some(flow) = &mut evidence.flow {
+            flow.leave();
+        }
+    }
+    if let Some(table) = owners {
+        *report = Some(evidence.apply_owners(table));
     }
     let mut layouts = BTreeMap::<Base, Layout>::new();
     let kept = evidence.join_types(&mut layouts);
     for (s, ty, store, reader) in std::mem::take(&mut evidence.accesses) {
-        if !kept.accepts(evidence.root(s.base), s.offset, ty) {
+        let root = evidence.root(s.base);
+        if !kept.accepts(root, s.offset, ty) {
+            if let (Some(report), Some(name)) = (&mut *report, evidence.types.get(&root))
+                && owners.is_some_and(|t| t.declares(name))
+            {
+                let row = report.sites.entry(s.base.0).or_default();
+                (row.typed, row.rejected) = (row.typed - 1, row.rejected + 1);
+                let why = crate::owners::Reject::Union;
+                report.reject(name, s.offset, ty, why, store, s.base.0);
+            }
             continue;
         }
         layouts
@@ -622,6 +863,25 @@ pub(super) fn recover(
             .add(s, ty, store, reader);
     }
     layouts.retain(|_, layout| layout.compatible());
+    for layout in layouts.values_mut() {
+        let Some((table, name)) = owners.zip(layout.nominal.as_deref()) else {
+            continue;
+        };
+        if !table.declares(name) {
+            continue;
+        }
+        layout.declared = true;
+        let mut taken = BTreeSet::new();
+        for f in layout.fields.values_mut() {
+            let place = table.resolve(name, f.offset, f.ty).expect("accepted");
+            f.name = place.name;
+            // `a_1` can be a field and also the second element of `a`.
+            if !taken.insert(f.name.clone()) {
+                write!(f.name, "_at_{:x}", f.offset).unwrap();
+                taken.insert(f.name.clone());
+            }
+        }
+    }
     if let Some(symbols) = symbols {
         for base in std::mem::take(&mut evidence.returned) {
             if let Some(layout) = layouts.get_mut(&evidence.root(base)) {
@@ -723,7 +983,9 @@ pub(super) fn recover(
                     Label {
                         owner: Some(name.clone()),
                         stem: None,
-                        field: None,
+                        field: layout
+                            .declared
+                            .then(|| layout.fields[&s.offset].name.clone()),
                     },
                 );
                 return true;
@@ -755,6 +1017,7 @@ pub(super) fn recover(
         };
         for ((base, offset), (role, repeated)) in roles {
             if layouts[&base].record.is_some()
+                || layouts[&base].declared
                 || layouts[&base]
                     .inference
                     .as_ref()

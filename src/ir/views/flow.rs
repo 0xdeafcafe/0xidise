@@ -1,0 +1,682 @@
+//! Carry declared owner types to every address they reach. Recovery alone
+//! stops at loops, joins, spills, saved registers and globals. Each of those
+//! adds a rule here instead of a base of its own, so an export without an
+//! owner table does not change.
+//!
+//! A type only names an address. It never changes which bytes are accessed.
+//! A value that might be something else stays untyped all the same.
+use super::*;
+use crate::owners::Table;
+use std::collections::HashMap;
+
+/// Bases numbered from here exist only for the owner pass.
+pub(super) const DERIVED: usize = 1 << 32;
+
+/// What a value could be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Source {
+    Null,
+    Unknown,
+    At(Base, u32),
+}
+
+/// Where a value crosses between functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Node {
+    Base(Base),
+    Register(u32, usize),
+    /// Counted from one after the return address.
+    Stack(u32, u32),
+    Result(u32, usize),
+    Global(u32),
+}
+
+enum Rule {
+    /// Every value that arrives must have the type.
+    All(Node, Vec<Source>),
+    /// A use of the first shows what the second is.
+    Use(Node, Node),
+    /// The second is always the first.
+    Same(Node, Base),
+    Field(Base, u32, Base),
+    /// A multiple of `step` was added to the address.
+    Element(Base, u32, u32, Base),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Known {
+    pub site: Option<Site>,
+    /// The untouched input this is, even after a spill.
+    entry: Option<usize>,
+    /// The value is a multiple of this.
+    step: u32,
+}
+
+impl Known {
+    pub fn new(site: Option<Site>) -> Self {
+        Self {
+            site,
+            entry: None,
+            step: 1,
+        }
+    }
+
+    /// Equal on both paths into a join.
+    pub fn same(&self, other: &Self) -> bool {
+        self.source() == other.source() && self.entry == other.entry && self.step == other.step
+    }
+
+    pub fn literal(n: u32) -> Self {
+        Self {
+            step: n,
+            ..Self::new(None)
+        }
+    }
+
+    fn source(self) -> Source {
+        match self.site {
+            Some(s) => Source::At(s.base, s.offset),
+            None if self.step == 0 => Source::Null,
+            None => Source::Unknown,
+        }
+    }
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+fn site(base: Base, slot: usize) -> Site {
+    Site {
+        typed_pointer: false,
+        role: None,
+        repeated: false,
+        base,
+        record: None,
+        slot,
+        offset: 0,
+    }
+}
+
+type Spills = BTreeMap<i32, Known>;
+
+#[derive(Default)]
+struct Loop {
+    slots: Vec<Option<Base>>,
+    from: Vec<Vec<Source>>,
+}
+
+/// Rules for one batch, and the state of the function being read.
+#[derive(Default)]
+pub(super) struct Flow {
+    rules: Vec<Rule>,
+    arriving: BTreeMap<Node, Vec<Source>>,
+    /// Inputs a function returns unchanged, by result position.
+    kept: BTreeMap<u32, Vec<Option<usize>>>,
+    returns: Option<Vec<Option<usize>>>,
+    loops: Vec<Loop>,
+    id: u32,
+    count: usize,
+}
+
+/// Registers after a call in result order, by input position.
+const RESULTS: [usize; 7] = [0, 1, 2, 3, 5, 6, 7];
+
+/// Read a function's body in step with [Evidence::scan].
+impl Flow {
+    pub fn enter(&mut self, id: u32, inputs: &mut [Known]) {
+        self.id = id;
+        self.returns = None;
+        for (i, input) in inputs.iter_mut().enumerate().take(8) {
+            input.entry = Some(i);
+            if input.site.is_some() {
+                let node = Node::Register(id, i);
+                self.arriving.entry(node).or_default();
+                self.rules.push(Rule::Use(Node::Base(Base(id, i)), node));
+            }
+        }
+    }
+
+    pub fn leave(&mut self) {
+        if let Some(kept) = self.returns.take() {
+            self.kept.insert(self.id, kept);
+        }
+    }
+
+    fn derive(&mut self) -> Base {
+        self.count += 1;
+        Base(self.id, DERIVED + self.count)
+    }
+
+    /// The value of a new slot whose contents came from somewhere else.
+    fn merge(&mut self, from: Vec<Source>, slot: usize) -> Option<(Base, Site)> {
+        if !from.iter().any(|s| matches!(s, Source::At(..))) {
+            return None;
+        }
+        let base = self.derive();
+        for &s in &from {
+            if let Source::At(b, 0) = s {
+                self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
+            }
+        }
+        self.rules.push(Rule::All(Node::Base(base), from));
+        Some((base, site(base, slot)))
+    }
+
+    fn arrive(&mut self, node: Node, slot: usize) -> Known {
+        // One caller's use says nothing about the others.
+        let base = self.derive();
+        self.arriving.entry(node).or_default();
+        self.link(node, base);
+        Known::new(Some(site(base, slot)))
+    }
+
+    /// An address takes the type of everything that arrives at a node.
+    fn link(&mut self, node: Node, base: Base) {
+        self.rules.push(Rule::Same(node, base));
+    }
+
+    /// One load. `site` is the address, `fresh` the base of the loaded word.
+    pub fn load(
+        &mut self,
+        address: Value,
+        frame: Option<i32>,
+        argument: Option<u32>,
+        from: Option<Site>,
+        fresh: Site,
+        spills: &Spills,
+    ) -> Known {
+        let mut known = Known::new(Some(fresh));
+        let base = fresh.base;
+        if let Some(spill) = frame.and_then(|at| spills.get(&at)) {
+            known.entry = spill.entry;
+            known.step = spill.step;
+            if let Source::At(b, 0) = spill.source() {
+                self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
+            }
+            self.rules
+                .push(Rule::All(Node::Base(base), vec![spill.source()]));
+        } else if let Some(n) = argument {
+            let node = Node::Stack(self.id, n);
+            self.arriving.entry(node).or_default();
+            self.rules.push(Rule::Use(Node::Base(base), node));
+            self.link(node, base);
+        } else if let Value::Literal(_, at) = address {
+            let node = Node::Global(at as u32);
+            self.rules.push(Rule::Use(Node::Base(base), node));
+            self.link(node, base);
+        } else if let Some(s) = from {
+            self.rules.push(Rule::Field(s.base, s.offset, base));
+        }
+        known
+    }
+
+    pub fn store(
+        &mut self,
+        address: Value,
+        frame: Option<i32>,
+        bytes: u32,
+        value: Known,
+        spills: &mut Spills,
+    ) {
+        if let Some(at) = frame {
+            spills.retain(|&held, _| held + 4 <= at || held >= at + bytes as i32);
+            if bytes == 4 {
+                spills.insert(at, value);
+            }
+        } else if let Value::Literal(_, at) = address
+            && let Source::At(b, 0) = value.source()
+            && bytes == 4
+        {
+            self.rules
+                .push(Rule::Use(Node::Base(b), Node::Global(at as u32)));
+        }
+    }
+
+    /// An arithmetic result that recovery gives no base.
+    pub fn arithmetic(&mut self, op: Op, get: impl Fn(Value) -> Known, slot: usize) -> Known {
+        use Binary::{Add, Mul, Shl, Sub};
+        let Op::Binary(kind @ (Add | Mul | Shl | Sub), a, b) = op else {
+            return Known::new(None);
+        };
+        let literal = |v| match v {
+            Value::Literal(_, n) => Some(n as u32),
+            Value::Slot(_) => None,
+        };
+        let step = |v| literal(v).unwrap_or(get(v).step);
+        let mut known = Known::new(None);
+        known.step = match kind {
+            Mul => step(a).saturating_mul(step(b)),
+            Shl => literal(b).map_or(1, |n| step(a).checked_shl(n).unwrap_or(1)),
+            _ => gcd(step(a), step(b)),
+        };
+        if kind == Add {
+            let (pointer, index) = match (get(a).site, get(b).site) {
+                (Some(s), None) => (s, b),
+                (None, Some(s)) => (s, a),
+                // A loaded index also has a base. The scaled one is the index.
+                (Some(s), Some(_)) if get(b).step > 1 => (s, b),
+                (Some(_), Some(s)) if get(a).step > 1 => (s, a),
+                _ => return known,
+            };
+            let step = get(index).step;
+            if step >= 4 && literal(index).is_none() {
+                let base = self.derive();
+                self.rules
+                    .push(Rule::Element(pointer.base, pointer.offset, step, base));
+                known.site = Some(site(base, slot));
+            }
+        }
+        known
+    }
+
+    pub fn returned(&mut self, values: impl Iterator<Item = Known>) {
+        let mut entries = Vec::new();
+        for (n, known) in values.take(RESULTS.len()).enumerate() {
+            entries.push(known.entry);
+            self.arriving
+                .entry(Node::Result(self.id, n))
+                .or_default()
+                .push(known.source());
+        }
+        match &mut self.returns {
+            Some(kept) => {
+                for (a, b) in kept.iter_mut().zip(entries) {
+                    if *a != b {
+                        *a = None;
+                    }
+                }
+            }
+            None => self.returns = Some(entries),
+        }
+    }
+
+    /// Values for the slots a call appends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call(
+        &mut self,
+        target: Value,
+        arguments: &[Value],
+        results: usize,
+        stack: Option<i32>,
+        get: impl Fn(Value) -> Known,
+        spills: &mut Spills,
+        slot: usize,
+    ) -> Vec<Known> {
+        let id = match target {
+            Value::Literal(_, id) => Some(id as u32),
+            Value::Slot(_) => None,
+        };
+        if let Some(id) = id {
+            let mut pass = |node, known: Known| {
+                // Callees come first. An unread argument has no node.
+                if let Some(from) = self.arriving.get_mut(&node) {
+                    from.push(known.source());
+                    if let Source::At(b, 0) = known.source() {
+                        self.rules.push(Rule::Use(node, Node::Base(b)));
+                    }
+                }
+            };
+            for (i, &v) in arguments.iter().enumerate().take(8) {
+                pass(Node::Register(id, i), get(v));
+            }
+            for n in 1..=16 {
+                let known = stack.and_then(|at| spills.get(&(at + 4 * n as i32)));
+                pass(
+                    Node::Stack(id, n),
+                    known.copied().unwrap_or(Known::new(None)),
+                );
+            }
+        }
+        // The callee owns its arguments and everything below them.
+        match stack {
+            Some(at) => spills.retain(|&held, _| held > at),
+            None => spills.clear(),
+        }
+        let kept = id.and_then(|id| self.kept.get(&id)).cloned();
+        (0..results)
+            .map(|n| {
+                let same = match &kept {
+                    Some(kept) => kept.get(n).copied().flatten(),
+                    // Unlinked calls keep the registers that conventions save.
+                    None if results >= RESULTS.len() && (3..7).contains(&n) => Some(RESULTS[n]),
+                    None => None,
+                };
+                if let Some(&v) = same.and_then(|i| arguments.get(i)) {
+                    let known = get(v);
+                    let mut out = Known {
+                        site: None,
+                        ..known
+                    };
+                    out.site = self
+                        .merge(vec![known.source()], slot + n)
+                        .map(|(_, site)| site);
+                    return out;
+                }
+                match id {
+                    Some(id) if n < RESULTS.len() => self.arrive(Node::Result(id, n), slot + n),
+                    _ => Known::new(None),
+                }
+            })
+            .collect()
+    }
+
+    pub fn join(&mut self, yes: Vec<Known>, no: Vec<Known>, slot: usize) -> Vec<Known> {
+        yes.iter()
+            .zip(&no)
+            .enumerate()
+            .map(|(n, (a, b))| Known {
+                site: self
+                    .merge(vec![a.source(), b.source()], slot + n)
+                    .map(|(_, site)| site),
+                entry: a.entry.filter(|_| a.entry == b.entry),
+                step: gcd(a.step, b.step),
+            })
+            .collect()
+    }
+
+    pub fn start(&mut self, initial: Vec<Known>, slot: usize) -> Vec<Known> {
+        let mut state = Loop::default();
+        let mut out = Vec::new();
+        for (n, known) in initial.iter().enumerate() {
+            let source = known.source();
+            // A null start can still walk a list.
+            let base = (source != Source::Unknown).then(|| self.derive());
+            if let Some(base) = base
+                && let Source::At(b, 0) = source
+            {
+                self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
+            }
+            out.push(Known::new(base.map(|b| site(b, slot + n))));
+            state.slots.push(base);
+            state.from.push(vec![source]);
+        }
+        self.loops.push(state);
+        out
+    }
+
+    pub fn repeat(&mut self, values: impl Iterator<Item = Known>) {
+        let state = self.loops.last_mut().expect("inside a loop");
+        for ((from, slot), known) in state.from.iter_mut().zip(&state.slots).zip(values) {
+            let source = known.source();
+            if slot.is_none_or(|b| source != Source::At(b, 0)) {
+                from.push(source);
+            }
+        }
+    }
+
+    pub fn finish(&mut self) {
+        let state = self.loops.pop().expect("inside a loop");
+        for (base, from) in state.slots.into_iter().zip(state.from) {
+            if let Some(base) = base {
+                self.rules.push(Rule::All(Node::Base(base), from));
+            }
+        }
+    }
+}
+
+/// Frame words a loop body can change, and the highest stack pointer it
+/// passes to a call.
+pub(super) fn written(body: &Block, plan: &Plan, words: &mut BTreeSet<i32>, low: &mut i32) {
+    let offset = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
+    for op in &body.ops {
+        if let Op::Store { address, .. } = op
+            && let Some(at) = offset(*address)
+        {
+            words.extend(at - 3..at + 4);
+        }
+    }
+    match &body.exit {
+        Exit::Call { arguments, .. } | Exit::CallMany { arguments, .. } => {
+            let at = arguments.get(4).and_then(|&v| offset(v));
+            *low = (*low).max(at.unwrap_or(i32::MAX));
+        }
+        _ => {}
+    }
+    let children: Vec<&Block> = match &body.exit {
+        Exit::Branch { yes, no, .. } => vec![yes, no],
+        Exit::Join { yes, no, next, .. } => vec![yes, no, next],
+        Exit::Loop { body: next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
+            vec![next]
+        }
+        _ => vec![],
+    };
+    for (child, plan) in children.into_iter().zip(&plan.children) {
+        written(child, plan, words, low);
+    }
+}
+
+/// A type, and whether a declaration or a use shows it directly.
+type Fact = Option<(u32, bool)>;
+
+struct Solver<'a> {
+    table: &'a Table,
+    names: Vec<String>,
+    ids: HashMap<String, u32>,
+    facts: Vec<Fact>,
+    fixed: Vec<bool>,
+    /// Nodes that may be more than one thing.
+    blocked: Vec<bool>,
+    dependents: Vec<Vec<u32>>,
+}
+
+/// Rules over dense indices.
+enum Dense {
+    All(u32, Vec<Option<(u32, u32)>>),
+    Use(u32, u32),
+    Same(u32, u32),
+    Field(u32, u32, u32),
+    Element(u32, u32, u32, u32),
+}
+
+impl Solver<'_> {
+    fn name(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.ids.get(name) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(name.into());
+        self.ids.insert(name.into(), id);
+        id
+    }
+
+    /// Type of an address inside an owner.
+    fn at(&mut self, ty: u32, offset: u32, step: u32) -> Option<u32> {
+        let name = &self.names[ty as usize];
+        if offset == 0 && step == 0 {
+            return Some(ty);
+        }
+        let inner = self.table.inside(name, offset, step)?.to_owned();
+        Some(self.name(&inner))
+    }
+
+    fn eval(&mut self, rule: &Dense) -> Option<(u32, Fact)> {
+        let fact = |s: &Self, n: u32| s.facts[n as usize];
+        Some(match *rule {
+            Dense::All(to, ref from) => {
+                // Assume the missing ones agree. The check comes later.
+                let mut found: Option<u32> = None;
+                for &(node, offset) in from.iter().flatten() {
+                    let Some((ty, _)) = fact(self, node) else {
+                        continue;
+                    };
+                    let ty = self.at(ty, offset, 0)?;
+                    if found.is_some_and(|f| f != ty) {
+                        return None;
+                    }
+                    found = Some(ty);
+                }
+                (to, Some((found?, false)))
+            }
+            Dense::Use(from, to) => {
+                let (ty, direct) = fact(self, from)?;
+                (to, direct.then_some((ty, true)))
+            }
+            Dense::Same(from, to) => (to, Some((fact(self, from)?.0, false))),
+            Dense::Field(parent, offset, to) => {
+                let (ty, direct) = fact(self, parent)?;
+                let place = self
+                    .table
+                    .resolve(&self.names[ty as usize], offset, Type::U32)
+                    .ok()?;
+                let ty = self.name(&place.pointee?);
+                (to, Some((ty, direct)))
+            }
+            Dense::Element(parent, offset, step, to) => {
+                let (ty, direct) = fact(self, parent)?;
+                let ty = self.at(ty, offset, step)?;
+                (to, Some((ty, direct)))
+            }
+        })
+    }
+
+    fn propagate(&mut self, rules: &[Dense]) {
+        let mut work: Vec<u32> = (0..rules.len() as u32).rev().collect();
+        let mut queued = vec![true; rules.len()];
+        while let Some(n) = work.pop() {
+            queued[n as usize] = false;
+            let Some((to, Some((ty, direct)))) = self.eval(&rules[n as usize]) else {
+                continue;
+            };
+            let at = to as usize;
+            if self.fixed[at] || self.blocked[at] {
+                continue;
+            }
+            self.facts[at] = match self.facts[at] {
+                Some((old, _)) if old != ty => {
+                    self.blocked[at] = true;
+                    None
+                }
+                Some((_, old)) if old || !direct => continue,
+                _ => Some((ty, direct)),
+            };
+            for &d in &self.dependents[at] {
+                if !std::mem::replace(&mut queued[d as usize], true) {
+                    work.push(d);
+                }
+            }
+        }
+    }
+}
+
+impl Flow {
+    /// Types reached from the seeds in `types`, for every base.
+    pub fn solve(
+        mut self,
+        table: &Table,
+        types: &BTreeMap<Base, String>,
+        mut root: impl FnMut(Base) -> Base,
+    ) -> Vec<(Base, String)> {
+        for (node, from) in std::mem::take(&mut self.arriving) {
+            self.rules.push(Rule::All(node, from));
+            if let Node::Register(id, i) = node {
+                self.link(node, Base(id, i));
+            }
+        }
+        let mut index = HashMap::<Node, u32>::new();
+        let mut nodes = Vec::new();
+        let mut dense = |node: Node| {
+            let node = match node {
+                Node::Base(b) => Node::Base(root(b)),
+                node => node,
+            };
+            *index.entry(node).or_insert_with(|| {
+                nodes.push(node);
+                nodes.len() as u32 - 1
+            })
+        };
+        let rules: Vec<Dense> = self
+            .rules
+            .into_iter()
+            .map(|rule| match rule {
+                Rule::All(to, from) => Dense::All(
+                    dense(to),
+                    from.into_iter()
+                        .filter(|s| *s != Source::Null)
+                        .map(|s| match s {
+                            Source::At(b, offset) => Some((dense(Node::Base(b)), offset)),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                Rule::Use(from, to) => Dense::Use(dense(from), dense(to)),
+                Rule::Same(from, to) => Dense::Same(dense(from), dense(Node::Base(to))),
+                Rule::Field(b, offset, to) => {
+                    Dense::Field(dense(Node::Base(b)), offset, dense(Node::Base(to)))
+                }
+                Rule::Element(b, offset, step, to) => {
+                    Dense::Element(dense(Node::Base(b)), offset, step, dense(Node::Base(to)))
+                }
+            })
+            .collect();
+        let seeds: Vec<_> = types
+            .iter()
+            .map(|(&b, ty)| (dense(Node::Base(b)), ty))
+            .collect();
+        let count = nodes.len();
+        let mut solver = Solver {
+            table,
+            names: Vec::new(),
+            ids: HashMap::new(),
+            facts: Vec::new(),
+            fixed: vec![false; count],
+            blocked: vec![false; count],
+            dependents: vec![Vec::new(); count],
+        };
+        for (n, rule) in rules.iter().enumerate() {
+            let mut on = |node: u32| solver.dependents[node as usize].push(n as u32);
+            match rule {
+                Dense::All(_, from) => from.iter().flatten().for_each(|s| on(s.0)),
+                Dense::Use(from, _)
+                | Dense::Same(from, _)
+                | Dense::Field(from, ..)
+                | Dense::Element(from, ..) => {
+                    on(*from);
+                }
+            }
+        }
+        let mut start = vec![None; count];
+        for (node, ty) in seeds {
+            let ty = solver.name(ty);
+            start[node as usize] = Some((ty, true));
+            solver.fixed[node as usize] = true;
+        }
+        loop {
+            // Blocking a node leaves facts that came from it, so start again
+            // until a round blocks nothing.
+            let before = solver.blocked.iter().filter(|b| **b).count();
+            solver.facts.clone_from(&start);
+            solver.propagate(&rules);
+            for rule in &rules {
+                let Dense::All(to, from) = rule else { continue };
+                let at = *to as usize;
+                let Some((ty, direct)) = solver.facts[at] else {
+                    continue;
+                };
+                if solver.fixed[at] || direct {
+                    continue;
+                }
+                let agrees = from.iter().all(|s| {
+                    s.and_then(|(node, offset)| {
+                        let (ty, _) = solver.facts[node as usize]?;
+                        solver.at(ty, offset, 0)
+                    }) == Some(ty)
+                });
+                if !agrees {
+                    solver.blocked[at] = true;
+                }
+            }
+            if solver.blocked.iter().filter(|b| **b).count() == before {
+                break;
+            }
+        }
+        nodes
+            .iter()
+            .zip(&solver.facts)
+            .filter_map(|(node, fact)| match (node, fact) {
+                (Node::Base(b), Some((ty, _))) => Some((*b, solver.names[*ty as usize].clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}

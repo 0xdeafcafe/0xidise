@@ -1663,6 +1663,8 @@ fn main(){
 mod divide;
 #[path = "binary/float_conversion.rs"]
 mod float_conversion;
+#[path = "binary/owners.rs"]
+mod owners;
 #[path = "binary/packed.rs"]
 mod packed;
 #[path = "binary/regions.rs"]

@@ -68,7 +68,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -78,7 +78,7 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
@@ -93,6 +93,7 @@ fn binary() -> Result<(), String> {
     let mut linux_runner = false;
     let mut unwind = false;
     let mut signatures = None;
+    let mut owners = None;
     let (mut external, mut hooks, mut bridge) = (None, false, false);
     while let Some(flag) = args.next() {
         let slot = if flag == "--stdout" && !stdout {
@@ -142,6 +143,8 @@ fn binary() -> Result<(), String> {
             continue;
         } else if flag == "--signatures" {
             &mut signatures
+        } else if flag == "--owners" {
+            &mut owners
         } else if flag == "--externals" {
             &mut external
         } else if flag == "--profile" {
@@ -225,6 +228,9 @@ fn binary() -> Result<(), String> {
     } else {
         None
     };
+    if owners.is_some() && signatures.is_none() {
+        return Err("--owners requires --signatures".into());
+    }
     let result = if let Some(file) = signatures {
         if linux_runner {
             return Err("--signatures cannot be combined with --linux-runner".into());
@@ -233,7 +239,12 @@ fn binary() -> Result<(), String> {
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let table = oxidise::signatures::Table::from_tsv(&text)
             .map_err(|e| format!("{}: {e}", file.display()))?;
-        oxidise::binary::translate_with_signatures(&bytes, &profile, &external, table)?
+        if let Some(dir) = &owners {
+            let owners = oxidise::owners::Table::load(dir.as_ref())?;
+            oxidise::binary::translate_with_owners(&bytes, &profile, &external, table, owners)?
+        } else {
+            oxidise::binary::translate_with_signatures(&bytes, &profile, &external, table)?
+        }
     } else if linux_runner {
         oxidise::binary::translate_linux(&bytes, &profile, &external)?
     } else {
@@ -244,6 +255,28 @@ fn binary() -> Result<(), String> {
             "{} signatures applied, {} contradicted by the code",
             result.graph.contracts.len(),
             result.graph.conflicts.len()
+        );
+    }
+    if let (Some(report), Some(dir)) = (&result.graph.owners, &owners) {
+        let dir = std::path::Path::new(dir);
+        for (name, text) in [
+            ("rejects.tsv", report.rejects_tsv()),
+            ("owner_sites.tsv", report.sites_tsv()),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let total =
+            |f: fn(&oxidise::owners::Sites) -> u32| report.sites.values().map(f).sum::<u32>();
+        eprintln!(
+            "{} accesses through declared owners, {} refused, {} through owners without fields, {} untyped, {} unknown addresses. {} table rows matched nothing. See {}",
+            total(|s| s.typed),
+            total(|s| s.rejected),
+            total(|s| s.undeclared),
+            total(|s| s.untyped),
+            total(|s| s.unknown),
+            report.unmatched.len(),
+            dir.join("rejects.tsv").display()
         );
     }
     let count = result.graph.functions.len();

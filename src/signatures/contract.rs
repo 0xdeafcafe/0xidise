@@ -931,6 +931,11 @@ fn type_word(ty: &Type) -> String {
     }
 }
 
+/// Type names that would shadow one the generated Rust uses.
+pub(crate) fn reserved_type(name: &str) -> bool {
+    RESERVED.contains(&name)
+}
+
 /// Words a generated body already uses for itself.
 fn reserved(name: &str) -> bool {
     matches!(

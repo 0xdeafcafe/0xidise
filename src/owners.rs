@@ -1,0 +1,572 @@
+//! Hand-written owner types. A table names a guest object, its size and its
+//! fields. A pass then rewrites every access through that object into a method
+//! on the named type. The table never guesses: an access outside a declared
+//! field, or of another width, is refused with a [Reject].
+use crate::ir::Type;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// Nested owners deeper than this are taken to be a cycle.
+const DEPTH: usize = 16;
+
+const OWNERS: [&str; 6] = ["type", "original", "size", "crate", "side", "source"];
+const FIELDS: [&str; 7] = [
+    "type",
+    "field",
+    "offset",
+    "width",
+    "rust_type",
+    "pointee",
+    "source",
+];
+
+/// What a field holds. Floats are stored as their bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A blank type. Only an access of the declared width is accepted.
+    Unknown,
+    Scalar(String),
+    Array(Box<Kind>, u32),
+    Owner(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    pub offset: u32,
+    pub width: u32,
+    pub kind: Kind,
+    /// Owner reached by following this word.
+    pub pointee: Option<String>,
+    union: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub size: Option<u32>,
+    pub krate: String,
+    pub side: String,
+    pub fields: Vec<Field>,
+}
+
+/// One accepted access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// Accessor stem, such as `position_2` for the third element.
+    pub name: String,
+    pub pointee: Option<String>,
+}
+
+/// Why an access stays a plain guest read or write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reject {
+    OutsideOwner,
+    Undeclared,
+    Width,
+    /// Two union members fit equally well.
+    Ambiguous,
+    /// Another union member at this place is used more.
+    Union,
+}
+
+/// Object accesses in one function, by what the pass made of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sites {
+    /// Now methods on a declared owner.
+    pub typed: u32,
+    /// The owner is known but the table refused the access.
+    pub rejected: u32,
+    /// The owner is known and has no declared fields yet.
+    pub undeclared: u32,
+    /// The address comes from a known word that no owner reaches.
+    pub untyped: u32,
+    /// The address could not be followed to any word.
+    pub unknown: u32,
+}
+
+/// What the pass did with each access and each row of the table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub sites: BTreeMap<u32, Sites>,
+    /// Type, offset, width and reason to loads, stores and functions.
+    pub rejects: BTreeMap<(String, u32, u32, Reject), (usize, usize, BTreeSet<u32>)>,
+    /// Original name, owner and reason.
+    pub unmatched: Vec<(String, String, &'static str)>,
+}
+
+impl Report {
+    pub(crate) fn reject(
+        &mut self,
+        ty: &str,
+        offset: u32,
+        access: Type,
+        why: Reject,
+        store: bool,
+        function: u32,
+    ) {
+        let key = (ty.to_owned(), offset, access.bits() / 8, why);
+        let row = self.rejects.entry(key).or_default();
+        *if store { &mut row.1 } else { &mut row.0 } += 1;
+        row.2.insert(function);
+    }
+
+    /// Refused accesses, most used first, then rows that matched nothing.
+    pub fn rejects_tsv(&self) -> String {
+        let mut out =
+            String::from("type\toriginal\toffset\twidth\treads\twrites\treason\tfunctions\n");
+        let mut rows: Vec<_> = self.rejects.iter().collect();
+        rows.sort_by_key(|(_, r)| std::cmp::Reverse(r.0 + r.1));
+        for ((ty, offset, width, why), (reads, writes, functions)) in rows {
+            let ids: Vec<_> = functions.iter().map(|id| format!("{id:08x}")).collect();
+            let ids = ids.join(",");
+            out += &format!("{ty}\t\t{offset}\t{width}\t{reads}\t{writes}\t{why}\t{ids}\n");
+        }
+        for (original, ty, why) in &self.unmatched {
+            out += &format!("{ty}\t{original}\t\t\t\t\t{why}\t\n");
+        }
+        out
+    }
+
+    /// One row per function, to add up over any set of entries.
+    pub fn sites_tsv(&self) -> String {
+        let mut out = String::from("entry\ttyped\trejected\tundeclared\tuntyped\tunknown\n");
+        for (id, s) in &self.sites {
+            out += &format!(
+                "{id:08x}\t{}\t{}\t{}\t{}\t{}\n",
+                s.typed, s.rejected, s.undeclared, s.untyped, s.unknown
+            );
+        }
+        out
+    }
+}
+
+impl fmt::Display for Reject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::OutsideOwner => "outside the owner",
+            Self::Undeclared => "no declared field",
+            Self::Width => "width disagrees",
+            Self::Ambiguous => "several union fields fit",
+            Self::Union => "another union field is used here",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Table {
+    pub types: BTreeMap<String, Owner>,
+    /// Symbol type or recovered view name to owner type.
+    pub originals: BTreeMap<String, String>,
+}
+
+fn identifier(name: &str, upper: bool) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| {
+        if upper {
+            c.is_ascii_uppercase()
+        } else {
+            c.is_ascii_lowercase()
+        }
+    }) && chars.all(|c| c.is_ascii_digit() || c.is_ascii_alphabetic() || !upper && c == '_')
+}
+
+fn rows<'a, const N: usize>(
+    file: &'static str,
+    text: &'a str,
+    header: [&str; N],
+) -> Result<Vec<(usize, [&'a str; N])>, String> {
+    let mut lines = text.lines().enumerate();
+    let first = lines.next().map(|l| l.1).unwrap_or_default();
+    if !first.split('\t').eq(header) {
+        return Err(format!("{file}: expected columns {}", header.join(", ")));
+    }
+    lines
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(n, line)| {
+            let cells: Vec<_> = line.split('\t').collect();
+            let count = cells.len();
+            cells
+                .try_into()
+                .map(|cells| (n + 1, cells))
+                .map_err(|_| format!("{file} line {}: {count} columns, expected {N}", n + 1))
+        })
+        .collect()
+}
+
+fn scalar(name: &str) -> Option<u32> {
+    Some(match name {
+        "bool" | "u8" | "i8" => 1,
+        "u16" | "i16" => 2,
+        "u32" | "i32" | "f32" => 4,
+        "u64" | "i64" | "f64" => 8,
+        _ => return None,
+    })
+}
+
+fn kind(text: &str) -> Option<Kind> {
+    if text.is_empty() {
+        return Some(Kind::Unknown);
+    }
+    if scalar(text).is_some() {
+        return Some(Kind::Scalar(text.into()));
+    }
+    if let Some(inner) = text.strip_prefix('[') {
+        let (element, count) = inner.strip_suffix(']')?.rsplit_once(';')?;
+        let element = kind(element.trim())?;
+        let count = count.trim().parse().ok().filter(|&n| n > 0)?;
+        return (element != Kind::Unknown).then(|| Kind::Array(Box::new(element), count));
+    }
+    identifier(text, true).then(|| Kind::Owner(text.into()))
+}
+
+impl Table {
+    /// Read `owners.tsv` and `fields.tsv` from a directory.
+    pub fn load(dir: &std::path::Path) -> Result<Self, String> {
+        let read = |name| {
+            let path = dir.join(name);
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        Self::from_tsv(&read("owners.tsv")?, &read("fields.tsv")?)
+    }
+
+    pub fn from_tsv(owners: &str, fields: &str) -> Result<Self, String> {
+        let mut table = Table::default();
+        for (n, [name, original, size, krate, side, _]) in rows("owners.tsv", owners, OWNERS)? {
+            let fail = |why: String| format!("owners.tsv line {n}: {why}");
+            if !identifier(name, true) || name.starts_with("View") {
+                return Err(fail(format!("invalid type name {name:?}")));
+            }
+            let size = match size {
+                "" => None,
+                size => Some(
+                    size.parse::<u32>()
+                        .ok()
+                        .filter(|&n| n > 0 && n <= i32::MAX as u32)
+                        .ok_or_else(|| fail(format!("invalid size {size:?}")))?,
+                ),
+            };
+            let owner = table.types.entry(name.into()).or_default();
+            // Several views can be one object, and may leave cells blank.
+            if let (Some(a), Some(b)) = (owner.size, size)
+                && a != b
+            {
+                return Err(fail(format!("{name} is both {a} and {b} bytes")));
+            }
+            owner.size = owner.size.or(size);
+            for (held, given) in [(&mut owner.krate, krate), (&mut owner.side, side)] {
+                if held.is_empty() {
+                    *held = given.into();
+                } else if !given.is_empty() && held != given {
+                    return Err(fail(format!("{name} is in both {held} and {given}")));
+                }
+            }
+            if !original.is_empty()
+                && let Some(prior) = table.originals.insert(original.into(), name.into())
+                && prior != name
+            {
+                return Err(fail(format!("{original} is both {prior} and {name}")));
+            }
+        }
+        for (n, [ty, name, offset, width, rust, pointee, source]) in
+            rows("fields.tsv", fields, FIELDS)?
+        {
+            let fail = |why: String| format!("fields.tsv line {n}: {why}");
+            let number = |text: &str| {
+                text.parse::<u32>()
+                    .map_err(|_| fail(format!("invalid number {text:?}")))
+            };
+            if !crate::ir::accessor_name(name) {
+                return Err(fail(format!("invalid field name {name:?}")));
+            }
+            let field = Field {
+                name: name.into(),
+                offset: number(offset)?,
+                width: number(width)?,
+                kind: kind(rust).ok_or_else(|| fail(format!("invalid type {rust:?}")))?,
+                pointee: (!pointee.is_empty()).then(|| pointee.into()),
+                union: source
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| w == "union"),
+            };
+            table
+                .types
+                .get_mut(ty)
+                .ok_or_else(|| fail(format!("{ty:?} is not in owners.tsv")))?
+                .fields
+                .push(field);
+        }
+        table.check()?;
+        Ok(table)
+    }
+
+    fn width(&self, kind: &Kind, depth: usize) -> Result<Option<u32>, String> {
+        Ok(match kind {
+            Kind::Unknown => None,
+            Kind::Scalar(name) => scalar(name),
+            Kind::Array(element, count) => self
+                .width(element, depth)?
+                .map(|n| n.checked_mul(*count).ok_or("array is too large"))
+                .transpose()?,
+            Kind::Owner(name) => {
+                let owner = self
+                    .types
+                    .get(name)
+                    .ok_or_else(|| format!("{name} is not in owners.tsv"))?;
+                if depth == DEPTH {
+                    return Err(format!("{name} contains itself"));
+                }
+                for f in &owner.fields {
+                    self.width(&f.kind, depth + 1)?;
+                }
+                owner.size
+            }
+        })
+    }
+
+    fn check(&mut self) -> Result<(), String> {
+        for owner in self.types.values_mut() {
+            owner.fields.sort_by_key(|f| (f.offset, f.width));
+        }
+        for (name, owner) in &self.types {
+            let mut names = BTreeSet::new();
+            for (i, f) in owner.fields.iter().enumerate() {
+                let fail = |why: String| format!("fields.tsv: {name}.{}: {why}", f.name);
+                if !names.insert(&f.name) {
+                    return Err(fail("repeated name".into()));
+                }
+                let end = f.offset.checked_add(f.width).filter(|_| f.width > 0);
+                let Some(end) = end.filter(|&end| end <= owner.size.unwrap_or(i32::MAX as u32))
+                else {
+                    return Err(fail("does not fit in the owner".into()));
+                };
+                if let Some(width) = self.width(&f.kind, 0).map_err(&fail)?
+                    && width != f.width
+                {
+                    return Err(fail(format!("type has {width} bytes, not {}", f.width)));
+                }
+                if let Some(pointee) = &f.pointee {
+                    if !self.types.contains_key(pointee) {
+                        return Err(fail(format!("{pointee} is not in owners.tsv")));
+                    }
+                    if f.width != 4 {
+                        return Err(fail("a pointer has four bytes".into()));
+                    }
+                }
+                if let Some(other) = owner.fields[i + 1..]
+                    .iter()
+                    .find(|o| o.offset < end && !(f.union && o.union))
+                {
+                    return Err(fail(format!("overlaps {}", other.name)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the table lists any field of this type.
+    pub fn declares(&self, ty: &str) -> bool {
+        self.types.get(ty).is_some_and(|o| !o.fields.is_empty())
+    }
+
+    /// Let signatures and this table share one set of types. An owner of a
+    /// symbol type must use the name that the signatures gave it.
+    pub fn register(&self, symbols: &mut crate::signatures::Table) -> Result<(), String> {
+        let names: BTreeMap<_, _> = symbols
+            .types
+            .iter()
+            .map(|(name, origin)| (origin.path.clone(), name.clone()))
+            .collect();
+        for (original, ty) in &self.originals {
+            if let Some(name) = names.get(original).filter(|name| *name != ty) {
+                return Err(format!("owners.tsv: {original} is {name} here, not {ty}"));
+            }
+        }
+        for ty in self.types.keys() {
+            if crate::signatures::reserved_type(ty) {
+                return Err(format!("owners.tsv: {ty} is reserved"));
+            }
+            symbols
+                .types
+                .entry(ty.clone())
+                .or_insert_with(|| crate::signatures::Origin {
+                    path: ty.clone(),
+                    enumeration: false,
+                });
+        }
+        Ok(())
+    }
+
+    /// Declared field holding exactly this access.
+    pub fn resolve(&self, ty: &str, offset: u32, access: Type) -> Result<Place, Reject> {
+        let Some(owner) = self.types.get(ty) else {
+            return Err(Reject::Undeclared);
+        };
+        if owner
+            .size
+            .is_some_and(|size| u64::from(offset) + u64::from(access.bits() / 8) > size.into())
+        {
+            return Err(Reject::OutsideOwner);
+        }
+        self.within(owner, offset, access.bits() / 8)
+    }
+
+    /// Owner starting at a constant offset plus a multiple of `step`, if the
+    /// address moves by whole objects. A step of zero is a constant offset.
+    pub fn inside(&self, ty: &str, offset: u32, step: u32) -> Option<&str> {
+        let (ty, owner) = self.types.get_key_value(ty)?;
+        if let Some(size) = owner.size
+            && (offset as i32).unsigned_abs().is_multiple_of(size)
+            && step.is_multiple_of(size)
+        {
+            return Some(ty);
+        }
+        let mut found = None;
+        for f in &owner.fields {
+            if f.offset > offset || offset - f.offset >= f.width {
+                continue;
+            }
+            let at = offset - f.offset;
+            let (kind, stride) = match &f.kind {
+                Kind::Array(element, count) => (&**element, f.width / count),
+                kind => (kind, 0),
+            };
+            let Kind::Owner(name) = kind else { continue };
+            let (inner, step) = if stride != 0 && step.is_multiple_of(stride) {
+                (at % stride, 0)
+            } else {
+                (at, step)
+            };
+            let name = if inner == 0 && step == 0 {
+                Some(name.as_str())
+            } else {
+                self.inside(name, inner, step)
+            };
+            // Two union members can start here.
+            if found.is_some() && found != name {
+                return None;
+            }
+            found = name;
+        }
+        found
+    }
+
+    fn within(&self, owner: &Owner, offset: u32, width: u32) -> Result<Place, Reject> {
+        let mut found = Err(Reject::Undeclared);
+        for f in owner
+            .fields
+            .iter()
+            .filter(|f| f.offset <= offset && offset - f.offset < f.width)
+        {
+            match self.leaf(&f.kind, f.width, offset - f.offset, width) {
+                Ok((suffix, inner)) => {
+                    if found.is_ok() {
+                        return Err(Reject::Ambiguous);
+                    }
+                    found = Ok(Place {
+                        name: format!("{}{suffix}", f.name),
+                        pointee: inner.or_else(|| f.pointee.clone()),
+                    });
+                }
+                Err(e) if found.is_err() => found = Err(e),
+                Err(_) => {}
+            }
+        }
+        found
+    }
+
+    fn leaf(
+        &self,
+        kind: &Kind,
+        size: u32,
+        offset: u32,
+        width: u32,
+    ) -> Result<(String, Option<String>), Reject> {
+        match kind {
+            Kind::Unknown | Kind::Scalar(_) => (offset == 0 && width == size)
+                .then(Default::default)
+                .ok_or(Reject::Width),
+            Kind::Array(element, count) => {
+                let stride = size / count;
+                let (suffix, pointee) = self.leaf(element, stride, offset % stride, width)?;
+                Ok((format!("_{}{suffix}", offset / stride), pointee))
+            }
+            Kind::Owner(name) => {
+                let place = self.within(&self.types[name], offset, width)?;
+                Ok((format!("_{}", place.name), place.pointee))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWNER: &str = "type\toriginal\tsize\tcrate\tside\tsource\n";
+    const FIELD: &str = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\n";
+
+    fn table(owners: &str, fields: &str) -> Result<Table, String> {
+        Table::from_tsv(&format!("{OWNER}{owners}"), &format!("{FIELD}{fields}"))
+    }
+
+    const CRATE: &str = "Crate\tc_crate\t32\tstore\tshared\tsymbol\nCrate\tView00001000Base2\t\t\t\tview\n\
+         Lid\ts_lid\t8\tstore\tshared\tsymbol\n";
+
+    #[test]
+    fn resolves_scalars_elements_nested_owners_and_pointers() {
+        let t = table(
+            CRATE,
+            "Crate\tnext\t0\t4\tu32\tCrate\ta\nCrate\tcorner\t4\t12\t[f32; 3]\t\ta\n\
+             Crate\tlids\t16\t16\t[Lid; 2]\t\ta\nLid\thinge\t4\t2\ti16\t\ta\n",
+        )
+        .unwrap();
+        assert_eq!(t.originals["View00001000Base2"], "Crate");
+        assert_eq!(t.types["Crate"].size, Some(32));
+        let get = |offset, ty| t.resolve("Crate", offset, ty);
+        assert_eq!(get(0, Type::U32).unwrap().pointee.as_deref(), Some("Crate"));
+        assert_eq!(get(12, Type::U32).unwrap().name, "corner_2");
+        assert_eq!(get(28, Type::U16).unwrap().name, "lids_1_hinge");
+        assert_eq!(get(28, Type::U8), Err(Reject::Width));
+        assert_eq!(get(6, Type::U16), Err(Reject::Width));
+        assert_eq!(get(16, Type::U32), Err(Reject::Undeclared));
+        assert_eq!(get(30, Type::U32), Err(Reject::OutsideOwner));
+    }
+
+    #[test]
+    fn unions_need_one_member_of_the_accessed_width() {
+        let t = table(
+            CRATE,
+            "Crate\tword\t0\t4\tu32\t\tunion a\nCrate\tbyte\t0\t1\tu8\t\tunion a\n\
+             Crate\tangle\t8\t4\tf32\t\tunion b\nCrate\tcount\t8\t4\tu32\t\tunion b\n",
+        )
+        .unwrap();
+        assert_eq!(t.resolve("Crate", 0, Type::U8).unwrap().name, "byte");
+        assert_eq!(t.resolve("Crate", 8, Type::U32), Err(Reject::Ambiguous));
+    }
+
+    #[test]
+    fn refuses_tables_that_contradict_themselves() {
+        for (owners, fields, why) in [
+            (
+                CRATE,
+                "Crate\ta\t0\t4\tu32\t\t\nCrate\tb\t2\t2\tu16\t\t\n",
+                "overlaps b",
+            ),
+            (CRATE, "Crate\ta\t30\t4\tu32\t\t\n", "does not fit"),
+            (CRATE, "Crate\ta\t0\t2\tu32\t\t\n", "type has 4 bytes"),
+            (CRATE, "Crate\ta\t0\t4\tu32\tPallet\t\n", "Pallet is not in"),
+            (CRATE, "Crate\ta\t0\t32\tCrate\t\t\n", "contains itself"),
+            (CRATE, "Pallet\ta\t0\t4\tu32\t\t\n", "not in owners.tsv"),
+            ("Crate\ta\t8\t\t\t\nCrate\tb\t9\t\t\t\n", "", "both 8 and 9"),
+            (
+                "Crate\ta\t\t\t\t\nLid\ta\t\t\t\t\n",
+                "",
+                "both Crate and Lid",
+            ),
+            ("crate\ta\t\t\t\t\n", "", "invalid type name"),
+        ] {
+            let error = table(owners, fields).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+    }
+}

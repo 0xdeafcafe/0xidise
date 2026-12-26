@@ -47,6 +47,7 @@ mod suffix;
 mod symbols;
 mod topics;
 mod transforms;
+pub(crate) use symbols::accessor_name;
 pub use symbols::{Record, Symbols};
 pub use topics::{Calibration, HitRate, ModuleHint, ModuleScore, StringIndex};
 mod validate;
