@@ -1,9 +1,12 @@
-//! Run two lowerings of one function on the same registers and memory.
-//! Every guest access, call, failed check and result must match in order.
-//! Floating point stays symbolic: equal operands give an equal, arbitrary
-//! result, so a wrong operand or operation still changes the trace.
-use crate::ir::{Binary as B, Block, Cast, Exit, Function, Op, Type, Unary, Value};
-use std::collections::BTreeMap;
+//! Run a lifted function on made-up registers and memory. The tests compare
+//! two lowerings of one function. Every guest access, call, failed check and
+//! result must match in order. Floating point stays symbolic there: equal
+//! operands give an equal, arbitrary result, so a wrong operand or operation
+//! still changes the trace. With a [World] the arithmetic and callees are real,
+//! which is how [super::super::oracle] checks a rewrite.
+use crate::ir::{Binary as B, Block, Cast, Exit, Extended, Float32, Function, Op};
+use crate::ir::{Type, Unary, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::binary) struct Word {
@@ -23,6 +26,30 @@ pub(in crate::binary) enum Event {
     Return(Vec<u64>),
 }
 
+/// Every function reachable from the one under test.
+#[derive(Default)]
+pub(in crate::binary) struct World {
+    pub functions: BTreeMap<u32, Function>,
+    /// Result registers after EAX, by name.
+    pub extra: BTreeMap<u32, Vec<&'static str>>,
+}
+
+/// One call that left the lifted code.
+#[derive(Clone, Debug)]
+pub(in crate::binary) struct Stub {
+    pub target: u32,
+    /// EAX ECX EDX EBX ESP EBP ESI EDI, with ESP at the return address.
+    pub registers: [u32; 8],
+    pub stack: [u32; 16],
+    pub answer: [u32; 3],
+}
+
+/// Registers after a call, in the lifter's order, and the x87 result.
+pub(in crate::binary) struct Returned {
+    pub registers: [u32; 8],
+    pub st0: Option<Extended>,
+}
+
 pub(in crate::binary) struct Machine<'a> {
     pub seed: u64,
     pub memory: BTreeMap<u32, u8>,
@@ -31,6 +58,19 @@ pub(in crate::binary) struct Machine<'a> {
     pub trace: Vec<Event>,
     pub fuel: usize,
     calls: u64,
+    /// Callees to run, and real arithmetic. None keeps both symbolic.
+    pub world: Option<&'a World>,
+    /// Bytes known before the first instruction.
+    pub given: BTreeMap<u32, u8>,
+    /// Initial contents of every byte read before it was written.
+    pub first: BTreeMap<u32, u8>,
+    /// Calls that no lifted function could answer.
+    pub stubs: Vec<Stub>,
+    /// Answers for those calls, in order. Made up once they run out.
+    pub answers: Vec<[u32; 3]>,
+    pub visited: BTreeSet<*const Block>,
+    extended: Vec<Extended>,
+    depth: usize,
 }
 
 pub(in crate::binary) fn mix(mut x: u64) -> u64 {
@@ -52,9 +92,19 @@ pub(in crate::binary) fn word(x: u64) -> u32 {
     }
 }
 
+/// Like [word], with some ordinary floating-point values.
+pub(in crate::binary) fn plausible(x: u64) -> u32 {
+    let y = mix(x ^ 0x5bd1_e995);
+    match y % 5 {
+        0 => ((y >> 32) as i32 as f32 / 268_435_456.0).to_bits(),
+        _ => word(x),
+    }
+}
+
 enum Step<'b> {
     Next(&'b Block),
     Continue(Vec<Word>),
+    Return(Vec<Word>),
     Stop,
 }
 
@@ -67,27 +117,47 @@ impl<'a> Machine<'a> {
             trace: Vec::new(),
             fuel: 200_000,
             calls: 0,
+            world: None,
+            given: BTreeMap::new(),
+            first: BTreeMap::new(),
+            stubs: Vec::new(),
+            answers: Vec::new(),
+            visited: BTreeSet::new(),
+            extended: Vec::new(),
+            depth: 0,
         }
     }
 
-    fn byte(&self, at: u32) -> u8 {
-        if let Some(&b) = self.memory.get(&at) {
+    pub fn byte(&self, at: u32) -> u8 {
+        if let Some(&b) = self.memory.get(&at).or_else(|| self.given.get(&at)) {
             return b;
         }
         (self.image)(at).unwrap_or_else(|| {
-            let w = word(self.seed ^ u64::from(at & !3).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let make = if self.world.is_some() {
+                plausible
+            } else {
+                word
+            };
+            let w = make(self.seed ^ u64::from(at & !3).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             w.to_le_bytes()[(at & 3) as usize]
         })
     }
 
-    fn read(&mut self, at: u32, bytes: u32) -> u64 {
+    pub fn read(&mut self, at: u32, bytes: u32) -> u64 {
         self.trace.push(Event::Read(at, bytes));
+        if self.world.is_some() {
+            for at in (0..bytes).map(|n| at.wrapping_add(n)) {
+                if !self.memory.contains_key(&at) {
+                    self.first.insert(at, self.byte(at));
+                }
+            }
+        }
         (0..bytes).fold(0, |v, n| {
             v | u64::from(self.byte(at.wrapping_add(n))) << (8 * n)
         })
     }
 
-    fn write(&mut self, at: u32, bytes: u32, value: u64) {
+    pub fn write(&mut self, at: u32, bytes: u32, value: u64) {
         self.trace.push(Event::Write(at, bytes, value));
         for n in 0..bytes {
             self.memory
@@ -96,6 +166,12 @@ impl<'a> Machine<'a> {
     }
 
     fn op(&mut self, op: Op, slots: &mut Vec<Word>) -> Option<()> {
+        if self.world.is_some()
+            && let Some(word) = self.float(op, slots)
+        {
+            slots.push(word);
+            return Some(());
+        }
         let get = |v: Value| match v {
             Value::Slot(i) => slots[i],
             Value::Literal(ty, bits) => Word { ty, bits },
@@ -302,8 +378,91 @@ impl<'a> Machine<'a> {
         Some(())
     }
 
+    /// Floating point and x87 words as the emitted Rust computes them. An
+    /// extended value holds its position in a side table.
+    fn float(&mut self, op: Op, slots: &[Word]) -> Option<Word> {
+        let get = |v: Value| match v {
+            Value::Slot(i) => slots[i],
+            Value::Literal(ty, bits) => Word { ty, bits },
+        };
+        let word = |bits: u32| Word {
+            ty: Type::U32,
+            bits: bits.into(),
+        };
+        let wide = |bits| Word {
+            ty: Type::U64,
+            bits,
+        };
+        let x = match op {
+            Op::Unary(op, v) => {
+                let v = get(v);
+                let bits = v.bits as u32;
+                let x = || self.extended[v.bits as usize];
+                match op {
+                    Unary::F32Sqrt => return Some(word(f32::from_bits(bits).sqrt().to_bits())),
+                    Unary::F32QuietSqrt => return Some(word(Float32::sqrt(bits))),
+                    Unary::I32ToF32 => return Some(word((bits as i32 as f32).to_bits())),
+                    Unary::F32TruncToI32 => return Some(word(Float32::trunc_i32(bits))),
+                    Unary::F32RoundToI32 => return Some(word(Float32::round_i32(bits))),
+                    Unary::F80RoundToI64 => return Some(wide(x().round_i64())),
+                    Unary::F80TruncToI64 => return Some(wide(x().trunc_i64())),
+                    Unary::F80ToF64 => return Some(wide(x().to_f64())),
+                    Unary::F80ToF32 => return Some(word(x().to_f32())),
+                    Unary::F80RoundToI32 => return Some(word(x().round_i32())),
+                    Unary::F80TruncToI32 => return Some(word(x().trunc_i32())),
+                    Unary::F32ToF80 => Extended::from_f32(bits),
+                    Unary::F64ToF80 => Extended::from_f64(v.bits),
+                    Unary::I32ToF80 => Extended::from_i32(bits),
+                    Unary::I64ToF80 => Extended::from_i64(v.bits),
+                    Unary::F80Quiet => x().quiet(),
+                    Unary::F80Abs => x().abs(),
+                    Unary::F80Neg => x().flipped(),
+                    Unary::F80Sqrt => x().sqrt(),
+                    _ => return None,
+                }
+            }
+            Op::Binary(op, a, b) => {
+                let (a, b) = (get(a), get(b));
+                let (n, m) = (a.bits as u32, b.bits as u32);
+                let native = |f: fn(f32, f32) -> f32| {
+                    Some(word(f(f32::from_bits(n), f32::from_bits(m)).to_bits()))
+                };
+                let x = || self.extended[a.bits as usize];
+                let y = || self.extended[b.bits as usize];
+                match op {
+                    B::F32Add => return native(|a, b| a + b),
+                    B::F32Sub => return native(|a, b| a - b),
+                    B::F32Mul => return native(|a, b| a * b),
+                    B::F32Div => return native(|a, b| a / b),
+                    B::F32QuietAdd => return Some(word(Float32::add(n, m))),
+                    B::F32QuietSub => return Some(word(Float32::sub(n, m))),
+                    B::F32QuietMul => return Some(word(Float32::mul(n, m))),
+                    B::F32QuietDiv => return Some(word(Float32::div(n, m))),
+                    B::F32ProductToI32 => return Some(word(Float32::round_product_i32(n, m))),
+                    B::F80Relation => return Some(word(x().relation(y()))),
+                    B::F80Add => x().plus(y()),
+                    B::F80Sub => x().minus(y()),
+                    B::F80ReverseSub => x().reverse_minus(y()),
+                    B::F80Mul => x().times(y()),
+                    B::F80Div => x().over(y()),
+                    B::F80ReverseDiv => x().reverse_over(y()),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        self.extended.push(x);
+        Some(Word {
+            ty: Type::F80,
+            bits: self.extended.len() as u64 - 1,
+        })
+    }
+
     /// Run one block and its joins. Slots grow as in the validator.
     fn block<'b>(&mut self, block: &'b Block, slots: &mut Vec<Word>) -> Step<'b> {
+        if self.world.is_some() {
+            self.visited.insert(block);
+        }
         for &op in &block.ops {
             if self.fuel == 0 || self.op(op, slots).is_none() {
                 self.fuel = 0;
@@ -319,7 +478,6 @@ impl<'a> Machine<'a> {
             Value::Slot(i) => slots[i],
             Value::Literal(ty, bits) => Word { ty, bits },
         };
-        let bits = |values: &[Value]| values.iter().map(|v| get(v).bits).collect::<Vec<_>>();
         match &block.exit {
             Exit::Branch { condition, yes, no } => {
                 Step::Next(if get(condition).bits != 0 { yes } else { no })
@@ -336,7 +494,7 @@ impl<'a> Machine<'a> {
                     match self.block(arm, &mut local) {
                         Step::Next(next) => arm = next,
                         Step::Continue(values) => break values,
-                        Step::Stop => return Step::Stop,
+                        step => return step,
                     }
                 };
                 slots.extend(values);
@@ -355,7 +513,7 @@ impl<'a> Machine<'a> {
                         match self.block(at, slots) {
                             Step::Next(next) => at = next,
                             Step::Continue(values) => break values,
-                            Step::Stop => return Step::Stop,
+                            step => return step,
                         }
                     };
                 }
@@ -365,9 +523,9 @@ impl<'a> Machine<'a> {
                 arguments,
                 next,
             } => {
-                let event = Event::Call(get(target).bits, bits(arguments));
-                self.call(event, &[Type::U32], slots);
-                Step::Next(next)
+                let words = arguments.iter().map(get).collect();
+                self.call(get(target).bits, words, &[Type::U32], slots)
+                    .map_or(Step::Stop, |()| Step::Next(next))
             }
             Exit::CallMany {
                 target,
@@ -375,30 +533,54 @@ impl<'a> Machine<'a> {
                 results,
                 next,
             } => {
-                let event = Event::Call(get(target).bits, bits(arguments));
-                self.call(event, results, slots);
-                Step::Next(next)
+                let words = arguments.iter().map(get).collect();
+                self.call(get(target).bits, words, results, slots)
+                    .map_or(Step::Stop, |()| Step::Next(next))
             }
-            exit => {
-                let event = match exit {
-                    Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => {
-                        Event::Return(vec![get(v).bits])
-                    }
-                    Exit::ReturnMany { values, .. } => Event::Return(bits(values)),
-                    Exit::TailCall {
-                        target, arguments, ..
-                    } => Event::Call(get(target).bits, bits(arguments)),
-                    _ => unreachable!(),
-                };
-                self.trace.push(event);
+            Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => Step::Return(vec![get(v)]),
+            Exit::ReturnMany { values, .. } => Step::Return(values.iter().map(get).collect()),
+            Exit::TailCall {
+                target, arguments, ..
+            } => {
+                let (target, words) = (get(target).bits, arguments.iter().map(get).collect());
+                let mut result = Vec::new();
+                let done = self.call(target, words, &[Type::U32], &mut result);
+                if done.is_some() && self.world.is_some() {
+                    return Step::Return(result);
+                }
                 self.fuel = 0;
                 Step::Stop
             }
         }
     }
 
-    fn call(&mut self, event: Event, results: &[Type], slots: &mut Vec<Word>) {
-        self.trace.push(event);
+    fn call(
+        &mut self,
+        target: u64,
+        words: Vec<Word>,
+        results: &[Type],
+        slots: &mut Vec<Word>,
+    ) -> Option<()> {
+        if let Some(world) = self.world {
+            let target = target as u32;
+            if let Some(f) = world.functions.get(&target)
+                && f.inputs.len() == words.len()
+            {
+                slots.extend(self.enter(f, words)?);
+                return Some(());
+            }
+            let registers = std::array::from_fn(|r| words.get(r).map_or(0, |w| w.bits as u32));
+            let after = self.dispatch(target, registers)?.registers;
+            // One word is EAX. Host calls return every register but ESP.
+            let order = [0, 1, 2, 3, 5, 6, 7];
+            slots.extend(results.iter().zip(order).map(|(&ty, r)| Word {
+                ty,
+                bits: after[r].into(),
+            }));
+            return Some(());
+        }
+        let words = words.iter().map(|w| w.bits).collect();
+        self.trace.push(Event::Call(target, words));
         self.calls += 1;
         for (n, &ty) in results.iter().enumerate() {
             let x = mix(self.seed ^ self.calls << 8 ^ n as u64);
@@ -409,9 +591,83 @@ impl<'a> Machine<'a> {
                 bits: mask(ty, bits),
             });
         }
+        Some(())
     }
 
-    pub fn run(&mut self, f: &Function, inputs: &[u32]) {
+    /// Run a callee to its return. None if it stopped anywhere inside.
+    fn enter(&mut self, f: &Function, words: Vec<Word>) -> Option<Vec<Word>> {
+        if self.depth == 256 {
+            self.fuel = 0;
+            return None;
+        }
+        self.depth += 1;
+        let mut slots = words;
+        let mut at = &f.body;
+        let result = loop {
+            match self.block(at, &mut slots) {
+                Step::Next(next) => at = next,
+                Step::Return(values) => break Some(values),
+                Step::Continue(_) | Step::Stop => break None,
+            }
+        };
+        self.depth -= 1;
+        result
+    }
+
+    /// Call a guest address with plain registers, as a function pointer would.
+    /// Without a lifted body, record the call and answer it.
+    pub fn dispatch(&mut self, target: u32, mut registers: [u32; 8]) -> Option<Returned> {
+        let world = self.world?;
+        if let Some(f) = world.functions.get(&target)
+            && f.inputs.iter().all(|(_, ty)| *ty != Type::F80)
+        {
+            let words = f.inputs.iter().enumerate().map(|(i, &(_, ty))| Word {
+                ty,
+                bits: registers.get(i).copied().unwrap_or(0).into(),
+            });
+            let words = words.collect();
+            let values = self.enter(f, words)?;
+            registers[0] = values[0].bits as u32;
+            let mut st0 = None;
+            let names = world.extra.get(&target).into_iter().flatten();
+            for (name, v) in names.zip(&values[1..]) {
+                match *name {
+                    "st0" => st0 = Some(self.extended[v.bits as usize]),
+                    name => {
+                        let inputs = super::super::lift::INPUTS;
+                        if let Some(r) = inputs.iter().position(|n| *n == name) {
+                            registers[r] = v.bits as u32;
+                        }
+                    }
+                }
+            }
+            return Some(Returned { registers, st0 });
+        }
+        let n = self.stubs.len();
+        let answer = self.answers.get(n).copied().unwrap_or_else(|| {
+            std::array::from_fn(|r| plausible(mix(self.seed ^ (n as u64) << 8 ^ r as u64)))
+        });
+        let peek =
+            |at: u32| u32::from_le_bytes([0, 1, 2, 3].map(|b| self.byte(at.wrapping_add(b))));
+        let stack = std::array::from_fn(|i| peek(registers[4].wrapping_add(4 * (i as u32 + 1))));
+        self.stubs.push(Stub {
+            target,
+            registers,
+            stack,
+            answer,
+        });
+        registers[..3].copy_from_slice(&answer);
+        Some(Returned {
+            registers,
+            st0: None,
+        })
+    }
+
+    pub fn extended(&self, v: Word) -> Extended {
+        self.extended[v.bits as usize]
+    }
+
+    pub fn run(&mut self, f: &Function, inputs: &[u32]) -> Option<Vec<Word>> {
         let mut slots: Vec<_> = f
             .inputs
             .iter()
@@ -422,8 +678,16 @@ impl<'a> Machine<'a> {
             })
             .collect();
         let mut at = &f.body;
-        while let Step::Next(next) = self.block(at, &mut slots) {
-            at = next;
+        loop {
+            match self.block(at, &mut slots) {
+                Step::Next(next) => at = next,
+                Step::Return(values) => {
+                    let bits = values.iter().map(|v| v.bits).collect();
+                    self.trace.push(Event::Return(bits));
+                    return Some(values);
+                }
+                Step::Continue(_) | Step::Stop => return None,
+            }
         }
     }
 }
@@ -437,6 +701,7 @@ fn signed(v: Word) -> i64 {
     (v.bits << shift) as i64 >> shift
 }
 
+#[cfg(test)]
 /// The common prefix must match. Only a run that ended may be shorter.
 pub(in crate::binary) fn differs(a: &[Event], b: &[Event]) -> Option<usize> {
     let n = a.len().min(b.len());
@@ -452,6 +717,7 @@ pub(in crate::binary) fn differs(a: &[Event], b: &[Event]) -> Option<usize> {
     (a.len() != b.len() && ended(if a.len() < b.len() { a } else { b })).then_some(n)
 }
 
+#[cfg(test)]
 #[derive(Default, Debug)]
 pub(in crate::binary) struct Tally {
     /// Check one part of the image, so several processes can share it.
@@ -465,8 +731,10 @@ pub(in crate::binary) struct Tally {
     pub different: Vec<String>,
 }
 
+#[cfg(test)]
 pub(in crate::binary) static TALLY: std::sync::Mutex<Option<Tally>> = std::sync::Mutex::new(None);
 
+#[cfg(test)]
 pub(in crate::binary) fn check(
     id: u32,
     expected: &Function,

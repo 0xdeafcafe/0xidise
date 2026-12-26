@@ -2,7 +2,6 @@
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
 mod depths;
 mod equations;
-#[cfg(test)]
 pub(super) mod replay;
 pub(super) mod switch;
 use super::image::Image;

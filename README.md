@@ -104,6 +104,16 @@ In Halo 2, `000167a0` and `0001bd50` never call each other, but they touch ten o
 
 Follow a crate’s `state.md` to the functions that write a global. `memory.md` shows the fields they access. If more than one crate writes the same address, [the report](REFERENCE.md#state-clusters) flags the conflict.
 
+## Rewriting a function by hand?
+
+```sh
+oxidise replay default.xbe 000645d0 set_local_name.rs --signatures symbols.tsv
+```
+
+Your file needs one free `pub fn`. The original machine code and your Rust start from the same registers and memory, then the return value, every byte written outside the stack and any call without a lifted body have to match. You get `equal on 64 of 64 cases` or the first difference. Exit codes are 0 for equal, 1 for different and 2 if no case got far enough to tell.
+Parameters follow the signature. Without one, or if the code contradicts it, name a parameter after its register (`eax`, `this` for ECX) and the rest come off the stack in order. Take guest memory as `memory: &mut impl Memory`, or `&mut Guest` to `call` original functions. Handles are tuple structs over a `u32`.
+The inputs are made up, so check how many paths ran. `--record FILE` saves each case with the original's results. `--inputs FILE` runs saved ones, including any you captured from the game. [The format and limits](REFERENCE.md#replaying-one-function).
+
 ## Why bother joining branches?
 
 Copy the rest of a function into both sides of an `if`. Do that a few times and you get thousands of lines of perfectly valid Rust.

@@ -9,6 +9,7 @@ mod externals;
 pub use externals::Externals;
 mod image;
 mod lift;
+pub mod oracle;
 pub mod profile;
 mod proposals;
 mod regions;

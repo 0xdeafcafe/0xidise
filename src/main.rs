@@ -8,6 +8,7 @@ fn main() -> Result<(), String> {
     let mode = std::env::args().nth(1).unwrap_or_default();
     match mode.as_str() {
         "binary" => binary()?,
+        "replay" => replay()?,
         "check" => {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
             let (dir, baseline) = match args.as_slice() {
@@ -67,7 +68,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -595,4 +596,83 @@ fn read_traces(input: impl BufRead) -> Result<Vec<oxidise::trace::Trace>, String
         return Err("empty trace set".into());
     }
     Ok(traces)
+}
+
+/// Check one hand-written function against the original code.
+fn replay() -> Result<(), String> {
+    use oxidise::binary::oracle::{Options, Verdict, replay};
+    let usage = "Usage: oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]";
+    let mut positional = Vec::new();
+    let mut flags = std::collections::BTreeMap::new();
+    let mut args = std::env::args().skip(2);
+    while let Some(arg) = args.next() {
+        if arg.starts_with("--") {
+            let known = [
+                "--function",
+                "--signatures",
+                "--profile",
+                "--cases",
+                "--inputs",
+                "--record",
+            ];
+            if !known.contains(&arg.as_str()) {
+                return Err(usage.into());
+            }
+            let value = args.next().ok_or(usage)?;
+            if flags.insert(arg, value).is_some() {
+                return Err(usage.into());
+            }
+        } else {
+            positional.push(arg);
+        }
+    }
+    let [image, entry, rewrite] = positional.as_slice() else {
+        return Err(usage.into());
+    };
+    let text = |flag: &str| {
+        let read = |p: &String| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+        flags.get(flag).map(read).transpose()
+    };
+    let entry = u32::from_str_radix(entry.trim_start_matches("0x"), 16)
+        .map_err(|_| "ENTRY is a hexadecimal address")?;
+    let profile = match text("--profile")? {
+        Some(text) => oxidise::binary::Profile::from_toml(&text)?,
+        None => {
+            // Lift as much as possible. Nobody reads this output.
+            let mut p = oxidise::binary::Profile::default();
+            p.analysis.bridge_calls = true;
+            p.analysis.block_loops = true;
+            p.analysis.stack_results = true;
+            p.analysis.partial_cleanup = true;
+            p.analysis.learned_reconstruction = true;
+            p.analysis.max_expanded_instructions = 65536;
+            p.analysis.max_call_depth = 64;
+            p
+        }
+    };
+    let signatures = text("--signatures")?;
+    let options = Options {
+        entry,
+        profile,
+        signatures: signatures
+            .map(|t| oxidise::signatures::Table::from_tsv(&t))
+            .transpose()?,
+        function: flags.get("--function").cloned(),
+        cases: match flags.get("--cases") {
+            Some(n) => n.parse().map_err(|_| "--cases takes a number")?,
+            None => 64,
+        },
+        inputs: text("--inputs")?,
+    };
+    let bytes = std::fs::read(image).map_err(|e| format!("{image}: {e}"))?;
+    let report = replay(&bytes, std::path::Path::new(rewrite), &options)?;
+    print!("{}", report.text);
+    if let Some(path) = flags.get("--record") {
+        std::fs::write(path, &report.record).map_err(|e| format!("{path}: {e}"))?;
+    }
+    match report.verdict {
+        Verdict::Equal => Ok(()),
+        Verdict::Different => std::process::exit(1),
+        Verdict::Undecided => std::process::exit(2),
+    }
 }
