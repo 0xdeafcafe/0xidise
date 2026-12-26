@@ -53,12 +53,11 @@ mod transforms;
 pub(crate) use symbols::accessor_name;
 pub use symbols::{Record, Symbols};
 pub use topics::{Calibration, HitRate, ModuleHint, ModuleScore, StringIndex};
-mod typing;
 mod validate;
 mod views;
 mod widen;
 pub use concepts::Concept;
-pub(crate) use widen::Route;
+pub(crate) use widen::{Route, Widened};
 /// Validate the frame and report which incoming slots can affect any
 /// projected result or effect, before link-time argument elimination.
 pub(crate) fn checked_inputs(

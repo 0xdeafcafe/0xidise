@@ -85,7 +85,6 @@ pub struct LinkedGraph {
     pub owners: Option<crate::owners::Report>,
     /// Subsystem directory of each module named by a symbol.
     pub homes: BTreeMap<String, String>,
-    pub(crate) typing: typing::Typing,
     /// Crate chosen for each module by a layout file.
     pub crates: BTreeMap<String, String>,
     pub(crate) sides: BTreeMap<String, String>,
@@ -486,10 +485,6 @@ impl Linker {
         if style != Style::Raw {
             if style == Style::Named {
                 contracts::settle(&mut graph, &mut bodies, &self.symbols);
-                if self.symbols.signatures.is_some() {
-                    let seeds = contracts::seeds(&graph, &self.symbols);
-                    graph.typing = typing::infer(&bodies, &seeds);
-                }
             }
             graph.structs = views::recover(
                 &mut bodies,

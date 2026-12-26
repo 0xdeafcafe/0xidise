@@ -786,7 +786,7 @@ impl Regions {
     ) -> String {
         use crate::ir::Route;
         let mut at = BTreeMap::new();
-        for (id, kept) in &graph.typing.accesses {
+        for (id, kept) in extended(graph).iter().flat_map(|e| &e.accesses) {
             let sites = self.sites.get(id).map_or(&[][..], Vec::as_slice);
             for (s, v) in pair(sites, kept).into_iter().enumerate() {
                 if let (Some(v), Some(pc)) = (v, sites[s].instruction) {
@@ -801,7 +801,7 @@ impl Regions {
         let mut out = String::from(
             "entry\tinstruction\tfield\tassumes\troute\tread_in\tread_at\treached_from\tparameter\n",
         );
-        for u in &graph.typing.widened {
+        for u in extended(graph).iter().flat_map(|e| &e.uses) {
             let route = match u.route {
                 Route::Direct => "direct",
                 Route::Stack => "stack",
@@ -832,7 +832,7 @@ impl Regions {
     /// Functions that become generic along with a record they use.
     pub(super) fn generic_report(graph: &crate::ir::LinkedGraph) -> String {
         let mut out = String::from("entry\trecord\tparameter\tuses\n");
-        for ((id, record), touches) in &graph.typing.takers {
+        for ((id, record), touches) in extended(graph).iter().flat_map(|e| &e.takers) {
             let uses = if *touches { "extended_field" } else { "record" };
             writeln!(out, "{id:08x}\t{record}\t{uses}").unwrap();
         }
@@ -860,6 +860,10 @@ impl Regions {
         }
         out
     }
+}
+
+fn extended(graph: &crate::ir::LinkedGraph) -> Option<&crate::ir::Widened> {
+    graph.owners.as_ref().map(|r| &r.extended)
 }
 
 fn align<'a>(sites: &[Site], views: &'a [crate::ir::AccessView]) -> Vec<Option<&'a (String, u32)>> {

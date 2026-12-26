@@ -388,17 +388,21 @@ fn uses_that_assume_the_old_size_of_a_widened_field_are_listed() {
     let t = translate(widened);
     let text = report(&t, "widened");
     for row in [
-        "00001020\t00001027\tBigTile.index\tread as 16 bits\tdirect\t\t\tcore\tLimits::Index\n",
-        "00001020\t\tBigTile.index\tzero extended from 16 bits\tdirect\t00001020\t00001027\tcore\tLimits::Index\n",
-        "00001000\t\tBigTile.index\tcompared as 16 bits\tcall\t00001020\t00001027\tcore\tLimits::Index\n",
-        "00001020\tBigTile\tLimits::Index\textended_field\n",
+        "00001020\t00001027\tTile.index\tread as 16 bits\tdirect\t\t\tcore\tLimits::Index\n",
+        "00001020\t\tTile.index\tzero extended from 16 bits\tdirect\t00001020\t00001027\tcore\tLimits::Index\n",
+        "00001000\t\tTile.index\tcompared as 16 bits\tcall\t00001020\t00001027\tcore\tLimits::Index\n",
+        "00001020\tTile\tLimits::Index\textended_field\n",
     ] {
         assert!(text.contains(row), "missing {row}in\n{text}");
     }
-    // The bodies keep the original behaviour, and other fields list nothing.
+    // Other fields list nothing. The program never names the extension, and
+    // still reads the field at its original size.
     let plain = translate("");
     assert_eq!(report(&plain, "narrow").lines().count(), 2);
-    for (id, f) in &plain.graph.functions {
-        assert_eq!(f.source, t.graph.functions[id].source);
-    }
+    assert!(!t.source().contains("BigTile"));
+    let source = &t.graph.functions[&0x1020].source;
+    assert!(
+        source.contains(".read_index(") && source.contains("u32::from(index)"),
+        "{source}"
+    );
 }

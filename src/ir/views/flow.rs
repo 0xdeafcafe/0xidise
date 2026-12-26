@@ -107,6 +107,25 @@ struct Loop {
     from: Vec<Vec<Source>>,
 }
 
+/// Where one access goes, before types are known.
+#[derive(Clone, Copy)]
+pub(super) enum Spot {
+    /// Distance from the entry stack pointer.
+    Local(i32),
+    Global(u32),
+    At(Base, u32),
+    Unknown,
+}
+
+/// What a body does, in the order it is read.
+#[derive(Default)]
+pub(super) struct Visits {
+    /// Place, bytes and whether it writes.
+    pub accesses: Vec<(Spot, u32, bool)>,
+    /// Stack pointer at each call.
+    pub calls: Vec<Option<i32>>,
+}
+
 /// Rules for one batch, and the state of the function being read.
 #[derive(Default)]
 pub(super) struct Flow {
@@ -116,6 +135,7 @@ pub(super) struct Flow {
     kept: BTreeMap<u32, Vec<Option<usize>>>,
     returns: Option<Vec<Option<usize>>>,
     loops: Vec<Loop>,
+    pub visits: BTreeMap<u32, Visits>,
     id: u32,
     count: usize,
 }
@@ -127,6 +147,7 @@ const RESULTS: [usize; 7] = [0, 1, 2, 3, 5, 6, 7];
 impl Flow {
     pub fn enter(&mut self, id: u32, inputs: &mut [Known]) {
         self.id = id;
+        self.visits.insert(id, Visits::default());
         self.returns = None;
         for (i, input) in inputs.iter_mut().enumerate().take(8) {
             input.entry = Some(i);
@@ -234,6 +255,24 @@ impl Flow {
         }
     }
 
+    pub fn visit(
+        &mut self,
+        address: Value,
+        frame: Option<i32>,
+        site: Option<Site>,
+        bytes: u32,
+        store: bool,
+    ) {
+        let spot = match (frame, address, site) {
+            (Some(at), ..) => Spot::Local(at),
+            (_, Value::Literal(_, at), _) => Spot::Global(at as u32),
+            (.., Some(s)) => Spot::At(s.base, s.offset),
+            _ => Spot::Unknown,
+        };
+        let visits = self.visits.entry(self.id).or_default();
+        visits.accesses.push((spot, bytes, store));
+    }
+
     /// An arithmetic result that recovery gives no base.
     pub fn arithmetic(&mut self, op: Op, get: impl Fn(Value) -> Known, slot: usize) -> Known {
         use Binary::{Add, Mul, Shl, Sub};
@@ -304,6 +343,7 @@ impl Flow {
         spills: &mut Spills,
         slot: usize,
     ) -> Vec<Known> {
+        self.visits.entry(self.id).or_default().calls.push(stack);
         let id = match target {
             Value::Literal(_, id) => Some(id as u32),
             Value::Slot(_) => None,
@@ -544,11 +584,8 @@ impl Solver<'_> {
             Dense::Same(from, to) => (to, Some((fact(self, from)?.0, false))),
             Dense::Field(parent, offset, to) => {
                 let (ty, direct) = fact(self, parent)?;
-                let place = self
-                    .table
-                    .resolve(&self.names[ty as usize], offset, Type::U32)
-                    .ok()?;
-                let ty = self.name(&place.pointee?);
+                let pointee = self.table.pointee(&self.names[ty as usize], offset)?;
+                let ty = self.name(&pointee);
                 (to, Some((ty, direct)))
             }
             Dense::Element(parent, offset, step, to) => {
@@ -762,8 +799,10 @@ impl Flow {
                 }
             })
             .collect();
+        // A pointer to anything says nothing about what it points to.
         let seeds: Vec<_> = types
             .iter()
+            .filter(|(_, ty)| *ty != "GuestPointer")
             .map(|(&b, ty)| (dense(Node::Base(b)), ty))
             .collect();
         let count = nodes.len();

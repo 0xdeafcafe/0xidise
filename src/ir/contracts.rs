@@ -296,41 +296,6 @@ pub(super) fn settle(
     }
 }
 
-/// Pointer parameters and results of every interface the code agrees with.
-pub(super) fn seeds(graph: &LinkedGraph, symbols: &Symbols) -> typing::Seeds {
-    use crate::signatures::Place;
-    let mut seeds = typing::Seeds::default();
-    for (&id, c) in &graph.contracts {
-        for p in &c.parameters {
-            let Shape::Handle(name) = &p.shape else {
-                continue;
-            };
-            if name == "GuestPointer" {
-                continue;
-            }
-            match p.place {
-                Place::Register(i) => drop(seeds.registers.insert((id, i), name.clone())),
-                Place::Stack(n) => drop(seeds.words.insert((id, n), name.clone())),
-            }
-        }
-        if let Shape::Handle(name) = &c.result
-            && name != "GuestPointer"
-        {
-            seeds.results.insert(id, name.clone());
-        }
-    }
-    let primitives = crate::signatures::PRIMITIVES.iter();
-    seeds.scalars = primitives.map(|p| p.0.to_owned()).collect();
-    seeds.layouts = symbols.record_facts.clone();
-    if let Some(table) = &symbols.signatures {
-        let types = table.types.iter();
-        seeds.paths = types
-            .map(|(name, t)| (name.clone(), t.path.clone()))
-            .collect();
-    }
-    seeds
-}
-
 /// Input slots emitted with a shared type instead of a bare word.
 pub(super) fn typed_inputs(f: &Function, plan: &Plan) -> BTreeMap<usize, String> {
     let Some(contract) = &plan.contract else {

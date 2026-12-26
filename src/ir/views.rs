@@ -201,6 +201,24 @@ impl Evidence {
             }
             let offset = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
             if let Some(flow) = &mut self.flow {
+                let access = match op {
+                    Op::Load { address, ty } => Some((address, ty.bits() / 8, false)),
+                    Op::Store { address, value } => {
+                        let ty = match value {
+                            Value::Slot(i) => plan.types[i],
+                            Value::Literal(ty, _) => ty,
+                        };
+                        Some((address, ty.bits() / 8, true))
+                    }
+                    Op::Wide { address, store, .. } => Some((address, 4, store.is_some())),
+                    Op::Intrinsic(Intrinsic::Atomic(_, ty), [address, ..]) => {
+                        Some((address, ty.bits() / 8, true))
+                    }
+                    _ => None,
+                };
+                if let Some((address, bytes, store)) = access {
+                    flow.visit(address, offset(address), get(address), bytes, store);
+                }
                 if let Op::Store { address, value } = op {
                     let ty = match value {
                         Value::Slot(i) => plan.types[i],
@@ -412,7 +430,11 @@ impl Evidence {
     }
 
     /// Spread owner types, then drop every access the table does not declare.
-    fn apply_owners(&mut self, table: &crate::owners::Table) -> crate::owners::Report {
+    fn apply_owners(
+        &mut self,
+        table: &crate::owners::Table,
+        bodies: &[(u32, Function, Plan)],
+    ) -> crate::owners::Report {
         let mut report = crate::owners::Report::default();
         let mut types = BTreeMap::new();
         for (base, ty) in std::mem::take(&mut self.types) {
@@ -435,13 +457,17 @@ impl Evidence {
                 .unmatched
                 .push((original.clone(), owner.clone(), why));
         }
-        let flow = self.flow.take().unwrap();
+        let mut flow = self.flow.take().unwrap();
+        let visits = std::mem::take(&mut flow.visits);
         let (found, trace) = flow.solve(table, &types, |b| self.root(b));
         report.conflicts = trace.conflicts;
         for (base, ty) in found {
             types.entry(base).or_insert(ty);
         }
         self.types = types;
+        if !table.extended.is_empty() {
+            report.extended = self.extended(table, bodies, visits);
+        }
         for (&id, &n) in &self.unknown {
             report.sites.entry(id).or_default().unknown += n;
         }
@@ -485,6 +511,55 @@ impl Evidence {
         });
         self.accesses = accesses;
         report
+    }
+
+    /// Follow the fields that a package outside the program makes larger.
+    fn extended(
+        &mut self,
+        table: &crate::owners::Table,
+        bodies: &[(u32, Function, Plan)],
+        visits: BTreeMap<u32, flow::Visits>,
+    ) -> widen::Widened {
+        let types: BTreeMap<_, _> = (table.types.keys())
+            .enumerate()
+            .map(|(n, ty)| (ty.as_str(), n))
+            .collect();
+        let mut place = |spot| match spot {
+            flow::Spot::Local(at) => widen::Place::Local(at),
+            flow::Spot::Global(at) => widen::Place::Global(at),
+            flow::Spot::Unknown => widen::Place::Unknown,
+            flow::Spot::At(base, offset) => {
+                let root = self.root(base);
+                let ty = self.types.get(&root);
+                match ty.and_then(|ty| Some((*types.get(ty.as_str())?, table.types[ty].size))) {
+                    // An index known in advance moves by whole records.
+                    Some((ty, Some(size))) => {
+                        let at = i64::from(offset as i32).rem_euclid(size.into());
+                        widen::Place::Field(ty, at as u32)
+                    }
+                    Some((ty, None)) => widen::Place::Field(ty, offset),
+                    None => widen::Place::Unknown,
+                }
+            }
+        };
+        let mut accesses = BTreeMap::new();
+        let mut places = BTreeMap::new();
+        for (id, v) in visits {
+            let body = widen::Body {
+                accesses: v.accesses.iter().map(|a| place(a.0)).collect(),
+                calls: v.calls,
+            };
+            places.insert(id, body);
+            accesses.insert(id, v.accesses.iter().map(|a| (a.1, a.2)).collect());
+        }
+        let fields: Vec<_> = (table.extended.iter())
+            .map(|(ty, f)| (format!("{ty}.{}", f.name), types[ty.as_str()], f.clone()))
+            .collect();
+        widen::Widened {
+            takers: widen::takers(&places, &fields),
+            uses: widen::find(bodies, &places, &fields),
+            accesses,
+        }
     }
 
     fn resolve_pointers(&mut self, layouts: &mut BTreeMap<Base, Layout>) {
@@ -856,7 +931,7 @@ pub(super) fn recover(
         }
     }
     if let Some(table) = owners {
-        *report = Some(evidence.apply_owners(table));
+        *report = Some(evidence.apply_owners(table, bodies));
     }
     let mut layouts = BTreeMap::<Base, Layout>::new();
     let kept = evidence.join_types(&mut layouts);

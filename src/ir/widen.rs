@@ -46,6 +46,16 @@ pub(crate) struct Use {
     pub source: Option<(u32, usize)>,
 }
 
+/// What a wider field would touch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Widened {
+    pub uses: Vec<Use>,
+    /// Functions that need the parameter of a record, see [takers].
+    pub takers: BTreeMap<(u32, String), bool>,
+    /// Bytes and direction of each access.
+    pub accesses: BTreeMap<u32, Vec<(u32, bool)>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Input(u32, usize),

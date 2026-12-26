@@ -110,6 +110,7 @@ pub struct Report {
     pub accesses: Vec<Access>,
     /// A value, then two types that reach it, each with its way back.
     pub conflicts: Vec<[String; 3]>,
+    pub(crate) extended: crate::ir::Widened,
 }
 
 impl Report {
@@ -196,6 +197,10 @@ pub struct Table {
     pub types: BTreeMap<String, Owner>,
     /// Symbol type or recovered view name to owner type.
     pub originals: BTreeMap<String, String>,
+    /// Owner behind the word at an offset, where no declared field says so.
+    pointers: BTreeMap<(String, u32), String>,
+    /// Fields that a package outside the program makes larger.
+    pub(crate) extended: Vec<(String, crate::facts::Field)>,
 }
 
 fn identifier(name: &str, upper: bool) -> bool {
@@ -275,6 +280,36 @@ fn stored(wide: Kind, width: u32) -> Kind {
             element => Kind::Array(Box::new(element), count),
         },
         _ => scalar(width),
+    }
+}
+
+/// What another source says a field holds. Only plain numbers are taken.
+fn learned(field: &crate::facts::Field) -> Kind {
+    let kind = match field.rust_type.as_str() {
+        "pointer" => Kind::Scalar("u32".into()),
+        text => kind(text).unwrap_or(Kind::Unknown),
+    };
+    if field.source.starts_with("override:widen") {
+        return stored(kind, field.width);
+    }
+    let bytes = |kind: &Kind| match kind {
+        Kind::Scalar(name) => scalar(name),
+        _ => None,
+    };
+    let width = match &kind {
+        Kind::Array(element, count) => bytes(element).and_then(|n| n.checked_mul(*count)),
+        kind => bytes(kind),
+    };
+    if width == Some(field.width) {
+        kind
+    } else {
+        Kind::Unknown
+    }
+}
+
+impl Field {
+    fn end(&self) -> u32 {
+        self.offset + self.width
     }
 }
 
@@ -443,13 +478,122 @@ impl Table {
         }
         let fields = self.types.values_mut().flat_map(|o| &mut o.fields);
         let used = fields.flat_map(|f| f.pointee.as_mut().into_iter().chain(inner(&mut f.kind)));
-        for name in used.chain(self.originals.values_mut()) {
+        let learned = self.extended.iter_mut().map(|e| &mut e.0);
+        let used = used.chain(self.originals.values_mut()).chain(learned);
+        for name in used.chain(self.pointers.values_mut()) {
             if name == from {
                 *name = to.into();
             }
         }
+        let moved = |((ty, at), to_type)| ((if ty == from { to.into() } else { ty }, at), to_type);
+        self.pointers = std::mem::take(&mut self.pointers)
+            .into_iter()
+            .map(moved)
+            .collect();
     }
 
+    /// Add what other sources say about sizes, fields and pointers. Rows of
+    /// this table win. A record that two of its types claim, or whose size is
+    /// disputed, is left alone.
+    pub fn learn(&mut self, layouts: &crate::facts::Layouts, symbols: &crate::signatures::Table) {
+        let named: BTreeMap<_, _> = (symbols.types.iter())
+            .map(|(name, origin)| (origin.path.as_str(), name))
+            .collect();
+        let records = layouts.records();
+        let mut types = BTreeMap::new();
+        for (&root, record) in &records {
+            let names = || record.names.iter().map(String::as_str).chain([root]);
+            let held: BTreeSet<_> = names()
+                .filter_map(|n| match self.types.get_key_value(n) {
+                    Some((ty, _)) => Some(ty),
+                    None => self.originals.get(n),
+                })
+                .cloned()
+                .collect();
+            let ty = match held.len() {
+                0 => {
+                    let known: BTreeSet<_> = names().filter_map(|n| named.get(n)).collect();
+                    let own = || names().filter(|n| identifier(n, true)).min();
+                    let own = || own().filter(|_| record.widened.is_empty());
+                    let name = match known.len() {
+                        0 => own()
+                            .map(str::to_owned)
+                            .or_else(|| crate::facts::program_name(names())),
+                        1 => known.first().map(|n| (**n).clone()),
+                        _ => None,
+                    };
+                    let free = |n: &String| {
+                        identifier(n, true)
+                            && !n.starts_with("View")
+                            && !crate::signatures::reserved_type(n)
+                            && !self.types.contains_key(n)
+                            && (!known.is_empty() || !symbols.types.contains_key(n))
+                    };
+                    let Some(name) = name.filter(free) else {
+                        continue;
+                    };
+                    name
+                }
+                1 => held.into_iter().next().unwrap(),
+                _ => continue,
+            };
+            let owner = self.types.entry(ty.clone()).or_default();
+            if owner.size.is_some() && record.size.is_some() && owner.size != record.size {
+                continue;
+            }
+            owner.size = owner.size.or(record.size);
+            for name in names().filter(|n| **n != *ty) {
+                let prior = self.originals.entry(name.to_owned());
+                prior.or_insert_with(|| ty.clone());
+            }
+            types.insert(root, ty);
+        }
+        for (root, ty) in &types {
+            let record = &records[root];
+            let owner = self.types.get_mut(ty).expect("just added");
+            for field in record.widened.values() {
+                owner.extended = true;
+                self.extended.push((ty.clone(), field.clone()));
+            }
+            for field in record.widened.values().chain(record.fields.values()) {
+                let pointee = field.pointee.as_deref();
+                let pointee = pointee.and_then(|p| types.get(layouts.root(p)));
+                if let Some(to) = pointee {
+                    let key = (ty.clone(), field.offset);
+                    self.pointers.entry(key).or_insert(to.clone());
+                }
+                let name = crate::signatures::snake(&field.name);
+                let end = field.offset.checked_add(field.width);
+                let fits = end.is_some_and(|end| {
+                    end <= owner.size.unwrap_or(i32::MAX as u32)
+                        && (owner.fields.iter())
+                            .all(|f| f.name != name && (f.offset >= end || f.end() <= field.offset))
+                });
+                if fits && crate::ir::accessor_name(&name) {
+                    owner.fields.push(Field {
+                        name,
+                        offset: field.offset,
+                        width: field.width,
+                        kind: learned(field),
+                        pointee: pointee.cloned(),
+                        union: false,
+                    });
+                }
+            }
+            owner.fields.sort_by_key(|f| (f.offset, f.width));
+        }
+    }
+
+    /// Owner behind the word at an offset.
+    pub fn pointee(&self, ty: &str, offset: u32) -> Option<String> {
+        let declared = self.resolve(ty, offset, Type::U32).ok();
+        declared.and_then(|place| place.pointee).or_else(|| {
+            let key = (ty.to_owned(), offset);
+            self.pointers.get(&key).cloned()
+        })
+    }
+
+    /// Let signatures and this table share one set of types.
     /// Let signatures and this table share one set of types. An owner of a
     /// symbol type must use the name that the signatures gave it. An extended
     /// owner takes that name, since the program never names its extensions.

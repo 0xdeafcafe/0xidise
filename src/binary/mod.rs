@@ -639,6 +639,12 @@ pub fn translate_with_knowledge(
     mut owners: Option<crate::owners::Table>,
     facts: Facts,
 ) -> Result<Translation, String> {
+    if let Some(signatures) = &signatures
+        && !facts.layouts.is_empty()
+    {
+        let owners = owners.get_or_insert_default();
+        owners.learn(&facts.layouts, signatures);
+    }
     if let Some(owners) = &mut owners {
         let signatures = signatures.as_mut().ok_or("owners need signatures")?;
         owners.register(signatures)?;
@@ -735,7 +741,6 @@ fn translate_impl(
         symbols.owners = owners;
     }
     symbols.names = facts.all(Kind::Function);
-    symbols.record_facts = facts.layouts.clone();
     symbols.units = facts.all(Kind::Module);
     for (base, words) in image.data() {
         symbols
