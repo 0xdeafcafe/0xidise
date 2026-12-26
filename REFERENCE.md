@@ -488,7 +488,7 @@ No symbol reaches a bundled model. Field roles come from a separate recovery wit
 
 ### Owner types
 
-Add `--owners DIR` to `--signatures` to name guest objects from your own tables. `owners.tsv` has the columns `type`, `original`, `size`, `crate`, `side` and `source`. `fields.tsv` has `type`, `field`, `offset`, `width`, `rust_type`, `pointee` and `source`. Extra trailing columns are ignored.
+Add `--owners DIR` to `--signatures` to name guest objects from your own tables. `owners.tsv` has the columns `type`, `original`, `size`, `crate`, `side` and `source`. `fields.tsv` has `type`, `field`, `offset`, `width`, `rust_type`, `pointee` and `source`. Extra trailing columns are ignored. A field whose source starts with `override:widen` is read at its original width, and its owner is named after its symbol or original record, never after the package that extends it.
 
 The [pass](src/ir/views/flow.rs) follows each typed pointer through copies, spills, calls, globals, joins and loops. A value that could be two things stays untyped. An access inside a declared field, at its declared width, goes through an accessor. Every other access keeps its plain read or write. `rejects.tsv` in `DIR` lists those accesses with the reason, and `owner_sites.tsv` counts them per function. The bytes read and written never change.
 

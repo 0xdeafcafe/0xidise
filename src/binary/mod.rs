@@ -634,10 +634,10 @@ pub fn translate_with_knowledge(
     profile: &Profile,
     external: &Externals,
     mut signatures: Option<crate::signatures::Table>,
-    owners: Option<crate::owners::Table>,
+    mut owners: Option<crate::owners::Table>,
     facts: Facts,
 ) -> Result<Translation, String> {
-    if let Some(owners) = &owners {
+    if let Some(owners) = &mut owners {
         let signatures = signatures.as_mut().ok_or("owners need signatures")?;
         owners.register(signatures)?;
     }

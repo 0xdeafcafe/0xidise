@@ -3,6 +3,7 @@
 //! from. Facts name things. They never change what a body does, and nothing
 //! here reaches a bundled network.
 mod layouts;
+pub(crate) use layouts::program_name;
 use layouts::{EXTENDED, FIELDS, TYPES};
 pub use layouts::{Field, Layouts, Record};
 use std::collections::{BTreeMap, BTreeSet};

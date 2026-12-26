@@ -47,6 +47,8 @@ pub struct Owner {
     pub krate: String,
     pub side: String,
     pub fields: Vec<Field>,
+    /// A package outside the program gives some fields larger types.
+    pub extended: bool,
 }
 
 /// One accepted access.
@@ -311,12 +313,12 @@ impl Table {
             if source.starts_with("override:widen") {
                 field.kind = stored(field.kind, field.width);
             }
-            table
+            let owner = table
                 .types
                 .get_mut(ty)
-                .ok_or_else(|| fail(format!("{ty:?} is not in owners.tsv")))?
-                .fields
-                .push(field);
+                .ok_or_else(|| fail(format!("{ty:?} is not in owners.tsv")))?;
+            owner.extended |= source.starts_with("override:widen");
+            owner.fields.push(field);
         }
         table.check()?;
         Ok(table)
@@ -391,17 +393,61 @@ impl Table {
         self.types.get(ty).is_some_and(|o| !o.fields.is_empty())
     }
 
+    fn rename(&mut self, from: &str, to: &str) {
+        fn inner(kind: &mut Kind) -> Option<&mut String> {
+            match kind {
+                Kind::Owner(name) => Some(name),
+                Kind::Array(element, _) => inner(element),
+                Kind::Unknown | Kind::Scalar(_) => None,
+            }
+        }
+        if let Some(owner) = self.types.remove(from) {
+            self.types.insert(to.into(), owner);
+        }
+        let fields = self.types.values_mut().flat_map(|o| &mut o.fields);
+        let used = fields.flat_map(|f| f.pointee.as_mut().into_iter().chain(inner(&mut f.kind)));
+        for name in used.chain(self.originals.values_mut()) {
+            if name == from {
+                *name = to.into();
+            }
+        }
+    }
+
     /// Let signatures and this table share one set of types. An owner of a
-    /// symbol type must use the name that the signatures gave it.
-    pub fn register(&self, symbols: &mut crate::signatures::Table) -> Result<(), String> {
+    /// symbol type must use the name that the signatures gave it. An extended
+    /// owner takes that name, since the program never names its extensions.
+    pub fn register(&mut self, symbols: &mut crate::signatures::Table) -> Result<(), String> {
         let names: BTreeMap<_, _> = symbols
             .types
             .iter()
             .map(|(name, origin)| (origin.path.clone(), name.clone()))
             .collect();
-        for (original, ty) in &self.originals {
-            if let Some(name) = names.get(original).filter(|name| *name != ty) {
+        for (original, ty) in self.originals.clone() {
+            // An earlier original of the same owner may have renamed it.
+            if let Some(name) = names.get(&original)
+                && self.originals[&original] != *name
+            {
+                if self.types.get(&ty).is_some_and(|o| o.extended) && !self.types.contains_key(name)
+                {
+                    self.rename(&ty, name);
+                    continue;
+                }
                 return Err(format!("owners.tsv: {original} is {name} here, not {ty}"));
+            }
+        }
+        let extended = self.types.iter().filter(|(_, o)| o.extended);
+        for ty in extended.map(|(ty, _)| ty.clone()).collect::<Vec<_>>() {
+            let known = self.originals.iter().filter(|(_, to)| **to == ty);
+            let known: Vec<_> = known.map(|(original, _)| original.as_str()).collect();
+            if known.iter().any(|original| names.contains_key(*original)) {
+                continue;
+            }
+            if let Some(name) = crate::facts::program_name(known.into_iter())
+                && identifier(&name, true)
+                && !self.types.contains_key(&name)
+                && !symbols.types.contains_key(&name)
+            {
+                self.rename(&ty, &name);
             }
         }
         for ty in self.types.keys() {
@@ -570,6 +616,40 @@ mod tests {
         // Two 24-bit numbers have no type of their own.
         assert_eq!(t.resolve("Crate", 8, Type::U16), Err(Reject::Width));
         assert!(table(CRATE, "Lid\tindex\t0\t2\tu32\t\ta\n").is_err());
+    }
+
+    #[test]
+    fn an_extended_owner_takes_the_name_of_its_symbol() {
+        let rows = "00001000\tm\t?a\tpublic: void __thiscall Tile::go(class Row *)\n";
+        let symbols = || crate::signatures::Table::from_tsv(rows).unwrap();
+        let owners = "BigTile\tTile\t8\t\t\ta\nBigTile\tfile_tile\t8\t\t\ta\nShelf\t\t16\t\t\ta\n";
+        let fields = |source: &str| {
+            format!(
+                "BigTile\tindex\t0\t2\t{source}\nShelf\tfirst\t0\t4\tu32\tBigTile\ta\n\
+                 Shelf\tpair\t8\t8\t[BigTile; 1]\t\ta\n"
+            )
+        };
+        let mut t = table(owners, &fields("u32\t\toverride:widen a")).unwrap();
+        t.register(&mut symbols()).unwrap();
+        assert!(!t.types.contains_key("BigTile"));
+        assert_eq!(t.originals["file_tile"], "Tile");
+        let first = t.resolve("Shelf", 0, Type::U32).unwrap();
+        assert_eq!(first.pointee.as_deref(), Some("Tile"));
+        assert!(t.resolve("Shelf", 8, Type::U16).is_ok());
+        // Without a symbol, its own original name serves.
+        let mut t = table(
+            &owners.replace("\tTile", "\t"),
+            &fields("u32\t\toverride:widen a"),
+        )
+        .unwrap();
+        t.register(&mut symbols()).unwrap();
+        assert!(t.types.contains_key("FileTile") && !t.types.contains_key("BigTile"));
+        // Any other owner has to agree with its symbol, and so do two symbols.
+        let mut t = table(owners, &fields("u16\t\ta")).unwrap();
+        assert!(t.register(&mut symbols()).is_err());
+        let both = owners.replace("file_tile", "Row");
+        let mut t = table(&both, &fields("u32\t\toverride:widen a")).unwrap();
+        assert!(t.register(&mut symbols()).is_err());
     }
 
     #[test]

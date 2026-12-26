@@ -181,6 +181,13 @@ impl Layouts {
         records
     }
 }
+/// Name of an extended record in the program itself: `TileRow` when one of
+/// its original names is `tile_row`.
+pub(crate) fn program_name<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
+    let original = names.filter(|n| !n.starts_with(char::is_uppercase));
+    original.min_by_key(|n| (n.len(), *n)).map(camel)
+}
+
 /// `tile_row` as `TileRow`.
 fn camel(name: &str) -> String {
     let words = name.split('_').filter(|w| !w.is_empty());
@@ -231,8 +238,7 @@ impl Layouts {
                 continue;
             }
             let names = || record.names.iter().map(String::as_str).chain([*root]);
-            let original = names().filter(|n| !n.starts_with(char::is_uppercase));
-            let name = camel(original.min_by_key(|n| (n.len(), *n)).unwrap_or(root));
+            let name = program_name(names()).unwrap_or_else(|| camel(root));
             let mut owner = None;
             // Offset, bytes, name and type of each field.
             let mut fields = Vec::new();
