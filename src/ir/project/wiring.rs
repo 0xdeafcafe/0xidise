@@ -203,7 +203,8 @@ pub(super) fn verify<'a>(
         } else {
             let page = relative.strip_suffix(".rs").unwrap();
             let decl = format!("mod {page};");
-            lib.lines().find(|l| *l == decl)
+            lib.lines()
+                .find(|l| l.strip_prefix("pub ").unwrap_or(l) == decl)
         }
         .ok_or_else(|| invalid(format!("orphaned page {file}")))?;
         let exported = if let Some((topic, _)) = first.symbol.split_once("::") {
@@ -293,7 +294,20 @@ pub(super) fn verify<'a>(
             return Err(invalid(format!("missing {pc} {name} in {file}")));
         }
     }
+    // A chosen layout leaves out the dependencies it lists as conflicts.
+    let conflicts = read("layout-conflicts.tsv").unwrap_or_default();
+    let omitted: BTreeSet<_> = conflicts
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split('\t').skip(3);
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect();
     for (owner, dep, item) in imports {
+        if omitted.contains(&(owner, dep)) {
+            continue;
+        }
         let (lib, cargo) = &links[owner];
         let import = format!("use ::ox_{dep}::{item};");
         let dependency = format!("ox_{dep} = {{ path = \"../{dep}\" }}");

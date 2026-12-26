@@ -83,10 +83,13 @@ pub struct LinkedGraph {
     pub types: BTreeMap<String, Nominal>,
     /// Subsystem directory of each module named by a symbol.
     pub homes: BTreeMap<String, String>,
-    /// Modules on different sides stay in different crates if they can.
-    pub sides: BTreeMap<String, String>,
+    /// Crate chosen for each module by a layout file.
+    pub crates: BTreeMap<String, String>,
+    pub(crate) sides: BTreeMap<String, String>,
     /// Module of each function and what settled it. Empty without signatures.
     pub placements: BTreeMap<u32, (String, homes::Placement)>,
+    /// Rows for code that no chosen crate can claim.
+    pub(crate) unplaced: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,9 +490,15 @@ impl Linker {
                 }
                 contracts::define_types(&mut graph, &self.symbols);
                 if let Some(table) = &self.symbols.signatures {
-                    graph.placements = homes::place(&bodies, &graph, table);
-                    let extra = homes::UNPLACED.to_owned();
-                    graph.homes.entry(extra.clone()).or_insert(extra);
+                    (graph.placements, graph.unplaced) =
+                        homes::place(&bodies, &graph, table, &self.symbols.units);
+                    // A module without a signature has no subsystem to go in.
+                    for (module, _) in graph.placements.values() {
+                        if !graph.homes.contains_key(module) {
+                            let folder = if table.crates.is_empty() { module } else { "" };
+                            graph.homes.insert(module.clone(), folder.to_owned());
+                        }
+                    }
                 }
                 let mut used: BTreeSet<_> =
                     self.definitions.values().map(Signature::name).collect();
@@ -514,10 +523,20 @@ impl Linker {
                         }
                         _ => format!("{prefix}_{id:08x}"),
                     };
+                    let given = self.symbols.names.get(id);
                     let symbol = match graph.placements.get(id) {
                         Some((module, _)) if !self.symbols.signed(*id) => {
                             let stem = symbol.rsplit("::").next().unwrap();
+                            let stem = given.map_or(stem, String::as_str);
                             let mut name = format!("{module}::{stem}");
+                            if !used.insert(name.clone()) {
+                                name = format!("{name}_{id:08x}");
+                                used.insert(name.clone());
+                            }
+                            name
+                        }
+                        None if let Some(name) = given => {
+                            let mut name = name.clone();
                             if !used.insert(name.clone()) {
                                 name = format!("{name}_{id:08x}");
                                 used.insert(name.clone());

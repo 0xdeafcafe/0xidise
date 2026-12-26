@@ -20,6 +20,7 @@ pub mod teacher;
 use profile::ControlChange;
 pub use profile::Profile;
 
+use crate::facts::{Facts, Kind};
 use crate::ir::{LinkedGraph, MEMORY_SOURCE, StackLayout, Symbols};
 use image::Image;
 use std::collections::{BTreeMap, BTreeSet};
@@ -88,6 +89,9 @@ pub struct Translation {
     pub skipped: BTreeMap<u32, &'static str>,
     /// Symbol table used for names, interface types and file placement.
     pub signatures: Option<std::sync::Arc<crate::signatures::Table>>,
+    pub facts: Facts,
+    /// Functions that already exist in handwritten Rust.
+    pub native: crate::native::Native,
 }
 
 impl Translation {
@@ -134,6 +138,20 @@ impl Translation {
                 writeln!(rows, "{id:08x}\t{counts}\t{}", proposal.verdict).unwrap();
             }
             reports.push(("proposals.tsv", rows));
+        }
+        if !self.facts.names.is_empty() {
+            let signed = |id: &u32| {
+                let table = self.signatures.as_ref();
+                table.is_some_and(|t| t.contracts.contains_key(id))
+            };
+            let emitted = self.graph.functions.keys().filter(|id| !signed(id));
+            let used = emitted.copied().collect();
+            reports.push(("facts.tsv", self.facts.report(&used)));
+        }
+        if !self.native.entries.is_empty() {
+            let functions = &self.graph.functions;
+            let rows = self.native.report(|id| functions.contains_key(&id));
+            reports.push(("aliases.tsv", rows));
         }
         if let Some(table) = &self.signatures {
             reports.push(("conflicts.tsv", self.graph.conflict_report(table)));
@@ -557,7 +575,14 @@ pub fn translate_linux(
 ) -> Result<Translation, String> {
     let mut runner = runner::generate(bytes)?;
     let mut eligible = BTreeSet::new();
-    let mut result = translate_impl(bytes, profile, external, Some(&mut eligible), None)?;
+    let mut result = translate_impl(
+        bytes,
+        profile,
+        external,
+        Some(&mut eligible),
+        None,
+        Facts::default(),
+    )?;
     runner.add_checks(&result, &eligible);
     result.runner = Some(runner);
     Ok(result)
@@ -570,7 +595,7 @@ pub fn translate_with_externals(
     profile: &Profile,
     external: &Externals,
 ) -> Result<Translation, String> {
-    translate_impl(bytes, profile, external, None, None)
+    translate_impl(bytes, profile, external, None, None, Facts::default())
 }
 
 /// Name and type the interfaces using static symbols. The lifted behaviour is
@@ -581,7 +606,19 @@ pub fn translate_with_signatures(
     external: &Externals,
     signatures: crate::signatures::Table,
 ) -> Result<Translation, String> {
-    translate_impl(bytes, profile, external, None, Some(signatures.into()))
+    translate_with_knowledge(bytes, profile, external, Some(signatures), Facts::default())
+}
+
+/// Like [translate_with_signatures], with names from any other source.
+pub fn translate_with_knowledge(
+    bytes: &[u8],
+    profile: &Profile,
+    external: &Externals,
+    signatures: Option<crate::signatures::Table>,
+    facts: Facts,
+) -> Result<Translation, String> {
+    let signatures = signatures.map(Into::into);
+    translate_impl(bytes, profile, external, None, signatures, facts)
 }
 
 /// Discovery and lowering without linking or naming.
@@ -599,6 +636,7 @@ fn translate_impl(
     external: &Externals,
     replay: Option<&mut BTreeSet<u32>>,
     signatures: Option<std::sync::Arc<crate::signatures::Table>>,
+    facts: Facts,
 ) -> Result<Translation, String> {
     profile.validate()?;
     let mut image = Image::parse(bytes)?;
@@ -668,6 +706,8 @@ fn translate_impl(
         symbols.cleanups = cleanups;
         symbols.signatures = Some(table.clone());
     }
+    symbols.names = facts.all(Kind::Function);
+    symbols.units = facts.all(Kind::Module);
     for (base, words) in image.data() {
         symbols
             .layouts
@@ -751,5 +791,7 @@ fn translate_impl(
         stack_results,
         skipped,
         signatures,
+        facts,
+        native: Default::default(),
     })
 }

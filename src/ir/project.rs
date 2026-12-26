@@ -3,6 +3,7 @@
 mod clusters;
 mod domains;
 mod families;
+mod layout;
 mod ownership;
 mod typed;
 mod view_files;
@@ -69,6 +70,7 @@ impl LinkedGraph {
         report: &mut String,
         dependencies: &mut String,
         clusters: &mut clusters::Clusters,
+        chosen: &mut layout::Layout,
     ) -> io::Result<BTreeMap<String, Unit<'_>>> {
         let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
         for (&id, f) in &self.functions {
@@ -227,6 +229,11 @@ impl LinkedGraph {
                     .filter(|v| !folded.contains(v.name.as_str())),
             );
         }
+        if !self.crates.is_empty() {
+            let (units, layout) = layout::arrange(self, units, dependencies);
+            *chosen = layout;
+            return Ok(units);
+        }
         let fallback = super::StringIndex::default();
         let index = index.or((!self.homes.is_empty()).then_some(&fallback));
         Ok(match index {
@@ -252,7 +259,14 @@ impl LinkedGraph {
         let mut grouping = String::new();
         let mut dependencies = String::new();
         let mut clusters = clusters::Clusters::default();
-        let units = self.packages(context, &mut grouping, &mut dependencies, &mut clusters)?;
+        let mut layout = layout::Layout::default();
+        let units = self.packages(
+            context,
+            &mut grouping,
+            &mut dependencies,
+            &mut clusters,
+            &mut layout,
+        )?;
         let owners = units
             .iter()
             .flat_map(|(name, unit)| unit.functions.keys().map(move |&id| (id, name.as_str())))
@@ -428,7 +442,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
                 imports.len()
             )
             .unwrap();
-            unit.write(name, imports, self, &type_homes, &mut files);
+            unit.write(name, imports, self, &type_homes, &layout, &mut files);
         }
         if let Some(shared_uses) = incoming.get("shared") {
             let mut ranked: Vec<_> = shared_uses.iter().collect();
@@ -474,8 +488,13 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
         if !self.types.is_empty() {
             let named = self.contracts.len();
             writeln!(readme, "\n{} of {named} functions with a confirmed C++ signature have a typed entry point: methods on the class handle, or functions in a module ending in `_api`. Each one lays out the guest call from a `Frame` and runs the lifted body. [Shared types](types.tsv) lists every handle and enumeration. [Conflicts](conflicts.tsv) lists signatures the code contradicts.", files.typed.len()).unwrap();
-            if !self.sides.is_empty() {
-                files.add("spans.tsv", clusters.spans.clone());
+            if !self.crates.is_empty() {
+                let functions = self.placements.values();
+                let unplaced = units.get(super::homes::UNPLACED);
+                let unplaced = unplaced.map_or(0, |unit| unit.functions.len());
+                writeln!(readme, "\n**This workspace does not build as a whole.** {} calls and type uses point the wrong way between the chosen crates. Cargo cannot link them, so they are left out of the manifests and listed in [layout conflicts](layout-conflicts.tsv). Export without `--layout` to type-check the same bodies. {unplaced} of {} functions are [unplaced](unplaced.tsv).", layout.rows, functions.len()).unwrap();
+                files.add("layout-conflicts.tsv", layout.conflicts.clone());
+                files.add("unplaced.tsv", self.unplaced.clone());
             }
             files.add("placement.tsv", super::homes::report(self));
             files.add("types.tsv", typed::report(self, &type_homes));
@@ -713,8 +732,10 @@ impl Unit<'_> {
         imports: BTreeMap<u32, (&str, &str)>,
         graph: &LinkedGraph,
         type_homes: &typed::Homes<'_>,
+        layout: &layout::Layout,
         files: &mut Files,
     ) {
+        let linked = |to: &str| !layout.omitted.iter().any(|(a, b)| a == name && b == to);
         let dir = format!("crates/{name}");
         let mut manifest = manifest(&format!("ox_{name}"));
         let mut lib = String::new();
@@ -743,10 +764,10 @@ impl Unit<'_> {
             deps.insert(owner);
             paths.insert((owner, symbol.split("::").next().unwrap()));
         }
-        for dep in deps {
+        for dep in deps.into_iter().filter(|dep| linked(dep)) {
             writeln!(manifest, "ox_{dep} = {{ path = \"../{dep}\" }}").unwrap();
         }
-        for (dep, item) in paths {
+        for (dep, item) in paths.into_iter().filter(|(dep, _)| linked(dep)) {
             writeln!(lib, "use ::ox_{dep}::{item};").unwrap();
         }
         files.add(&format!("{dir}/Cargo.toml"), manifest);
@@ -830,12 +851,20 @@ impl Unit<'_> {
                 };
                 let file = if let Some(topic) = topic {
                     let area = graph.homes.get(topic).map_or("modules", String::as_str);
+                    let area = if area.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{area}/")
+                    };
                     if start == 0 && end == functions.len() {
-                        let file = format!("{area}/{topic}.rs");
-                        writeln!(lib, "#[path = {file:?}]\npub mod {topic};").unwrap();
+                        let file = format!("{area}{topic}.rs");
+                        if !area.is_empty() {
+                            writeln!(lib, "#[path = {file:?}]").unwrap();
+                        }
+                        writeln!(lib, "pub mod {topic};").unwrap();
                         file
                     } else {
-                        let file = format!("{area}/{topic}/{page}.rs");
+                        let file = format!("{area}{topic}/{page}.rs");
                         writeln!(lib, "#[path = {file:?}]\nmod {page};").unwrap();
                         pages.push(page);
                         file

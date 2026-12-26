@@ -28,6 +28,10 @@ pub struct Symbols {
     pub strings: BTreeMap<u32, String>,
     /// Weak hints group functions. A group alone cannot name an operation.
     pub modules: BTreeMap<u32, String>,
+    /// Function names from outside the image. A signature wins over these.
+    pub names: BTreeMap<u32, String>,
+    /// Object file or class of a function, from outside the image.
+    pub units: BTreeMap<u32, String>,
     /// Settled C++ signatures. Names, types and file placement only.
     pub signatures: Option<std::sync::Arc<crate::signatures::Table>>,
     /// Bytes popped by each decoded return, where they agree.

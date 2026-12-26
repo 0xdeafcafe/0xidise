@@ -269,13 +269,13 @@ fn crates<'a>(
     }
 }
 
-fn pointees(view: &RecoveredStruct) -> impl Iterator<Item = &str> {
+pub(super) fn pointees(view: &RecoveredStruct) -> impl Iterator<Item = &str> {
     view.fields.iter().filter_map(|f| f.pointee.as_deref())
 }
 
 /// Layouts used by several modules can live in the runtime, together with every
 /// layout they point to. One that leads to a class type has to stay put.
-fn hoist<'a>(
+pub(super) fn hoist<'a>(
     views: &[&'a RecoveredStruct],
     graph: &LinkedGraph,
     homes: &BTreeMap<&str, String>,
@@ -305,226 +305,6 @@ fn hoist<'a>(
         }
     }
     result
-}
-
-/// Module of a node. A module cut into pieces has one node for each class or
-/// function, with the piece after an `@`.
-fn module_of(node: &str) -> Option<&str> {
-    let name = node.strip_prefix(MODULE)?;
-    Some(name.split_once('@').map_or(name, |(module, _)| module))
-}
-
-/// Group nodes with one label in as few layers as the calls allow. The number
-/// falls on every edge that changes label and never rises, so the pairs of
-/// label and layer form an acyclic graph.
-fn layers(
-    parts: &[Vec<&str>],
-    edges: &Edges,
-    owner: &BTreeMap<&str, usize>,
-    choices: &[Vec<String>],
-) -> Vec<(String, usize)> {
-    let targets: Vec<BTreeSet<usize>> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, group)| {
-            let all = group.iter().flat_map(|node| &edges[*node]);
-            all.map(|to| owner[to.as_str()])
-                .filter(|&to| to != i)
-                .collect()
-        })
-        .collect();
-    let mut placed = vec![(String::new(), 0); parts.len()];
-    // components() returns callers first, so every callee has its layer.
-    for i in (0..parts.len()).rev() {
-        placed[i] = choices[i]
-            .iter()
-            .map(|name| {
-                let below = targets[i].iter().map(|&to| &placed[to]);
-                let layer = below.map(|(other, n)| n + usize::from(other != name));
-                (name.clone(), layer.max().unwrap_or(0))
-            })
-            .min_by_key(|(_, layer)| *layer)
-            .unwrap();
-    }
-    // Lift code towards the highest layer its module needs, as far as the
-    // callers allow. That keeps most modules in one piece.
-    let mut wanted = BTreeMap::<(&str, String), usize>::new();
-    for (group, (name, layer)) in parts.iter().zip(&placed) {
-        for module in group.iter().filter_map(|node| module_of(node)) {
-            let top = wanted.entry((module, name.clone())).or_default();
-            *top = (*top).max(*layer);
-        }
-    }
-    let mut limit = vec![usize::MAX; parts.len()];
-    for (i, group) in parts.iter().enumerate() {
-        let (name, layer) = placed[i].clone();
-        let goal = group
-            .iter()
-            .filter_map(|node| wanted.get(&(module_of(node)?, name.clone())))
-            .max()
-            .copied()
-            .unwrap_or(layer);
-        let layer = goal.min(limit[i]).max(layer);
-        for &to in &targets[i] {
-            let below = layer - usize::from(placed[to].0 != name);
-            limit[to] = limit[to].min(below);
-        }
-        placed[i] = (name, layer);
-    }
-    placed
-}
-
-/// Split crates so no crate holds modules from two sides, unless one cycle
-/// contains both. Every other cycle is broken by dividing a crate in two.
-fn separate<'a>(
-    parts: &[Vec<&'a str>],
-    edges: &Edges,
-    labels: &BTreeMap<&'a str, &str>,
-    side: impl Fn(&str) -> Option<&'a str>,
-) -> BTreeMap<&'a str, String> {
-    const ENGINE: &str = "engine";
-    let owner: BTreeMap<&str, usize> = parts
-        .iter()
-        .enumerate()
-        .flat_map(|(i, group)| group.iter().map(move |&node| (node, i)))
-        .collect();
-    let sides: Vec<BTreeSet<&str>> = parts
-        .iter()
-        .map(|group| group.iter().filter_map(|node| side(node)).collect())
-        .collect();
-    let every: BTreeSet<&str> = sides.iter().flatten().copied().collect();
-    let mut mixed = BTreeMap::<&str, BTreeSet<&str>>::new();
-    for (group, sides) in parts.iter().zip(&sides) {
-        mixed.entry(labels[group[0]]).or_default().extend(sides);
-    }
-    let choices: Vec<Vec<String>> = parts
-        .iter()
-        .zip(&sides)
-        .map(|(group, sides)| {
-            let label = labels[group[0]];
-            match sides.first() {
-                _ if sides.len() > 1 => vec!["spanning".to_owned()],
-                Some(side) if label == ENGINE => vec![(*side).to_owned()],
-                Some(side) if mixed[label].len() > 1 => vec![format!("{label}_{side}")],
-                // Common code goes below both sides, or along with the one it uses.
-                None if label == ENGINE => std::iter::once(ENGINE)
-                    .chain(every.iter().copied())
-                    .map(str::to_owned)
-                    .collect(),
-                _ => vec![label.to_owned()],
-            }
-        })
-        .collect();
-    let placed = layers(parts, edges, &owner, &choices);
-    let mut units = BTreeMap::<(&str, usize), usize>::new();
-    let mut crates = vec![0; parts.len()];
-    for i in 0..parts.len() {
-        let next = units.len();
-        let (name, layer) = &placed[i];
-        crates[i] = *units.entry((name, *layer)).or_insert(next);
-    }
-    let mut out = vec![BTreeSet::new(); units.len()];
-    for (from, targets) in edges {
-        for to in targets {
-            let (from, to) = (crates[owner[from.as_str()]], crates[owner[to.as_str()]]);
-            if from != to {
-                out[from].insert(to);
-            }
-        }
-    }
-    // Join layers of one name again wherever that leaves the graph acyclic.
-    let mut into: Vec<usize> = (0..units.len()).collect();
-    let reaches = |out: &[BTreeSet<usize>], from: usize, goal: usize| {
-        let mut seen = BTreeSet::new();
-        // A direct dependency disappears in the join.
-        let mut work: Vec<_> = out[from].iter().copied().filter(|&n| n != goal).collect();
-        while let Some(n) = work.pop() {
-            if n == goal {
-                return true;
-            }
-            if seen.insert(n) {
-                work.extend(&out[n]);
-            }
-        }
-        false
-    };
-    let mut kept = BTreeMap::<&str, Vec<usize>>::new();
-    for (&(name, _), &unit) in &units {
-        let list = kept.entry(name).or_default();
-        let peer = list
-            .iter()
-            .copied()
-            .find(|&peer| !reaches(&out, peer, unit) && !reaches(&out, unit, peer));
-        let Some(peer) = peer else {
-            list.push(unit);
-            continue;
-        };
-        into[unit] = peer;
-        let moved = std::mem::take(&mut out[unit]);
-        out[peer].extend(moved);
-        for targets in &mut out {
-            if targets.remove(&unit) {
-                targets.insert(peer);
-            }
-        }
-        out[peer].remove(&peer);
-    }
-    let mut result = BTreeMap::new();
-    for (group, &unit) in parts.iter().zip(&crates) {
-        let home = into[unit];
-        let (name, at) = kept
-            .iter()
-            .find_map(|(name, list)| Some((name, list.iter().position(|&u| u == home)?)))
-            .unwrap();
-        let name = if at == 0 {
-            (*name).to_owned()
-        } else {
-            format!("{name}_{}", at + 1)
-        };
-        result.extend(group.iter().map(|&node| (node, name.clone())));
-    }
-    result
-}
-
-/// List every function on a side whose crate had to hold another side too.
-fn spans<'a>(
-    parts: &[Vec<&str>],
-    calls: &Edges,
-    proposed: &BTreeMap<String, Unit<'_>>,
-    side: impl Fn(&str) -> Option<&'a str>,
-) -> String {
-    let mut out = String::from("entry\tsymbol\tmodule\tside\treason\n");
-    // Cycles made of calls alone, without shared types.
-    let cycles = components(calls);
-    let cycle: BTreeMap<&str, usize> = cycles
-        .iter()
-        .enumerate()
-        .flat_map(|(i, group)| group.iter().map(move |&node| (node, i)))
-        .collect();
-    let mixed = |group: &[&str]| {
-        group
-            .iter()
-            .filter_map(|node| side(node))
-            .collect::<BTreeSet<_>>()
-            .len()
-            > 1
-    };
-    for group in parts.iter().filter(|group| mixed(group)) {
-        for node in group {
-            let (Some(side), Some(module)) = (side(node), module_of(node)) else {
-                continue;
-            };
-            let reason = if mixed(&cycles[cycle[node]]) {
-                "class methods in a call cycle"
-            } else {
-                "shared type"
-            };
-            for (id, f) in &proposed[*node].functions {
-                writeln!(out, "{id:08x}\t{}\t{module}\t{side}\t{reason}", f.symbol).unwrap();
-            }
-        }
-    }
-    out
 }
 
 struct Links<'a> {
@@ -813,35 +593,7 @@ pub(super) fn arrange<'a>(
         }
     }
 
-    let side = |node: &str| graph.sides.get(module_of(node)?).map(String::as_str);
-    let mut links = connect(graph, &owner, &views, proposed.keys());
-    // Whole modules often call each other in a circle where their functions do
-    // not. Cut the modules of a circle that joins two sides into pieces.
-    if !graph.sides.is_empty() {
-        let mut cut = BTreeSet::new();
-        for group in components(&links.edges) {
-            let sides: BTreeSet<_> = group.iter().filter_map(|node| side(node)).collect();
-            if sides.len() > 1 {
-                let modules = group.iter().filter(|node| module_of(node).is_some());
-                cut.extend(modules.map(|&node| node.to_owned()));
-            }
-        }
-        for node in &cut {
-            let pool = loose[node].clone();
-            for (id, f) in proposed.remove(node).unwrap().functions {
-                // Rust needs the methods of a class in one crate.
-                let class = graph.contracts.get(&id).and_then(|c| c.class.as_ref());
-                let piece = class.cloned().unwrap_or_else(|| format!("{id:08x}"));
-                let key = format!("{node}@{piece}");
-                loose.insert(key.clone(), pool.clone());
-                owner.insert(id, key.clone());
-                proposed.entry(key).or_default().functions.insert(id, f);
-            }
-        }
-        if !cut.is_empty() {
-            links = connect(graph, &owner, &views, proposed.keys());
-        }
-    }
+    let links = connect(graph, &owner, &views, proposed.keys());
     let Links {
         edges,
         calls,
@@ -862,20 +614,7 @@ pub(super) fn arrange<'a>(
     let mut taken = edges.keys().cloned().collect::<BTreeSet<_>>();
     let groups = components(&edges);
     let ranks = levels(&groups, &edges, &loose);
-    let named = (!graph.homes.is_empty()).then(|| {
-        let labels = crates(&groups, &edges, &loose);
-        if graph.sides.is_empty() {
-            labels
-                .into_iter()
-                .map(|(node, name)| (node, name.to_owned()))
-                .collect()
-        } else {
-            clusters.spans = spans(&groups, &calls, &proposed, side);
-            separate(&groups, &edges, &labels, side)
-        }
-    });
-    // Pieces of one module share a row.
-    let mut pieces = BTreeMap::<(String, &str), (usize, BTreeSet<&str>)>::new();
+    let named = (!graph.homes.is_empty()).then(|| crates(&groups, &edges, &loose));
     for parts in groups {
         let anchored = parts
             .iter()
@@ -917,27 +656,20 @@ pub(super) fn arrange<'a>(
         let merged = result.entry(name.clone()).or_insert_with(Unit::default);
         for part in parts {
             let unit = proposed.remove(part).unwrap();
-            if part.contains('@') {
-                let row = pieces.entry((name.clone(), module_of(part).unwrap()));
-                let (count, targets) = row.or_default();
-                *count += unit.functions.len();
-                targets.extend(calls[part].iter().map(|to| module_of(to).unwrap_or(to)));
-            } else {
-                writeln!(
-                    report,
-                    "{name}\t{part}\t{}\t{}\t{}",
-                    unit.functions.len(),
-                    calls[part].iter().cloned().collect::<Vec<_>>().join(","),
-                    types
-                        .get(part)
-                        .into_iter()
-                        .flatten()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-                .unwrap();
-            }
+            writeln!(
+                report,
+                "{name}\t{part}\t{}\t{}\t{}",
+                unit.functions.len(),
+                calls[part].iter().cloned().collect::<Vec<_>>().join(","),
+                types
+                    .get(part)
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+            .unwrap();
             merged.functions.extend(unit.functions);
             merged.views.extend(unit.views);
             merged.sections.extend(unit.sections);
@@ -953,7 +685,7 @@ pub(super) fn arrange<'a>(
                                 name,
                                 graph
                                     .homes
-                                    .get_key_value(module_of(part).unwrap())
+                                    .get_key_value(part.strip_prefix(MODULE).unwrap())
                                     .unwrap()
                                     .0
                                     .as_str(),
@@ -961,10 +693,6 @@ pub(super) fn arrange<'a>(
                         }),
                 );
         }
-    }
-    for ((name, module), (count, targets)) in pieces {
-        let targets = targets.into_iter().collect::<Vec<_>>().join(",");
-        writeln!(report, "{name}\t{MODULE}{module}\t{count}\t{targets}\t").unwrap();
     }
     // Only publish records still crossing a crate boundary after genuine
     // call cycles have been condensed.
@@ -1084,72 +812,4 @@ fn packaging_every_four_node_call_graph_leaves_a_dag() {
             );
         }
     }
-}
-
-#[test]
-fn sides_stay_apart_when_only_their_modules_form_a_cycle() {
-    use crate::ir::{Block, Function};
-
-    let mut graph = LinkedGraph::default();
-    // paint calls clock and clock calls paint, but no function calls itself.
-    for (id, name, targets) in [
-        (0, "paint::draw", vec![2, 4]),
-        (1, "paint::mix", vec![4]),
-        (2, "clock::now", vec![4]),
-        (3, "clock::tick", vec![1]),
-        (4, "words::length", vec![]),
-    ] {
-        let mut f = Function {
-            inputs: vec![],
-            body: Block::returning(0u32.into()),
-        }
-        .compile()
-        .unwrap();
-        f.symbol = name.into();
-        f.linked_targets = targets;
-        graph.functions.insert(id, f);
-    }
-    for (module, side) in [("paint", "wet"), ("clock", "dry"), ("words", "")] {
-        graph.homes.insert(module.into(), "tools".into());
-        if !side.is_empty() {
-            graph.sides.insert(module.into(), side.into());
-        }
-    }
-    let mut clusters = super::clusters::Clusters::default();
-    let unit = Unit {
-        functions: graph.functions.iter().map(|(&id, f)| (id, f)).collect(),
-        ..Unit::default()
-    };
-    let result = arrange(
-        &graph,
-        BTreeMap::from([("group_00000000".into(), unit)]),
-        &StringIndex::default(),
-        &BTreeSet::new(),
-        &BTreeMap::new(),
-        &mut String::new(),
-        &mut clusters,
-    );
-    let home = |id| {
-        let mut units = result.iter();
-        units
-            .find(|(_, u)| u.functions.contains_key(&id))
-            .unwrap()
-            .0
-    };
-    for wet in [0, 1] {
-        for dry in [2, 3] {
-            assert_ne!(home(wet), home(dry));
-        }
-    }
-    assert_eq!(clusters.spans.lines().count(), 1);
-    // Every crate can be built after the crates it calls.
-    let edges = result
-        .iter()
-        .map(|(name, unit)| {
-            let targets = unit.functions.values().flat_map(|f| &f.linked_targets);
-            let others = targets.map(|&id| home(id).clone()).filter(|to| to != name);
-            (name.clone(), others.collect())
-        })
-        .collect();
-    assert!(components(&edges).iter().all(|group| group.len() == 1));
 }

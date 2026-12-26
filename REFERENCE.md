@@ -452,7 +452,8 @@ A signature supplies names, interface types and file placement. The [parser](src
 | `renames.tsv` | The original spelling behind each Rust type, module and function. |
 | `types.tsv` | Each shared type with its crate, recovered fields and users. |
 | `placement.tsv` | The module and subsystem of each function, and what put it there. |
-| `spans.tsv` | Functions in a crate that had to hold two sides. Written with `--separate`. |
+| `layout-conflicts.tsv` | Calls and type uses that point the wrong way between chosen crates. Written with `--layout`. |
+| `unplaced.tsv` | Functions without a crate, with the reason and any crates that call them. Written with `--layout`. |
 
 Names follow Rust conventions:
 
@@ -465,18 +466,35 @@ Each lifted body keeps its machine registers and `stack` argument, so replay wor
 
 Crates and modules follow the object files. Object files whose names start with the same word share a subsystem crate, and each class gets a module. A function without a symbol joins the module of its nearest named callers. If it has none, it joins the object file on both sides of it. Whatever is left goes in `unplaced`. `placement.tsv` records the reason for each. Subsystems that call each other in a cycle share the `engine` crate, with a directory each, because Cargo can't build cyclic crates. In large programs that can be most of the code.
 
-To keep parts of a program apart, add `--separate sides.txt`. Each line names a side and the words that start its object file names:
+To choose the crates yourself, add `--layout modules.tsv`. Its header needs the columns `module` and `crate`. `side` and `folder` are optional and other columns are ignored.
 
 ```text
-drawing: render shader font
-rules: physics player ai
+module	crate	side	folder	evidence
+canvas	drawing	renderer	surface	docs/plan.md
+clock	rules	simulation		docs/plan.md
 ```
 
-No crate then holds modules from two sides, except where Rust gives no choice. Modules often call each other in a circle even though their functions don't, so a module on such a circle can be cut across several crates, such as `drawing` and `drawing_2`. The methods of one class can't be cut. When those join two sides they go in the `spanning` crate, and `spans.tsv` lists each function with its module, side and reason.
+Each crate in the table becomes one package, and code never moves to another crate to break a cycle. A module goes in its folder, or straight in `src` when that is blank. A class without a row goes with its object files if they all share a crate. A function without a symbol joins a crate only when every path to it starts there, or when it sits inside an object file of that crate. Everything else goes in `unplaced`, and `unplaced.tsv` says why.
+
+Dependencies run one way. `simulation` can't use `renderer`, other sides can't use either, and nothing chosen can use `unplaced`. Between crates of one side, the direction with fewer sites loses. Uses that point the wrong way are left out of the manifests and listed in `layout-conflicts.tsv`, so **a workspace with conflicts doesn't build**. Export without `--layout` to type-check the same bodies.
+
+If some functions already have handwritten Rust, list them with `--native native.tsv`. The columns are `entry`, `crate`, `rust_path` and `evidence`, which starts with `proved` or `unproved`. `aliases.tsv` marks a proved one as `alias` and any other as `candidate`. The lifted body is still exported either way.
 
 Every recovered view of one named type is merged into it as offset accessors. If bodies disagree about a field's width, the most common one gets the accessor and the rest stay plain reads and writes.
 
 No symbol reaches a bundled model. Field roles come from a separate recovery without signatures. `--signatures` can't be combined with `--linux-runner`.
+
+### Names from other tools
+
+Pass `--facts names.tsv` as often as you like to name functions that have no signature. It works without `--signatures` too. Convert a list from another tool first:
+
+```sh
+cargo run --release -- facts annotations.csv --source notes > names.tsv
+```
+
+The [converter](src/facts.rs) accepts commas or tabs and needs a header with `address` or `entry`, and `name`. A `kind` column separates functions from data. A `module` column gives the object file, which places a function that has no signature. Placeholders such as `sub_1000` are dropped. When two files name the same address, the first one wins. `facts.tsv` in the export lists each name, its source, whether it was used, and any disagreement.
+
+Facts only name things. They never change a body, and no bundled model sees them.
 
 ### Reloading fallbacks
 
