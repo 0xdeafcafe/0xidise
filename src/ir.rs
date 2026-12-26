@@ -418,6 +418,29 @@ pub enum Exit {
     },
 }
 
+impl Block {
+    /// Operations and exits in this block and everything nested in it.
+    pub(crate) fn size(&self) -> usize {
+        let (mut total, mut pending) = (0, vec![self]);
+        while let Some(block) = pending.pop() {
+            total += block.ops.len() + 1;
+            match &block.exit {
+                Exit::Join { yes, no, next, .. } => pending.extend([&**yes, &**no, &**next]),
+                Exit::Branch { yes, no, .. } => pending.extend([&**yes, &**no]),
+                Exit::Loop { body, .. } => pending.push(body),
+                Exit::Call { next, .. } | Exit::CallMany { next, .. } => pending.push(next),
+                Exit::Yield(_)
+                | Exit::Continue(_)
+                | Exit::Return(_)
+                | Exit::ReturnMany { .. }
+                | Exit::TailCall { .. }
+                | Exit::ReturnWithStack { .. } => {}
+            }
+        }
+        total
+    }
+}
+
 impl Exit {
     pub(crate) fn child_slots(&self) -> usize {
         match self {

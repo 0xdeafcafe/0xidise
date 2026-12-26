@@ -210,3 +210,34 @@ fn a_bridge_takes_its_cleanup_from_a_return_beside_a_tail_jump() {
     assert_eq!(t.bridges.get(&0x1020), Some(&4));
     assert!(t.graph.functions[&0x1000].calls_word_host);
 }
+
+#[test]
+fn blocks_replace_a_structured_form_that_repeats_too_much_code() {
+    // tests times: shr eax,1; jnc skip; inc ecx; skip:   then mov eax,ecx; ret
+    let source = |tests: usize, blocks: bool| {
+        let mut code = [0xd1, 0xe8, 0x73, 0x01, 0x41].repeat(tests);
+        code.extend([0x89, 0xc8, 0xc3]);
+        let config = format!(
+            "[analysis]\nbranch_joins=false\nmax_expanded_instructions=65536\nblock_loops={blocks}"
+        );
+        let t = profiled(&config, &code, &[]);
+        assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+        (t.source(), t.graph.functions[&0x1000].symbol.clone())
+    };
+    // A small function keeps its structure.
+    assert_eq!(source(3, true), source(3, false));
+    let (structured, _) = source(12, false);
+    let (blocks, symbol) = source(12, true);
+    assert!(blocks.len() * 4 < structured.len());
+    let test = "
+fn main() {
+    for n in 0..1u32 << 13 {
+        assert_eq!(ROOT(n, 7), 7 + (n & 0xfff).count_ones());
+    }
+}
+";
+    common::compile_and_run(
+        "blocks-replace-repeated-code",
+        &(blocks + &test.replace("ROOT", &symbol)),
+    );
+}

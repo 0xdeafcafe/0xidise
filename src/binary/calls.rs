@@ -94,9 +94,10 @@ pub(super) fn lower(
     let mut retry_sites = BTreeSet::new();
     let mut guarded = BTreeSet::new();
     let mut host_frames = BTreeSet::new();
-    // Functions lowered as a loop over basic blocks. Used last, so it never
-    // replaces structured control flow that already converts.
+    // Functions lowered as a loop over basic blocks, for want of a structured
+    // form. The ones in `split` have one, but it repeats too much code.
     let mut blocks = BTreeSet::new();
+    let mut split = BTreeSet::new();
     // A longer search can choose different loop headers. Keep successful
     // short walks, and replay the same limits during signature compaction.
     let mut small = *profile;
@@ -161,19 +162,11 @@ pub(super) fn lower(
                 cx.headers = Some(&headers);
                 let mut retry = None;
                 let mut result = lift::lift(id, &d.code, &mut cx).and_then(|mut f| {
-                    let mut checked = ir::checked_inputs(&f, STACK);
-                    if profile.analysis.runtime_stack_checks
-                        && let Err(e) = &checked
-                        && e.message == "cannot establish entry stack pointer at return"
-                        && guard_frame(&mut f, &abis)
-                    {
-                        checked = ir::checked_inputs(&f, STACK);
-                        if checked.is_ok() {
-                            guarded.insert(id);
-                        }
-                    }
-                    match checked {
-                        Ok(uses) => {
+                    match check_stack(&mut f, &abis, profile) {
+                        Ok((uses, guard)) => {
+                            if guard {
+                                guarded.insert(id);
+                            }
                             cx.abi.record_inputs(&uses);
                             Ok(f)
                         }
@@ -370,6 +363,38 @@ pub(super) fn lower(
                         work.push(target);
                     }
                     continue;
+                }
+                if profile.analysis.block_loops
+                    && !blocks.contains(&id)
+                    && let Ok(f) = &result
+                    && f.body.size() > LARGE
+                {
+                    // Paths split at every branch repeat their shared tails.
+                    // Keep this form unless blocks say the same in half the code.
+                    let mut other =
+                        Context::new(&abis, [true; 7], settings(host_frames.contains(&id), true));
+                    other.image = cx.image;
+                    other.host_sites = cx.host_sites;
+                    other.indirect = cx.indirect;
+                    other.slots = cx.slots;
+                    other.bridges = cx.bridges;
+                    other.headers = cx.headers;
+                    other.blocks = true;
+                    if let Ok(mut g) = lift::lift(id, &d.code, &mut other)
+                        && g.body.size() <= f.body.size() / 2
+                        && let Ok((uses, guard)) = check_stack(&mut g, &abis, profile)
+                    {
+                        other.abi.record_inputs(&uses);
+                        blocks.insert(id);
+                        split.insert(id);
+                        expanded.insert(id);
+                        guarded.remove(&id);
+                        if guard {
+                            guarded.insert(id);
+                        }
+                        cx = other;
+                        result = Ok(g);
+                    }
                 }
                 match result {
                     Ok(f) => {
@@ -607,7 +632,7 @@ pub(super) fn lower(
         *f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
         #[cfg(test)]
-        if !blocks.contains(id) && replay::TALLY.lock().unwrap().is_some() {
+        if (!blocks.contains(id) || split.contains(id)) && replay::TALLY.lock().unwrap().is_some() {
             // Give the block form the same contracts, then compare the two.
             let mut other = Context::new(&abis, needed[id], profile);
             other.host_sites = cx.host_sites;
@@ -619,6 +644,12 @@ pub(super) fn lower(
             other.headers = cx.headers;
             other.blocks = true;
             let mut plain = f.clone();
+            if split.contains(id) {
+                other.blocks = false;
+                plain = lift::lift(*id, &d.code, &mut other)
+                    .map_err(|e| format!("structured lift at {id:#x}: {e}"))?;
+                other.blocks = true;
+            }
             guard_frame(&mut plain, &abis);
             let read = |at: u32| {
                 let s = image.section(at)?;
@@ -635,6 +666,27 @@ pub(super) fn lower(
     }
     batch.bridges.extend(bridges);
     Ok(batch)
+}
+
+// Structured functions with more operations than this also try block form.
+const LARGE: usize = 4096;
+
+type Checked = std::result::Result<(Vec<usize>, bool), ir::Error>;
+
+/// Prove the stack at every return, or check ESP there when it runs. Says
+/// whether it added that check.
+fn check_stack(f: &mut Function, abis: &BTreeMap<u32, Abi>, profile: &Profile) -> Checked {
+    let e = match ir::checked_inputs(f, STACK) {
+        Ok(uses) => return Ok((uses, false)),
+        Err(e) => e,
+    };
+    if profile.analysis.runtime_stack_checks
+        && e.message == "cannot establish entry stack pointer at return"
+        && guard_frame(f, abis)
+    {
+        return ir::checked_inputs(f, STACK).map(|uses| (uses, true));
+    }
+    Err(e)
 }
 
 // Refusals that depend on how paths are split, not on what they execute.
