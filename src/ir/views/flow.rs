@@ -42,6 +42,8 @@ enum Rule {
     Field(Base, u32, Base),
     /// A multiple of `step` was added to the address.
     Element(Base, u32, u32, Base),
+    /// A multiple of `step` was added to a fixed address.
+    Indexed(u32, u32, Base),
 }
 
 #[derive(Clone, Copy)]
@@ -324,6 +326,21 @@ impl Flow {
             let whole = get(Value::Slot(slot)).step.checked_mul(n);
             known.step = known.step.max(whole.unwrap_or(1));
         }
+        let fixed = match (literal(a), literal(b)) {
+            (Some(at), None) => Some((at, b)),
+            (None, Some(at)) => Some((at, a)),
+            _ => None,
+        };
+        // Small numbers are offsets, not addresses.
+        if kind == Add
+            && let Some((at, index)) = fixed.filter(|f| f.0 > 0xffff)
+            && get(index).step >= 4
+        {
+            let base = self.derive();
+            self.rules.push(Rule::Indexed(at, get(index).step, base));
+            known.site = Some(site(base, slot));
+            return known;
+        }
         if kind == Add && known.times.is_none() {
             let (pointer, index) = match (get(a).site, get(b).site) {
                 (Some(s), None) => (s, b),
@@ -575,6 +592,7 @@ enum Dense {
     Same(u32, u32),
     Field(u32, u32, u32),
     Element(u32, u32, u32, u32),
+    Indexed(u32, u32, u32),
 }
 
 impl Solver<'_> {
@@ -654,6 +672,12 @@ impl Solver<'_> {
                 let ty = self.at(ty, offset, step)?;
                 (to, Some((ty, direct)))
             }
+            Dense::Indexed(at, step, to) => {
+                let (ty, offset) = self.table.global_element(at, step)?;
+                let ty = ty.to_owned();
+                let ty = self.name(&ty);
+                (to, Some((self.at(ty, offset, 0)?, true)))
+            }
         })
     }
 
@@ -718,6 +742,11 @@ impl Solver<'_> {
                 Some((_, Some((ty, _)))) => vec![(from, ty)],
                 _ => vec![],
             },
+            // The address is in the code, so nothing comes before it.
+            Dense::Indexed(.., to) => match self.eval(rule) {
+                Some((_, Some((ty, _)))) => vec![(to, ty)],
+                _ => vec![],
+            },
         }
     }
 
@@ -765,7 +794,8 @@ impl Solver<'_> {
             | Dense::Use(_, to)
             | Dense::Same(_, to)
             | Dense::Field(.., to)
-            | Dense::Element(.., to)) = *rule;
+            | Dense::Element(.., to)
+            | Dense::Indexed(.., to)) = *rule;
             for (from, ty) in self.given(rule) {
                 reaching.entry(to).or_default().entry(ty).or_insert(from);
             }
@@ -803,6 +833,7 @@ impl Solver<'_> {
                 Some(Dense::Use(..)) => "use",
                 Some(Dense::Field(..)) => "field",
                 Some(Dense::Element(..)) => "element",
+                Some(Dense::Indexed(..)) => "global",
                 Some(Dense::Same(from, _)) => match nodes[*from as usize] {
                     Node::Register(..) | Node::Stack(..) => "argument",
                     Node::Result(..) => "result",
@@ -866,6 +897,7 @@ impl Flow {
                 Rule::Field(b, offset, to) => {
                     Dense::Field(dense(Node::Base(b)), offset, dense(Node::Base(to)))
                 }
+                Rule::Indexed(at, step, to) => Dense::Indexed(at, step, dense(Node::Base(to))),
                 Rule::Element(b, offset, step, to) => {
                     Dense::Element(dense(Node::Base(b)), offset, step, dense(Node::Base(to)))
                 }
@@ -875,7 +907,13 @@ impl Flow {
         let seeds: Vec<_> = types
             .iter()
             .filter(|(_, ty)| *ty != "GuestPointer")
-            .map(|(&b, ty)| (dense(Node::Base(b)), ty))
+            .map(|(&b, ty)| (Node::Base(b), ty.as_str()))
+            .chain(
+                table
+                    .global_pointers()
+                    .map(|(at, ty)| (Node::Global(at), ty)),
+            )
+            .map(|(node, ty)| (dense(node), ty))
             .collect();
         let count = nodes.len();
         let mut solver = Solver {
@@ -900,6 +938,7 @@ impl Flow {
                 | Dense::Element(from, ..) => {
                     on(*from);
                 }
+                Dense::Indexed(..) => {}
             }
         }
         let mut start = vec![None; count];

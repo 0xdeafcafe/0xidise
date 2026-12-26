@@ -184,3 +184,40 @@ fn each_access_names_its_rule_and_disagreeing_types_are_listed() {
     let text = report.accesses_tsv();
     assert!(text.contains("\tconflict\n"), "{text}");
 }
+
+#[test]
+fn declared_globals_type_what_is_read_through_them() {
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0xc1, 0xe0, 4, // shl eax,4
+            0x8b, 0x0d, 0, 0x20, 0x40, 0, // mov ecx,[402000]
+            0x8b, 0x4c, 0x01, 8, // mov ecx,[ecx+eax+8]
+            0x03, 0x88, 0x18, 0x30, 0x40, 0, // add ecx,[eax+403018]
+            0x89, 0xc8, // mov eax,ecx
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let accesses = |globals: &str| {
+        let mut owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+        let header = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n";
+        owners.add_globals(&format!("{header}{globals}")).unwrap();
+        let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv()
+    };
+    assert!(!accesses("").contains("Item"), "{}", accesses(""));
+    let text = accesses(
+        "00402000\t4\tShop\tstock\tpointer\t\t\tItem\ttest\n\
+         00403000\t64\tShop\tshown\tarray\t16\t4\tItem\ttest\n",
+    );
+    assert!(text.contains("\tItem\t8\t4\tr\telement\n"), "{text}");
+    assert!(text.contains("\tItem\t8\t4\tr\tglobal\n"), "{text}");
+}

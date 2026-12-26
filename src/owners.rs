@@ -20,6 +20,18 @@ const FIELDS: [&str; 7] = [
     "source",
 ];
 
+const GLOBALS: [&str; 9] = [
+    "address",
+    "bytes",
+    "owner",
+    "field",
+    "kind",
+    "stride",
+    "count",
+    "rust_type",
+    "source",
+];
+
 /// What a field holds. Floats are stored as their bits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -204,6 +216,15 @@ pub struct Table {
     pointers: BTreeMap<(String, u32), String>,
     /// Fields that a package outside the program makes larger.
     pub(crate) extended: Vec<(String, crate::facts::Field)>,
+    /// Records at fixed addresses, and words there that point to one.
+    globals: BTreeMap<u32, Global>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Global {
+    ty: String,
+    /// Bytes of the whole array and of one element. A pointer has neither.
+    array: Option<(u32, u32)>,
 }
 
 fn identifier(name: &str, upper: bool) -> bool {
@@ -329,7 +350,76 @@ impl Table {
             let path = dir.join(name);
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
-        Self::from_tsv(&read("owners.tsv")?, &read("fields.tsv")?)
+        let mut table = Self::from_tsv(&read("owners.tsv")?, &read("fields.tsv")?)?;
+        if dir.join("globals.tsv").exists() {
+            table.add_globals(&read("globals.tsv")?)?;
+        }
+        Ok(table)
+    }
+
+    /// Read `globals.tsv`. Only pointers to owners and arrays of them say
+    /// anything about types. The other rows still have to be well formed.
+    pub fn add_globals(&mut self, text: &str) -> Result<(), String> {
+        let mut last: Option<(u32, String)> = None;
+        let mut all = rows("globals.tsv", text, GLOBALS)?;
+        all.sort_by_key(|(_, row)| row[0]);
+        for (n, [address, bytes, _, field, kind, stride, count, rust, _]) in all {
+            let fail = |why: String| format!("globals.tsv line {n}: {why}");
+            let number = |text: &str| {
+                let n = text.parse::<u32>().ok().filter(|&n| n > 0);
+                n.ok_or_else(|| fail(format!("invalid number {text:?}")))
+            };
+            let hex = address.len() == 8 && address.bytes().all(|b| b.is_ascii_hexdigit());
+            let address = u32::from_str_radix(address, 16).ok().filter(|_| hex);
+            let address = address.ok_or_else(|| fail("invalid address".into()))?;
+            let bytes = number(bytes)?;
+            let end = address.checked_add(bytes);
+            let end = end.ok_or_else(|| fail("does not fit in memory".into()))?;
+            if let Some((_, other)) = last.filter(|(end, _)| *end > address) {
+                return Err(fail(format!("overlaps {other}")));
+            }
+            last = Some((end, field.into()));
+            let array = match kind {
+                "scalar" => None,
+                "pointer" if bytes == 4 => None,
+                "array" | "header_array" => {
+                    let (stride, count) = (number(stride)?, number(count)?);
+                    if stride.checked_mul(count) != Some(bytes) {
+                        return Err(fail(format!("{count} times {stride} is not {bytes}")));
+                    }
+                    Some((bytes, stride))
+                }
+                _ => return Err(fail(format!("invalid kind {kind:?} of {bytes} bytes"))),
+            };
+            if kind == "scalar" || scalar(rust).is_some() {
+                continue;
+            }
+            let owner = self.types.get(rust);
+            let owner = owner.ok_or_else(|| fail(format!("{rust:?} is not in owners.tsv")))?;
+            if let (Some((_, stride)), Some(size)) = (array, owner.size)
+                && stride != size
+            {
+                return Err(fail(format!("{rust} has {size} bytes, not {stride}")));
+            }
+            let ty = rust.to_owned();
+            self.globals.insert(address, Global { ty, array });
+        }
+        Ok(())
+    }
+
+    /// Words at fixed addresses that point to an owner.
+    pub(crate) fn global_pointers(&self) -> impl Iterator<Item = (u32, &str)> {
+        let pointers = self.globals.iter().filter(|(_, g)| g.array.is_none());
+        pointers.map(|(&at, g)| (at, g.ty.as_str()))
+    }
+
+    /// Owner at a fixed address plus a multiple of `step`, and how far into
+    /// the owner that is.
+    pub(crate) fn global_element(&self, address: u32, step: u32) -> Option<(&str, u32)> {
+        let (&start, global) = self.globals.range(..=address).next_back()?;
+        let (bytes, stride) = global.array?;
+        let at = address - start;
+        (at < bytes && step.is_multiple_of(stride)).then_some((global.ty.as_str(), at % stride))
     }
 
     pub fn from_tsv(owners: &str, fields: &str) -> Result<Self, String> {
@@ -489,7 +579,8 @@ impl Table {
         let used = fields.flat_map(|f| f.pointee.as_mut().into_iter().chain(inner(&mut f.kind)));
         let learned = self.extended.iter_mut().map(|e| &mut e.0);
         let used = used.chain(self.originals.values_mut()).chain(learned);
-        for name in used.chain(self.pointers.values_mut()) {
+        let globals = self.globals.values_mut().map(|g| &mut g.ty);
+        for name in used.chain(self.pointers.values_mut()).chain(globals) {
             if name == from {
                 *name = to.into();
             }
@@ -887,6 +978,37 @@ mod tests {
         assert_eq!(t.pointee("Crate", 4).as_deref(), Some("BoxLid"));
         // It would end after the crate does.
         assert!(!t.types["Crate"].fields.iter().any(|f| f.name == "edge"));
+    }
+
+    #[test]
+    fn globals_give_pointers_and_elements() {
+        let row = |rows: &str| {
+            let mut t = table(CRATE, "").unwrap();
+            t.add_globals(&format!("{}\n{rows}", GLOBALS.join("\t")))
+                .map(|()| t)
+        };
+        let t = row("00401000\t4\tShop\tfirst\tpointer\t\t\tCrate\ta\n\
+             00402000\t24\tShop\tlids\tarray\t8\t3\tLid\ta\n\
+             00403000\t8\tShop\tscale\tarray\t4\t2\tf32\ta\n")
+        .unwrap();
+        assert_eq!(
+            t.global_pointers().collect::<Vec<_>>(),
+            [(0x401000, "Crate")]
+        );
+        assert_eq!(t.global_element(0x40200c, 16), Some(("Lid", 4)));
+        // Part of an element, past the end, and a plain number.
+        assert_eq!(t.global_element(0x402000, 4), None);
+        assert_eq!(t.global_element(0x402018, 8), None);
+        assert_eq!(t.global_element(0x403000, 4), None);
+        for bad in [
+            "401000\t4\tShop\tfirst\tpointer\t\t\tCrate\ta\n",
+            "00401000\t4\tShop\tfirst\tpointer\t\t\tBarrel\ta\n",
+            "00401000\t25\tShop\tlids\tarray\t8\t3\tLid\ta\n",
+            "00401000\t12\tShop\tlids\tarray\t4\t3\tLid\ta\n",
+            "00401000\t8\tA\ta\tscalar\t\t\tf64\ta\n00401004\t4\tA\tb\tscalar\t\t\tu32\ta\n",
+        ] {
+            assert!(row(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
