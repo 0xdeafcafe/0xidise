@@ -511,7 +511,7 @@ No symbol reaches a bundled model. Field roles come from a separate recovery wit
 
 Add `--owners DIR` to `--signatures` to name guest objects from your own tables. `owners.tsv` has the columns `type`, `original`, `size`, `crate`, `side` and `source`. `fields.tsv` has `type`, `field`, `offset`, `width`, `rust_type`, `pointee` and `source`. Extra trailing columns are ignored. A field whose source starts with `override:widen` is read at its original width, and its owner is named after its symbol or original record, never after the package that extends it.
 
-The export has two lists of its own. `owner_accesses.tsv` has each access through a followed address, with its type and the rule that found it: `declared`, `argument`, `result`, `global`, `field`, `element`, `join` or `use`. An address without a type says `none`, or `conflict` when two types reach it. `owner_conflicts.tsv` shows both of those types and the way each one came. The export never picks one.
+The export has two lists of its own. `owner_accesses.tsv` has each access through a followed address, with its type and the rule that found it: `declared`, `argument`, `result`, `global`, `field`, `element`, `join` or `use`. An address without a type says `none`, or `conflict` when two types reach it. An address inside a record, where nothing names that part, keeps the record and its offset. `owner_sites.tsv` counts those as `interior`. `owner_conflicts.tsv` shows both of those types and the way each one came. The export never picks one.
 
 The [pass](src/ir/views/flow.rs) follows each typed pointer through copies, spills, calls, globals, joins and loops. A value that could be two things stays untyped. An access inside a declared field, at its declared width, goes through an accessor. Every other access keeps its plain read or write. `rejects.tsv` in `DIR` lists those accesses with the reason, and `owner_sites.tsv` counts them per function. The bytes read and written never change.
 
@@ -531,7 +531,7 @@ The [converter](src/facts.rs) accepts commas or tabs and needs a header with `ad
 - `type field offset width rust_type pointee source` gives its fields, with offsets and widths in bytes of the original. `extension` and `param` may follow `source`.
 - `entry reason evidence` lists functions that hand-written Rust already calls.
 
-With `--signatures`, the records also name accesses, as an [owner table](#owner-types) would. If you pass both, your owner table wins wherever they overlap. A pointer from one record to another is followed even when neither has a hand-written type.
+With `--signatures`, the records also name accesses, as an [owner table](#owner-types) would. If you pass both, your owner table wins wherever they overlap. A pointer from one record to another is followed even when neither has a hand-written type. A record whose fields appear one by one inside another, all under one prefix, is taken as a part of it.
 
 A field whose source starts with `override:widen` holds larger numbers in a package outside the program. The export keeps the original type and behaviour, and never names that package. With `param` set to something like `Limits::Index`, three files say what a generic version needs:
 
