@@ -66,8 +66,8 @@ pub(crate) fn checked_inputs(
     Ok(uses)
 }
 pub use islands::Island;
-pub(crate) use link::state_arity;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
+pub(crate) use link::state_arity;
 pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};
@@ -416,6 +416,49 @@ pub enum Op {
 }
 
 impl Op {
+    /// Change every operand in place.
+    pub(crate) fn map_values(&mut self, map: &mut impl FnMut(Value) -> Value) {
+        let mut replace = |v: &mut Value| *v = map(*v);
+        match self {
+            Op::Wide { address, store, .. } => {
+                replace(address);
+                if let Some(v) = store {
+                    replace(v);
+                }
+            }
+            Op::Divide {
+                high, low, divisor, ..
+            } => {
+                replace(high);
+                replace(low);
+                replace(divisor);
+            }
+            Op::StoreFence => {}
+            Op::Intrinsic(_, operands) => operands.iter_mut().for_each(&mut replace),
+            Op::Unary(_, x)
+            | Op::Cast(_, x, _)
+            | Op::Load { address: x, .. }
+            | Op::CheckTarget { actual: x, .. } => replace(x),
+            Op::Binary(_, x, y)
+            | Op::CheckFrame {
+                actual: x,
+                expected: y,
+            }
+            | Op::Store {
+                address: x,
+                value: y,
+            } => {
+                replace(x);
+                replace(y);
+            }
+            Op::Select { condition, yes, no } => {
+                replace(condition);
+                replace(yes);
+                replace(no);
+            }
+        }
+    }
+
     pub fn produces_value(self) -> bool {
         if let Self::Intrinsic(op, _) = self {
             return op.produces_value();

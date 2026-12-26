@@ -776,11 +776,12 @@ pub(super) fn lower(
                 other.blocks = true;
             }
             guard_frame(&mut plain, &abis);
-            let read = |at: u32| {
-                let s = image.section(at)?;
-                s.bytes.get((at - s.base) as usize).copied()
-            };
-            replay::check(*id, &plain, lift::lift(*id, &d.code, &mut other), &read);
+            let inlined = cx.abi.leaf_outputs;
+            let mut block = lift::lift(*id, &d.code, &mut other);
+            if block.is_ok() && other.abi.leaf_outputs != inlined {
+                block = Err("only one form inlines a helper");
+            }
+            replay::check(*id, &plain, block, &|at| image_byte(image, at));
         }
         if guarded.contains(id) && !guard_frame(f, &abis) {
             return Err(format!("lost stack check at {id:#x}"));
@@ -789,8 +790,18 @@ pub(super) fn lower(
             batch.indirect_sites.insert((*id, site), cleanup);
         }
     }
+    #[cfg(test)]
+    replay::settle(&batch.functions, &batch.extra_registers, &|at| {
+        image_byte(image, at)
+    });
     batch.bridges.extend(bridges);
     Ok(batch)
+}
+
+#[cfg(test)]
+fn image_byte(image: &Image<'_>, at: u32) -> Option<u8> {
+    let s = image.section(at)?;
+    s.bytes.get((at - s.base) as usize).copied()
 }
 
 // Structured functions with more operations than this also try block form.

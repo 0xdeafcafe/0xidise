@@ -198,7 +198,6 @@ fn binary() -> Result<(), String> {
     profile.analysis.stack_results |= stack_results;
     profile.analysis.partial_cleanup |= partial;
     profile.analysis.access_sites |= sites;
-    profile.analysis.access_sites |= sites;
     profile.analysis.learned_reconstruction |= learned;
     profile.analysis.learned_cleanup |= cleanup;
     profile.analysis.structural_recovery |= structure;

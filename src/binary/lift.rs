@@ -44,7 +44,7 @@ pub(super) struct Abi {
     loop_exits: bool,
     share_tails: bool,
     blocks: bool,
-    leaf_outputs: bool,
+    pub leaf_outputs: bool,
     /// No path returns. Callers see EAX only, and never read it.
     pub(super) diverges: bool,
     pub(super) fp_contract: (u8, u8),

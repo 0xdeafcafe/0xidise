@@ -466,7 +466,7 @@ impl Walk<'_> {
 }
 
 /// Direct callees that are in the batch. Host calls to them keep another arity.
-fn callees(b: &Block, functions: &BTreeMap<u32, Function>, out: &mut Vec<u32>) {
+pub(super) fn callees(b: &Block, functions: &BTreeMap<u32, Function>, out: &mut Vec<u32>) {
     let mut work = vec![b];
     while let Some(b) = work.pop() {
         match &b.exit {
