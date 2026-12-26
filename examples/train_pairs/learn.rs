@@ -105,34 +105,59 @@ pub(super) fn train(root: &Path, out: &Path) {
         !train.is_empty() && !valid.is_empty() && !test.is_empty(),
         "missing split"
     );
-    let mut rng = mlp::generator(424242);
+    let mut curve = String::from("label\tupdates\tvalidation_f1\tthreshold\n");
     let mut bytes = b"OXPAIR01".to_vec();
     println!("label\topt\tn\ttrain_positive\tvalid_positive\ttp\tfp\tfn\tf1\trough_f1\tthreshold");
     for (k, name) in LABELS.iter().enumerate() {
+        let mut rng = mlp::generator(424242 + k as u32);
         let mut net = Net::new(&mut rng);
         let mut order = train.clone();
         let positives = train.iter().filter(|r| r.y[k]).count();
         let support = valid.iter().filter(|r| r.y[k]).count();
-        for epoch in 0..30 {
-            for i in (1..order.len()).rev() {
-                order.swap(i, rng() as usize % (i + 1));
-            }
-            for r in &order {
-                net.update_with_rate(&r.x, usize::from(r.y[k]), 0.012 / (1. + epoch as f32 / 10.));
-            }
-        }
+        let mut steps = vec![train.len() * 30, 100_000, 200_000, 400_000];
+        steps.sort_unstable();
+        steps.dedup();
         let mut threshold = 2.0_f32;
-        let mut best = 0.;
-        if positives >= 5 && support >= 2 && positives < train.len() {
-            for step in (1..=19).rev() {
-                let t = step as f32 / 20.;
-                let f1 = score(&valid, &net, k, t).0.f1();
-                if f1 > best {
-                    threshold = t;
-                    best = f1;
+        let mut best = -1.0_f32;
+        let mut saved = Vec::new();
+        let mut chosen = 0;
+        for update in 1..=*steps.last().unwrap() {
+            let at = (update - 1) % order.len();
+            if at == 0 {
+                for i in (1..order.len()).rev() {
+                    order.swap(i, rng() as usize % (i + 1));
                 }
             }
+            let r = order[at];
+            let epoch = (update - 1) / order.len();
+            net.update_with_rate(&r.x, usize::from(r.y[k]), 0.012 / (1. + epoch as f32 / 10.));
+            if !steps.contains(&update) {
+                continue;
+            }
+            let mut cutoff = 2.0;
+            let mut point = 0.;
+            if positives >= 5 && support >= 2 && positives < train.len() {
+                for step in (1..=19).rev() {
+                    let t = step as f32 / 20.;
+                    let f1 = score(&valid, &net, k, t).0.f1();
+                    if f1 > point {
+                        cutoff = t;
+                        point = f1;
+                    }
+                }
+            }
+            curve.push_str(&format!("{name}\t{update}\t{point:.5}\t{cutoff}\n"));
+            if point > best {
+                best = point;
+                threshold = cutoff;
+                chosen = update;
+                saved = net.parameters().map(|x| *x).collect();
+            }
         }
+        for (p, value) in net.parameters().zip(saved) {
+            *p = value;
+        }
+        eprintln!("{name} selected {chosen} updates, validation F1 {best:.4}");
         bytes.extend(threshold.to_le_bytes());
         for value in net.parameters() {
             bytes.extend(value.to_le_bytes());
@@ -155,6 +180,7 @@ pub(super) fn train(root: &Path, out: &Path) {
             );
         }
     }
+    fs::write(out.join("validation.tsv"), curve).unwrap();
     fs::write(out.join("structure.bin"), bytes).unwrap();
 }
 pub(super) fn suggest(model: &Path, root: &Path) {

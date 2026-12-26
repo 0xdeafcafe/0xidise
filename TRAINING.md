@@ -427,3 +427,13 @@ target/release/examples/train_pairs suggest "$checkpoint" "$export" > "$private/
 ```
 
 The output is advisory. It never edits Rust or replaces bundled models.
+
+The trainer records validation F1 at 30 passes over the training split
+and at 100,000, 200,000 and 400,000 single-example updates per classifier
+in `validation.tsv`. Each label keeps its earliest best validation checkpoint
+and cutoff. Only that checkpoint scores the test projects. Optimisation
+variants of one function are correlated observations.
+
+For private inference the reader workflow also builds a WASI executable.
+Run `bash examples/train_pairs/read.sh READER.wasm CHECKPOINT_DIR EXPORT`
+with Node 24. Redirect output to a private file.

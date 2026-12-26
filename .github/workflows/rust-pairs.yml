@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: rust-pairs-${{ github.ref }}
+  group: rust-pairs-sweep-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   train:
