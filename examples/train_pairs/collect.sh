@@ -2,6 +2,8 @@
 # Execute only on an isolated Linux runner. Never run the linked corpus.
 set -euo pipefail
 root=$1
+# Corpus crates may pin a different toolchain without the installed x86 targets.
+export RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d" " -f1)"
 bin=$PWD/target/release
 mkdir -p "$root"
 if [[ $# == 1 ]]; then
