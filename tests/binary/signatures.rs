@@ -338,3 +338,67 @@ fn a_layout_makes_one_package_per_crate_and_lists_wrong_uses() {
     );
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn uses_that_assume_the_old_size_of_a_widened_field_are_listed() {
+    let image = caller(
+        &[
+            0x6a, 3, // push 3
+            0xe8, 25, 0, 0, 0, // call 1020
+            0x66, 0x83, 0xf8, 0xff, // cmp ax,-1
+            0x0f, 0x94, 0xc0, // sete al
+            0x0f, 0xb6, 0xc0, // movzx eax,al
+            0xc3, // ret
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x49, 4, // mov ecx,[ecx+4]
+            0x0f, 0xb7, 0x44, 0xc1, 2, // movzx eax,word ptr [ecx+eax*8+2]
+            0xc2, 4, 0, // ret 4
+        ],
+    );
+    let rows = "00001020\tshelf\t?a\tpublic: int __thiscall Shelf::Tile(long)\n\
+                00001000\tshelf\t?b\tpublic: int __thiscall Shelf::Ends(void)\n";
+    let widened = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam\n\
+                   BigTile\tindex\t2\t2\tu32\t\toverride:widen tile.rs:1\ttiles\tLimits::Index\n";
+    let translate = |extra: &str| {
+        let mut facts = Facts::default();
+        let types = "type\toriginal\tsize\tsource\nBigTile\ttile\t8\tnotes\nShelf\t\t16\tnotes\n";
+        facts.add(types).unwrap();
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\n\
+                      Shelf\ttiles\t4\t4\tpointer\ttile\tnotes\n";
+        facts.add(fields).unwrap();
+        if !extra.is_empty() {
+            facts.add(extra).unwrap();
+        }
+        let mut profile = Profile::default();
+        profile.analysis.access_sites = true;
+        let table = Some(Table::from_tsv(rows).unwrap());
+        translate_with_knowledge(&image, &profile, &Externals::default(), table, None, facts)
+            .unwrap()
+    };
+    let report = |t: &Translation, name: &str| {
+        let dir = std::env::temp_dir().join(format!("oxidise-{name}-{}", std::process::id()));
+        t.write_project(&dir, false).unwrap();
+        let read = |file| fs::read_to_string(dir.join(file)).unwrap();
+        let rows = read("widen-sites.tsv") + &read("generic-functions.tsv");
+        fs::remove_dir_all(&dir).unwrap();
+        rows
+    };
+    let t = translate(widened);
+    let text = report(&t, "widened");
+    for row in [
+        "00001020\t00001027\tBigTile.index\tread as 16 bits\tdirect\t\t\tcore\tLimits::Index\n",
+        "00001020\t\tBigTile.index\tzero extended from 16 bits\tdirect\t00001020\t00001027\tcore\tLimits::Index\n",
+        "00001000\t\tBigTile.index\tcompared as 16 bits\tcall\t00001020\t00001027\tcore\tLimits::Index\n",
+        "00001020\tBigTile\tLimits::Index\textended_field\n",
+    ] {
+        assert!(text.contains(row), "missing {row}in\n{text}");
+    }
+    // The bodies keep the original behaviour, and other fields list nothing.
+    let plain = translate("");
+    assert_eq!(report(&plain, "narrow").lines().count(), 2);
+    for (id, f) in &plain.graph.functions {
+        assert_eq!(f.source, t.graph.functions[id].source);
+    }
+}

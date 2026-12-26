@@ -778,6 +778,67 @@ impl Regions {
         out
     }
 
+    /// Uses of a widened field that still assume its original size.
+    pub(super) fn widen_report(
+        &self,
+        graph: &crate::ir::LinkedGraph,
+        extension: impl Fn(u32) -> bool,
+    ) -> String {
+        use crate::ir::Route;
+        let mut at = BTreeMap::new();
+        for (id, kept) in &graph.typing.accesses {
+            let sites = self.sites.get(id).map_or(&[][..], Vec::as_slice);
+            for (s, v) in pair(sites, kept).into_iter().enumerate() {
+                if let (Some(v), Some(pc)) = (v, sites[s].instruction) {
+                    at.insert((*id, v), pc);
+                }
+            }
+        }
+        let pc = |place: Option<(u32, usize)>| {
+            let pc = place.and_then(|place| at.get(&place));
+            pc.map_or(String::new(), |pc| format!("{pc:08x}"))
+        };
+        let mut out = String::from(
+            "entry\tinstruction\tfield\tassumes\troute\tread_in\tread_at\treached_from\tparameter\n",
+        );
+        for u in &graph.typing.widened {
+            let route = match u.route {
+                Route::Direct => "direct",
+                Route::Stack => "stack",
+                Route::Call => "call",
+                Route::Memory => "memory",
+            };
+            let here = pc(u.access.map(|n| (u.function, n)));
+            let read = u.source.map_or(String::new(), |s| format!("{:08x}", s.0));
+            let from = pc(u.source);
+            writeln!(
+                out,
+                "{:08x}\t{here}\t{}\t{}\t{route}\t{read}\t{from}\t{}\t{}",
+                u.function,
+                u.field,
+                u.assumes,
+                if extension(u.function) {
+                    "our_rust_only"
+                } else {
+                    "core"
+                },
+                u.parameter,
+            )
+            .unwrap();
+        }
+        out
+    }
+
+    /// Functions that become generic along with a record they use.
+    pub(super) fn generic_report(graph: &crate::ir::LinkedGraph) -> String {
+        let mut out = String::from("entry\trecord\tparameter\tuses\n");
+        for ((id, record), touches) in &graph.typing.takers {
+            let uses = if *touches { "extended_field" } else { "record" };
+            writeln!(out, "{id:08x}\t{record}\t{uses}").unwrap();
+        }
+        out
+    }
+
     pub fn global_report(&self) -> String {
         let mut out = String::from("address\tbytes\tdirect\tcomputed\ttaken\trefused\tstatus\n");
         for (at, g) in &self.globals {
@@ -801,11 +862,16 @@ impl Regions {
     }
 }
 
+fn align<'a>(sites: &[Site], views: &'a [crate::ir::AccessView]) -> Vec<Option<&'a (String, u32)>> {
+    let kept: Vec<_> = views.iter().map(|v| (v.width, v.store)).collect();
+    let pairs = pair(sites, &kept).into_iter();
+    pairs.map(|v| views[v?].field.as_ref()).collect()
+}
+
 /// Match accesses before and after simplification, which can only drop some.
 /// Where a kept access could be one of several sites, name neither.
-fn align<'a>(sites: &[Site], views: &'a [crate::ir::AccessView]) -> Vec<Option<&'a (String, u32)>> {
-    let fits =
-        |s: usize, v: usize| (sites[s].store, sites[s].width) == (views[v].store, views[v].width);
+fn pair(sites: &[Site], views: &[(u32, bool)]) -> Vec<Option<usize>> {
+    let fits = |s: usize, v: usize| (sites[s].width, sites[s].store) == views[v];
     let mut out = vec![None; sites.len()];
     let mut first = Vec::with_capacity(views.len());
     for s in 0..sites.len() {
@@ -822,7 +888,7 @@ fn align<'a>(sites: &[Site], views: &'a [crate::ir::AccessView]) -> Vec<Option<&
             v -= 1;
             // The earliest and latest places agree, so there is only one.
             if first[v] == s {
-                out[s] = views[v].field.as_ref();
+                out[s] = Some(v);
             }
         }
     }

@@ -501,6 +501,8 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
                 files.add("layout-conflicts.tsv", layout.conflicts.clone());
                 files.add("unplaced.tsv", self.unplaced.clone());
             }
+            files.add("type_sites.tsv", self.typing.sites.clone());
+            files.add("type_conflicts.tsv", self.typing.conflicts.clone());
             files.add("placement.tsv", super::homes::report(self));
             files.add("types.tsv", typed::report(self, &type_homes));
             let rows = files

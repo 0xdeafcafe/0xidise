@@ -39,7 +39,7 @@ pub struct RecoveredField {
 // An input or a particular load, identified independently of branch-local
 // slot numbering. A new load always starts a new base, even at the same address.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Base(u32, usize);
+pub(super) struct Base(pub(super) u32, pub(super) usize);
 
 impl Base {
     fn parse(name: &str) -> Option<Self> {

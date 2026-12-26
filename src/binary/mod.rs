@@ -148,6 +148,21 @@ impl Translation {
             let used = emitted.copied().collect();
             reports.push(("facts.tsv", self.facts.report(&used)));
         }
+        if !self.facts.layouts.is_empty() {
+            // Without any reference in the image, only the listed Rust calls it.
+            let extension = |id| {
+                self.facts.endpoints.contains(&id)
+                    && self.evidence.get(&id).is_some_and(|e| {
+                        let referred = [e.callback_site, e.data_slot, e.call_site];
+                        !e.image_seed && referred.iter().all(Option::is_none)
+                    })
+            };
+            let rows = self.regions.widen_report(&self.graph, extension);
+            reports.push(("widen-sites.tsv", rows));
+            let rows = Regions::generic_report(&self.graph);
+            reports.push(("generic-functions.tsv", rows));
+            reports.push(("generic-records.rs", self.facts.layouts.generic_source()));
+        }
         if !self.native.entries.is_empty() {
             let functions = &self.graph.functions;
             let rows = self.native.report(|id| functions.contains_key(&id));
@@ -718,6 +733,7 @@ fn translate_impl(
         symbols.owners = owners;
     }
     symbols.names = facts.all(Kind::Function);
+    symbols.record_facts = facts.layouts.clone();
     symbols.units = facts.all(Kind::Module);
     for (base, words) in image.data() {
         symbols

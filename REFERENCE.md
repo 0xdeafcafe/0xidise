@@ -502,6 +502,18 @@ cargo run --release -- facts annotations.csv --source notes > names.tsv
 
 The [converter](src/facts.rs) accepts commas or tabs and needs a header with `address` or `entry`, and `name`. A `kind` column separates functions from data. A `module` column gives the object file, which places a function that has no signature. Placeholders such as `sub_1000` are dropped. When two files name the same address, the first one wins. `facts.tsv` in the export lists each name, its source, whether it was used, and any disagreement.
 
+`--facts` also reads tables that describe records. The header tells them apart:
+
+- `type original size source` gives a record its size and joins the names two sources use for it.
+- `type field offset width rust_type pointee source` gives its fields, with offsets and widths in bytes of the original. `extension` and `param` may follow `source`.
+- `entry reason evidence` lists functions that hand-written Rust already calls.
+
+A field whose source starts with `override:widen` holds larger numbers in a package outside the program. The export keeps the original type and behaviour, and never names that package. With `param` set to something like `Limits::Index`, three files say what a generic version needs:
+
+- `generic-records.rs` defines each such record over the parameter, with `Retail` as the default. A field stays as stored when its source ends in a note such as `flagged15`, since its bits mean more than one number.
+- `generic-functions.tsv` lists the functions that use those records.
+- `widen-sites.tsv` lists each place that still relies on the original size, such as a cast or a 16-bit compare, with the read it came from. `reached_from` is `our_rust_only` for a function that nothing in the image refers to.
+
 Facts only name things. They never change a body, and no bundled model sees them.
 
 ### Reloading fallbacks

@@ -30,6 +30,8 @@ pub struct Symbols {
     pub modules: BTreeMap<u32, String>,
     /// Function names from outside the image. A signature wins over these.
     pub names: BTreeMap<u32, String>,
+    /// Sizes and fields of records, from outside the image.
+    pub record_facts: crate::facts::Layouts,
     /// Object file or class of a function, from outside the image.
     pub units: BTreeMap<u32, String>,
     /// Settled C++ signatures. Names, types and file placement only.

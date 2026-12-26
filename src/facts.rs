@@ -2,10 +2,14 @@
 //! is converted to the same tables first, so no pass knows where a fact came
 //! from. Facts name things. They never change what a body does, and nothing
 //! here reaches a bundled network.
+mod layouts;
+use layouts::{EXTENDED, FIELDS, TYPES};
+pub use layouts::{Field, Layouts, Record};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 const NAMES: &str = "address\tkind\tname\tsource";
+const ENDPOINTS: &str = "entry\treason\tevidence";
 const PARAMETERS: &str = "entry\tplace\tname\ttype\tsource";
 
 /// What an address holds.
@@ -38,6 +42,9 @@ pub struct Facts {
     pub parameters: BTreeMap<(u32, String), Parameter>,
     /// Rows that disagree with an earlier source, which is kept.
     pub conflicts: Vec<(u32, Fact, Fact)>,
+    pub layouts: Layouts,
+    /// Functions that handwritten Rust calls.
+    pub endpoints: BTreeSet<u32>,
 }
 
 fn address(text: &str) -> Option<u32> {
@@ -124,7 +131,28 @@ impl Facts {
                     });
                 }
             }
-            _ => return Err("not a table of names or parameters".into()),
+            ENDPOINTS => {
+                for row in rows(text, ENDPOINTS) {
+                    let (n, row) = row?;
+                    let at = address(row[0]).ok_or(format!("line {n}: invalid entry"))?;
+                    self.endpoints.insert(at);
+                }
+            }
+            TYPES => {
+                for row in rows(text, TYPES) {
+                    let (n, row) = row?;
+                    let added = self.layouts.add_type(&row);
+                    added.map_err(|e| format!("line {n}: {e}"))?;
+                }
+            }
+            header @ (FIELDS | EXTENDED) => {
+                for row in rows(text, header) {
+                    let (n, row) = row?;
+                    let added = self.layouts.add_field(&row);
+                    added.map_err(|e| format!("line {n}: {e}"))?;
+                }
+            }
+            _ => return Err("not a table of names, parameters, types or fields".into()),
         }
         Ok(())
     }
@@ -254,6 +282,65 @@ mod tests {
         let report = facts.report(&BTreeSet::from([0x1000]));
         assert!(report.contains("00001000\tfunction\tkiln_open\tnotes\tused\t\n"));
         assert!(report.contains("\tconflict\toven_open from list\n"));
+    }
+
+    #[test]
+    fn records_share_fields_across_names_and_keep_widening_apart() {
+        let mut facts = Facts::default();
+        let types = format!("{TYPES}\nBigTile\ttile\t8\tnotes\nBigTile\tfile_tile\t8\tnotes\n");
+        facts.add(&types).unwrap();
+        let fields = format!(
+            "{FIELDS}\nfile_tile\tglaze\t0\t4\tu32\t\tfile\n\
+             BigTile\tindex\t2\t2\tu32\t\toverride:widen tile.rs:1\n\
+             BigTile\tpair\t4\t4\t[u32; 2]\t\toverride:widen tile.rs:2\n\
+             tile\tnext\t8\t4\tpointer\ttile\tfile\n"
+        );
+        facts.add(&fields).unwrap();
+        let records = facts.layouts.records();
+        assert_eq!(records.len(), 1);
+        let record = &records[facts.layouts.root("tile")];
+        assert_eq!(record.size, Some(8));
+        let offsets = |fields: &BTreeMap<u32, Field>| fields.keys().copied().collect::<Vec<_>>();
+        assert_eq!(offsets(&record.fields), [0, 8]);
+        assert_eq!(record.fields[&0].rust_type, "u32");
+        assert_eq!(offsets(&record.widened), [2, 4]);
+        assert_eq!(record.widened[&4].element(), 2);
+        assert!(
+            facts
+                .add(&format!("{FIELDS}\ntile\tglaze\tx\t4\tu32\t\tfile\n"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn extended_fields_are_generic_unless_their_bits_mean_more() {
+        let mut facts = Facts::default();
+        facts
+            .add(&format!("{TYPES}\nBigTile\tfile_tile\t16\tnotes\n"))
+            .unwrap();
+        let wide = "u32\t\toverride:widen tile.rs:1";
+        facts
+            .add(&format!(
+                "{EXTENDED}\nBigTile\tindex\t0\t2\t{wide}\ttiles\tLimits::Index\n\
+                 BigTile\tedge\t2\t4\t[u32; 2]\t\toverride:widen tile.rs:2 EdgeId\ttiles\tLimits::Index\n\
+                 BigTile\tplane\t6\t2\t{wide} flagged15\ttiles\tLimits::Index\n\
+                 BigTile\tchild\t8\t3\t{wide}\ttiles\tLimits::Index\n\
+                 file_tile\told_index\t0\t2\ti16\t\tfile\t\t\n\
+                 file_tile\theat\t12\t4\tf32\t\tfile\t\t\n"
+            ))
+            .unwrap();
+        let source = facts.layouts.generic_source();
+        syn::parse_file(&source).unwrap();
+        let text = "impl Limits for Retail {\n    type Index = u16;\n}\n\n\
+                    /// Known as `file_tile`, `BigTile`.\n\
+                    pub struct FileTile<L: Limits = Retail> {\n    \
+                    pub index: L::Index,\n    pub edge: [L::Index; 2],\n    \
+                    /// Kept as stored: flagged15.\n    pub plane: u16,\n    \
+                    /// Kept as stored: 3-byte number.\n    pub child: [u8; 3],\n    \
+                    pub unknown_0b: [u8; 1],\n    pub heat: f32,\n}\n";
+        assert!(source.ends_with(text), "{source}");
+        let bad = format!("{EXTENDED}\nBigTile\tindex\t0\t2\t{wide}\ttiles\tIndex\n");
+        assert!(facts.add(&bad).is_err());
     }
 
     #[test]
