@@ -1,5 +1,5 @@
 use super::*;
-use oxidise::binary::translate;
+use oxidise::binary::{Profile, translate_with_profile};
 
 #[test]
 fn accesses_are_counted_by_region_and_globals_by_reference() {
@@ -25,7 +25,8 @@ fn accesses_are_counted_by_region_and_globals_by_reference() {
     put(&mut image, 84 + 4, 0x280);
     put(&mut image, 84 + 24, 6);
     image[0x100..0x100 + code.len()].copy_from_slice(&code);
-    let t = translate(&image).unwrap();
+    let profile = Profile::from_toml("[analysis]\naccess_sites=true").unwrap();
+    let t = translate_with_profile(&image, &profile).unwrap();
     assert!(t.skipped.is_empty(), "{:?}", t.skipped);
     let report = t.regions.function_report(&t.graph);
     let rows: Vec<Vec<_>> = report.lines().map(|l| l.split('\t').collect()).collect();
@@ -49,6 +50,20 @@ fn accesses_are_counted_by_region_and_globals_by_reference() {
             ("host", "Memory"),
         ]
     );
+    let dir = std::env::temp_dir().join(format!("oxidise-sites-{}", std::process::id()));
+    t.write_project(&dir, false).unwrap();
+    let sites = std::fs::read_to_string(dir.join("region_sites.tsv")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let first: Vec<_> = sites
+        .lines()
+        .filter(|l| l.starts_with("00001000"))
+        .collect();
+    assert_eq!(first.len(), 10);
+    assert_eq!(first[0], "00001000\t00001000\tframe\t\t-4\t4\tw\t0");
+    assert_eq!(first[1], "00001000\t00001001\tglobal\t\t16384\t4\tr\t0");
+    // One access is too little evidence for a view, so there is no field.
+    assert_eq!(first[2], "00001000\t00001006\tobject\t\t\t4\tr\t0");
+    assert_eq!(first[3], "00001000\t00001009\tglobal\t\t16400\t4\tw\t0");
     let globals = t.regions.global_report();
     let status = |at: &str| {
         let row = globals.lines().find(|l| l.starts_with(at)).unwrap();

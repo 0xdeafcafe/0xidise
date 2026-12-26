@@ -65,6 +65,7 @@ pub struct Translation {
     host_reasons: BTreeMap<(u32, u32), &'static str>,
     /// Address, instruction and effect of decoded execution-mode writes.
     pub controls: BTreeMap<u32, (String, ControlChange)>,
+    entries: BTreeSet<u32>,
     /// Guest memory accesses by region, and references to each image global.
     pub regions: Regions,
     pub format: &'static str,
@@ -120,6 +121,10 @@ impl Translation {
             ("globals.tsv", self.regions.global_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
         ];
+        if self.profile.analysis.access_sites {
+            let rows = self.regions.site_report(&self.graph, &self.entries);
+            reports.push(("region_sites.tsv", rows));
+        }
         if self.profile.analysis.learned_reconstruction {
             let mut rows = String::from("entry\tx87_in\tx87_out\tverdict\n");
             for (&id, proposal) in &self.proposals {
@@ -608,6 +613,7 @@ fn translate_impl(
     let slots = external.resolve(&image, profile)?;
     let discovery = image.discover(&profile.analysis)?;
     let calls::Batch {
+        instructions,
         mut functions,
         frame_blocks,
         proposals,
@@ -621,7 +627,13 @@ fn translate_impl(
         extra_registers,
         stack_results,
     } = calls::lower(&discovery, profile, &slots, &image)?;
-    let regions = regions::measure(&image, &functions, &skipped, &discovery.code);
+    let regions = regions::measure(
+        &image,
+        &functions,
+        &skipped,
+        &discovery.code,
+        profile.analysis.access_sites.then_some(instructions),
+    );
     let controls = discovery
         .code
         .iter()
@@ -675,6 +687,9 @@ fn translate_impl(
     }
     let roots = functions.keys().copied().collect::<Vec<_>>();
     let mut linker = calls::linker(profile, &host_reasons, &stack_results);
+    if profile.analysis.access_sites {
+        linker.trace_views();
+    }
     if profile.analysis.structural_recovery {
         linker = linker.with_structural_recovery(&discovery.index);
     }
@@ -721,6 +736,7 @@ fn translate_impl(
         host_reasons,
         slots,
         profile: *profile,
+        entries: external.entries.clone(),
         regions,
         controls,
         format: image.format,

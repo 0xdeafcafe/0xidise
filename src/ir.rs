@@ -3,6 +3,8 @@
 //! Slots start with function parameters. Stores and fences produce no slot.
 //! Branches inherit the enclosing slots and have separate local scopes.
 //! Loads, stores, fences and calls execute in order, even when their results are dead.
+mod accesses;
+pub(crate) use accesses::AccessView;
 mod cleanup;
 mod concepts;
 mod contracts;
@@ -69,6 +71,7 @@ pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};
+pub(crate) use validate::infer;
 
 /// Follow a failed validation path to recover its concrete frame imbalance.
 /// A frontend may propose a different call contract, then validate again.

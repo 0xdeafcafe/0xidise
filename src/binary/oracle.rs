@@ -34,6 +34,8 @@ pub struct Options {
     pub signatures: Option<Table>,
     /// Name of the function in the rewrite. The first `pub fn` otherwise.
     pub function: Option<String>,
+    /// An adapter with the raw interface that calls the rewrite.
+    pub bind: Option<std::path::PathBuf>,
     pub cases: usize,
     /// Cases to run instead of made-up ones, in the recorded format.
     pub inputs: Option<String>,
@@ -73,7 +75,7 @@ enum Kind {
 impl Kind {
     fn parse(ty: &syn::Type) -> Result<Self, String> {
         let bad = || {
-            Err("expected (), bool, an integer, f32, f64, [u32; N] or a one-word tuple struct by value or reference".to_owned())
+            Err("cannot bind this type. Expected (), bool, an integer, f32, f64, [u32; N] or a one-word tuple struct by value or reference. Otherwise bind it with an adapter, see --bind".to_owned())
         };
         Ok(match ty {
             syn::Type::Tuple(t) if t.elems.is_empty() => Self::Unit,
@@ -271,7 +273,7 @@ impl Interface {
                 .then_some(f),
                 _ => None,
             })
-            .ok_or("no such free function in the rewrite. Methods take `this` as a parameter")?;
+            .ok_or("no such free function. Bind a method with an adapter, see --bind")?;
         let generics = f.sig.generics.type_params();
         let generics = generics.map(|p| p.ident.to_string()).collect();
         let mut parameters = Vec::new();
@@ -353,8 +355,9 @@ impl Interface {
         Ok(c.parameters.iter().map(|p| p.place.clone()).collect())
     }
 
-    /// A complete program around the rewrite.
-    fn program(&self, path: &std::path::Path) -> Result<String, String> {
+    /// The rewrite's module, with the call at the end so that inner comments
+    /// stay first, line numbers hold and private items are in reach.
+    fn module(&self, source: &str, adapter: Option<&str>) -> Result<String, String> {
         let mut at = 0;
         let mut arguments = Vec::new();
         for (_, kind) in &self.parameters {
@@ -372,11 +375,25 @@ impl Interface {
         } else {
             format!("let v = {call};")
         };
-        Ok(format!(
-            "#![allow(warnings)]\n// Lets a rewrite import from the exported runtime crate.\nextern crate self as ox_runtime;\n{DIVISION_SOURCE}\n{MEMORY_SOURCE}\n{HOST_SOURCE}\n{FLOAT32_SOURCE}\n{EXTENDED_SOURCE}\n{}\nmod rewrite {{\nuse super::*;\ninclude!({path:?});\npub fn replay_entry(guest: &mut Guest, w: &[u32]) -> Option<u64> {{\n{body}\nSome({answer})\n}}\n}}\n",
-            include_str!("oracle/guest.rs"),
-        ))
+        let entry = format!(
+            "pub fn replay_entry(guest: &mut Guest, w: &[u32]) -> Option<u64> {{\n{body}\nSome({answer})\n}}\n"
+        );
+        Ok(match adapter {
+            Some(adapter) => format!(
+                "{source}\nuse crate::*;\npub mod replay_adapter {{\nuse super::*;\n{adapter}\n{entry}}}\n"
+            ),
+            None => format!(
+                "{source}\nuse crate::*;\npub mod replay_adapter {{\nuse super::*;\n{entry}}}\n"
+            ),
+        })
     }
+}
+
+fn program() -> String {
+    format!(
+        "#![allow(warnings)]\n// Lets a rewrite import from the exported runtime crate.\nextern crate self as ox_runtime;\n{DIVISION_SOURCE}\n{MEMORY_SOURCE}\n{HOST_SOURCE}\n{FLOAT32_SOURCE}\n{EXTENDED_SOURCE}\n{}\nmod rewrite;\n",
+        include_str!("oracle/guest.rs"),
+    )
 }
 
 /// A scratch directory and the process in it, both gone at the end.
@@ -406,7 +423,7 @@ enum Request {
 }
 
 impl Harness {
-    fn build(program: &str) -> Result<Self, String> {
+    fn build(module: &str, path: &std::path::Path) -> Result<Self, String> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("oxidise-replay-{}-{n}", std::process::id()));
@@ -418,7 +435,9 @@ impl Harness {
             lines,
         };
         let source = harness.dir.join("main.rs");
-        std::fs::write(&source, program).map_err(|e| e.to_string())?;
+        let copy = harness.dir.join("rewrite.rs");
+        std::fs::write(&source, program()).map_err(|e| e.to_string())?;
+        std::fs::write(&copy, module).map_err(|e| e.to_string())?;
         let output = Command::new("rustc")
             .args([
                 "--edition=2024",
@@ -432,6 +451,7 @@ impl Harness {
             .map_err(|e| format!("rustc: {e}"))?;
         if !output.status.success() {
             let text = String::from_utf8_lossy(&output.stderr);
+            let text = text.replace(&*copy.to_string_lossy(), &path.to_string_lossy());
             return Err(format!("the rewrite does not compile\n{text}"));
         }
         Ok(harness)
@@ -714,8 +734,20 @@ pub fn replay(
         .canonicalize()
         .map_err(|e| format!("{}: {e}", rewrite.display()))?;
     let source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let interface = Interface::parse(&source, options.function.as_deref())
-        .map_err(|e| format!("{}: {e}", rewrite.display()))?;
+    let adapter = match &options.bind {
+        Some(file) => {
+            let text = std::fs::read_to_string(file);
+            Some((text.map_err(|e| format!("{}: {e}", file.display()))?, file))
+        }
+        None => None,
+    };
+    let (outer, at) = match &adapter {
+        Some((text, file)) => (text, file.as_path()),
+        None => (&source, rewrite),
+    };
+    let interface = Interface::parse(outer, options.function.as_deref())
+        .map_err(|e| format!("{}: {e}", at.display()))?;
+    let module = interface.module(&source, adapter.as_ref().map(|a| a.0.as_str()))?;
     let cases = match &options.inputs {
         Some(text) => Case::parse(text)?,
         None => (0..options.cases as u64)
@@ -734,7 +766,7 @@ pub fn replay(
         std::thread::Builder::new()
             .stack_size(1 << 30)
             .spawn_scoped(scope, || {
-                run(bytes, &path, &interface, options, &profile, &cases)
+                run(bytes, &module, &path, &interface, options, &profile, &cases)
             })
             .map_err(|e| e.to_string())?
             .join()
@@ -744,15 +776,15 @@ pub fn replay(
 
 fn run(
     bytes: &[u8],
+    module: &str,
     path: &std::path::Path,
     interface: &Interface,
     options: &Options,
     profile: &Profile,
     cases: &[Case],
 ) -> Result<Report, String> {
-    let program = interface.program(path)?;
     // Find a mistake in the rewrite before the slower lift.
-    let mut harness = Harness::build(&program)?;
+    let mut harness = Harness::build(module, path)?;
     let mut image = Image::parse(bytes)?;
     let (world, contract, contradicted) = load(&mut image, options, profile)?;
     let places = interface.places(contract.as_ref())?;

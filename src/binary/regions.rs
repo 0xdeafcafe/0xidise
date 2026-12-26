@@ -3,7 +3,7 @@
 use super::calls::switch;
 use super::image::Image;
 use super::lift::{self, RESULTS};
-use crate::ir::{Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value};
+use crate::ir::{Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value, infer};
 use iced_x86::{FlowControl, Instruction, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -80,6 +80,16 @@ pub(super) const REGIONS: [&str; 13] = [
 type Slots = BTreeMap<i32, Known>;
 type Row = [u32; REGIONS.len()];
 
+/// One counted access, before simplification.
+struct Site {
+    region: u8,
+    store: bool,
+    width: u32,
+    /// From the entry stack pointer, or a global's address.
+    offset: Option<i64>,
+    instruction: Option<u32>,
+}
+
 #[derive(Default)]
 struct Summary {
     /// What each result holds, in terms of the callee's inputs.
@@ -92,6 +102,11 @@ struct Walk<'a> {
     done: &'a BTreeMap<u32, Summary>,
     row: Row,
     counting: bool,
+    sites: Option<Vec<Site>>,
+    /// Types of the slots in scope. Siblings overwrite each other's tail.
+    types: Vec<Type>,
+    /// Types a join arm just yielded.
+    yielded: Vec<Type>,
     /// States reaching the back edge of each enclosing loop.
     back: Vec<Option<(Vec<Known>, Slots)>>,
     returns: Option<Vec<Known>>,
@@ -116,6 +131,14 @@ fn value(v: Value, known: &[Known]) -> Known {
 }
 
 impl Walk<'_> {
+    fn kinds(&self, values: &[Value]) -> Vec<Type> {
+        let kind = |&v: &Value| match v {
+            Value::Slot(i) => self.types[i],
+            Value::Literal(ty, _) => ty,
+        };
+        values.iter().map(kind).collect()
+    }
+
     fn data(&self, at: u32) -> bool {
         self.image.span(at).is_some_and(|s| !s.code)
     }
@@ -144,7 +167,7 @@ impl Walk<'_> {
         }
     }
 
-    fn access(&mut self, at: Known, stored: Option<Known>, wide: bool) {
+    fn access(&mut self, at: Known, stored: Option<Known>, width: u32, wide: bool) {
         if !self.counting {
             return;
         }
@@ -167,6 +190,19 @@ impl Walk<'_> {
             Other => 11,
         };
         self.row[region] += 1;
+        if let Some(sites) = &mut self.sites {
+            sites.push(Site {
+                region: region as u8,
+                store: stored.is_some(),
+                width,
+                offset: match at {
+                    Frame(at) => at.map(i64::from),
+                    Literal(n) => Some(n.into()),
+                    _ => None,
+                },
+                instruction: None,
+            });
+        }
         self.row[12] += u32::from(wide);
     }
 
@@ -186,10 +222,10 @@ impl Walk<'_> {
             Op::Store { address, value } => {
                 let (at, v) = (get(address), get(value));
                 let bytes = match value {
-                    Value::Slot(_) => 4,
+                    Value::Slot(i) => self.types[i].bits() as i32 / 8,
                     Value::Literal(ty, _) => ty.bits() as i32 / 8,
                 };
-                self.access(at, Some(v), false);
+                self.access(at, Some(v), bytes as u32, false);
                 store(slots, at, bytes, v);
                 return;
             }
@@ -201,7 +237,7 @@ impl Walk<'_> {
             } => {
                 let at = self.add(get(address), Literal(4 * u32::from(lane)), false);
                 let v = written.map(get);
-                self.access(at, v, true);
+                self.access(at, v, 4, true);
                 if let Some(v) = v {
                     store(slots, at, 4, v);
                     return;
@@ -210,7 +246,7 @@ impl Walk<'_> {
             }
             Op::Load { address, ty } => {
                 let at = get(address);
-                self.access(at, None, false);
+                self.access(at, None, ty.bits() / 8, false);
                 match at {
                     _ if ty != Type::U32 => Other,
                     Frame(Some(at)) => slots.get(&at).copied().unwrap_or(Pointer),
@@ -218,9 +254,9 @@ impl Walk<'_> {
                 }
             }
             // One locked access. The new word depends on the old one.
-            Op::Intrinsic(Intrinsic::Atomic(..), values) => {
+            Op::Intrinsic(Intrinsic::Atomic(_, ty), values) => {
                 let at = get(values[0]);
-                self.access(at, None, false);
+                self.access(at, Some(Other), ty.bits() / 8, false);
                 store(slots, at, 4, Other);
                 Other
             }
@@ -239,6 +275,9 @@ impl Walk<'_> {
             },
             _ => Other,
         };
+        self.types.truncate(known.len());
+        let ty = infer(op, &self.types).ok().flatten();
+        self.types.push(ty.unwrap_or(Type::U32));
         known.push(result);
     }
 
@@ -264,6 +303,8 @@ impl Walk<'_> {
                     let [(yes, left), (no, right)] = &mut results;
                     meet(left, right);
                     *slots = std::mem::take(left);
+                    self.types.truncate(known.len());
+                    self.types.extend(&self.yielded);
                     known.extend(yes.iter().zip(no).map(|(a, b)| a.merge(*b)));
                     b = next;
                 }
@@ -271,7 +312,10 @@ impl Walk<'_> {
                     self.block(yes, &mut known.clone(), &mut slots.clone());
                     b = no;
                 }
-                Exit::Yield(values) => return Some(list(values)),
+                Exit::Yield(values) => {
+                    self.yielded = self.kinds(values);
+                    return Some(list(values));
+                }
                 Exit::Continue(values) => {
                     let values: Vec<Known> = list(values);
                     let back = self.back.last_mut().expect("inside a loop");
@@ -288,6 +332,9 @@ impl Walk<'_> {
                 }
                 Exit::Loop { initial, body } => {
                     let start: Vec<Known> = list(initial);
+                    let kinds = self.kinds(initial);
+                    self.types.truncate(known.len());
+                    self.types.extend(kinds);
                     known.extend(start);
                     let key: *const Block = &**body;
                     // An enclosing loop comes here again with facts that are
@@ -346,6 +393,8 @@ impl Walk<'_> {
                     next,
                 } => {
                     let results = self.call(*target, arguments, 1, known, slots);
+                    self.types.truncate(known.len());
+                    self.types.push(Type::U32);
                     known.extend(results);
                     b = next;
                 }
@@ -355,6 +404,8 @@ impl Walk<'_> {
                     results,
                     next,
                 } => {
+                    self.types.truncate(known.len());
+                    self.types.extend(results);
                     let results = self.call(*target, arguments, results.len(), known, slots);
                     known.extend(results);
                     b = next;
@@ -479,6 +530,7 @@ struct Global {
 pub struct Regions {
     functions: BTreeMap<u32, Row>,
     globals: BTreeMap<u32, Global>,
+    sites: BTreeMap<u32, Vec<Site>>,
 }
 
 pub(super) fn measure(
@@ -486,6 +538,7 @@ pub(super) fn measure(
     functions: &BTreeMap<u32, Function>,
     skipped: &BTreeMap<u32, &'static str>,
     code: &BTreeMap<u32, Instruction>,
+    instructions: Option<BTreeMap<u32, Vec<(bool, u32)>>>,
 ) -> Regions {
     let mut done = BTreeMap::new();
     let mut result = Regions::default();
@@ -500,16 +553,70 @@ pub(super) fn measure(
             back: Vec::new(),
             returns: None,
             solved: BTreeMap::new(),
+            sites: instructions.is_some().then(Vec::new),
+            types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
+            yielded: Vec::new(),
         };
         let mut known: Vec<_> = (0..f.inputs.len()).map(Entry).collect();
         known[4] = Frame(Some(0));
         walk.block(&f.body, &mut known, &mut Slots::new());
+        if let (Some(mut sites), Some(all)) = (walk.sites, &instructions) {
+            // The marked body has the same shape unless a retry chose another.
+            if let Some(pcs) = all.get(&id)
+                && pcs.len() == sites.len()
+                && pcs.iter().zip(&sites).all(|(pc, s)| pc.0 == s.store)
+            {
+                for (s, &(_, pc)) in sites.iter_mut().zip(pcs) {
+                    s.instruction = Some(pc);
+                }
+            }
+            result.sites.insert(id, sites);
+        }
         result.functions.insert(id, walk.row);
         let results = walk.returns.unwrap_or_default();
         done.insert(id, Summary { results });
     }
     result.globals = globals(image, functions, skipped, code);
     result
+}
+
+/// Whether each access stores, and the instruction marked before it.
+pub(super) fn instructions(b: &Block) -> Vec<(bool, u32)> {
+    fn visit(mut b: &Block, pc: &mut u32, out: &mut Vec<(bool, u32)>) {
+        loop {
+            for op in &b.ops {
+                match op {
+                    Op::CheckTarget {
+                        actual: Value::Literal(Type::U64, _),
+                        expected,
+                    } => *pc = *expected,
+                    Op::Load { .. } | Op::Wide { store: None, .. } => out.push((false, *pc)),
+                    Op::Store { .. }
+                    | Op::Wide { .. }
+                    | Op::Intrinsic(Intrinsic::Atomic(..), _) => out.push((true, *pc)),
+                    _ => {}
+                }
+            }
+            b = match &b.exit {
+                Exit::Join { yes, no, next, .. } => {
+                    visit(yes, &mut pc.clone(), out);
+                    visit(no, &mut pc.clone(), out);
+                    next
+                }
+                Exit::Branch { yes, no, .. } => {
+                    visit(yes, &mut pc.clone(), out);
+                    no
+                }
+                Exit::Loop { body: next, .. }
+                | Exit::Call { next, .. }
+                | Exit::CallMany { next, .. } => next,
+                _ => return,
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(b, &mut 0, &mut out);
+    out
 }
 
 pub(super) fn reach(
@@ -635,6 +742,42 @@ impl Regions {
         out
     }
 
+    /// One row per access counted in [Self::function_report].
+    pub(super) fn site_report(
+        &self,
+        graph: &crate::ir::LinkedGraph,
+        targets: &BTreeSet<u32>,
+    ) -> String {
+        let mut out =
+            String::from("entry\tinstruction\tregion\tview\toffset\twidth\taccess\ttarget\n");
+        for (id, sites) in &self.sites {
+            let views = graph.accesses.get(id).map_or(&[][..], Vec::as_slice);
+            let views = align(sites, views);
+            for (s, view) in sites.iter().zip(views) {
+                let region = match s.region {
+                    0..=3 => "frame",
+                    4..=6 => "global",
+                    9 | 10 => "object",
+                    _ => "unknown",
+                };
+                write!(out, "{id:08x}\t").unwrap();
+                if let Some(pc) = s.instruction {
+                    write!(out, "{pc:08x}").unwrap();
+                }
+                write!(out, "\t{region}\t").unwrap();
+                match (view, s.offset) {
+                    (Some((name, offset)), _) => write!(out, "{name}\t{offset}").unwrap(),
+                    (None, Some(offset)) => write!(out, "\t{offset}").unwrap(),
+                    (None, None) => out.push('\t'),
+                }
+                let access = if s.store { 'w' } else { 'r' };
+                let target = u8::from(targets.contains(id));
+                writeln!(out, "\t{}\t{access}\t{target}", s.width).unwrap();
+            }
+        }
+        out
+    }
+
     pub fn global_report(&self) -> String {
         let mut out = String::from("address\tbytes\tdirect\tcomputed\ttaken\trefused\tstatus\n");
         for (at, g) in &self.globals {
@@ -656,4 +799,32 @@ impl Regions {
         }
         out
     }
+}
+
+/// Match accesses before and after simplification, which can only drop some.
+/// Where a kept access could be one of several sites, name neither.
+fn align<'a>(sites: &[Site], views: &'a [crate::ir::AccessView]) -> Vec<Option<&'a (String, u32)>> {
+    let fits =
+        |s: usize, v: usize| (sites[s].store, sites[s].width) == (views[v].store, views[v].width);
+    let mut out = vec![None; sites.len()];
+    let mut first = Vec::with_capacity(views.len());
+    for s in 0..sites.len() {
+        if first.len() < views.len() && fits(s, first.len()) {
+            first.push(s);
+        }
+    }
+    if first.len() < views.len() {
+        return out;
+    }
+    let mut v = views.len();
+    for s in (0..sites.len()).rev() {
+        if v > 0 && fits(s, v - 1) {
+            v -= 1;
+            // The earliest and latest places agree, so there is only one.
+            if first[v] == s {
+                out[s] = views[v].field.as_ref();
+            }
+        }
+    }
+    out
 }

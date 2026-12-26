@@ -26,6 +26,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | `controls.tsv` | Decoded instructions that change the execution mode. |
 | `regions.tsv` | Loads and stores in each function by where the address leads. `frame` is stack relative, `global` starts from a constant image address, and `object` starts from a loaded, passed or returned word. A field adds only a constant and an element adds something computed. The last column is the weakest host the function needs. |
 | `globals.tsv` | Each run of overlapping writable image bytes and how instructions refer to it. `ownable` means only exported functions use it, always at a constant address. An array accessed from a lower base can still overlap it. |
+| `region_sites.tsv` | With `--sites`, every access counted in `regions.tsv`: the function, x86 instruction, region, view and field if one was recovered, width and direction. `offset` is relative to the view, or to the entry stack pointer for a frame, or is the address of a global. A read-modify-write has two rows. Code repeated in branches repeats its rows. `target` is 1 for functions listed with `--entries`. |
 | `profile.txt` | Effective target settings and analysis limits. |
 
 For a single Rust stream use `--stdout` instead of `--out`. Both modes accept `--report FILE` and `--controls FILE` for separate copies of the reports at new paths.
@@ -64,6 +65,18 @@ answer 0011c2a0 00000001 00000000 00000000
 write 004cd86a 480069000000
 return 00000000 00000000 -
 outcome returned
+```
+
+Methods, traits, closures, `Option` and enums have no fixed place in a register. Pass `--bind FILE.rs` with an adapter: one `pub fn` with the raw interface that builds the arguments, calls the rewrite and encodes its result. It is compiled inside the rewrite's module, so private fields are in reach. An adapter can hide a mistake in the rewrite, so review it as part of the claim.
+
+```rust
+pub fn bound(eax: u32, guest: &mut Guest) -> Result<bool, Stop> {
+    let authority = match guest.read(eax.wrapping_add(60), 4)? {
+        0 => None,
+        at => Some(guest.read(at.wrapping_add(48), 1)? as u8),
+    };
+    Ok(simulation_is_authority(authority))
+}
 ```
 
 An error from the rewrite matches only a division fault in the original. A case is left out if the original reaches a limit, one of its own stack or jump checks, or processor state that a case cannot hold, such as the time stamp counter. Locked operations run as a read and a write. Reads aren't compared, nor are writes to the stack. Any memory a case doesn't mention comes from the image, or is made up from the case number. When the rewrite calls an original function, only the registers and stack arguments it supplies are compared. An entry without a lifted body can't be replayed.
@@ -151,6 +164,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.block_loops` | `--block-loops` emits [a loop over basic blocks](#control-flow) when no structured form is found, or when that form repeats too much code. Off by default. |
 | `analysis.stack_results` | `--stack-results` exports code that starts inside a frame and [returns ESP](#candidates). Off by default. |
 | `analysis.partial_cleanup` | `--partial-cleanup` bridges a callee using its known returns when it also has [an unknown exit](#guest-calls). Off by default. |
+| `analysis.access_sites` | `--sites` writes `region_sites.tsv`, one row per guest memory access. It lifts each function a second time. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |

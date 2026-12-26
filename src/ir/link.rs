@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
 pub struct Linker {
     pub(super) learned_cleanup: bool,
+    trace_views: bool,
     pub(super) structure: Option<std::sync::Arc<StringIndex>>,
     tail_loops: bool,
     /// Accept any argument types for a call whose definition isn't known yet.
@@ -72,6 +73,8 @@ pub struct LinkedGraph {
     pub host_sites: BTreeSet<(u32, u32)>,
     /// Emit these address views once in the same module as the functions.
     pub structs: Vec<RecoveredStruct>,
+    /// Memory accesses of each function in body order, if requested.
+    pub(crate) accesses: BTreeMap<u32, Vec<accesses::AccessView>>,
     /// Interfaces whose symbol agrees with the lifted code.
     pub contracts: BTreeMap<u32, std::sync::Arc<crate::signatures::Contract>>,
     /// Signatures rejected because the code disagrees.
@@ -218,6 +221,11 @@ impl Linker {
     pub fn with_learned_cleanup(mut self) -> Self {
         self.learned_cleanup = true;
         self
+    }
+
+    /// Also report which view each access goes through.
+    pub(crate) fn trace_views(&mut self) {
+        self.trace_views = true;
     }
 
     /// A frontend can use a separate host ABI for individual calls to a
@@ -526,7 +534,12 @@ impl Linker {
                     definition.nominal.clone_from(&plan.nominal);
                 }
             }
-            for (id, body, plan) in bodies {
+            for (id, body, mut plan) in bodies {
+                if self.trace_views {
+                    let mut out = Vec::new();
+                    accesses::list(&body.body, &mut plan, &mut out);
+                    graph.accesses.insert(id, out);
+                }
                 graph.functions.insert(
                     id,
                     emit::render(&body, &plan, &pending.definitions[&id].name()),

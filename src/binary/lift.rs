@@ -90,6 +90,9 @@ pub(super) struct Context<'a> {
     pub blocks: bool,
     /// Return ESP as a result. For code entered inside another frame.
     pub explicit_stack: bool,
+    /// Put an [ir::Op::CheckTarget] on a u64 literal before each instruction.
+    /// Only for reports. Such a body cannot be linked.
+    pub mark: bool,
     machine: Option<machine::Machine>,
     /// Indirect cleanups proposed by the block lowering.
     pub site_cleanups: BTreeMap<u32, u16>,
@@ -177,6 +180,7 @@ impl<'a> Context<'a> {
             share_tails: false,
             blocks: false,
             explicit_stack: false,
+            mark: false,
             machine: None,
             site_cleanups: BTreeMap::new(),
             loop_members: None,
@@ -491,6 +495,7 @@ impl Context<'_> {
             share_tails: self.share_tails,
             blocks: self.blocks,
             explicit_stack: self.explicit_stack,
+            mark: self.mark,
             ..Context::new(self.callees, self.abi.outputs, self.profile)
         };
         self.abi.leaf_outputs = leaf_outputs;
@@ -786,6 +791,12 @@ impl State {
                 }
                 None => return Err("missing instruction"),
             };
+            if cx.mark {
+                b.ops.push(Op::CheckTarget {
+                    actual: Value::Literal(Type::U64, 0),
+                    expected: pc,
+                });
+            }
             if i.ip32() != pc || i.code_size() != CodeSize::Code32 || i.is_invalid() {
                 return Err("invalid 32-bit instruction");
             }

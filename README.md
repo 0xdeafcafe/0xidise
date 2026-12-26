@@ -111,7 +111,7 @@ oxidise replay default.xbe 000645d0 set_local_name.rs --signatures symbols.tsv
 ```
 
 Your file needs one free `pub fn`. The original machine code and your Rust start from the same registers and memory, then the return value, every byte written outside the stack and any call without a lifted body have to match. You get `equal on 64 of 64 cases` or the first difference. Exit codes are 0 for equal, 1 for different and 2 if no case got far enough to tell.
-Parameters follow the signature. Without one, or if the code contradicts it, name a parameter after its register (`eax`, `this` for ECX) and the rest come off the stack in order. Take guest memory as `memory: &mut impl Memory`, or `&mut Guest` to `call` original functions. Handles are tuple structs over a `u32`.
+Parameters follow the signature. Without one, or if the code contradicts it, name a parameter after its register (`eax`, `this` for ECX) and the rest come off the stack in order. Take guest memory as `memory: &mut impl Memory`, or `&mut Guest` to `call` original functions. Handles are tuple structs over a `u32`. For methods, closures and richer types, [add an adapter](REFERENCE.md#replaying-one-function) with `--bind`.
 The inputs are made up, so check how many paths ran. `--record FILE` saves each case with the original's results. `--inputs FILE` runs saved ones, including any you captured from the game. [The format and limits](REFERENCE.md#replaying-one-function).
 
 ## Why bother joining branches?

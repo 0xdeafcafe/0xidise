@@ -12,7 +12,7 @@ pub(super) use stubs::workspace;
 pub struct Externals {
     external: Vec<Signature>,
     #[serde(skip)]
-    entries: BTreeSet<u32>,
+    pub(super) entries: BTreeSet<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
