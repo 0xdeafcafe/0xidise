@@ -546,7 +546,7 @@ impl Linker {
         &mut self,
         id: u32,
         f: &Function,
-        layout: StackLayout,
+        layout: impl Into<Option<StackLayout>>,
         outputs: &[bool],
         mut demand: impl FnMut(u32, usize),
     ) -> Result<(), Error> {
@@ -566,7 +566,7 @@ impl Linker {
                 }
             }
         }
-        let mut plan = self.register(id, f, Some(layout))?;
+        let mut plan = self.register(id, f, layout.into())?;
         visit(&f.body, &mut plan, outputs, &mut demand);
         self.definitions
             .get_mut(&id)

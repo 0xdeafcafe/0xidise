@@ -78,6 +78,40 @@ impl Stack {
             .collect()
     }
 
+    pub(super) fn values(&self) -> Vec<Value> {
+        self.slots.iter().flatten().map(|s| s.value).collect()
+    }
+
+    /// Rebind the live values to consecutive slots, keeping their formats.
+    pub(super) fn carried(self, first: usize) -> Self {
+        let mut next = first;
+        Self {
+            slots: self.slots.map(|slot| {
+                slot.map(|s| {
+                    next += 1;
+                    Slot {
+                        value: Value::Slot(next - 1),
+                        format: s.format,
+                    }
+                })
+            }),
+            comparison: None,
+        }
+    }
+
+    /// Two carried stacks agree when the same registers are live.
+    pub(super) fn meet(self, other: Self) -> Result<Self> {
+        let mut out = self;
+        for (a, b) in out.slots.iter_mut().zip(other.slots) {
+            match (a, b) {
+                (Some(a), Some(b)) => a.format = a.format.max(b.format),
+                (None, None) => {}
+                _ => return Err("live x87 stack at boundary"),
+            }
+        }
+        Ok(out)
+    }
+
     pub(super) fn balanced(self) -> Result<()> {
         if self.slots.iter().any(Option::is_some) {
             Err("live x87 stack at boundary")

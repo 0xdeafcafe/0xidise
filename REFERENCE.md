@@ -128,6 +128,9 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.learned_cleanup` | `--learned-cleanup` enables [checked vector expressions](#learned-cleanup). On for workspace exports without a profile. Off by default in profiles and on stdout. |
 | `analysis.learned_reconstruction` | `--learned-reconstruction` enables [experimental x87 signature recovery](#learned-reconstruction). Off by default. |
 | `analysis.frame_blocks` | `--frame-blocks` also exports [continuations](#candidates) with a known stack depth. Off by default. |
+| `analysis.block_loops` | `--block-loops` emits [a loop over basic blocks](#control-flow) when no structured form is found. Off by default. |
+| `analysis.stack_results` | `--stack-results` exports code that starts inside a frame and [returns ESP](#candidates). Off by default. |
+| `analysis.partial_cleanup` | `--partial-cleanup` bridges a callee using its known returns when it also has [an unknown exit](#guest-calls). Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |
@@ -145,6 +148,8 @@ These are entry assumptions. Non-default floating-point modes skip arithmetic th
 Pass `--entries FILE` for starts you already know. Each line begins with a hexadecimal address; later tab-separated columns are ignored. An address outside file-backed code is an error. These starts count as image seeds in the reports.
 
 In `candidates.tsv`, `image_seed` marks starts supplied by the image or `--entries`. `data_slot` and `call_site` give the lowest addresses of a qualifying pointer and a direct call, when present. `inside_instructions` lists decoded instructions that span the start. Check entries found only through data first. On x86, starting a byte late can drop an instruction prefix and change the operation. Overlapping instructions can also be deliberate, so discovery keeps both decodes.
+
+Some known starts are in the middle of a function. They pop registers they never pushed, or test flags set earlier. With `--stack-results`, these return every register they change, then ESP after the `ret`. The order is in `extra_registers`, with `esp` last. `eflags` is an extra argument when the first test needs it. Call them only with the live stack and registers of the function around them. Nothing checks the final ESP, so an indirect call needs its own evidence for its cleanup. Linked Rust never calls these directly.
 
 The [optional discovery pass](src/binary/discover/callbacks.rs) runs once after the ordinary walk. Both options require a valid first instruction in executable bytes that doesn't overlap known code. They reject leading zeroes, NOPs and breakpoints. New functions can lead to direct callees, but cannot seed more callback scans.
 
@@ -296,7 +301,7 @@ Pass `--bridge-calls` or set the profile option below. Add `--hooks` to generate
 bridge_calls = true
 ```
 
-[Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A direct guest target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. For [guarded jump tables](src/binary/calls/switch.rs), analysis checks the default and every indexed case against the file image. These case addresses stay out of the function list. The host still checks the actual return.
+[Resolve complete functions first](src/binary/calls.rs), then retry blocked callers. A direct guest target needs a reachable return, consistent `ret` cleanup and no unknown exit within the analysis budget. For [guarded jump tables](src/binary/calls/switch.rs), analysis checks the default and every indexed case against the file image. These case addresses stay out of the function list. The host still checks the actual return. With `--partial-cleanup`, a tail jump or breakpoint no longer rules out the bridge. The remaining returns must still agree, and a jump table counts only cases between the function and its table.
 
 For `call r/m32`, declared imports take priority. Otherwise Rust evaluates the target before pushing the continuation and passes the target to the host. A zero cleanup is tried first. In `auto` mode, a fixed stack deficit at a return, loop join or back edge can determine the cleanup for one unresolved indirect call. The lifter retries the whole function and checks the stack on every path. The host must verify the inferred cleanup on each call. The full signature remains unknown.
 
@@ -547,7 +552,15 @@ The lifter can merge registers and defined XMM lanes. A balanced push and pop ca
 
 With `branch_joins` on, the first 24 continuations along a path after calls, joins or straight-line early returns don't consume `max_branch_depth`. Further continuations count towards that limit. The instruction budget counts a shared tail once. With the option off, each branch gets its own tail and each continuation consumes a level.
 
-For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. Each loop needs a return path. A pre-test with one repeating arm can become `while` when the condition preserves all header effects, including a single comparison read. When a body exit and the failed header test lead to identical straight-line cleanup, the body can `break` and run that cleanup after the loop. The [comparison](src/ir/suffix.rs) accounts for private slot numbers and checks every operation and return value. Escaping header temporaries and more complex header effects keep the explicit `loop`. The emitter follows dependencies across iterations to drop unused parameters and updates. Reads and writes stay in order even when their results go unused. [Example and validation tests](tests/flow.rs).
+For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. A loop may run forever. A function with no return keeps the ordinary `u32` signature. A pre-test with one repeating arm can become `while` when the condition preserves all header effects, including a single comparison read. When a body exit and the failed header test lead to identical straight-line cleanup, the body can `break` and run that cleanup after the loop. The [comparison](src/ir/suffix.rs) accounts for private slot numbers and checks every operation and return value. Escaping header temporaries and more complex header effects keep the explicit `loop`. The emitter follows dependencies across iterations to drop unused parameters and updates. Reads and writes stay in order even when their results go unused. [Example and validation tests](tests/flow.rs).
+
+With `--block-loops`, a function that has no structured form becomes `loop { match block { .. } }`. The [lifter](src/binary/lift/machine.rs) starts a block only where paths meet, so straight code and private branches stay nested. It passes a register, flag, XMM lane or x87 value between blocks only if some path reads it. A stack pointer at a fixed distance from the entry pointer is recalculated instead of passed. If a call or reload hides it, the return checks it when it runs. An ordinary function never takes this form if it already converts.
+
+[A replay test](src/binary/calls/replay.rs) lifts each structured function a second time in block form. It runs both on made-up registers and memory, then compares every read, write, call, failed check and result. Floating-point arithmetic is symbolic. Point it at an image:
+
+```sh
+OXIDISE_IMAGE=game.xbe cargo test --release --lib block_form -- --ignored --nocapture
+```
 
 Use `Linker::default().with_tail_loops()` only when re-entry needs no host effects. It handles word inputs without a stack layout. Arguments update together. [Executable cases](tests/flow.rs).
 

@@ -67,7 +67,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -77,7 +77,7 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
@@ -85,6 +85,7 @@ fn binary() -> Result<(), String> {
     let mut entries = None;
     let mut stubs = false;
     let mut frames = false;
+    let (mut block_loops, mut stack_results, mut partial) = (false, false, false);
     let mut learned = false;
     let mut cleanup = false;
     let mut structure = false;
@@ -118,6 +119,15 @@ fn binary() -> Result<(), String> {
             continue;
         } else if flag == "--frame-blocks" && !frames {
             frames = true;
+            continue;
+        } else if flag == "--block-loops" && !block_loops {
+            block_loops = true;
+            continue;
+        } else if flag == "--stack-results" && !stack_results {
+            stack_results = true;
+            continue;
+        } else if flag == "--partial-cleanup" && !partial {
+            partial = true;
             continue;
         } else if flag == "--bridge-calls" && !bridge {
             bridge = true;
@@ -173,6 +183,9 @@ fn binary() -> Result<(), String> {
     };
     profile.analysis.bridge_calls |= bridge;
     profile.analysis.frame_blocks |= frames;
+    profile.analysis.block_loops |= block_loops;
+    profile.analysis.stack_results |= stack_results;
+    profile.analysis.partial_cleanup |= partial;
     profile.analysis.learned_reconstruction |= learned;
     profile.analysis.learned_cleanup |= cleanup;
     profile.analysis.structural_recovery |= structure;
@@ -247,6 +260,12 @@ fn binary() -> Result<(), String> {
     let blocks = result.frame_blocks.len();
     if blocks != 0 {
         eprintln!("{blocks} of these are continuations requiring a live frame");
+    }
+    if !result.stack_results.is_empty() {
+        eprintln!(
+            "{} of these start inside a frame and return ESP explicitly",
+            result.stack_results.len()
+        );
     }
     let external = result
         .graph

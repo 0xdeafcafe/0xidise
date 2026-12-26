@@ -10,6 +10,7 @@ mod frame;
 mod instructions;
 mod join;
 mod loops;
+mod machine;
 mod packed;
 mod probe;
 mod scalar;
@@ -23,6 +24,8 @@ use iced_x86::{Code, CodeSize, ConditionCode as C, Instruction, Mnemonic as M, O
 use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, &'static str>;
+#[cfg(test)]
+pub(super) type Lifted = Result<Function>;
 pub(super) const INPUTS: [&str; 8] = ["eax", "ecx", "edx", "ebx", "stack", "ebp", "esi", "edi"];
 
 // ESP is accounted for by the checked frame and RET immediate. The
@@ -34,6 +37,8 @@ pub(super) const PRIMARY: [bool; 7] = [true, false, false, false, false, false, 
 pub(super) struct Abi {
     // Replay the same lowering when compacting the signature.
     leaf_outputs: bool,
+    /// No path returns. Callers see EAX only, and never read it.
+    pub(super) diverges: bool,
     pub(super) fp_contract: (u8, u8),
     volatile: u8,
     xmm_preserved: u32,
@@ -56,6 +61,13 @@ pub(super) struct Context<'a> {
     continuations: usize,
     loop_exits: bool,
     share_tails: bool,
+    /// Lower as a loop over basic blocks instead of recovering structure.
+    pub blocks: bool,
+    /// Return ESP as a result. For code entered inside another frame.
+    pub explicit_stack: bool,
+    machine: Option<machine::Machine>,
+    /// Indirect cleanups proposed by the block lowering.
+    pub site_cleanups: BTreeMap<u32, u16>,
     pub loop_members: Option<BTreeSet<u32>>,
     pub slots: Option<&'a super::externals::Slots>,
     profile: &'a Profile,
@@ -88,6 +100,10 @@ impl<'a> Context<'a> {
             continuations: 0,
             loop_exits: false,
             share_tails: false,
+            blocks: false,
+            explicit_stack: false,
+            machine: None,
+            site_cleanups: BTreeMap::new(),
             loop_members: None,
             slots: None,
             profile,
@@ -174,6 +190,7 @@ pub(super) fn lift(
     // Resolve a known stack deficit first. Retrying with a fresh CFG here
     // would discard the call site's cleanup before the linker can check it.
     if matches!(result, Err("cycle"))
+        && !cx.blocks
         && cx.loop_cleanup.is_none()
         && cx.profile.analysis.shared_loop_exits
     {
@@ -184,7 +201,8 @@ pub(super) fn lift(
     if matches!(
         result,
         Err("expanded instruction limit" | "branch nesting limit")
-    ) && cx.loop_cleanup.is_none()
+    ) && !cx.blocks
+        && cx.loop_cleanup.is_none()
         && cx.profile.analysis.shared_loop_exits
         && cx.profile.analysis.branch_joins
     {
@@ -205,6 +223,13 @@ pub(super) fn lift(
         cx.reset();
         cx.abi.leaf_outputs = true;
         result = with_inputs(entry, code, cx);
+    }
+    if result.is_ok() && !cx.saw_return {
+        // No path returns, so no caller can observe a cleanup.
+        cx.abi.cleanup = Some(0);
+        cx.abi.diverges = true;
+        cx.abi.direction = cx.profile.target.direction;
+        cx.abi.outputs = PRIMARY;
     }
     result
 }
@@ -231,6 +256,7 @@ pub(super) fn check_proposal(
         next.bridges = cx.bridges;
         next.indirect = cx.indirect;
         next.host_sites = cx.host_sites;
+        next.blocks = cx.blocks;
         let result = lift(entry, code, &mut next);
         (result, next)
     };
@@ -295,6 +321,8 @@ impl Context<'_> {
             indirect: self.indirect,
             loop_exits: self.loop_exits,
             share_tails: self.share_tails,
+            blocks: self.blocks,
+            explicit_stack: self.explicit_stack,
             ..Context::new(self.callees, self.abi.outputs, self.profile)
         };
         self.abi.leaf_outputs = leaf_outputs;
@@ -391,11 +419,23 @@ fn lower(
         state.regs[4] = Value::Slot(state.next);
         state.next += 1;
     }
-    let mut body = state.block(code, entry, BTreeSet::new(), 0, cx)?;
-    if cx.frame_bytes != 0 {
-        body.ops
-            .insert(0, Op::Binary(B::Sub, Value::Slot(4), cx.frame_bytes.into()));
+    let mut ops = Vec::new();
+    if cx.explicit_stack {
+        inputs.push(("eflags".into(), Type::U32));
+        debug_assert_eq!(state.next + 1, inputs.len());
+        state.next += 1;
     }
+    if cx.frame_bytes != 0 {
+        ops.push(Op::Binary(B::Sub, Value::Slot(4), cx.frame_bytes.into()));
+    }
+    let body = if cx.blocks {
+        let types: Vec<_> = inputs.iter().map(|(_, ty)| *ty).collect();
+        machine::lower(state, ops, &types, entry, code, cx)?
+    } else {
+        let mut body = state.block(code, entry, BTreeSet::new(), 0, cx)?;
+        body.ops.splice(0..0, ops);
+        body
+    };
     cx.abi.xmm_preserved = xmm_input::preserved(entry, code, cx);
     Ok(Function { inputs, body })
 }
@@ -475,6 +515,16 @@ impl State {
                     }
                     return Err("unavailable x87 status bits");
                 }
+                // FNSTSW only replaced AX. The upper half is still valid.
+                Register::EAX
+                    if self.volatile & 1 != 0
+                        && matches!(used.register(), Register::AX)
+                        && used.access() == iced_x86::OpAccess::Write =>
+                {
+                    defined |= 1;
+                    continue;
+                }
+                Register::EAX => 1,
                 Register::ECX => 2,
                 Register::EDX => 4,
                 _ => continue,
@@ -503,9 +553,10 @@ impl State {
         depth: usize,
         cx: &mut Context<'_>,
     ) -> Result<Block> {
-        if depth > cx.profile.analysis.max_branch_depth {
+        if depth > cx.profile.analysis.max_branch_depth && !cx.blocks {
             return Err("branch nesting limit");
         }
+        cx.enter_level();
         let mut b = Builder {
             state: self,
             ops: vec![],
@@ -524,6 +575,9 @@ impl State {
                 if !region.contains(pc, cx) {
                     b.state.region = None;
                 }
+            }
+            if let Some(exit) = cx.block_boundary(&mut b, code, pc, path.contains(&pc))? {
+                break exit;
             }
             if !path.insert(pc) {
                 return Err("cycle");
@@ -564,6 +618,7 @@ impl State {
             }
             b.state.check_volatile(i)?;
             if b.state.region.is_none()
+                && !cx.blocks
                 && let Some(&limit) = cx.headers.and_then(|h| h.get(&pc))
             {
                 if let Some(region) = loops::discover(code, pc, limit, cx, b.state.direction) {
@@ -605,7 +660,7 @@ impl State {
             }
             // ReturnWithStack observes ESP immediately before the return.
             if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
-                if b.state.status_ax.is_some() {
+                if b.state.status_ax.is_some() || b.state.volatile & 1 != 0 {
                     return Err("unavailable x87 status at return");
                 }
                 let cleanup = if i.code() == Code::Retnd {
@@ -942,7 +997,9 @@ impl State {
                 && i.op0_register() == Register::ECX
                 && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory))
             .then(|| i.next_ip32());
-            if i.mnemonic() == M::Push {
+            if cx.blocks && machine::saves_register(i, &b.state) {
+                pushed = 0;
+            } else if i.mnemonic() == M::Push {
                 if pushed == 0 {
                     push_start = pc;
                 }
@@ -959,6 +1016,7 @@ impl State {
             }
             pc = i.next_ip32();
         };
+        cx.leave_level();
         Ok(Block { ops: b.ops, exit })
     }
 }
@@ -1036,6 +1094,8 @@ enum Flags {
     Computed(carry::Computed),
     Multiply(Value),
     Carry(bool),
+    /// CF, PF, ZF, SF and OF as separate values. None is undefined.
+    Bits([Option<Value>; 5]),
 }
 
 #[derive(Clone, Copy)]
@@ -1211,6 +1271,7 @@ impl Builder {
             Flags::Integer(f) | Flags::Increment(f, _) => f,
             Flags::Float(a, b) => return self.float_condition(cc, a, b),
             Flags::Computed(f) => return f.condition(self, cc),
+            Flags::Bits(f) => return self.bits_condition(f, cc),
             Flags::X87Status(a, b) => {
                 // SAHF copies C0, C2 and C3 into CF, PF and ZF. SF and
                 // the previous OF are outside the status projection.

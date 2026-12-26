@@ -140,7 +140,7 @@ pub(super) fn analyse(
             operation: None,
             message,
         })?;
-    block(
+    let mut plan = block(
         &f.body,
         &inputs,
         &mut vec![],
@@ -152,7 +152,12 @@ pub(super) fn analyse(
             loop_slots: None,
             join_arm: false,
         },
-    )
+    )?;
+    if plan.outputs.is_empty() {
+        // Every path diverges. Keep the ordinary signature for its callers.
+        plan.outputs.push(Type::U32);
+    }
+    Ok(plan)
 }
 
 type Check = Result<Type, &'static str>;
@@ -478,13 +483,6 @@ fn block(
                     ..links
                 },
             )?;
-            if child.outputs.is_empty() {
-                return Err(Error {
-                    path: path.clone(),
-                    operation: None,
-                    message: "loop has no return path",
-                });
-            }
             (child.outputs.clone(), vec![child])
         }
         Exit::Continue(values) => {

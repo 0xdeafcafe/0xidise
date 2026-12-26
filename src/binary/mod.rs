@@ -76,6 +76,8 @@ pub struct Translation {
     /// When a caller consumes a changed register, its callee returns a
     /// tuple. The first field is EAX, followed by these registers in order.
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
+    /// Entries whose last result is ESP after RET. They run inside a live frame.
+    pub stack_results: BTreeSet<u32>,
     /// Every discovered entry that was not translated, with its first blocker.
     pub skipped: BTreeMap<u32, &'static str>,
 }
@@ -526,6 +528,15 @@ pub fn translate_with_externals(
     translate_impl(bytes, profile, external, None)
 }
 
+/// Discovery and lowering without linking or naming.
+#[cfg(test)]
+fn lower_only(bytes: &[u8], profile: &Profile) -> Result<(), String> {
+    let image = Image::parse(bytes)?;
+    let slots = Externals::default().resolve(&image, profile)?;
+    let discovery = image.discover(&profile.analysis)?;
+    calls::lower(&discovery, profile, &slots, &image).map(drop)
+}
+
 fn translate_impl(
     bytes: &[u8],
     profile: &Profile,
@@ -556,6 +567,7 @@ fn translate_impl(
         blocked_by,
         skipped,
         extra_registers,
+        stack_results,
     } = calls::lower(&discovery, profile, &slots, &image)?;
     let controls = discovery
         .code
@@ -596,14 +608,15 @@ fn translate_impl(
         );
     }
     let roots = functions.keys().copied().collect::<Vec<_>>();
-    let mut linker = calls::linker(profile, &host_reasons);
+    let mut linker = calls::linker(profile, &host_reasons, &stack_results);
     if profile.analysis.structural_recovery {
         linker = linker.with_structural_recovery(&discovery.index);
     }
     let graph = linker
         .with_symbols(symbols)
         .link_named(roots, |id| {
-            Ok(functions.remove(&id).map(|f| (f, Some(STACK))))
+            let layout = (!stack_results.contains(&id)).then_some(STACK);
+            Ok(functions.remove(&id).map(|f| (f, layout)))
         })
         .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
     let reached: BTreeSet<_> = graph
@@ -652,6 +665,7 @@ fn translate_impl(
         blocked_at,
         blocked_by,
         extra_registers,
+        stack_results,
         skipped,
     })
 }

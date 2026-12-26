@@ -1654,6 +1654,8 @@ mod packed;
 #[path = "binary/segments.rs"]
 mod segments;
 
+#[path = "binary/block_loops.rs"]
+mod block_loops;
 #[path = "binary/boundary_report.rs"]
 mod boundary_report;
 #[path = "binary/bridge.rs"]

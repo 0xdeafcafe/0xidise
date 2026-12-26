@@ -49,8 +49,11 @@ mod views;
 pub use concepts::Concept;
 /// Validate the frame and report which incoming slots can affect any
 /// projected result or effect, before link-time argument elimination.
-pub(crate) fn checked_inputs(f: &Function, stack: StackLayout) -> Result<Vec<usize>, Error> {
-    let mut uses = validate::analyse(f, Some(stack), &Linker::default(), false)?.uses;
+pub(crate) fn checked_inputs(
+    f: &Function,
+    stack: impl Into<Option<StackLayout>>,
+) -> Result<Vec<usize>, Error> {
+    let mut uses = validate::analyse(f, stack.into(), &Linker::default(), false)?.uses;
     uses.truncate(f.inputs.len());
     Ok(uses)
 }
@@ -416,7 +419,7 @@ pub enum Exit {
 }
 
 impl Exit {
-    fn child_slots(&self) -> usize {
+    pub(crate) fn child_slots(&self) -> usize {
         match self {
             Self::Loop { initial, .. } => initial.len(),
             Self::Join { yes, .. } => {

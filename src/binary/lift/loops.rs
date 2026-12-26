@@ -29,6 +29,9 @@ impl Builder {
         depth: usize,
         cx: &mut Context<'_>,
     ) -> Result<Exit> {
+        if cx.blocks {
+            return self.repeat_block(op, code, next, path, depth, cx);
+        }
         let Some(region) = self.state.region else {
             return self.state.repeat(op, code, next, path, depth, cx);
         };
@@ -50,6 +53,37 @@ impl Builder {
         let yes = Block {
             ops: step.ops,
             exit: region.resume(step.state, pc)?,
+        };
+        self.state.regs[1] = 0u32.into();
+        let no = self.state.block(code, next, path, depth + 1, cx)?;
+        Ok(Exit::Branch {
+            condition,
+            yes: Box::new(yes),
+            no: Box::new(no),
+        })
+    }
+
+    fn repeat_block(
+        &mut self,
+        op: (bool, Type),
+        code: &BTreeMap<u32, Instruction>,
+        next: u32,
+        path: BTreeSet<u32>,
+        depth: usize,
+        cx: &mut Context<'_>,
+    ) -> Result<Exit> {
+        let pc = cx.pc;
+        let count = self.state.regs[1];
+        let condition = self.bin(B::Ne, count, 0u32.into());
+        let mut step = Builder {
+            state: self.state,
+            ops: vec![],
+        };
+        step.transfer(op.0, op.1);
+        step.state.regs[1] = step.bin(B::Sub, count, 1u32.into());
+        let yes = Block {
+            exit: cx.enter_block(&mut step, code, (pc, false))?,
+            ops: step.ops,
         };
         self.state.regs[1] = 0u32.into();
         let no = self.state.block(code, next, path, depth + 1, cx)?;
