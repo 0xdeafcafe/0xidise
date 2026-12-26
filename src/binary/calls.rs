@@ -806,7 +806,12 @@ fn infer_cleanup(
 // independently of arithmetic support. An unresolved exit, differing cleanup
 // or exhausted budget rules the bridge out. This is a contract for the host
 // to check on return, not proof that the callee actually balances its stack.
-fn return_cleanup(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<u16> {
+pub(super) fn return_cleanup(
+    d: &Discovery,
+    target: u32,
+    profile: &Profile,
+    image: &Image<'_>,
+) -> Option<u16> {
     use iced_x86::{Code, FlowControl};
     let mut seen = BTreeSet::new();
     let mut work = vec![target];

@@ -32,6 +32,7 @@ impl Action {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Step {
     pub load: usize,
     pub result: usize,

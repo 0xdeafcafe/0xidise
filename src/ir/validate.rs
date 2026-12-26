@@ -2,6 +2,7 @@ use super::stack::Frame;
 use super::*;
 use std::collections::BTreeSet;
 
+#[derive(Clone)]
 pub(super) struct Plan {
     pub learned_cleanup: bool,
     pub structure: bool,
@@ -15,6 +16,9 @@ pub(super) struct Plan {
     pub locals: std::collections::BTreeMap<usize, &'static str>,
     pub fields: std::collections::BTreeMap<usize, views::Site>,
     pub labels: std::collections::BTreeMap<usize, views::Label>,
+    pub contract: Option<std::sync::Arc<crate::signatures::Contract>>,
+    /// Inputs emitted with a shared handle type. Set on the root plan only.
+    pub nominal: std::collections::BTreeMap<usize, String>,
     pub frame: Option<Frame>,
     pub types: Vec<Type>,
     pub uses: Vec<usize>,
@@ -641,6 +645,8 @@ fn block(
         locals: Default::default(),
         fields: Default::default(),
         labels: Default::default(),
+        contract: None,
+        nominal: Default::default(),
         frame,
         uses: vec![0; types.len()],
         types,

@@ -279,6 +279,7 @@ impl Graph {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Recovery {
     pub name: &'static str,
     pub args: BTreeMap<usize, &'static str>,

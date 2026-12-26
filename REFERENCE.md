@@ -390,6 +390,32 @@ Each command calls the same generated function, which returns `Query(32, -1) + 1
 
 Use `hooks.on_query.unbind()` to remove a handler and `hooks.on_query.fallback = None` to remove the fallback. The host writes missing-call arguments to stderr only when using a fallback. Pass a different writer to `Hooks::with_log(memory, writer)` to redirect or discard them. Logging is best effort. A fallback cannot initialise output buffers, produce resources or guarantee the caller can continue. [Faults and handler errors](tests/externals.rs) always propagate.
 
+### C++ signatures
+
+Got static symbols for your own build? Pass `--signatures symbols.tsv`. Each row holds the entry in hex, the object file, the decorated name and the undecorated signature, separated by tabs. The file is read from the path you give and nothing from it is stored in the tool. Leave the option out and the export is exactly what the tool recovers by itself.
+
+A signature supplies names, interface types and file placement. The [parser](src/signatures/parse.rs) reads the text, and the [contract](src/signatures/contract.rs) turns it into an x86 interface. The code always wins. If the return cleanup, stack reads, incoming registers or x87 result disagree with the symbol, the function keeps the interface the lifter found.
+
+| File | What's in it |
+|---|---|
+| `conflicts.tsv` | One row per disagreement: the address, the symbol's view, the code's view and a resolution. Whole-program optimisation often moves arguments into registers. When exactly one placement fits, `resolution` names the registers and the function still gets a typed interface. Otherwise it says `unresolved`, and only the name and module are used. |
+| `signatures.tsv` | What happened to every row. |
+| `renames.tsv` | The original spelling behind each Rust type, module and function. |
+| `types.tsv` | Each shared type with its crate, recovered fields and users. |
+
+Names follow Rust conventions:
+
+* `c_paint_set` becomes `PaintSet`, a handle holding a guest address. When two types would clash, the prefix letter moves to the end, as in `BoxC` and `BoxS`. An enumeration is an integer newtype. Its variants aren't in the symbols, so none are listed.
+* Members go in an `impl` on the class handle, without the class name repeated. A constructor is `new`, or `new_with_...` when overloaded, and takes the address to initialise. A destructor is `dispose`. Operators use the method of the matching trait, such as `eq` or `index`.
+* `T const *` and `T const &` arrive as `&T`, other pointers as `&mut T`. These describe the C++ declaration. They don't prove the guest memory is unaliased. `char const *` is a `GuestCStr`, `wchar_t const *` a `GuestWideStr` and `void *` a `GuestPointer`.
+* Parameters are named after their type, with a number on repeats. A function name gets its address only when it would collide.
+
+Each lifted body keeps its machine registers and `stack` argument, so replay works as before. The [typed entry point](src/ir/project/typed.rs) next to it writes the arguments and return address into a `Frame`, as a guest caller would, and runs that body. Free functions have theirs in `<module>_api`. Functions with a known module are placed by that module and pooled by subsystem. Subsystems that call each other in a cycle share the `engine` crate, because Cargo can't build cyclic crates.
+
+Every recovered view of one named type is merged into it as offset accessors. If bodies disagree about a field's width, the most common one gets the accessor and the rest stay plain reads and writes.
+
+No symbol reaches a bundled model. Field roles come from a separate recovery without signatures, and functions with a known module stay out of learned grouping. `--signatures` can't be combined with `--linux-runner`.
+
 ### Reloading fallbacks
 
 Call `hooks.reload_fallbacks(&text)?` between calls. Your host controls when it reads the file. The [parser](src/binary/hooks.rs) accepts one rule per line.

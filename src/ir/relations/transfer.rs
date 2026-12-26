@@ -10,6 +10,7 @@ struct Field {
     extend: Option<Cast>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Transfer {
     pub first: usize,
     pub lookup: Option<usize>,

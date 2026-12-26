@@ -154,6 +154,7 @@ mod tests {
             functions: BTreeMap::from([(1, &named), (2, &other), (3, &other), (4, &other)]),
             views: views.iter().rev().collect(),
             shared_views: BTreeMap::new(),
+            types: BTreeMap::new(),
             sections: BTreeMap::from([
                 (1, "ignored".into()),
                 (2, "points".into()),

@@ -438,11 +438,10 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
 fn fresh_name(prefix: &str, scope: &[Option<Expr>]) -> String {
     let mut name = prefix.to_owned();
     let mut n = 2;
-    while scope
-        .iter()
-        .flatten()
-        .any(|e| e.text == name || e.view.as_ref() == Some(&name))
-    {
+    while scope.iter().flatten().any(|e| {
+        // A shared handle appears in expressions as its address, `name.0`.
+        e.text.strip_suffix(".0").unwrap_or(&e.text) == name || e.view.as_ref() == Some(&name)
+    }) {
         name = format!("{prefix}_{n}");
         n += 1;
     }
@@ -943,6 +942,14 @@ fn block(
             }
         }
     }
+    // A symbol names this stack argument, wherever the body reads it.
+    let parameter = |op: Op, ty: Type| {
+        let Op::Load { address, .. } = op else {
+            return None;
+        };
+        let n = plan.frame.as_ref()?.argument(address, ty.bits() / 8)?;
+        plan.contract.as_ref()?.stack_word(n)
+    };
     let addresses: std::collections::BTreeMap<_, _> = plan
         .labels
         .iter()
@@ -1076,7 +1083,8 @@ fn block(
                     name
                 } else {
                     let base = base.text;
-                    let name = fresh_name(&format!("{base}_view"), &scope);
+                    let stem = base.strip_suffix(".0").unwrap_or(&base);
+                    let name = fresh_name(&format!("{stem}_view"), &scope);
                     let ty = label
                         .and_then(|l| l.owner.clone())
                         .unwrap_or_else(|| site.name());
@@ -1414,11 +1422,25 @@ fn block(
             scope.push(Some(expr));
             continue;
         }
+        let argument = parameter(op, ty).filter(|_| load);
+        if matches!(op, Op::Load { ty: Type::U32, .. })
+            && plan.uses[i] != 0
+            && !records.contains_key(&i)
+            && let Some((p, name)) = argument.and_then(|p| Some((p, p.shape.nominal()?)))
+        {
+            let binding = fresh_name(&p.name, &scope);
+            writeln!(out, "{indent}let {binding} = {name}({});", expr.text).unwrap();
+            expr.text = format!("{binding}.0");
+            scope.push(Some(expr));
+            continue;
+        }
         if matches!(op, Op::Load { ty: Type::U32, .. })
             && let Some(view) = records.get(&i)
             && !compact.table_slots.contains_key(&i)
         {
-            let prefix = if plan.lookups.contains_key(&index) {
+            let prefix = if let Some(p) = argument {
+                p.name.as_str()
+            } else if plan.lookups.contains_key(&index) {
                 "entry"
             } else {
                 "record"
@@ -1460,8 +1482,9 @@ fn block(
                     || (!plan.structure && location.is_some())
                     || (expr.text.len() > 56 && !ordered.contains_key(&i))))
         {
-            let prefix = (load && compact.handles.contains(&i))
-                .then_some("handle")
+            let prefix = argument
+                .map(|p| p.name.as_str())
+                .or_else(|| (load && compact.handles.contains(&i)).then_some("handle"))
                 .or_else(|| compact.table_slots.contains_key(&i).then_some("table_slot"))
                 .or_else(|| plan.argument_roles.get(&index).map(|role| role.name()))
                 .or_else(|| plan.lookups.contains_key(&index).then_some("entry"))
@@ -1753,6 +1776,8 @@ fn block(
                         let arg = resolve(arguments[i], &scope);
                         if ty == Type::Bool {
                             format!("{} != 0", arg.atom())
+                        } else if let Some(name) = link.nominal.get(&i) {
+                            format!("{name}({})", arg.text)
                         } else {
                             arg.text
                         }
@@ -2109,12 +2134,21 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     let handle = handle.next().filter(|first| {
         handle.all(|i| i == *first) && !f.inputs.iter().any(|(name, _)| name == "handle")
     });
+    let mut bindings = std::collections::BTreeMap::new();
     for (i, (name, ty)) in f.inputs.iter().enumerate() {
-        let name = if handle == Some(i)
+        let symbol = plan
+            .contract
+            .as_ref()
+            .filter(|_| plan.transform.is_none())
+            .and_then(|c| c.register(i));
+        let name = if let Some(p) = symbol {
+            p.name.clone()
+        } else if handle == Some(i)
             && matches!(
                 name.as_str(),
                 "eax" | "ecx" | "edx" | "ebx" | "ebp" | "esi" | "edi"
-            ) {
+            )
+        {
             "handle".to_string()
         } else {
             name.clone()
@@ -2126,16 +2160,36 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
                 .transform
                 .as_ref()
                 .map_or(name.as_str(), |t| t.args[&i]);
-            args.push(format!("{mutable}{name}: {}", ty.rust()));
+            let shared = plan.nominal.get(&i);
+            if let Some(shared) = shared {
+                bindings.insert(name.to_owned(), shared.clone());
+            }
+            args.push(format!(
+                "{mutable}{name}: {}",
+                shared.map_or(ty.rust(), String::as_str)
+            ));
         }
+        let shared = plan.nominal.get(&i).filter(|_| plan.uses[i] > 0);
         scope.push(Some(Expr {
-            text: name.clone(),
+            text: if shared.is_some() {
+                format!("{name}.0")
+            } else {
+                name.clone()
+            },
             ty: *ty,
             atomic: true,
             float: None,
             signed: None,
             inverse: None,
-            view: None,
+            view: symbol
+                .filter(|p| {
+                    shared.is_some()
+                        && matches!(p.shape, crate::signatures::Shape::Handle(_))
+                        && !crate::signatures::PRIMITIVES
+                            .iter()
+                            .any(|(name, _)| Some(*name) == p.shape.nominal())
+                })
+                .map(|p| p.name.clone()),
         }));
     }
     let ret = match plan.outputs.as_slice() {
@@ -2255,6 +2309,13 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         );
     }
     source.push('}');
+    if let Some(contract) = &plan.contract {
+        source = format!(
+            "/// `{}`\n{}",
+            contract.text,
+            contracts::tidy(source, &bindings)
+        );
+    }
     fn collect(plan: &Plan, targets: &mut Vec<u32>) {
         if let Some(link) = &plan.link {
             targets.push(link.target)

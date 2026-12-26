@@ -4,6 +4,7 @@ mod clusters;
 mod domains;
 mod families;
 mod ownership;
+mod typed;
 mod view_files;
 mod wiring;
 use super::{HOST_SOURCE, LinkedGraph, MEMORY_SOURCE, RecoveredStruct, RustFunction, symbols};
@@ -31,6 +32,8 @@ struct Unit<'a> {
     // Original page in a fallback crate, or the head of a small island.
     pages: BTreeMap<u32, u32>,
     sections: BTreeMap<u32, String>,
+    /// Shared guest types defined here, with the module holding their methods.
+    types: BTreeMap<&'a str, &'a str>,
 }
 
 #[derive(Default)]
@@ -159,7 +162,17 @@ impl LinkedGraph {
             }
         }
         let grouped = match index {
-            Some(index) => super::islands::group::combine(islands, index, &shared, report),
+            Some(index) => super::islands::group::combine(
+                islands,
+                index,
+                &shared,
+                |f| {
+                    f.symbol
+                        .split_once("::")
+                        .is_some_and(|(module, _)| self.homes.contains_key(module))
+                },
+                report,
+            ),
             None => islands.into_iter().map(|i| (i, false)).collect(),
         };
         for (island, learned) in grouped {
@@ -214,6 +227,8 @@ impl LinkedGraph {
                     .filter(|v| !folded.contains(v.name.as_str())),
             );
         }
+        let fallback = super::StringIndex::default();
+        let index = index.or((!self.homes.is_empty()).then_some(&fallback));
         Ok(match index {
             Some(index) => {
                 domains::arrange(self, units, index, &shared, &pages, dependencies, clusters)
@@ -271,6 +286,15 @@ impl LinkedGraph {
                     files.add(path, contents.clone());
                 }
             }
+        }
+        let type_homes: typed::Homes<'_> = units
+            .iter()
+            .flat_map(|(name, unit)| unit.types.keys().map(move |&ty| (ty, name.as_str())))
+            .collect();
+        if !self.types.is_empty() {
+            runtime.push_str(super::FRAME_SOURCE);
+            runtime.push_str("\npub mod types;\n");
+            typed::shared(self, &type_homes, &mut files);
         }
         let shared_views: BTreeMap<_, _> = units
             .values()
@@ -386,7 +410,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
                 imports.len()
             )
             .unwrap();
-            unit.write(name, imports, &mut files);
+            unit.write(name, imports, self, &type_homes, &mut files);
         }
         if let Some(shared_uses) = incoming.get("shared") {
             let mut ranked: Vec<_> = shared_uses.iter().collect();
@@ -429,6 +453,19 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
         }
         files.add("index.tsv", index);
         ownership::write_fields(self, &mut files, &mut readme);
+        if !self.types.is_empty() {
+            let named = self.contracts.len();
+            writeln!(readme, "\n{} of {named} functions with a confirmed C++ signature have a typed entry point: methods on the class handle, or functions in a module ending in `_api`. Each one lays out the guest call from a `Frame` and runs the lifted body. [Shared types](types.tsv) lists every handle and enumeration. [Conflicts](conflicts.tsv) lists signatures the code contradicts.", files.typed.len()).unwrap();
+            files.add("types.tsv", typed::report(self, &type_homes));
+            let rows = files
+                .typed
+                .iter()
+                .fold(String::from("entry\n"), |mut out, id| {
+                    writeln!(out, "{id:08x}").unwrap();
+                    out
+                });
+            files.add("typed_entries.tsv", rows);
+        }
         if let Some(matches) = matches {
             let mut rows =
                 String::from("reference\tpriority\ttarget\tscore\tsymbol\tcrate\tfile\tline\n");
@@ -606,6 +643,8 @@ fn manifest(name: &str) -> String {
 struct Files {
     source: BTreeMap<String, String>,
     index: BTreeMap<u32, (String, String, usize)>,
+    /// Functions with a typed entry point.
+    typed: BTreeSet<u32>,
 }
 
 impl Files {
@@ -646,11 +685,20 @@ fn view_source(view: &RecoveredStruct, visibility: &str) -> String {
 }
 
 impl Unit<'_> {
-    fn write(&self, name: &str, imports: BTreeMap<u32, (&str, &str)>, files: &mut Files) {
+    fn write(
+        &self,
+        name: &str,
+        imports: BTreeMap<u32, (&str, &str)>,
+        graph: &LinkedGraph,
+        type_homes: &typed::Homes<'_>,
+        files: &mut Files,
+    ) {
         let dir = format!("crates/{name}");
         let mut manifest = manifest(&format!("ox_{name}"));
         let mut lib = String::new();
+        let types = typed::dependencies(self, graph, name, type_homes);
         let runtime = !self.shared_views.is_empty()
+            || !graph.types.is_empty()
             || self.functions.values().any(|f| {
                 f.divides
                     || f.writes_memory
@@ -661,13 +709,13 @@ impl Unit<'_> {
                     || f.uses_float32()
                     || f.uses_extended()
             });
-        if runtime || !imports.is_empty() {
+        if runtime || !imports.is_empty() || !types.is_empty() {
             manifest.push_str("\n[dependencies]\n");
         }
         if runtime {
             manifest.push_str("ox_runtime = { path = \"../runtime\" }\n");
         }
-        let mut deps = BTreeSet::new();
+        let mut deps = types;
         let mut paths = BTreeSet::new();
         for &(owner, symbol) in imports.values() {
             deps.insert(owner);
@@ -703,7 +751,10 @@ impl Unit<'_> {
                     .flat_map(|v| v.fields.iter().filter_map(|f| f.pointee.as_deref()))
                     .collect::<BTreeSet<_>>();
                 for child in children {
-                    if !chunk.iter().any(|v| v.name == child) {
+                    if graph.types.contains_key(child) {
+                        writeln!(source, "use {};", typed::import(child, name, type_homes))
+                            .unwrap();
+                    } else if !chunk.iter().any(|v| v.name == child) {
                         writeln!(source, "use super::{child};").unwrap();
                     }
                 }
@@ -751,12 +802,13 @@ impl Unit<'_> {
                     format!("part_{head:08x}")
                 };
                 let file = if let Some(topic) = topic {
+                    let area = graph.homes.get(topic).map_or("modules", String::as_str);
                     if start == 0 && end == functions.len() {
-                        let file = format!("modules/{topic}.rs");
+                        let file = format!("{area}/{topic}.rs");
                         writeln!(lib, "#[path = {file:?}]\npub mod {topic};").unwrap();
                         file
                     } else {
-                        let file = format!("modules/{topic}/{page}.rs");
+                        let file = format!("{area}/{topic}/{page}.rs");
                         writeln!(lib, "#[path = {file:?}]\nmod {page};").unwrap();
                         pages.push(page);
                         file
@@ -819,6 +871,9 @@ impl Unit<'_> {
                     } else if f.writes_memory && !f.uses_wide_memory {
                         uses.insert("::ox_runtime::Memory".to_owned());
                     }
+                    for ty in super::contracts::mentioned(&f.source, &graph.types) {
+                        uses.insert(typed::import(ty, name, type_homes));
+                    }
                     for v in owners.get(&id).into_iter().flatten() {
                         if f.uses_view(v) {
                             let path = if self.shared_views.contains_key(v) {
@@ -878,6 +933,7 @@ impl Unit<'_> {
                 }
             }
         }
+        typed::write(self, name, graph, type_homes, &mut lib, files);
         files.add(&format!("{dir}/src/lib.rs"), lib);
     }
 }

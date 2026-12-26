@@ -576,7 +576,7 @@ mod tests {
     #[test]
     fn members_keep_class_access_and_qualifiers() {
         let s = parse(
-            "public: virtual void __thiscall c_outer::c_shape::paint(struct s_point const &, union u_colour &, enum e_mode) const",
+            "public: virtual void __thiscall c_outer::c_shape::paint(struct s_point const &, union u_colour &, enum e_gloss) const",
         )
         .unwrap();
         assert_eq!(s.class.as_deref(), Some("c_outer::c_shape"));
@@ -587,7 +587,7 @@ mod tests {
             [
                 pointer(Type::Named(Kind::Struct, "s_point".into()), true, true),
                 pointer(Type::Named(Kind::Union, "u_colour".into()), false, true),
-                Type::Named(Kind::Enum, "e_mode".into()),
+                Type::Named(Kind::Enum, "e_gloss".into()),
             ]
         );
         assert!(

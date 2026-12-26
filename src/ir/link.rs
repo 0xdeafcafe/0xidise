@@ -28,6 +28,7 @@ pub(super) struct Signature {
     pub symbol: String,
     pub from_module: bool,
     pub parameters: Vec<(usize, Type)>,
+    pub nominal: BTreeMap<usize, String>,
     pub outputs: Vec<Type>,
     pub depth: usize,
     pub reads: bool,
@@ -59,6 +60,14 @@ pub struct LinkedGraph {
     pub host_sites: BTreeSet<(u32, u32)>,
     /// Emit these address views once in the same module as the functions.
     pub structs: Vec<RecoveredStruct>,
+    /// Interfaces whose symbol agrees with the lifted code.
+    pub contracts: BTreeMap<u32, std::sync::Arc<crate::signatures::Contract>>,
+    /// Signatures rejected because the code disagrees.
+    pub conflicts: BTreeMap<u32, Conflict>,
+    /// Shared types named by signatures, with accessors recovered from uses.
+    pub types: BTreeMap<String, Nominal>,
+    /// Subsystem directory of each module named by a symbol.
+    pub homes: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,6 +427,9 @@ impl Linker {
             }
         }
         if style != Style::Raw {
+            if style == Style::Named {
+                contracts::settle(&mut graph, &mut bodies, &self.symbols);
+            }
             graph.structs = views::recover(
                 &mut bodies,
                 (style == Style::Named).then_some(&self.symbols),
@@ -427,6 +439,7 @@ impl Linker {
                     relations::recover(&mut graph, &mut bodies, &pending.symbols, context);
                     tables::recover(&mut graph, &mut bodies, &pending.symbols);
                 }
+                contracts::define_types(&mut graph, &self.symbols);
                 let mut used: BTreeSet<_> =
                     self.definitions.values().map(Signature::name).collect();
                 for (id, body, plan) in &mut bodies {
@@ -437,9 +450,10 @@ impl Linker {
                     let symbol = match path {
                         Some(path) if used.insert(path.clone()) => path,
                         Some(path)
-                            if plan.transfer.is_some()
-                                && (path.ends_with("::copy_fields")
-                                    || path.ends_with("::write_record")) =>
+                            if self.symbols.signed(*id)
+                                || plan.transfer.is_some()
+                                    && (path.ends_with("::copy_fields")
+                                        || path.ends_with("::write_record")) =>
                         {
                             let mut unique = format!("{path}_{id:08x}");
                             while !used.insert(unique.clone()) {
@@ -451,7 +465,10 @@ impl Linker {
                     };
                     self.symbols
                         .annotate(&body.body, plan, symbol.contains("::"));
-                    pending.definitions.get_mut(id).unwrap().symbol = symbol;
+                    let definition = pending.definitions.get_mut(id).unwrap();
+                    definition.symbol = symbol;
+                    plan.nominal = contracts::typed_inputs(body, plan);
+                    definition.nominal.clone_from(&plan.nominal);
                 }
             }
             for (id, body, plan) in bodies {
@@ -460,6 +477,7 @@ impl Linker {
                     emit::render(&body, &plan, &pending.definitions[&id].name()),
                 );
             }
+            contracts::index_users(&mut graph);
         }
         *self = pending;
         Ok(graph)
@@ -514,6 +532,7 @@ impl Linker {
         }
         let signature = Signature {
             target,
+            nominal: BTreeMap::new(),
             symbol: format!("sub_{target:08x}"),
             from_module: false,
             outputs: plan.outputs.clone(),

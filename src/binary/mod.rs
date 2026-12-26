@@ -80,6 +80,8 @@ pub struct Translation {
     pub stack_results: BTreeSet<u32>,
     /// Every discovered entry that was not translated, with its first blocker.
     pub skipped: BTreeMap<u32, &'static str>,
+    /// Symbol table used for names, interface types and file placement.
+    pub signatures: Option<std::sync::Arc<crate::signatures::Table>>,
 }
 
 impl Translation {
@@ -121,6 +123,11 @@ impl Translation {
             }
             reports.push(("proposals.tsv", rows));
         }
+        if let Some(table) = &self.signatures {
+            reports.push(("conflicts.tsv", self.graph.conflict_report(table)));
+            reports.push(("signatures.tsv", self.signature_report(table)));
+            reports.push(("renames.tsv", self.graph.rename_report(table)));
+        }
         if self.profile.analysis.frame_blocks {
             let mut rows = String::from("entry\towner\tdepth_bytes\thost\tsymbol\n");
             for (&id, &(owner, depth)) in &self.frame_blocks {
@@ -154,6 +161,28 @@ impl Translation {
             matches,
             self.runner.as_ref().map(|r| &r.files),
         )
+    }
+
+    /// Outcome of applying the symbol table to every entry it names.
+    fn signature_report(&self, table: &crate::signatures::Table) -> String {
+        let mut out = String::from("entry\tstatus\tsymbol\n");
+        for (id, c) in &table.contracts {
+            let status = match (
+                self.graph.contracts.contains_key(id),
+                self.graph.conflicts.contains_key(id),
+            ) {
+                (true, false) => "applied",
+                (true, true) => "relocated",
+                (false, true) => "conflict",
+                _ if self.skipped.contains_key(id) => "skipped",
+                _ => "not_discovered",
+            };
+            writeln!(out, "{id:08x}\t{status}\t{}::{}", c.module, c.name).unwrap();
+        }
+        for (id, reason) in &table.rejected {
+            writeln!(out, "{id:08x}\tunparsed\t{reason}").unwrap();
+        }
+        out
     }
 
     /// List linked direct host edges and lifted indirect sites before branch folding.
@@ -512,7 +541,7 @@ pub fn translate_linux(
 ) -> Result<Translation, String> {
     let mut runner = runner::generate(bytes)?;
     let mut eligible = BTreeSet::new();
-    let mut result = translate_impl(bytes, profile, external, Some(&mut eligible))?;
+    let mut result = translate_impl(bytes, profile, external, Some(&mut eligible), None)?;
     runner.add_checks(&result, &eligible);
     result.runner = Some(runner);
     Ok(result)
@@ -525,7 +554,18 @@ pub fn translate_with_externals(
     profile: &Profile,
     external: &Externals,
 ) -> Result<Translation, String> {
-    translate_impl(bytes, profile, external, None)
+    translate_impl(bytes, profile, external, None, None)
+}
+
+/// Name and type the interfaces using static symbols. The lifted behaviour is
+/// the same with or without the table. Contradictions go to `conflicts.tsv`.
+pub fn translate_with_signatures(
+    bytes: &[u8],
+    profile: &Profile,
+    external: &Externals,
+    signatures: crate::signatures::Table,
+) -> Result<Translation, String> {
+    translate_impl(bytes, profile, external, None, Some(signatures.into()))
 }
 
 /// Discovery and lowering without linking or naming.
@@ -542,6 +582,7 @@ fn translate_impl(
     profile: &Profile,
     external: &Externals,
     replay: Option<&mut BTreeSet<u32>>,
+    signatures: Option<std::sync::Arc<crate::signatures::Table>>,
 ) -> Result<Translation, String> {
     profile.validate()?;
     let mut image = Image::parse(bytes)?;
@@ -577,6 +618,15 @@ fn translate_impl(
             Some((pc, (format!("{:?}", i.code()), change)))
         })
         .collect();
+    let cleanups = signatures
+        .iter()
+        .flat_map(|table| {
+            functions
+                .keys()
+                .filter(|id| table.contracts.contains_key(id))
+        })
+        .filter_map(|&id| Some((id, calls::return_cleanup(&discovery, id, profile, &image)?)))
+        .collect();
     let mut symbols = Symbols {
         strings: discovery.strings,
         ..Symbols::default()
@@ -589,6 +639,10 @@ fn translate_impl(
         if let Some(h) = calibration.preferred(&ranked) {
             symbols.modules.insert(id, h.module.clone());
         }
+    }
+    if let Some(table) = &signatures {
+        symbols.cleanups = cleanups;
+        symbols.signatures = Some(table.clone());
     }
     for (base, words) in image.data() {
         symbols
@@ -667,5 +721,6 @@ fn translate_impl(
         extra_registers,
         stack_results,
         skipped,
+        signatures,
     })
 }

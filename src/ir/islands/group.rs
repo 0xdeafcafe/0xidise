@@ -5,7 +5,7 @@ use super::{
     features::Model,
     placement::{self, Group, LIMIT, THRESHOLD},
 };
-use crate::ir::StringIndex;
+use crate::ir::{RustFunction, StringIndex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::sync::OnceLock;
@@ -32,6 +32,7 @@ pub(in crate::ir) fn combine<'a>(
     islands: Vec<Island<'a>>,
     index: &StringIndex,
     shared: &BTreeSet<u32>,
+    placed: impl Fn(&RustFunction) -> bool,
     report: &mut String,
 ) -> Vec<(Island<'a>, bool)> {
     writeln!(
@@ -54,6 +55,8 @@ pub(in crate::ir) fn combine<'a>(
         if size < LIMIT
             && topics.len() <= 1
             && topic != Some("labels")
+            // A known module needs no learned group, and its name is not a cue.
+            && !island.functions.values().any(|f| placed(f))
             && !island.functions.keys().any(|&id| index.excluded(id))
         {
             for (ordinal, &id) in island.functions.keys().enumerate() {
