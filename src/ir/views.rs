@@ -86,6 +86,7 @@ fn field_name(role: Option<&str>, offset: u32, repeated: bool) -> String {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Label {
     pub stem: Option<String>,
     pub owner: Option<String>,
@@ -102,6 +103,8 @@ struct Evidence {
     // Field -> fresh base from this particular load. Unknown writes veto
     // a typed relationship, even if a different path dereferences the word.
     pointers: Vec<(Site, Option<Base>)>,
+    // Named guest type of a base. Never join bases of different types.
+    types: BTreeMap<Base, String>,
 }
 
 impl Evidence {
@@ -120,6 +123,15 @@ impl Evidence {
         if self.parents.contains_key(&callee) {
             let a = self.root(caller);
             let b = self.root(callee);
+            match (self.types.get(&a), self.types.get(&b)) {
+                (Some(x), Some(y)) if x != y => return,
+                (Some(ty), None) | (None, Some(ty)) => {
+                    let ty = ty.clone();
+                    self.types.insert(a, ty.clone());
+                    self.types.insert(b, ty);
+                }
+                _ => {}
+            }
             self.parents.insert(a.min(b), a.min(b));
             self.parents.insert(a.max(b), a.min(b));
         }
@@ -132,6 +144,7 @@ impl Evidence {
         outer: &[Option<Site>],
         next: &mut Base,
         reader: bool,
+        symbols: Option<&Symbols>,
     ) {
         let mut scope = outer.to_vec();
         for (index, &op) in body.ops.iter().enumerate() {
@@ -174,7 +187,18 @@ impl Evidence {
                 | Op::CheckTarget { .. }
                 | Op::StoreFence => continue,
                 Op::Intrinsic(op, _) if !op.produces_value() => continue,
-                Op::Load { ty: Type::U32, .. } => {
+                Op::Load {
+                    address,
+                    ty: Type::U32,
+                } => {
+                    if let Some(symbols) = symbols
+                        && let Some(contract) = &plan.contract
+                        && let Some(n) = plan.frame.as_ref().and_then(|f| f.argument(address, 4))
+                        && let Some(p) = contract.stack_word(n)
+                        && let Some(ty) = contracts::record_handle(&p.shape, symbols)
+                    {
+                        self.types.insert(*next, ty.to_owned());
+                    }
                     let s = Site {
                         typed_pointer: false,
                         role: None,
@@ -230,7 +254,7 @@ impl Evidence {
         let outer = scope.len();
         children_with_slots(body, plan, |child, p, slots| {
             scope.resize(outer + slots, None);
-            self.scan(child, p, &scope, next, reader)
+            self.scan(child, p, &scope, next, reader, symbols)
         });
     }
 
@@ -252,14 +276,83 @@ impl Evidence {
                 continue;
             };
             let name = child.name(target);
+            // Shared types cannot depend on a private view.
+            if layouts.get(&parent).is_some_and(|l| l.nominal.is_some()) && child.nominal.is_none()
+            {
+                continue;
+            }
             if let Some(layout) = layouts.get_mut(&parent) {
-                let getter = format!("{}_view", layout.fields[&offset].name);
+                let Some(field) = layout.fields.get(&offset) else {
+                    continue;
+                };
+                let getter = format!("{}_view", field.name);
                 if layout.fields.values().any(|f| f.name == getter) {
                     continue;
                 }
                 layout.fields.get_mut(&offset).unwrap().pointee = Some(name);
             }
         }
+    }
+}
+
+/// Offset and width chosen for each field of a named type.
+#[derive(Default)]
+struct Kept(BTreeMap<Base, BTreeMap<u32, Type>>);
+
+impl Kept {
+    fn accepts(&self, base: Base, offset: u32, ty: Type) -> bool {
+        self.0
+            .get(&base)
+            .is_none_or(|fields| fields.get(&offset) == Some(&ty))
+    }
+}
+
+impl Evidence {
+    /// Gather every base of one named type into a single layout. Bodies can
+    /// disagree about a union or an array. The most used width wins, and the
+    /// other accesses stay as plain guest reads and writes.
+    fn join_types(&mut self, layouts: &mut BTreeMap<Base, Layout>) -> Kept {
+        let mut kept = Kept::default();
+        let mut first = BTreeMap::<String, Base>::new();
+        let bases: Vec<_> = self.parents.keys().copied().collect();
+        for base in bases {
+            let root = self.root(base);
+            let Some(ty) = self.types.get(&root) else {
+                continue;
+            };
+            let head = *first.entry(ty.clone()).or_insert(root);
+            self.parents.insert(root, head);
+        }
+        for (name, &head) in &first {
+            layouts.entry(head).or_default().nominal = Some(name.clone());
+        }
+        let mut counts = BTreeMap::<Base, Vec<(u32, Type, usize)>>::new();
+        for i in 0..self.accesses.len() {
+            let (site, ty, ..) = self.accesses[i];
+            let root = self.root(site.base);
+            if layouts.contains_key(&root) {
+                let rows = counts.entry(root).or_default();
+                match rows.iter_mut().find(|r| (r.0, r.1) == (site.offset, ty)) {
+                    Some(row) => row.2 += 1,
+                    None => rows.push((site.offset, ty, 1)),
+                }
+            }
+        }
+        for (base, mut rows) in counts {
+            rows.sort_by_key(|&(offset, ty, n)| (std::cmp::Reverse(n), offset, ty.bits()));
+            let fields = kept.0.entry(base).or_default();
+            for (offset, ty, _) in rows {
+                let end = |offset: u32, ty: Type| u64::from(offset) + u64::from(ty.bits() / 8);
+                if offset <= i32::MAX as u32
+                    && fields.iter().all(|(&at, &other)| {
+                        end(at, other) <= u64::from(offset) || end(offset, ty) <= u64::from(at)
+                    })
+                {
+                    fields.insert(offset, ty);
+                }
+            }
+        }
+        kept
     }
 }
 
@@ -300,6 +393,7 @@ struct Layout {
     memory: BTreeSet<u32>,
     conflict: bool,
     record: Option<Record>,
+    nominal: Option<String>,
 }
 
 impl Layout {
@@ -334,7 +428,7 @@ impl Layout {
     fn compatible(&self) -> bool {
         let mut end = 0;
         !self.conflict
-            && self.fields.len() >= 2
+            && self.fields.len() >= if self.nominal.is_some() { 1 } else { 2 }
             && self.fields.values().all(|f| {
                 if f.offset < end || f.offset > i32::MAX as u32 {
                     return false;
@@ -383,6 +477,9 @@ impl Layout {
     }
 
     fn name(&self, base: Base) -> String {
+        if let Some(name) = &self.nominal {
+            return name.clone();
+        }
         self.inference
             .as_ref()
             .and_then(LayoutInference::type_name)
@@ -453,6 +550,17 @@ pub(super) fn recover(
     bodies: &mut [(u32, Function, Plan)],
     symbols: Option<&Symbols>,
 ) -> Vec<RecoveredStruct> {
+    // Learned roles come from the tool's own recovery alone. Run it without
+    // signatures, so no symbol can reach a network, then carry them over.
+    let learned = symbols.filter(|s| s.signatures.is_some()).map(|s| {
+        let mut copy = bodies.to_vec();
+        let symbols = Symbols {
+            signatures: None,
+            ..s.clone()
+        };
+        recover(&mut copy, Some(&symbols));
+        copy
+    });
     let mut evidence = Evidence::default();
     // Discovery supplies callee-first order, so forwarding can follow any
     // number of direct links without traversing the guest graph recursively.
@@ -480,11 +588,34 @@ pub(super) fn recover(
                 })
             })
             .collect();
+        if let Some(symbols) = symbols
+            && let Some(contract) = &plan.contract
+        {
+            for (slot, input) in inputs.iter().enumerate() {
+                if input.is_some()
+                    && let Some(p) = contract.register(slot)
+                    && let Some(ty) = contracts::record_handle(&p.shape, symbols)
+                {
+                    evidence.types.insert(Base(*id, slot), ty.to_owned());
+                }
+            }
+        }
         let reader = !plan.writes && !plan.calls && !plan.wide;
-        evidence.scan(&f.body, plan, &inputs, &mut Base(*id, inputs.len()), reader);
+        evidence.scan(
+            &f.body,
+            plan,
+            &inputs,
+            &mut Base(*id, inputs.len()),
+            reader,
+            symbols,
+        );
     }
     let mut layouts = BTreeMap::<Base, Layout>::new();
+    let kept = evidence.join_types(&mut layouts);
     for (s, ty, store, reader) in std::mem::take(&mut evidence.accesses) {
+        if !kept.accepts(evidence.root(s.base), s.offset, ty) {
+            continue;
+        }
         layouts
             .entry(evidence.root(s.base))
             .or_default()
@@ -508,7 +639,11 @@ pub(super) fn recover(
                 }
             }
         }
-        let mut taken = BTreeSet::new();
+        let mut taken: BTreeSet<&str> = symbols
+            .signatures
+            .iter()
+            .flat_map(|t| t.types.keys().map(String::as_str))
+            .collect();
         for (&base, keys) in &hints {
             let Some(layout) = layouts.get_mut(&base) else {
                 continue;
@@ -529,7 +664,7 @@ pub(super) fn recover(
         let mut proposals = BTreeMap::new();
         let mut counts = BTreeMap::<String, usize>::new();
         for (&base, layout) in &layouts {
-            if hints.contains_key(&base) {
+            if hints.contains_key(&base) || layout.nominal.is_some() {
                 continue;
             }
             if let Some(inference) =
@@ -567,6 +702,32 @@ pub(super) fn recover(
             let Some(layout) = layouts.get(&s.base) else {
                 return false;
             };
+            let access = match body.ops[index] {
+                Op::Load { ty, .. } => ty,
+                Op::Store {
+                    value: Value::Slot(i),
+                    ..
+                } => plan.types[i],
+                Op::Store {
+                    value: Value::Literal(ty, _),
+                    ..
+                } => ty,
+                _ => return false,
+            };
+            if layout.fields.get(&s.offset).is_none_or(|f| f.ty != access) {
+                return false;
+            }
+            if let Some(name) = &layout.nominal {
+                plan.labels.insert(
+                    index,
+                    Label {
+                        owner: Some(name.clone()),
+                        stem: None,
+                        field: None,
+                    },
+                );
+                return true;
+            }
             s.record = layout.record;
             if let Some(hint) = &layout.inference {
                 plan.labels.insert(
@@ -588,7 +749,11 @@ pub(super) fn recover(
         apply(&f.body, plan, &mut evidence, &layouts);
     }
     if symbols.is_some() {
-        for ((base, offset), (role, repeated)) in naming::annotate(bodies) {
+        let roles = match &learned {
+            Some(learned) => naming::carry(bodies, learned),
+            None => naming::annotate(bodies),
+        };
+        for ((base, offset), (role, repeated)) in roles {
             if layouts[&base].record.is_some()
                 || layouts[&base]
                     .inference

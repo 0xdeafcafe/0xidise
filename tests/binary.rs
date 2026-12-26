@@ -1667,6 +1667,8 @@ mod float_conversion;
 mod packed;
 #[path = "binary/segments.rs"]
 mod segments;
+#[path = "binary/signatures.rs"]
+mod signatures;
 
 #[path = "binary/block_loops.rs"]
 mod block_loops;

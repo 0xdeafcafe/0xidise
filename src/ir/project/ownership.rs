@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 pub(super) fn write_fields(graph: &super::LinkedGraph, files: &mut Files, readme: &mut String) {
-    if graph.structs.is_empty() {
+    if graph.structs.is_empty() && graph.types.is_empty() {
         return;
     }
     let ids = |set: &BTreeSet<u32>| {
@@ -26,8 +26,13 @@ pub(super) fn write_fields(graph: &super::LinkedGraph, files: &mut Files, readme
     let mut report = String::from(
         "record\toffset\tfield\tstorage\tpointee\tstatus\treader_ids\twriter_ids\treader_crates\twriter_crates\tread_sites\twrite_sites\n",
     );
-    for view in &graph.structs {
-        for field in &view.fields {
+    let records = graph
+        .structs
+        .iter()
+        .map(|v| (&v.name, &v.fields))
+        .chain(graph.types.iter().map(|(name, ty)| (name, &ty.fields)));
+    for (name, fields) in records {
+        for field in fields {
             let status = match field.writers.len() {
                 0 => "read_only",
                 1 => "one_writer",
@@ -36,7 +41,7 @@ pub(super) fn write_fields(graph: &super::LinkedGraph, files: &mut Files, readme
             writeln!(
                 report,
                 "{}\t{:#x}\t{}\t{}\t{}\t{status}\t{}\t{}\t{}\t{}\t{}\t{}",
-                view.name,
+                name,
                 field.offset,
                 field.name,
                 field.ty.rust(),

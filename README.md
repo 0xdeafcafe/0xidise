@@ -213,6 +213,8 @@ hooks.on_query.fallback = Some(-1);
 hooks.on_query.bind(|_, (token, delta)| Ok((token as i32).wrapping_add(delta)));
 ```
 
+Have static C++ symbols for the program? Pass [`--signatures symbols.tsv`](REFERENCE.md#c-signatures) to use their names, types and modules. It's optional, and the code wins any argument.
+
 In the [demo](examples/hooks/run.sh), edit [fallbacks.txt](examples/hooks/fallbacks.txt) and enter `reload examples/hooks/fallbacks.txt`. The next call picks it up without a rebuild. Bound handlers and explicit fallbacks take priority. `strict` clears all three. A fallback only supplies a return value. If the caller expects a buffer to be filled in, you need a handler.
 
 ## What about Xbox Live?

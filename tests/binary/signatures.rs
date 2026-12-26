@@ -1,0 +1,266 @@
+use super::*;
+use oxidise::{
+    binary::{Externals, Profile, Translation, translate_with_signatures},
+    signatures::Table,
+};
+use std::fs;
+
+const ROWS: &str = "\
+entry\tmodule\tmangled\tsignature
+00001000\tshop\t?checkout\tint __cdecl checkout(struct Cart *, struct Item *)
+00001020\tcart\t?add\tpublic: int __thiscall Cart::Add(struct Item *)
+00001040\tshop\t?reset\tvoid __stdcall reset_totals(long, long)
+";
+
+fn image() -> Vec<u8> {
+    let mut image = caller(
+        &[
+            0x8b, 0x44, 0x24, 8, // mov eax,[esp+8]
+            0x8b, 0x4c, 0x24, 4,    // mov ecx,[esp+4]
+            0x50, // push eax
+            0xe8, 18, 0, 0, 0,    // call 1020
+            0xc3, // ret
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x10, // mov edx,[eax]
+            0x89, 0x51, 4, // mov [ecx+4],edx
+            0x8b, 0x50, 8, // mov edx,[eax+8]
+            0x89, 0x51, 12, // mov [ecx+12],edx
+            0x8b, 0x41, 4, // mov eax,[ecx+4]
+            0xc2, 4, 0, // ret 4
+        ],
+    );
+    image[0x140..0x143].copy_from_slice(&[0x31, 0xc0, 0xc3]); // xor eax,eax; ret
+    for (i, entry) in [0x1000, 0x1040, 0x1020, 0x1040, 0x1000]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut image, 0x200 + 4 * i, entry);
+    }
+    image
+}
+
+fn translate_with(rows: &str) -> Translation {
+    translate_with_signatures(
+        &image(),
+        &Profile::default(),
+        &Externals::default(),
+        Table::from_tsv(rows).unwrap(),
+    )
+    .unwrap()
+}
+
+const PLAIN: u64 = 0x748b_0660_c38c_84ed;
+const LEARNED: u64 = 0x81c6_4800_85c3_23b2;
+
+const BUS: &str = r#"
+#[derive(Default, Clone, PartialEq, Debug)]
+struct Bus { words: std::collections::BTreeMap<u32, u32>, log: Vec<(u32, Option<u32>)> }
+impl Memory for Bus {
+    type Error = ();
+    fn read(&mut self, a: u32, w: u8) -> Result<u32, ()> {
+        assert_eq!(w, 4);
+        self.log.push((a, None));
+        Ok(self.words.get(&a).copied().unwrap_or(0))
+    }
+    fn write(&mut self, a: u32, w: u8, x: u32) -> Result<(), ()> {
+        assert_eq!(w, 4);
+        self.log.push((a, Some(x)));
+        self.words.insert(a, x);
+        Ok(())
+    }
+}
+"#;
+
+#[test]
+fn symbols_name_and_type_code_without_changing_it() {
+    let plain = translate(&image()).unwrap();
+    let typed = translate_with(ROWS);
+    assert_eq!(plain.graph.functions.len(), typed.graph.functions.len());
+    for (id, f) in &plain.graph.functions {
+        let other = &typed.graph.functions[id];
+        assert_eq!(f.used_inputs, other.used_inputs);
+        assert_eq!(f.linked_targets, other.linked_targets);
+    }
+    let method = &typed.graph.functions[&0x1020];
+    assert_eq!(method.symbol, "cart::add");
+    assert!(method.source.contains("this: Cart"), "{}", method.source);
+    assert_eq!(typed.graph.functions[&0x1000].symbol, "shop::checkout");
+
+    let run = |t: &Translation| {
+        let test = r#"
+fn main() {
+    let mut bus = Bus::default();
+    for (a, x) in [(0x9004, 0x100), (0x9008, 0x200), (0x200, 7), (0x208, 9)] {
+        bus.words.insert(a, x);
+    }
+    let result = ROOT(0x9000, &mut bus).unwrap();
+    let text = format!("{result:?} {:x?} {:x?}", bus.words, bus.log);
+    std::fs::write(std::env::temp_dir().join("NAME"), text).unwrap();
+}"#;
+        let name = format!(
+            "oxidise-sig-{}-{}",
+            t.graph.contracts.len(),
+            std::process::id()
+        );
+        let test = test
+            .replace("ROOT", &t.graph.functions[&0x1000].symbol)
+            .replace("NAME", &name);
+        common::compile_and_run(&name, &(t.source() + BUS + &test));
+        let out = std::env::temp_dir().join(&name);
+        let text = fs::read_to_string(&out).unwrap();
+        fs::remove_file(out).unwrap();
+        text
+    };
+    let expected = run(&plain);
+    assert!(expected.contains("104"), "{expected}");
+    assert_eq!(expected, run(&typed));
+}
+
+#[test]
+fn contradicted_symbols_are_reported_and_left_out_of_the_interface() {
+    let t = translate_with(ROWS);
+    assert_eq!(
+        t.graph.contracts.keys().copied().collect::<Vec<_>>(),
+        [0x1000, 0x1020]
+    );
+    let conflict = &t.graph.conflicts[&0x1040];
+    assert!(conflict.symbol.contains("8 bytes"), "{}", conflict.symbol);
+    assert!(conflict.code.contains("ret 0"), "{}", conflict.code);
+    assert_eq!(conflict.resolution, None);
+    let plain = translate(&image()).unwrap();
+    let body = |t: &Translation| {
+        let source = &t.graph.functions[&0x1040].source;
+        source.split_once(") ").unwrap().1.to_owned()
+    };
+    assert_eq!(body(&plain), body(&t));
+}
+
+#[test]
+fn repeated_names_gain_the_address_only_on_collision() {
+    let rows = ROWS.replace("reset_totals(long, long)", "checkout(void)");
+    let rows = rows.replace("?reset\tvoid __stdcall", "?again\tvoid __cdecl");
+    let t = translate_with(&rows);
+    let mut names: Vec<_> = [0x1000, 0x1040]
+        .map(|id| t.graph.functions[&id].symbol.clone())
+        .to_vec();
+    names.sort();
+    assert_eq!(names[0], "shop::checkout");
+    assert!(names[1].starts_with("shop::checkout_000010"), "{names:?}");
+}
+
+#[test]
+fn a_workspace_groups_methods_by_class_and_runs_typed_entries() {
+    let t = translate_with(ROWS);
+    let dir = std::env::temp_dir().join(format!("oxidise-signed-{}", std::process::id()));
+    t.write_project(&dir, false).unwrap();
+    let read = |file: &str| fs::read_to_string(dir.join(file)).unwrap();
+    let rows = read("conflicts.tsv");
+    assert_eq!(rows.lines().count(), 2);
+    assert!(rows.contains("\n00001040\t"), "{rows}");
+    assert!(read("signatures.tsv").contains("00001020\tapplied\tcart::add"));
+    let renames = read("renames.tsv");
+    assert!(
+        renames.contains("function\tCart::Add\tcart::add\t00001020"),
+        "{renames}"
+    );
+    let types = read("types.tsv");
+    assert!(types.contains("Cart\tCart\thandle"), "{types}");
+    assert!(types.contains("Item\tItem\thandle"), "{types}");
+    fs::create_dir(dir.join("examples")).unwrap();
+    let test = r#"
+use ox_runtime::{Frame, Memory, types::Item};
+use oxidised::Cart;
+fn main() {
+    let mut raw = Bus::default();
+    for (a, x) in [(0x9004, 0x100), (0x9008, 0x200), (0x200, 7), (0x208, 9)] {
+        raw.words.insert(a, x);
+    }
+    let mut typed = Bus::default();
+    typed.words = raw.words.clone();
+    typed.words.remove(&0x9004);
+    typed.words.remove(&0x9008);
+    raw.words.insert(0x9000, 0x1234);
+    let expected = oxidised::shop::checkout(0x9000, &mut raw).unwrap();
+    let frame = Frame { stack: 0x900c, return_address: 0x1234, ..Default::default() };
+    let result = oxidised::shop_api::checkout(&mut Cart(0x100), &mut Item(0x200), &frame, &mut typed).unwrap();
+    assert_eq!(result as u32, expected);
+    assert_eq!(raw.words, typed.words);
+}"#;
+    fs::write(dir.join("examples/check.rs"), BUS.to_owned() + test).unwrap();
+    assert!(
+        std::process::Command::new(env!("CARGO"))
+            .args(["run", "--quiet", "--offline", "--example", "check"])
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn renaming_every_symbol_changes_no_learned_output() {
+    let words = [
+        ("Cart", "Tram"),
+        ("Item", "Fare"),
+        ("item", "fare"),
+        ("cart", "tram"),
+        ("shop", "yard"),
+        ("checkout", "dispatch"),
+    ];
+    let swap = |text: &str| {
+        words
+            .iter()
+            .fold(text.to_owned(), |text, (a, b)| text.replace(a, b))
+    };
+    let (a, b) = (translate_with(ROWS), translate_with(&swap(ROWS)));
+    for (id, f) in &a.graph.functions {
+        assert_eq!(swap(&f.source), b.graph.functions[id].source);
+    }
+}
+
+fn digest(dir: &std::path::Path, root: &std::path::Path, hash: &mut u64) {
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            digest(&path, root, hash);
+            continue;
+        }
+        let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+        for &byte in name.as_bytes().iter().chain(&fs::read(&path).unwrap()) {
+            *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+}
+
+#[test]
+fn without_signatures_an_export_is_unchanged() {
+    // Digests of the exports written before signatures existed (833b7dc). Update
+    // them only with a deliberate change to the tool's own recovery.
+    // Last updated for Memory::atomic and the wide host form in the runtime.
+    for (config, expected) in [
+        ("", PLAIN),
+        ("[analysis]\nstructural_recovery=true", LEARNED),
+    ] {
+        let t =
+            oxidise::binary::translate_with_profile(&image(), &Profile::from_toml(config).unwrap())
+                .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "oxidise-plain-{}-{}",
+            config.len(),
+            std::process::id()
+        ));
+        t.write_project(&dir, false).unwrap();
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        digest(&dir, &dir, &mut hash);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(hash, expected, "{hash:#x} for {config:?}");
+    }
+}

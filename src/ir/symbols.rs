@@ -28,6 +28,10 @@ pub struct Symbols {
     pub strings: BTreeMap<u32, String>,
     /// Weak hints group functions. A group alone cannot name an operation.
     pub modules: BTreeMap<u32, String>,
+    /// Settled C++ signatures. Names, types and file placement only.
+    pub signatures: Option<std::sync::Arc<crate::signatures::Table>>,
+    /// Bytes popped by each decoded return, where they agree.
+    pub cleanups: BTreeMap<u32, u16>,
 }
 
 pub(super) fn local_name(name: &str) -> bool {
@@ -129,7 +133,35 @@ fn field_initializer(body: &Block, plan: &Plan) -> Option<String> {
 }
 
 impl Symbols {
+    /// Whether the signature table names this function.
+    pub(super) fn signed(&self, id: u32) -> bool {
+        self.signatures
+            .as_ref()
+            .is_some_and(|t| t.contracts.contains_key(&id))
+    }
+
+    /// Whether a view name belongs to a guest type from the signature table.
+    pub(super) fn shared_type(&self, name: &str) -> bool {
+        self.signatures
+            .as_ref()
+            .is_some_and(|t| t.types.contains_key(name))
+    }
+
     pub(super) fn path(&self, id: u32, f: &Function, plan: &Plan, prefix: &str) -> Option<String> {
+        if let Some(c) = self.signatures.as_ref().and_then(|t| t.contracts.get(&id)) {
+            return Some(format!("{}::{}", c.module, c.name));
+        }
+        self.recovered_path(id, f, plan, prefix)
+    }
+
+    /// A name from the tool's own evidence. Learned recovery must use this one.
+    pub(super) fn recovered_path(
+        &self,
+        id: u32,
+        f: &Function,
+        plan: &Plan,
+        prefix: &str,
+    ) -> Option<String> {
         if let Some((module, name)) = self.functions.get(&id) {
             return (module_name(module) && valid_name(name)).then(|| format!("{module}::{name}"));
         }
@@ -279,6 +311,9 @@ impl LinkedGraph {
                 writeln!(out, "{}", view.source).unwrap();
             }
         }
+        for shared in self.types.values() {
+            writeln!(out, "{}", shared.source).unwrap();
+        }
         let mut modules = BTreeMap::<_, Vec<_>>::new();
         for (&id, f) in &self.functions {
             if let Some((module, _)) = f.symbol.split_once("::") {
@@ -292,6 +327,7 @@ impl LinkedGraph {
             let mut imports = std::collections::BTreeSet::new();
             for &(id, f) in &functions {
                 imports.extend(f.tables.keys().map(String::as_str));
+                imports.extend(super::contracts::mentioned(&f.source, &self.types));
                 if f.checks_target {
                     imports.insert("TargetError");
                 }

@@ -5,6 +5,8 @@
 //! Loads, stores, fences and calls execute in order, even when their results are dead.
 mod cleanup;
 mod concepts;
+mod contracts;
+pub use contracts::{Conflict, Nominal};
 mod counter;
 mod division;
 mod emit;
@@ -119,6 +121,7 @@ pub use views::{RecoveredField, RecoveredStruct};
 include!("ir/host.rs");
 
 /// Append once after [MEMORY_SOURCE] for standalone functions with calls.
+pub(crate) const FRAME_SOURCE: &str = include_str!("ir/frame.rs");
 pub const HOST_SOURCE: &str = include_str!("ir/host.rs");
 
 /// Include this once in a standalone module containing writers or calls.

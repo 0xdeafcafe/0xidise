@@ -552,6 +552,56 @@ pub(super) fn annotate(bodies: &mut [(u32, Function, Plan)]) -> Roles {
     roles
 }
 
+/// Reuse roles learned from the same bodies without any symbols. Fields that
+/// a shared type joins keep a role only if every access agrees on it.
+pub(super) fn carry(
+    bodies: &mut [(u32, Function, Plan)],
+    learned: &[(u32, Function, Plan)],
+) -> Roles {
+    fn visit(plan: &mut Plan, from: &Plan, seen: &mut BTreeMap<Key, Option<&'static str>>) {
+        plan.argument_roles.clone_from(&from.argument_roles);
+        plan.locals.clone_from(&from.locals);
+        for (index, site) in &plan.fields {
+            let role = from.fields.get(index).and_then(|s| s.role);
+            seen.entry(key(*site))
+                .and_modify(|r| *r = r.filter(|r| Some(*r) == role))
+                .or_insert(role);
+        }
+        for (child, from) in plan.children.iter_mut().zip(&from.children) {
+            visit(child, from, seen);
+        }
+    }
+    fn apply(plan: &mut Plan, roles: &Roles) {
+        for site in plan.fields.values_mut() {
+            if let Some(&(role, repeated)) = roles.get(&key(*site)) {
+                site.role = Some(role);
+                site.repeated = repeated;
+            }
+        }
+        for child in &mut plan.children {
+            apply(child, roles);
+        }
+    }
+    let mut seen = BTreeMap::new();
+    for ((_, _, plan), (_, _, from)) in bodies.iter_mut().zip(learned) {
+        visit(plan, from, &mut seen);
+    }
+    let mut counts = BTreeMap::new();
+    for (field, role) in &seen {
+        if let Some(role) = role {
+            *counts.entry((field.0, *role)).or_insert(0usize) += 1;
+        }
+    }
+    let roles = seen
+        .into_iter()
+        .filter_map(|(field, role)| Some((field, (role?, counts[&(field.0, role?)] > 1))))
+        .collect();
+    for (_, _, plan) in bodies {
+        apply(plan, &roles);
+    }
+    roles
+}
+
 // Describe the operation even when its enclosing function does too much
 // to name. In particular, keep the two roundings in a product then sum.
 fn float_local(op: Op) -> Option<&'static str> {
@@ -1037,7 +1087,9 @@ pub(super) fn function(
     }
     fn visit(b: &Block, p: &mut Plan, defs: &BTreeMap<u32, link::Signature>, e: &mut Effects) {
         if let Some(link) = &mut p.link {
-            link.symbol.clone_from(&defs[&link.target].symbol);
+            let callee = &defs[&link.target];
+            link.symbol.clone_from(&callee.symbol);
+            link.nominal.clone_from(&callee.nominal);
         }
         for (i, &op) in b.ops.iter().enumerate() {
             let (Op::Load { address, .. } | Op::Store { address, .. }) = op else {

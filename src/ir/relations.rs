@@ -65,7 +65,7 @@ fn anchors(
         if index.is_excluded(*id) || symbols.functions.contains_key(id) {
             continue;
         }
-        if let Some(path) = symbols.path(*id, f, p, "sub")
+        if let Some(path) = symbols.recovered_path(*id, f, p, "sub")
             && let Some((topic, _)) = path.split_once("::")
             && topic != "labels"
             && path.ends_with("_label_addr")
@@ -200,6 +200,9 @@ impl TypeNames {
             taken.insert(view.name.clone());
             taken.extend(view.fields.iter().filter_map(|f| f.pointee.clone()));
         }
+        if let Some(table) = &symbols.signatures {
+            taken.extend(table.types.keys().cloned());
+        }
         Self {
             taken,
             next: BTreeMap::new(),
@@ -291,6 +294,7 @@ pub(super) fn recover(
             || index.is_excluded(v.functions[0])
             || v.inference.is_some()
             || !v.name.starts_with("View")
+            || symbols.shared_type(&v.name)
             || targets.contains(v.name.as_str())
             || v.fields.iter().any(|f| f.pointee.is_some())
         {

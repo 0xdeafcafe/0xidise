@@ -21,6 +21,7 @@ pub struct RecoveredTable {
     pub offset: u32,
 }
 
+#[derive(Clone)]
 pub(super) struct Lookup {
     pub table: RecoveredTable,
     pub name: String,

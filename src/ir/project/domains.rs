@@ -125,6 +125,56 @@ fn hints(
     hints
 }
 
+// Modules named by symbols keep their own nodes. Directed calls decide how
+// many of them fit in one crate.
+const MODULE: &str = "module_";
+
+fn home<'a>(graph: &LinkedGraph, f: &'a RustFunction) -> Option<&'a str> {
+    topic(f).filter(|t| graph.homes.contains_key(*t))
+}
+
+/// Keep subsystem crates clear of the exporter's own package names.
+fn subsystem(name: &str) -> String {
+    let reserved = matches!(
+        name,
+        "engine"
+            | "external"
+            | "linked"
+            | "math"
+            | "memory"
+            | "pure"
+            | "readers"
+            | "records"
+            | "related"
+            | "runtime"
+            | "shared"
+            | "tables"
+            | "values"
+            | "writers"
+    );
+    format!("{name}{}", if reserved { "_system" } else { "" })
+}
+
+/// Pool shared by a condensed group. Subsystems that call each other in a
+/// cycle have to be built together.
+fn pool<'a>(group: &[&str], loose: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    let mut named = group
+        .iter()
+        .filter(|id| id.starts_with(MODULE))
+        .map(|&id| loose[id].as_str());
+    if let Some(first) = named.next() {
+        return Some(if named.all(|other| other == first) {
+            first
+        } else {
+            "engine"
+        });
+    }
+    group
+        .iter()
+        .all(|&id| loose.contains_key(id))
+        .then(|| loose[group[0]].as_str())
+}
+
 // Condense first. Count entries into anonymous pools, not individual calls.
 // An edge entering a different pool strictly decreases the rank. Every other
 // edge is non-increasing. After combining equal (pool, rank) pairs, a cycle
@@ -138,11 +188,7 @@ fn levels<'a>(
     let mut pools = BTreeMap::new();
     // components() returns callers first. Unranked targets are internal.
     for group in parts.iter().rev() {
-        let pool = if group.iter().all(|&id| loose.contains_key(id)) {
-            Some(loose[group[0]].as_str())
-        } else {
-            None
-        };
+        let pool = pool(group, loose);
         let depth = group
             .iter()
             .flat_map(|&node| &edges[node])
@@ -228,7 +274,12 @@ pub(super) fn arrange<'a>(
         for (id, f) in unit.functions {
             let hint = hints.get(&id);
             let section = operation(f);
-            let name = if let Some(cluster) = assignments.get(&id) {
+            let module = home(graph, f);
+            let name = if let Some(module) = module {
+                let key = format!("{MODULE}{module}");
+                loose.insert(key.clone(), subsystem(&graph.homes[module]));
+                key
+            } else if let Some(cluster) = assignments.get(&id) {
                 cluster.package.clone()
             } else if split {
                 if let Some(domain) = topic(f).or(hint.map(String::as_str)) {
@@ -253,6 +304,9 @@ pub(super) fn arrange<'a>(
             let package = proposed.entry(name.clone()).or_default();
             owner.insert(id, name);
             package.functions.insert(id, f);
+            if module.is_some() {
+                continue;
+            }
             if let Some(cluster) = assignments.get(&id)
                 && topic(f).is_none()
                 && !cluster.package.starts_with("related")
@@ -290,6 +344,63 @@ pub(super) fn arrange<'a>(
         }
     }
     let calls = edges.clone();
+    // A type with methods lives beside them, and Rust needs its definition in
+    // the same crate. Every crate that names it then depends on that one.
+    let mut type_homes = BTreeMap::<&str, String>::new();
+    for (id, c) in &graph.contracts {
+        if let Some(class) = &c.class {
+            type_homes.insert(class, owner[id].clone());
+        }
+    }
+    loop {
+        let mut added = Vec::new();
+        for (name, ty) in &graph.types {
+            if type_homes.contains_key(name.as_str()) {
+                continue;
+            }
+            let child = ty
+                .fields
+                .iter()
+                .filter_map(|f| type_homes.get(f.pointee.as_deref()?))
+                .min();
+            if let Some(key) = child {
+                added.push((name.as_str(), key.clone()));
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        type_homes.extend(added);
+    }
+    let mut link = |from: &str, ty: &str| {
+        if let Some(to) = type_homes.get(ty)
+            && to != from
+        {
+            edges.get_mut(from).unwrap().insert(to.clone());
+        }
+    };
+    for (name, ty) in &graph.types {
+        for id in &ty.functions {
+            link(&owner[id], name);
+        }
+        if let Some(from) = type_homes.get(name.as_str()) {
+            for child in ty.fields.iter().filter_map(|f| f.pointee.as_deref()) {
+                link(from, child);
+            }
+        }
+    }
+    for (id, c) in &graph.contracts {
+        for name in super::typed::shapes(c).filter_map(|s| s.nominal()) {
+            link(&owner[id], name);
+        }
+    }
+    for view in &views {
+        for child in view.fields.iter().filter_map(|f| f.pointee.as_deref()) {
+            for id in &view.functions {
+                link(&owner[id], child);
+            }
+        }
+    }
     let mut types = Edges::new();
     let mut tie = |left: &str, right: &str| {
         if left != right {
@@ -357,11 +468,10 @@ pub(super) fn arrange<'a>(
             .copied()
             .filter(|&p| !loose.contains_key(p))
             .collect::<Vec<_>>();
-        let name = if anchored.is_empty() {
+        let name = if let Some(pool) = pool(&parts, &loose) {
             let rank = ranks[parts[0]];
-            let pool = &loose[parts[0]];
             if rank == 0 {
-                pool.clone()
+                pool.to_owned()
             } else {
                 format!("{pool}_layer_{rank}")
             }
@@ -409,6 +519,24 @@ pub(super) fn arrange<'a>(
             merged.views.extend(unit.views);
             merged.sections.extend(unit.sections);
             merged.pages.extend(unit.pages);
+            merged
+                .types
+                .extend(
+                    type_homes
+                        .iter()
+                        .filter(|(_, key)| *key == part)
+                        .map(|(&name, _)| {
+                            (
+                                name,
+                                graph
+                                    .homes
+                                    .get_key_value(&part[MODULE.len()..])
+                                    .unwrap()
+                                    .0
+                                    .as_str(),
+                            )
+                        }),
+                );
         }
     }
     // Only publish records still crossing a crate boundary after genuine

@@ -337,3 +337,27 @@ fn a_linked_callee_returns_the_lanes_and_x87_values_its_caller_reads() {
     );
     assert!(t.skipped.is_empty(), "{:?}", t.skipped);
 }
+
+#[test]
+fn a_linked_callee_takes_x87_arguments_from_its_caller() {
+    // fldpi; call helper; ret. helper: dec edx; jnz helper; fstp dword [ecx]; ret
+    let t = profiled(
+        "",
+        &[0xd9, 0xeb, 0xe8, 25, 0, 0, 0, 0xc3],
+        &[0x4a, 0x75, 0xfd, 0xd9, 0x19, 0xc3],
+    );
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!(f.linked_targets, [0x1020]);
+    let args = f
+        .used_inputs
+        .iter()
+        .map(|&n| ["1", "0x40", "3", "0", "0x100", "0", "0", "0"][n])
+        .collect::<Vec<_>>()
+        .join(",");
+    let main = format!(
+        "fn main(){{let mut m=Ram::default();let _={}({args},&mut m).unwrap();assert_eq!(m.data[&0x40],0x40490fdb);}}",
+        f.symbol
+    );
+    common::compile_and_run("linked-x87-argument", &(t.source() + RAM + &main));
+}
