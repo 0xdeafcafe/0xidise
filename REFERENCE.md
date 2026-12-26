@@ -142,7 +142,9 @@ These are entry assumptions. Non-default floating-point modes skip arithmetic th
 
 [Discovery](src/binary/discover.rs) starts at the entry point, available function symbols and runs of code pointers. It follows branches and direct calls even through functions the lifter skips. Candidate boundaries are estimates. [Images](src/binary/image.rs) use file-backed bytes at link-time addresses. There's no loader or relocation pass.
 
-In `candidates.tsv`, `image_seed` marks starts supplied by the image. `data_slot` and `call_site` give the lowest addresses of a qualifying pointer and a direct call, when present. `inside_instructions` lists decoded instructions that span the start. Check entries found only through data first. On x86, starting a byte late can drop an instruction prefix and change the operation. Overlapping instructions can also be deliberate, so discovery keeps both decodes.
+Pass `--entries FILE` for starts you already know. Each line begins with a hexadecimal address; later tab-separated columns are ignored. An address outside file-backed code is an error. These starts count as image seeds in the reports.
+
+In `candidates.tsv`, `image_seed` marks starts supplied by the image or `--entries`. `data_slot` and `call_site` give the lowest addresses of a qualifying pointer and a direct call, when present. `inside_instructions` lists decoded instructions that span the start. Check entries found only through data first. On x86, starting a byte late can drop an instruction prefix and change the operation. Overlapping instructions can also be deliberate, so discovery keeps both decodes.
 
 The [optional discovery pass](src/binary/discover/callbacks.rs) runs once after the ordinary walk. Both options require a valid first instruction in executable bytes that doesn't overlap known code. They reject leading zeroes, NOPs and breakpoints. New functions can lead to direct callees, but cannot seed more callback scans.
 

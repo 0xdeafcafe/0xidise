@@ -541,6 +541,7 @@ fn translate_impl(
             image.seed(addr);
         }
     }
+    external.seed(&mut image)?;
     let slots = external.resolve(&image, profile)?;
     let discovery = image.discover(&profile.analysis)?;
     let calls::Batch {

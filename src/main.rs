@@ -67,7 +67,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -77,11 +77,12 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--bridge-calls] [--frame-blocks] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
     let mut reference = None;
+    let mut entries = None;
     let mut stubs = false;
     let mut frames = false;
     let mut learned = false;
@@ -102,6 +103,8 @@ fn binary() -> Result<(), String> {
             continue;
         } else if flag == "--match-reference" {
             &mut reference
+        } else if flag == "--entries" {
+            &mut entries
         } else if flag == "--out" {
             &mut output
         } else if flag == "--learned-reconstruction" && !learned {
@@ -175,7 +178,7 @@ fn binary() -> Result<(), String> {
     profile.analysis.structural_recovery |= structure;
     profile.analysis.unwind_entries |= unwind;
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let external = if let Some(file) = external {
+    let mut external = if let Some(file) = external {
         let text =
             std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         oxidise::binary::Externals::from_toml(&text)
@@ -185,6 +188,13 @@ fn binary() -> Result<(), String> {
     } else {
         oxidise::binary::Externals::default()
     };
+    if let Some(file) = entries {
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        external
+            .add_entries(&text)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+    }
     let matches = if let Some(file) = reference {
         let input = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         let found = oxidise::retrieval::compare(&input, &bytes)
