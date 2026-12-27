@@ -297,6 +297,12 @@ impl Emit<'_> {
     }
 
     /// What a list holds.
+    /// The type of a field of an owner, as written.
+    pub fn field_type(&self, ty: &str, field: &str) -> Option<String> {
+        let fields = self.fields(ty);
+        fields.into_iter().find(|f| f.name == field).map(|f| f.rust)
+    }
+
     pub fn element(&self, ty: &str, field: &str) -> String {
         let fields = self.fields(ty);
         let list = fields.iter().find(|f| f.name == field);
@@ -1137,6 +1143,16 @@ pub trait Memory {
     type Error;
     fn read(&mut self, at: u32, width: u32) -> Result<u32, Self::Error>;
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
+}
+
+/// A jump through a table led somewhere the lifted code does not go.
+pub struct TargetError {
+    pub expected: u32,
+    pub actual: u32,
+}
+
+impl From<TargetError> for () {
+    fn from(_: TargetError) {}
 }
 
 "#,

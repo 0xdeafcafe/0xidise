@@ -118,7 +118,7 @@ impl Check<'_> {
     }
 }
 
-fn assigns(op: &BinOp) -> bool {
+pub(super) fn assigns(op: &BinOp) -> bool {
     use BinOp::*;
     matches!(
         op,

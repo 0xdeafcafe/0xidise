@@ -4,7 +4,7 @@
 use super::closed::Closed;
 use super::{
     Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, hoist,
-    idioms, kinds, options, own, states, surface, tidy, total, tree,
+    idioms, kinds, loops, options, own, states, surface, tidy, total, tree,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -138,6 +138,8 @@ pub(super) fn group(
         options: None,
         states: None,
     };
+    loops::settle(&mut good, &|owner, field| emit.field_type(owner, field));
+    peek("loops", &good);
     total::settle(&mut good, &symbols, &emit.lengths(), &emit.kinds());
     let readers = kinds::settle(&mut good, &emit.kinds(), |kind, field| {
         emit.reader(kind, field)
@@ -232,6 +234,10 @@ pub(super) fn group(
         )
         .replace("=> Ok(it)", "=> { crate::step_on(); Ok(it) }")
         + &kinds::methods(&readers, true);
+    if !noted.contains("pub enum Outside") {
+        // The replay names it also when no function here can stop.
+        noted.push_str(total::OUTSIDE);
+    }
     owners.push_str(&kinds::methods(&readers, false));
     let declared = declared(&owners);
     let mut list = String::new();

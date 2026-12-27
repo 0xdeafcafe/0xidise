@@ -17,6 +17,7 @@ mod hoist;
 mod idioms;
 mod kinds;
 pub mod layout;
+mod loops;
 mod names;
 mod options;
 mod own;
