@@ -397,9 +397,8 @@ impl Evidence {
                 let start = list(&scope, initial);
                 let mut held = scope.iter().map(|k| k.at).collect();
                 let first = start.iter().map(|k| k.at).collect();
-                let mut touched = flow::Touched::default();
                 let child = &plan.children[0];
-                let steady = flow!().looped(body, child, &mut held, first, &mut touched, 0);
+                let (steady, touched) = flow!().looped(body, child, &mut held, first);
                 scope.extend(flow!().start(start, outer));
                 for (slot, at) in scope[outer..].iter_mut().zip(steady) {
                     slot.at = at;

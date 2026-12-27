@@ -625,3 +625,39 @@ fn a_register_saved_around_a_loop_that_calls_comes_back() {
     let row = "00001000\tCart\t4\t4\tr\t";
     assert!(text.lines().any(|l| l.starts_with(row)), "{text}");
 }
+
+#[test]
+fn a_saved_word_reused_after_a_loop_still_comes_back() {
+    let mut image = caller(
+        &[
+            0x56, // push esi
+            0x8b, 0x74, 0x24, 8, // mov esi,[esp+8]
+            0xe8, 0x36, 0, 0, 0, // call 1040
+            0x8b, 0x46, 4,    // mov eax,[esi+4]
+            0x5e, // pop esi
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let helper = [
+        0x56, // push esi
+        0x8b, 0x74, 0x24, 8,    // mov esi,[esp+8]
+        0x4e, // dec esi
+        0x75, 0xfd, // jnz the dec
+        0x5e, // pop esi
+        0x51, // push ecx, over the saved word
+        0x59, // pop ecx
+        0xc3, // ret
+    ];
+    image[0x140..0x140 + helper.len()].copy_from_slice(&helper);
+    let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let t = t.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let text = t.graph.owners.unwrap().accesses_tsv();
+    let row = "00001000\tCart\t4\t4\tr\t";
+    assert!(text.lines().any(|l| l.starts_with(row)), "{text}");
+}

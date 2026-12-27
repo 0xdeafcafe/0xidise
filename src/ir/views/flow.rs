@@ -732,10 +732,14 @@ impl Default for Touched {
     }
 }
 
-type Offsets = Vec<Option<i32>>;
+impl Touched {
+    fn add(&mut self, mut other: Self) {
+        self.words.append(&mut other.words);
+        self.low = self.low.max(other.low);
+    }
+}
 
-/// Loops inside each other that are followed. Each can take three readings.
-const NESTED: usize = 4;
+type Offsets = Vec<Option<i32>>;
 
 impl Flow {
     /// Input position whose value a call gives back as result `n`.
@@ -748,55 +752,49 @@ impl Flow {
         }
     }
 
-    /// Frame offsets that a loop's slots have on every pass. `scope` has the
-    /// offsets of the slots outside.
+    /// Frame offsets that a loop's slots have on every pass, and what a pass
+    /// changes. `scope` has the offsets of the slots outside.
     pub fn looped(
         &self,
         body: &Block,
         plan: &Plan,
         scope: &mut Offsets,
         initial: Offsets,
-        out: &mut Touched,
-        depth: usize,
-    ) -> Offsets {
+    ) -> (Offsets, Touched) {
         let start = scope.len();
         let mut held = initial;
-        for round in 0.. {
-            if round == 2 || depth >= NESTED {
-                held.fill(None);
-            }
-            let (mut seen, mut next) = (Touched::default(), held.clone());
+        // Each round clears at least one more slot, or is the last.
+        loop {
+            let mut next = held.clone();
             scope.extend(&held);
-            self.written(body, plan, scope, &mut seen, &mut next, depth + 1);
+            let (_, touched) = self.written(body, plan, scope, &mut next);
             scope.truncate(start);
             if next == held {
-                out.words.append(&mut seen.words);
-                out.low = out.low.max(seen.low);
-                break;
+                return (held, touched.unwrap_or_default());
             }
             held = next;
         }
-        held
     }
 
     /// Read one block of a loop. Slots of `repeat` that a pass changes are
-    /// cleared. Returns what a join arm yields.
+    /// cleared. Returns what a join arm yields, and what the block changes if
+    /// the loop can repeat after it. The code after a loop is inside its body
+    /// too, and changes nothing for the next pass.
     fn written(
         &self,
         body: &Block,
         plan: &Plan,
         scope: &mut Offsets,
-        out: &mut Touched,
         repeat: &mut Offsets,
-        depth: usize,
-    ) -> Option<Offsets> {
+    ) -> (Option<Offsets>, Option<Touched>) {
         let outer = scope.len();
+        let mut own = Touched::default();
         let exact = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
         for &op in &body.ops {
             if let Op::Store { address, .. } = op
                 && let Some(at) = frame_offset(&exact, scope, address)
             {
-                out.words.extend(at - 3..at + 4);
+                own.words.extend(at - 3..at + 4);
             }
             if op.produces_value() {
                 let at = Known::moved(op, |v| match v {
@@ -815,22 +813,31 @@ impl Flow {
                 .collect()
         };
         let mut yielded = None;
-        match &body.exit {
+        let after = match &body.exit {
             Exit::Branch { yes, no, .. } => {
-                for (arm, plan) in [yes, no].into_iter().zip(&plan.children) {
-                    self.written(arm, plan, scope, out, repeat, depth);
+                let (_, a) = self.written(yes, &plan.children[0], scope, repeat);
+                let (_, b) = self.written(no, &plan.children[1], scope, repeat);
+                match (a, b) {
+                    (Some(mut a), Some(b)) => {
+                        a.add(b);
+                        Some(a)
+                    }
+                    (a, b) => a.or(b),
                 }
             }
             Exit::Join { yes, no, next, .. } => {
-                let a = self.written(yes, &plan.children[0], scope, out, repeat, depth);
-                let b = self.written(no, &plan.children[1], scope, out, repeat, depth);
+                let (a, left) = self.written(yes, &plan.children[0], scope, repeat);
+                let (b, right) = self.written(no, &plan.children[1], scope, repeat);
                 let (a, b) = a.zip(b).expect("join arms yield");
                 scope.extend(a.iter().zip(&b).map(|(a, b)| a.filter(|_| a == b)));
-                yielded = self.written(next, &plan.children[2], scope, out, repeat, depth);
-            }
-            Exit::Loop { initial, body } => {
-                let initial = list(scope, initial);
-                self.looped(body, &plan.children[0], scope, initial, out, depth);
+                let (values, rest) = self.written(next, &plan.children[2], scope, repeat);
+                yielded = values;
+                rest.map(|mut rest| {
+                    for arm in [left, right].into_iter().flatten() {
+                        rest.add(arm);
+                    }
+                    rest
+                })
             }
             Exit::Call {
                 target,
@@ -845,25 +852,36 @@ impl Flow {
             } => {
                 let given = list(scope, arguments);
                 let at = given.get(4).copied().flatten();
-                out.low = out.low.max(at.unwrap_or(i32::MAX));
+                own.low = at.unwrap_or(i32::MAX);
                 let id = match target {
                     Value::Literal(_, id) => Some(*id as u32),
                     Value::Slot(_) => None,
                 };
                 let count = body.exit.child_slots();
                 scope.extend((0..count).map(|n| *given.get(self.same(id, n, count)?)?));
-                yielded = self.written(next, &plan.children[0], scope, out, repeat, depth);
+                let (values, rest) = self.written(next, &plan.children[0], scope, repeat);
+                yielded = values;
+                rest
             }
             Exit::Continue(values) => {
                 for (held, at) in repeat.iter_mut().zip(list(scope, values)) {
                     *held = held.filter(|_| *held == at);
                 }
+                Some(Touched::default())
             }
-            Exit::Yield(values) => yielded = Some(list(scope, values)),
-            _ => {}
-        }
+            Exit::Yield(values) => {
+                yielded = Some(list(scope, values));
+                Some(Touched::default())
+            }
+            // A loop inside only repeats itself.
+            _ => None,
+        };
         scope.truncate(outer);
-        yielded
+        let after = after.map(|mut after| {
+            after.add(own);
+            after
+        });
+        (yielded, after)
     }
 }
 
