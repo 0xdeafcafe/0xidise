@@ -1,4 +1,5 @@
 mod epilogue;
+mod flat;
 mod nest;
 mod structured;
 use super::{validate::Plan, *};
@@ -2448,6 +2449,9 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             contract.text,
             contracts::tidy(source, &bindings)
         );
+    }
+    if let Some((text, _)) = flat::apply(&source) {
+        source = text;
     }
     fn collect(plan: &Plan, targets: &mut Vec<u32>) {
         if let Some(link) = &plan.link {

@@ -13,7 +13,7 @@ type State = u32;
 type Label = usize;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Node {
+pub(super) enum Node {
     /// One line, with any indentation beyond that of its block.
     Line(String),
     If {
@@ -36,7 +36,10 @@ enum Node {
 }
 use Node::*;
 
-fn tree(lines: &mut std::iter::Peekable<std::str::Lines<'_>>, depth: usize) -> Option<Vec<Node>> {
+pub(super) fn tree(
+    lines: &mut std::iter::Peekable<std::str::Lines<'_>>,
+    depth: usize,
+) -> Option<Vec<Node>> {
     let mut nodes = Vec::new();
     while let Some(&line) = lines.peek() {
         let text = line.trim_start();
@@ -96,7 +99,7 @@ fn branch(mut parts: Vec<(String, Vec<Node>)>, close: String) -> Node {
 }
 
 /// Whether control never reaches the node after these.
-fn leaves(nodes: &[Node]) -> bool {
+pub(super) fn leaves(nodes: &[Node]) -> bool {
     match nodes.last() {
         Some(Line(s)) => {
             s == "continue;" || s.starts_with("break") || s.starts_with("return") || s == "loop {}"
@@ -112,7 +115,7 @@ fn number(text: &str) -> Option<State> {
 }
 
 /// Split at top-level commas.
-fn fields(text: &str) -> Vec<&str> {
+pub(super) fn fields(text: &str) -> Vec<&str> {
     let (mut depth, mut start, mut out) = (0i32, 0, Vec::new());
     for (i, c) in text.char_indices() {
         match c {
@@ -129,7 +132,7 @@ fn fields(text: &str) -> Vec<&str> {
     out
 }
 
-fn mentions(text: &str, name: &str) -> bool {
+pub(super) fn mentions(text: &str, name: &str) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     text.match_indices(name)
         .any(|(at, _)| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word))
@@ -904,7 +907,16 @@ fn label(nodes: &[Node], inner: Option<Label>, need: &mut Vec<Label>) {
     }
 }
 
-fn negate(condition: &str) -> String {
+/// An integer type, or a literal that names one.
+fn integer(word: &str) -> bool {
+    let kind = word.trim_start_matches(|c: char| c.is_ascii_hexdigit() || matches!(c, 'x' | '_'));
+    matches!(
+        kind,
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "u128" | "i128" | "usize"
+    )
+}
+
+pub(super) fn negate(condition: &str) -> String {
     // NaN fails both a comparison and its opposite.
     let plain =
         !condition.contains(" && ") && !condition.contains("f32") && !condition.contains("f64");
@@ -916,7 +928,16 @@ fn negate(condition: &str) -> String {
         (" > ", " <= "),
         (" <= ", " > "),
     ] {
-        if plain && condition.matches(a).count() == 1 && !condition.contains(" || ") {
+        // Neither does a comparison of names say that they are not floats.
+        // A float literal has a point, so a side of digits alone is an integer.
+        let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+        let number = |s: &str| {
+            s.split_once(a).is_some_and(|(x, y)| digits(x) || digits(y))
+                || s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(integer)
+        };
+        let exact = matches!(a, " == " | " != ") || number(condition);
+        if plain && exact && condition.matches(a).count() == 1 && !condition.contains(" || ") {
             let (left, right) = condition.split_once(a).unwrap();
             let closed = |s: &str| {
                 let mut depth = 0;
