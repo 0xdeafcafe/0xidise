@@ -592,7 +592,7 @@ pub(super) fn lower(
                             settled.insert(id, chosen);
                             abis.insert(id, cx.abi);
                         }
-                        Err(_) if recovery.withdraw(id) => {}
+                        Err(reason) if recovery.withdraw(id) => eprintln!("GAVEUP\t{id:08x}\tall\t{reason}\t{:08x}", cx.pc),
                         Err(reason) => {
                             last.insert(id, reason);
                             batch.skipped.insert(id, recovery.original(id, reason));

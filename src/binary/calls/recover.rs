@@ -246,6 +246,10 @@ impl Recovery {
                 None => Step::Stuck,
             };
         }
+        if gone & vouched != 0 {
+            let at: Vec<_> = (0..8).filter(|r| missing >> (4 * r) & 0xf != 0).map(|r| { let pc = cx.lost.xmm[r].pc; let t = cx.linked_at(code, pc); format!("{r}:{pc:x}:{}", if pc == 0 { "none" } else if cx.is_import(code, pc) { "import" } else if t.is_some_and(|t| missing & !cx.returned_lanes(t) == 0) { "returned" } else if t.is_some() { "linked" } else { "host" }) }).collect();
+            eprintln!("GAVEUP\t{id:08x}\t{:08x}\t{}\t{:08x}", gone & vouched, at.join(","), cx.pc);
+        }
         if self.give_up(id, gone & vouched) {
             return if pending { Step::Later } else { Step::Retry };
         }
