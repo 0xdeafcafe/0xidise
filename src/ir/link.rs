@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
 pub struct Linker {
     pub(super) learned_cleanup: bool,
+    pub(super) early_exits: bool,
     trace_views: bool,
     pub(super) structure: Option<std::sync::Arc<StringIndex>>,
     tail_loops: bool,
@@ -226,6 +227,12 @@ impl Linker {
     /// Recover shared views using ordered callback, string and data references.
     pub fn with_structural_recovery(mut self, index: &StringIndex) -> Self {
         self.structure = Some(std::sync::Arc::new(index.clone()));
+        self
+    }
+
+    /// Break out of blocks and loops as soon as the text allows it.
+    pub fn with_early_exits(mut self) -> Self {
+        self.early_exits = true;
         self
     }
 

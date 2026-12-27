@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 #[derive(Clone)]
 pub(super) struct Plan {
     pub learned_cleanup: bool,
+    pub early_exits: bool,
     pub structure: bool,
     pub lookups: std::collections::BTreeMap<usize, tables::Lookup>,
     pub transfer: Option<Box<relations::Transfer>>,
@@ -714,6 +715,7 @@ fn block(
     }
     let mut plan = Plan {
         learned_cleanup: links.linker.learned_cleanup,
+        early_exits: links.linker.early_exits,
         structure: links.linker.structure.is_some(),
         lookups: Default::default(),
         transfer: None,

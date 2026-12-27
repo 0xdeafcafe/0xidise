@@ -78,6 +78,8 @@ pub struct Analysis {
     pub recover_frames: bool,
     /// Drop registers and vector lanes that a function returns but no caller reads.
     pub drop_results: bool,
+    /// Break out of nested values and loops early.
+    pub early_exits: bool,
     /// Name locals after fields, globals, saved registers and counters as well.
     pub name_by_rule: bool,
     /// Group related functions using the bundled island classifier.
@@ -122,6 +124,7 @@ impl Default for Analysis {
             replay_text: false,
             recover_frames: false,
             drop_results: false,
+            early_exits: false,
             name_by_rule: false,
             learned_islands: true,
             jump_tables: true,

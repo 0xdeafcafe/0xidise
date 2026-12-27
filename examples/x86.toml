@@ -33,6 +33,7 @@ access_sites = false
 replay_text = false
 recover_frames = false
 drop_results = false
+early_exits = false
 name_by_rule = false
 learned_islands = true
 jump_tables = true

@@ -333,7 +333,7 @@ fn exits(nodes: &[Node]) -> bool {
 }
 
 /// Whether every unlabelled jump in these braces belongs to a loop in them.
-fn contained(node: &Node, mut looped: bool) -> bool {
+pub(super) fn contained(node: &Node, mut looped: bool) -> bool {
     match node {
         Line(s) => {
             looped || !(s.starts_with("continue") || s.starts_with("break")) || s.contains('\'')

@@ -53,6 +53,9 @@ pub(super) fn linker(
     if profile.analysis.learned_cleanup {
         links = links.with_learned_cleanup();
     }
+    if profile.analysis.early_exits {
+        links = links.with_early_exits();
+    }
     if profile.analysis.bridge_calls {
         links = links.with_word_calls();
         links.reserve_host_arity(12);

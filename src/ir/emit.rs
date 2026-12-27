@@ -1,4 +1,5 @@
 mod epilogue;
+mod exits;
 mod flat;
 mod nest;
 mod structured;
@@ -2470,6 +2471,11 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         );
     }
     if let Some((text, _)) = flat::apply(&source) {
+        source = text;
+    }
+    if plan.early_exits
+        && let Some((text, _)) = exits::apply(&source)
+    {
         source = text;
     }
     fn collect(plan: &Plan, targets: &mut Vec<u32>) {

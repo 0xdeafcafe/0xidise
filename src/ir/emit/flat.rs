@@ -58,14 +58,14 @@ pub(super) fn apply(source: &str) -> Option<(String, Flattened)> {
     }
     *body = new;
     let mut out = String::with_capacity(source.len());
-    print(&nodes, 0, &mut out, &mut count);
+    write(&nodes, 0, &mut out, &mut count);
     if !source.ends_with('\n') {
         out.pop();
     }
     Some((out, count))
 }
 
-fn height(nodes: &[Node]) -> usize {
+pub(super) fn height(nodes: &[Node]) -> usize {
     let one = |node: &Node| match node {
         If { yes, no, .. } => {
             1 + height(yes).max(match no.as_slice() {
@@ -80,7 +80,7 @@ fn height(nodes: &[Node]) -> usize {
     nodes.iter().map(one).max().unwrap_or(0)
 }
 
-fn size(nodes: &[Node]) -> usize {
+pub(super) fn size(nodes: &[Node]) -> usize {
     let one = |node: &Node| match node {
         If { yes, no, .. } => 1 + size(yes) + size(no),
         Opaque(parts, _) => 1 + parts.iter().map(|p| size(&p.1)).sum::<usize>(),
@@ -89,7 +89,7 @@ fn size(nodes: &[Node]) -> usize {
     nodes.iter().map(one).sum()
 }
 
-fn left(nodes: &[Node]) -> bool {
+pub(super) fn left(nodes: &[Node]) -> bool {
     leaves(nodes)
         || matches!(nodes.last(), Some(Line(s))
             if s.starts_with("continue ") || s.starts_with("unreachable!") || s.starts_with("panic!"))
@@ -121,7 +121,7 @@ fn plain(line: &str) -> bool {
 }
 
 /// Change the value that every path through a block ends with.
-fn finish(nodes: &mut [Node], change: &dyn Fn(&str) -> String) -> Option<()> {
+pub(super) fn finish(nodes: &mut [Node], change: &dyn Fn(&str) -> String) -> Option<()> {
     if left(nodes) {
         return Some(());
     }
@@ -153,7 +153,7 @@ fn terminate(mut nodes: Vec<Node>, end: End) -> Option<Vec<Node>> {
 }
 
 /// Names bound directly in a block.
-fn bound(nodes: &[Node]) -> Vec<&str> {
+pub(super) fn bound(nodes: &[Node]) -> Vec<&str> {
     let pattern = |s: &'_ str| -> Option<(usize, usize)> {
         let start = s.strip_prefix("let ").map(|_| 4)?;
         let ends = [" = ", ": ", ";"].iter().filter_map(|e| s[start..].find(e));
@@ -174,7 +174,7 @@ fn bound(nodes: &[Node]) -> Vec<&str> {
     out
 }
 
-fn uses(nodes: &[Node], name: &str) -> bool {
+pub(super) fn uses(nodes: &[Node], name: &str) -> bool {
     nodes.iter().any(|node| match node {
         Line(s) => mentions(s, name),
         If {
@@ -195,7 +195,7 @@ fn free(nodes: &[Node], after: &[Node]) -> bool {
     bound(nodes).iter().all(|name| !uses(after, name))
 }
 
-fn test(condition: &str, inverted: bool) -> String {
+pub(super) fn test(condition: &str, inverted: bool) -> String {
     if !inverted {
         return condition.to_owned();
     }
@@ -562,7 +562,16 @@ fn choose(
     Some((vec![node], true))
 }
 
-fn print(nodes: &[Node], depth: usize, out: &mut String, count: &mut Flattened) {
+pub(super) fn print(nodes: &[Node], depth: usize, out: &mut String) {
+    write(nodes, depth, out, &mut Flattened::default());
+}
+
+/// The text alone, for another pass.
+pub(super) fn flat_text(source: &str) -> Option<String> {
+    apply(source).map(|(text, _)| text)
+}
+
+fn write(nodes: &[Node], depth: usize, out: &mut String, count: &mut Flattened) {
     let indent = "    ".repeat(depth);
     for node in nodes {
         match node {
@@ -586,7 +595,7 @@ fn print(nodes: &[Node], depth: usize, out: &mut String, count: &mut Flattened) 
                         continue;
                     }
                     writeln!(out, "{indent}{head}").unwrap();
-                    print(body, depth + 1, out, count);
+                    write(body, depth + 1, out, count);
                 }
                 writeln!(out, "{indent}{close}").unwrap();
             }
@@ -608,7 +617,7 @@ fn chain(node: &Node, depth: usize, out: &mut String, count: &mut Flattened) {
         unreachable!()
     };
     writeln!(out, "if {} {{", test(condition, *inverted)).unwrap();
-    print(yes, depth + 1, out, count);
+    write(yes, depth + 1, out, count);
     match no.as_slice() {
         [] => {}
         [next @ If { .. }] => {
@@ -618,7 +627,7 @@ fn chain(node: &Node, depth: usize, out: &mut String, count: &mut Flattened) {
         }
         no => {
             writeln!(out, "{indent}}} else {{").unwrap();
-            print(no, depth + 1, out, count);
+            write(no, depth + 1, out, count);
         }
     }
 }

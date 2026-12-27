@@ -326,11 +326,8 @@ impl<'f, 'a> Body<'f, 'a> {
                 self.loops.iter().any(|l| l.end < whole.end && inside(l))
             };
             for i in whole.clone().filter(|&i| f.text(i) == "break") {
-                // A label may leave this loop from inside another.
-                if f.text(i + 1).starts_with('\'') {
-                    return None;
-                }
-                if !nested(i) {
+                // This loop has no label, so one leaves a block around it.
+                if !nested(i) && !f.text(i + 1).starts_with('\'') {
                     out.push(i + 1..statement(f, i + 1));
                 }
             }
@@ -338,6 +335,18 @@ impl<'f, 'a> Body<'f, 'a> {
         }
         let first = (from..to).find(|&i| f.text(i) == "{")?;
         let end = self.close(first)?;
+        if f.text(from).starts_with('\'') {
+            // 'value: { ... break 'value x; ... y }
+            if f.text(from + 2) != "{" {
+                return None;
+            }
+            for i in first..end {
+                if f.text(i) == "break" && f.text(i + 1) == f.text(from) {
+                    out.push(i + 2..statement(f, i + 2));
+                }
+            }
+            return self.tail(first + 1, end, out);
+        }
         self.tail(first + 1, end, out)?;
         if f.text(from) != "if" || f.text(end + 1) != "else" {
             return None;
@@ -368,7 +377,7 @@ impl<'f, 'a> Body<'f, 'a> {
                 _ => {}
             }
         }
-        if start == to {
+        if start == to || matches!(f.text(start), "return" | "break" | "continue") {
             return Some(());
         }
         if f.text(start) == "if" {
@@ -425,7 +434,7 @@ impl<'f, 'a> Body<'f, 'a> {
         };
         let from = equals + 1;
         let mut end = statement(f, from);
-        if matches!(f.text(from), "if" | "loop") {
+        if matches!(f.text(from), "if" | "loop") || f.text(from).starts_with('\'') {
             self.branch(from, end, &names, grouped);
             return;
         }
@@ -1244,6 +1253,28 @@ pub fn sub_3<E>(stack: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, 
             "{new}"
         );
         assert!(new.contains("Ok(ebx.wrapping_add(game_time))"), "{new}");
+    }
+
+    #[test]
+    fn a_labelled_block_goes_by_the_name_of_its_answers() {
+        let text = "\
+pub fn sub_6<E>(eax: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+    let word = memory.read(0x4e0300_u32, 4)?;
+    let result = 'value: {
+        if eax == 0u32 {
+            break 'value word;
+        }
+        if eax == 1u32 {
+            break 'value 7u32;
+        }
+        word
+    };
+    Ok(result.wrapping_add(eax))
+}
+";
+        let new = named(text, &[]);
+        assert!(new.contains("let game_time = 'value: {"), "{new}");
+        assert!(new.contains("break 'value game_time;"), "{new}");
     }
 
     /// A name that is still read further down is never hidden.
