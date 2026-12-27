@@ -6,7 +6,7 @@ use super::flow::Node;
 use crate::signatures::{Arrangement, Shape};
 
 /// What the symbol says a place holds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Content {
     Record(String),
     /// An address of something without a known type.
@@ -34,11 +34,11 @@ pub(super) fn ways(
             .map(|(place, shape)| (Node::parameter(id, *place), held(shape)))
             .collect();
         way.sort_by_key(|(node, _)| *node);
-        // Two parameters of one type can change places without a difference.
-        if !out.contains(&way) {
-            out.push(way);
-        }
+        out.push(way);
     }
+    // Two parameters of one type can change places without a difference.
+    out.sort();
+    out.dedup();
     out
 }
 

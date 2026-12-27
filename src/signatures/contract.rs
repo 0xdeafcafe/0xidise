@@ -281,6 +281,7 @@ impl Contract {
             seen,
             popped: (self.convention != Convention::Cdecl).then_some(u32::from(bytes) / 4),
             free: seen.used_registers.iter().copied().collect(),
+            tries: 0,
             way: Vec::new(),
             found: Vec::new(),
         };
@@ -288,7 +289,7 @@ impl Contract {
             return Vec::new();
         }
         search.step(0, 1);
-        if search.found.len() > WAYS {
+        if search.undecided() {
             return Vec::new();
         }
         search.found
@@ -497,9 +498,11 @@ impl Contract {
     }
 }
 
-/// Visit every ordering of a few registers.
 /// Ways to list before a function counts as undecided.
 const WAYS: usize = 4096;
+/// Parameters to try in a place before it does. A long list that never fits
+/// has no ways to count, but exponentially many to try.
+const TRIES: usize = 64 * WAYS;
 
 /// The parameters with a place, in declared order.
 pub type Arrangement = Vec<(Place, Shape)>;
@@ -511,14 +514,26 @@ struct Arranger<'a> {
     popped: Option<u32>,
     /// Registers that still need a parameter.
     free: Vec<usize>,
+    tries: usize,
     way: Arrangement,
     found: Vec<Arrangement>,
 }
 
 impl Arranger<'_> {
+    fn undecided(&self) -> bool {
+        self.found.len() > WAYS || self.tries > TRIES
+    }
+
     /// Place the parameters from the `n`th on. `word` is the next stack word.
     fn step(&mut self, n: usize, word: u32) {
-        if self.free.len() > self.parameters.len() - n || self.found.len() > WAYS {
+        self.tries += 1;
+        if self.undecided() {
+            return;
+        }
+        let left = &self.parameters[n..];
+        let most: u32 = left.iter().map(|p| p.shape.words().unwrap_or(1)).sum();
+        let needed = self.popped.unwrap_or(self.seen.stack_words);
+        if self.free.len() > left.len() || word - 1 + most < needed {
             return;
         }
         let Some(p) = self.parameters.get(n) else {
@@ -556,6 +571,7 @@ impl Arranger<'_> {
     }
 }
 
+/// Visit every ordering of a few registers.
 fn permute(items: &[usize], visit: &mut impl FnMut(&[usize])) {
     fn step(items: &mut Vec<usize>, at: usize, visit: &mut impl FnMut(&[usize])) {
         if at == items.len() {
@@ -1484,6 +1500,25 @@ mod tests {
         };
         assert_eq!(make(method).arrangements(&address).len(), 2);
         assert!(make(method).arrangements(&cleanup(16)).is_empty());
+    }
+
+    #[test]
+    fn a_long_list_that_never_fits_ends_early() {
+        let list = |n| vec!["long"; n].join(", ");
+        // More words than all the parameters together.
+        let text = format!("void __stdcall fill({})", list(40));
+        assert!(make(&text).arrangements(&cleanup(400)).is_empty());
+        // Enough words, but the last one is an address.
+        let seen = Evidence {
+            addresses: [10].into(),
+            stack_words: 10,
+            ..cleanup(40)
+        };
+        assert!(make(&text).arrangements(&seen).is_empty());
+        // Too many ways to count.
+        assert!(make(&text).arrangements(&cleanup(40)).is_empty());
+        let text = format!("void __stdcall fill({})", list(3));
+        assert_eq!(make(&text).arrangements(&cleanup(8)).len(), 3);
     }
 
     #[test]
