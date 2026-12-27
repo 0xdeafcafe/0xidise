@@ -498,6 +498,9 @@ fn a_floating_maximum_and_a_remainder_loop() {
 
 #[test]
 fn a_debug_service_resumes_after_its_breakpoint() {
+    // int 0f3h; ret. No other vector has a known meaning.
+    let t = translate(&caller(&[0xcd, 0xf3, 0xc3], &[])).unwrap();
+    assert_eq!(t.skipped[&0x1000], "unsupported instruction");
     // mov eax,1; int 2dh; int3; inc eax; ret
     leaf(
         "debug-service",
@@ -615,4 +618,29 @@ fn main(){
 }"#
     .replace("ROOT", &t.graph.functions[&0x1000].symbol);
     common::compile_and_run("used-lane", &(t.source_with_hooks() + RAM + &main));
+}
+
+#[test]
+fn a_comparison_stays_with_the_status_read_that_shared_code_makes() {
+    // test eax,eax; je L; fld [ecx]; fcomp [edx]; jmp M
+    // L: fld [edx]; fcomp [ecx]; M: fnstsw ax; test ah,1; je +3
+    // mov al,1; ret; mov al,2; ret
+    let code = [
+        0x85, 0xc0, 0x74, 6, 0xd9, 0x01, 0xd8, 0x1a, 0xeb, 4, 0xd9, 0x02, 0xd8, 0x19, 0xdf, 0xe0,
+        0xf6, 0xc4, 1, 0x74, 3, 0xb0, 1, 0xc3, 0xb0, 2, 0xc3,
+    ];
+    let main = r#"fn main(){
+    for (eax,want) in [(1u32,1u32),(0,2)] {
+        let mut ram=Ram::default();
+        ram.data.insert(64,1f32.to_bits()); ram.data.insert(68,2f32.to_bits());
+        assert_eq!(ROOT(eax,64,68,&mut ram).unwrap() & 0xff,want);
+    }
+}"#;
+    leaf("shared-status-read", &code, true, main);
+    let blocks = profiled(
+        "[analysis]\nblock_loops=true\nbranch_joins=false",
+        &code,
+        &[],
+    );
+    assert!(blocks.skipped.is_empty(), "{:?}", blocks.skipped);
 }
