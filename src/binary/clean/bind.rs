@@ -250,6 +250,7 @@ impl super::Binding {
                 &optional("types.tsv")?,
                 &optional("bundles.tsv")?,
             )?,
+            enums: super::states::from_tsv(&optional("enums.tsv")?)?,
             variants: {
                 let mut out = BTreeMap::<String, Vec<String>>::new();
                 for (union, variant, _) in rows(&optional("variants.tsv")?) {

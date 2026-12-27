@@ -30,6 +30,7 @@ pub(super) struct Emit<'a> {
     pub flags: Option<&'a BTreeSet<String>>,
     pub placed: Option<&'a super::tree::Placement<'a>>,
     pub options: Option<&'a super::options::Options>,
+    pub states: Option<&'a super::states::States>,
 }
 
 fn sized(width: u32) -> String {
@@ -84,6 +85,13 @@ impl Emit<'_> {
         for f in out.iter_mut().filter(|f| f.rust == "u8") {
             if self.flags.is_some_and(|flags| flags.contains(&f.name)) {
                 "bool".clone_into(&mut f.rust);
+            }
+        }
+        if let Some(states) = self.states {
+            for f in &mut out {
+                if let Some(e) = states.fields.get(&(ty.to_owned(), f.name.clone())) {
+                    f.rust.clone_from(&e.name);
+                }
             }
         }
         for f in out.iter_mut().filter(|f| f.rust == "u32") {
@@ -252,6 +260,7 @@ impl Emit<'_> {
             .filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
             .filter(|w| !["Vec", "Box", "Option"].contains(w) && !self.is_handle(w))
             .filter(|w| !self.tables.closed.is_kind(w))
+            .filter(|w| !self.states.is_some_and(|s| s.is(w)))
             .map(str::to_owned)
             .collect()
     }
@@ -503,6 +512,9 @@ impl Emit<'_> {
                 out,
                 "impl Layout for {ty} {{ const SIZE: u32 = 4; fn random(r: &mut Rng) -> Self {{ Self(Layout::random(r)) }} fn store(&self, m: &mut Mem, at: u32) {{ self.0.store(m, at); }} }}"
             );
+        }
+        if let Some(states) = self.states {
+            out.push_str(&states.harness());
         }
         let mut objects = Vec::new();
         let closed = self.tables.closed;

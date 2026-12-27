@@ -4,7 +4,7 @@
 use super::closed::Closed;
 use super::{
     Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, hoist,
-    idioms, kinds, options, own, surface, tidy, total, tree,
+    idioms, kinds, options, own, states, surface, tidy, total, tree,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -128,6 +128,7 @@ pub(super) fn group(
         flags: None,
         placed: None,
         options: None,
+        states: None,
     };
     total::settle(&mut good, &symbols, &emit.lengths(), &emit.kinds());
     let readers = kinds::settle(&mut good, &emit.kinds(), |kind, field| {
@@ -183,10 +184,12 @@ pub(super) fn group(
         .collect();
     let groups = tidy::groups(&mut good, &emit.groups());
     good.values_mut().for_each(|f| closed.name(&mut f.block));
+    let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
     let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
     let emit = emit::Emit {
         placed: placed.as_ref(),
         options: Some(&options),
+        states: Some(&states),
         shared: shared.as_ref(),
         handles: Some(&handles),
         flags: Some(&flags),
@@ -196,6 +199,7 @@ pub(super) fn group(
     if !sums.is_empty() {
         owners.push_str(floats::DECLARED);
     }
+    owners.push_str(&states.declare());
     owners.push_str(&closed.declare());
     owners.push_str(&groups);
     owners.push_str(&handles.declare(&found));
@@ -271,6 +275,10 @@ pub(super) fn group(
             idioms: used.remove(&id).unwrap_or_default(),
             placed: false,
         });
+    }
+    if !binding.enums.is_empty() {
+        let report = states.report(&binding.enums);
+        export.extra.push(("states.tsv".into(), report));
     }
     let mut main = emit.replay(&names, &raw, &good);
     if let (Some(placed), Some(tree)) = (&placed, tree) {

@@ -24,6 +24,7 @@ pub mod pass;
 mod prepare;
 mod read;
 mod runs;
+mod states;
 mod surface;
 pub mod survey;
 mod tidy;
@@ -86,6 +87,8 @@ pub struct Binding {
     pub closed: closed::Closed,
     /// Types, files and names for the finished functions.
     pub tree: tree::Tree,
+    /// Fields that hold one of a few named values.
+    pub enums: states::Enums,
 }
 
 #[derive(Default)]
