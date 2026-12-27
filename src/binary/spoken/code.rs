@@ -221,12 +221,17 @@ pub struct Program {
 /// What a file can name.
 struct Scope<'a> {
     unit: &'a str,
+    /// Types of other crates that the file imports, by the name it gives them.
+    imported: HashMap<String, Arc<str>>,
     types: &'a HashMap<String, Arc<str>>,
     symbols: &'a HashMap<String, Option<u32>>,
 }
 
 impl Scope<'_> {
     fn ty(&self, name: &str) -> Option<Arc<str>> {
+        if let Some(ty) = self.imported.get(name) {
+            return Some(ty.clone());
+        }
         let own = format!("{}/{name}", self.unit);
         let shared = || self.types.get(&format!("runtime/{name}"));
         self.types.get(&own).or_else(shared).cloned()
@@ -238,6 +243,31 @@ impl Scope<'_> {
             let id = self.symbols.get(&segments[n..].join("::"))?;
             *id
         })
+    }
+}
+
+/// Follow `use ::ox_crate::module::Name`. The crate lies in the directory
+/// `crate`, and types are known by that and their own name.
+fn imports(
+    tree: &syn::UseTree,
+    unit: Option<&str>,
+    types: &HashMap<String, Arc<str>>,
+    out: &mut HashMap<String, Arc<str>>,
+) {
+    let mut add = |name: &syn::Ident, from: &syn::Ident| {
+        let ty = unit.and_then(|unit| types.get(&format!("{unit}/{from}")));
+        out.extend(ty.map(|ty| (name.to_string(), ty.clone())));
+    };
+    match tree {
+        syn::UseTree::Path(p) => {
+            let first = p.ident.to_string();
+            let unit = unit.or_else(|| first.strip_prefix("ox_"));
+            imports(&p.tree, unit, types, out);
+        }
+        syn::UseTree::Name(n) => add(&n.ident, &n.ident),
+        syn::UseTree::Rename(r) => add(&r.rename, &r.ident),
+        syn::UseTree::Group(g) => g.items.iter().for_each(|t| imports(t, unit, types, out)),
+        syn::UseTree::Glob(_) => {}
     }
 }
 
@@ -336,8 +366,12 @@ impl Program {
             .collect();
         let mut types = HashMap::new();
         for file in &files {
-            for line in file.text.lines().filter(|l| l.contains("struct ")) {
-                let name = line.split("struct ").nth(1).unwrap_or_default();
+            // A comment can say `struct` too.
+            let code = file
+                .text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"));
+            for name in code.filter_map(|l| Some(l.split_once("struct ")?.1)) {
                 let end = name
                     .find(|c: char| !c.is_alphanumeric() && c != '_')
                     .unwrap_or(name.len());
@@ -348,10 +382,11 @@ impl Program {
         let parts = spread(&files, |file| {
             let scope = Scope {
                 unit: &file.unit,
+                imported: HashMap::new(),
                 types: &types,
                 symbols: &symbols,
             };
-            read(file, &scope, &names)
+            read(file, scope, &names)
         });
         let mut program = Self::default();
         for part in parts {
@@ -391,10 +426,19 @@ impl Program {
 
 fn read(
     file: &File,
-    scope: &Scope<'_>,
+    mut scope: Scope<'_>,
     names: &HashMap<(&str, &str), u32>,
 ) -> Result<Program, String> {
     let ast = syn::parse_file(&file.text).map_err(|e| format!("{}: {e}", file.path))?;
+    for item in &ast.items {
+        // Paths within the crate need no import here: its types share one space.
+        if let syn::Item::Use(u) = item
+            && u.leading_colon.is_some()
+        {
+            imports(&u.tree, None, scope.types, &mut scope.imported);
+        }
+    }
+    let scope = &scope;
     let mut program = Program::default();
     let mut work: Vec<_> = ast.items.into_iter().collect();
     while let Some(item) = work.pop() {

@@ -4,6 +4,16 @@ use oxidise::binary::{Profile, translate_with_profile};
 
 /// Export one function, change its text, and compare it with the lifted form.
 fn replayed(name: &str, code: &[u8], edit: impl Fn(&str) -> String) -> (Verdict, String) {
+    replayed_with(name, code, edit, &[])
+}
+
+/// `more` holds files to add to the export.
+fn replayed_with(
+    name: &str,
+    code: &[u8],
+    edit: impl Fn(&str) -> String,
+    more: &[(&str, &str)],
+) -> (Verdict, String) {
     let bytes = caller(code, &[0xc3]);
     let config = "[analysis]\nblock_loops=true\nstructural_recovery=true\nreplay_text=true";
     let profile = Profile::from_toml(config).unwrap();
@@ -17,6 +27,11 @@ fn replayed(name: &str, code: &[u8], edit: impl Fn(&str) -> String) -> (Verdict,
     let text = std::fs::read_to_string(&file).unwrap();
     let new = edit(&text);
     std::fs::write(&file, &new).unwrap();
+    for (path, text) in more {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
     let report = t.replay_text(&bytes, &dir).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     (report.verdicts[&0x1000].clone(), new)
@@ -105,4 +120,41 @@ fn code_outside_the_language_of_exports_is_not_guessed_at() {
         matches!(verdict, Verdict::NotRunnable(_)),
         "{verdict:?}\n{text}"
     );
+}
+
+#[test]
+fn an_imported_type_is_the_one_of_its_crate() {
+    // The comment names a type that this crate does not have.
+    let body = "use ::ox_devices::handles::Device;
+
+/// `unsigned long __stdcall next(struct Device *)`
+pub fn sub_00001000(eax: u32) -> u32 {
+    let device = Device(eax);
+    device.next()
+}";
+    let device = |by: u32| {
+        format!(
+            "pub struct Device(pub u32);
+
+impl Device {{
+    pub fn next(self) -> u32 {{
+        self.0.wrapping_add({by}u32)
+    }}
+}}
+"
+        )
+    };
+    let (right, wrong) = (device(1), device(2));
+    let more = [
+        ("crates/devices/src/handles.rs", right.as_str()),
+        ("crates/another/src/handles.rs", wrong.as_str()),
+    ];
+    let edit = |text: &str| {
+        let start = text.find("pub fn ").unwrap();
+        let end = start + text[start..].find("\n}").unwrap() + 2;
+        format!("{}{body}{}", &text[..start], &text[end..])
+    };
+    // inc eax; ret
+    let (verdict, text) = replayed_with("imported", &[0x40, 0xc3], edit, &more);
+    assert_eq!(verdict, Verdict::Equal, "{text}");
 }
