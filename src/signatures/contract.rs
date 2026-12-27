@@ -108,6 +108,21 @@ pub struct Contract {
     aggregate: bool,
 }
 
+impl Contract {
+    /// Names for the stack arguments with a shared type, by stack word.
+    pub(crate) fn typed_words(&self) -> BTreeMap<u32, String> {
+        (self.parameters.iter())
+            .filter_map(|p| match (&p.place, &p.shape) {
+                (Place::Stack(word), Shape::Handle(name)) => {
+                    Some((*word, format!("{}_ptr", snake(name))))
+                }
+                (Place::Stack(word), Shape::Enum(name)) => Some((*word, snake(name))),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// What the lifter saw in the code, independently of any symbol.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Evidence {

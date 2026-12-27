@@ -444,8 +444,35 @@ enum Clue {
     Stored(String),
     Parameter(String),
     Returned(String),
+    /// Wrapped as this record, whole or as the address that the wrapper holds.
+    Record(String),
+    RecordAddress(String),
+    /// Read from a field whose own name is generic, with its record in front.
+    Member(String),
     /// Computed from another binding.
     From(usize, &'static str),
+}
+
+/// The snake-case name of a record type from its constructor. Types that only
+/// count views or wrap plain words name nothing.
+fn record(constructor: &str) -> Option<String> {
+    let counted = ["RecordFields", "RecordView", "View"].iter().any(|p| {
+        (constructor.strip_prefix(p))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    let plain = matches!(constructor, "Ok" | "Err" | "Some" | "Frame" | "Extended")
+        || constructor.starts_with("Guest");
+    if counted || plain || !constructor.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
+    Some(crate::signatures::snake(constructor)).filter(|name| usable(name))
+}
+
+/// Whether the constructor at token `i` stands alone, so not `Kind::Variant(`.
+fn constructor(f: &Function<'_>, i: usize) -> Option<String> {
+    (f.text(i + 1) == "(" && f.of[i].is_none() && !f.qualified(i))
+        .then(|| record(f.text(i)))
+        .flatten()
 }
 
 fn clues(f: &Function<'_>, interfaces: &Interfaces) -> BTreeMap<usize, BTreeSet<Clue>> {
@@ -457,6 +484,8 @@ fn clues(f: &Function<'_>, interfaces: &Interfaces) -> BTreeMap<usize, BTreeSet<
     };
     let bare = |range: &std::ops::Range<usize>| (range.len() == 1).then(|| f.of[range.start])?;
     let field = |name: &str| (usable(name)).then(|| name.to_owned());
+    let changes = |n: usize| f.text(f.bindings[n].uses[0].saturating_sub(1)) == "mut";
+    let mut records = BTreeMap::new();
     for i in f.body..f.tokens.len() {
         if f.text(i) == "(" && i > 0 && f.tokens[i - 1].word {
             let callee = f.text(i - 1);
@@ -475,6 +504,12 @@ fn clues(f: &Function<'_>, interfaces: &Interfaces) -> BTreeMap<usize, BTreeSet<
                     }
                 }
             }
+        }
+        if let Some(name) = constructor(f, i)
+            && let [address] = f.arguments(i + 1).as_slice()
+            && let Some(n) = bare(address).filter(|&n| !changes(n))
+        {
+            add(Some(n), Clue::RecordAddress(format!("{name}_ptr")));
         }
         if f.text(i) != "let" {
             continue;
@@ -511,6 +546,15 @@ fn clues(f: &Function<'_>, interfaces: &Interfaces) -> BTreeMap<usize, BTreeSet<
         if tuple {
             continue;
         }
+        // let actor = Actor(address);
+        if let Some(name) = constructor(f, from) {
+            let whole = (f.arguments(from + 1).last()).is_some_and(|a| a.end + 1 == end);
+            if whole {
+                add(Some(binding), Clue::Record(name.clone()));
+                records.insert(binding, name);
+            }
+            continue;
+        }
         // let value = view.health(memory)?;
         let source = f.of[from];
         if f.text(from + 1) == "." && f.text(from + 3) == "(" {
@@ -518,6 +562,14 @@ fn clues(f: &Function<'_>, interfaces: &Interfaces) -> BTreeMap<usize, BTreeSet<
             let arguments = f.arguments(from + 3);
             let after = arguments.last().map_or(from + 5, |a| a.end + 1);
             let whole = after == end || f.text(after) == "?" && after + 1 == end;
+            if whole
+                && arguments.len() == 1
+                && GENERIC.contains(&method)
+                && let Some(record) = source.and_then(|n| records.get(&n))
+            {
+                add(Some(binding), Clue::Member(format!("{record}_{method}")));
+                continue;
+            }
             let view = source.is_some_and(|n| stem(f.name(n)).ends_with("_view"));
             if whole && view && arguments.len() == 1 {
                 if let Some(name) = field(method) {

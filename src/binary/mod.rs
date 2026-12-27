@@ -265,6 +265,18 @@ impl Translation {
                 .insert(name.to_owned(), results.map(|r| (*r).to_owned()).collect());
         }
         world.globals.clone_from(&self.words);
+        let mut shared = BTreeSet::new();
+        for (id, f) in &self.graph.functions {
+            let name = f.symbol.rsplit("::").next().unwrap();
+            let words =
+                (self.graph.contracts.get(id)).map_or_else(BTreeMap::new, |c| c.typed_words());
+            if world.arguments.insert(name.to_owned(), words).is_some() {
+                shared.insert(name.to_owned());
+            }
+        }
+        world
+            .arguments
+            .retain(|name, words| !words.is_empty() && !shared.contains(name));
         world
     }
 

@@ -726,6 +726,9 @@ The workspace writer then [names locals](src/ir/project/locals.rs) after the fie
 | Value | Name |
 | --- | --- |
 | Word at a fixed address | Its field in `globals.tsv`, else `global_4e0300` |
+| Record made from an address | The record, `actor_datum`, and `actor_datum_ptr` for the address |
+| Read from a field with a generic name | The record and the field, `actor_datum_flags` |
+| Stack argument with a declared record or enum type | `actor_datum_ptr`, or the enum's name |
 | Read at an offset | The view's field, else `field_44`, or `field_minus_08` below the base |
 | Read below `ebp` | `frame_8` |
 | Stack slot | Whatever was last stored there on every path, else `local_12` for its depth |

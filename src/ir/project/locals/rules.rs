@@ -7,10 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// Every rule, strongest first.
-pub const RULES: [&str; 19] = [
+pub const RULES: [&str; 21] = [
     "field",
     "parameter",
     "callee",
+    "record",
+    "typed argument",
     "global",
     "induction",
     "stack argument",
@@ -34,6 +36,8 @@ enum Rule {
     Field,
     Parameter,
     Callee,
+    Record,
+    Typed,
     Global,
     Induction,
     Argument,
@@ -66,6 +70,8 @@ pub(crate) struct World {
     pub globals: BTreeMap<u32, String>,
     /// Register behind each result of a function, by its last path segment.
     pub results: BTreeMap<String, Vec<String>>,
+    /// Names of stack arguments with a declared type, by function and word.
+    pub arguments: BTreeMap<String, BTreeMap<u32, String>>,
     /// Results that a function returns as it received them.
     kept: BTreeMap<String, Vec<bool>>,
 }
@@ -182,6 +188,13 @@ impl<'f, 'a> Body<'f, 'a> {
                 _ => {}
             }
         }
+    }
+
+    /// The name of a stack argument that the function declares a type for.
+    fn declared<'w>(&self, world: &'w World, above: u32) -> Option<&'w String> {
+        let at = (0..self.f.body).find(|&i| self.f.text(i) == "fn")?;
+        let words = world.arguments.get(self.f.text(at + 1))?;
+        words.get(&(above / 4)).filter(|_| above.is_multiple_of(4))
     }
 
     fn bare(&self, r: &Range<usize>) -> Option<usize> {
@@ -1079,7 +1092,10 @@ fn base(
     interfaces: &Interfaces,
 ) -> Option<(String, Option<Rule>)> {
     let name = body.f.name(n);
-    if !super::generic(name) {
+    // `value_view` is as generic as `value` once the record is known.
+    let view = stem(name).strip_suffix("_view").is_some_and(super::generic)
+        && clues.is_some_and(|c| c.iter().any(|c| matches!(c, Clue::Record(_))));
+    if !super::generic(name) && !view {
         return Some((stem(name).to_owned(), None));
     }
     if let Some((name, rule)) = pick(n, body, clues, bases, later, world, interfaces) {
@@ -1111,9 +1127,17 @@ fn pick(
     if let Some(name) = read {
         return Some((name, Rule::Field));
     }
+    // Only one type counts, whichever way it shows.
+    let record = one(|c| match c {
+        Clue::Record(s) | Clue::RecordAddress(s) | Clue::Member(s) => Some(s),
+        _ => None,
+    });
     let origin = body.origins[n].as_ref();
     if let Some(Origin::Global(address)) = origin {
         let name = world.globals.get(address).filter(|name| usable(name));
+        if let Some(record) = record.as_ref().filter(|_| name.is_none()) {
+            return Some((record.clone(), Rule::Record));
+        }
         let name = name.map_or_else(|| format!("global_{address:x}"), Clone::clone);
         return Some((name, Rule::Global));
     }
@@ -1133,6 +1157,9 @@ fn pick(
             .flatten()
             .any(|c| matches!(c, Clue::Stored(_)));
         return Some((name, if stored { Rule::Field } else { Rule::Parameter }));
+    }
+    if let Some(name) = record {
+        return Some((name, Rule::Record));
     }
     let returned = one(|c| match c {
         Clue::Returned(s) => Some(s),
@@ -1170,6 +1197,9 @@ fn pick(
             }
         }
         Some(Origin::Copy(source)) => from(source).map(|name| (name, Rule::Copy)),
+        Some(Origin::Argument(above)) if let Some(name) = body.declared(world, *above) => {
+            Some((name.clone(), Rule::Typed))
+        }
         Some(Origin::Argument(0)) => Some(("return_address".to_owned(), Rule::Argument)),
         Some(Origin::Argument(above)) if above.is_multiple_of(4) && *above < 0x400 => {
             Some((format!("arg_{}", above / 4), Rule::Argument))
@@ -1474,5 +1504,72 @@ pub fn sub_5(eax: u32, memory: &mut impl Memory) {
 }
 ";
         assert!(named(text, &[]).contains("let value = eax"));
+    }
+
+    #[test]
+    fn records_name_their_wrappers_and_addresses() {
+        let text = "\
+pub fn sub_9<E>(eax: u32, stack: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+    let record = DataArray(memory.read(0x4f55f0_u32, 4)?);
+    let data = record.data(memory)?;
+    let word = memory.read(eax, 4)?;
+    let word_view = ActorDatum(word);
+    let flags = word_view.flags(memory)?;
+    let word_2 = memory.read(eax, 4)?;
+    let word_2_view = ActorDatum(word_2);
+    let other = PropDatum(word_2);
+    let mut cursor = 0u32;
+    let state = ActorDatum(cursor);
+    let value = View0001258fBase0(word);
+    let value_2 = RecordFields12(word_2);
+    let result = GuestPointer(data);
+    Ok(flags)
+}
+";
+        assert_eq!(
+            named(text, &[]),
+            "\
+pub fn sub_9<E>(eax: u32, stack: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+    let data_array = DataArray(memory.read(0x4f55f0_u32, 4)?);
+    let data_array_data = data_array.data(memory)?;
+    let actor_datum_ptr = memory.read(eax, 4)?;
+    let actor_datum = ActorDatum(actor_datum_ptr);
+    let actor_datum_flags = actor_datum.flags(memory)?;
+    let field_00 = memory.read(eax, 4)?;
+    let actor_datum = ActorDatum(field_00);
+    let other = PropDatum(field_00);
+    let mut cursor = 0u32;
+    let actor_datum = ActorDatum(cursor);
+    let value = View0001258fBase0(actor_datum_ptr);
+    let value_2 = RecordFields12(field_00);
+    let result = GuestPointer(data_array_data);
+    Ok(actor_datum_flags)
+}
+"
+        );
+    }
+
+    #[test]
+    fn declared_types_name_stack_arguments() {
+        let mut world = World::default();
+        let words = BTreeMap::from([(2, "unit_datum_ptr".to_owned())]);
+        world.arguments.insert("damage_unit".into(), words);
+        let text = "\
+pub fn damage_unit<E>(stack: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+    let word = memory.read(stack.wrapping_add(4), 4)?;
+    let word_2 = memory.read(stack.wrapping_add(8), 4)?;
+    Ok(word | word_2)
+}
+";
+        let mut named = text.to_owned();
+        super::super::name_all(vec![&mut named], Some(world));
+        assert!(
+            named.contains("let arg_1 = memory.read(stack.wrapping_add(4), 4)?;"),
+            "{named}"
+        );
+        assert!(
+            named.contains("let unit_datum_ptr = memory.read(stack.wrapping_add(8), 4)?;"),
+            "{named}"
+        );
     }
 }
