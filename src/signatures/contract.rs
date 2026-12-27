@@ -106,6 +106,9 @@ pub struct Contract {
     pub variadic: bool,
     /// A result returned by value may use a hidden output pointer.
     aggregate: bool,
+    /// The code takes its parameters another way than the symbol says, and
+    /// this is the one arrangement of them that fits.
+    pub placed: bool,
 }
 
 impl Contract {
@@ -253,6 +256,7 @@ impl Contract {
         if matches!(self.result, Shape::Record(_)) {
             return None;
         }
+        self.placed = true;
         Some(notes.join(", "))
     }
 
@@ -358,6 +362,8 @@ impl Contract {
 
     /// The stack parameters alone, for code that takes its registers another
     /// way. Every return pops exactly the declared words, so their places hold.
+    /// They do not if a register stands in for a declared one that the code
+    /// never reads: any parameter can be in it, and its word can hold another.
     pub fn stack_only(&self, seen: &Evidence) -> Option<Self> {
         let callee_cleans = matches!(
             self.convention,
@@ -365,6 +371,17 @@ impl Contract {
         );
         let float = matches!(self.result, Shape::Float | Shape::Double);
         if self.variadic || self.aggregate || !callee_cleans || float != seen.float_result {
+            return None;
+        }
+        let declared: BTreeSet<_> = (self.parameters.iter())
+            .filter_map(|p| match p.place {
+                Place::Register(i) => Some(i),
+                Place::Stack(_) => None,
+            })
+            .collect();
+        let read = || seen.used_registers.iter().chain(&seen.registers);
+        if declared.iter().any(|i| !read().any(|r| r == i)) && read().any(|i| !declared.contains(i))
+        {
             return None;
         }
         let mut out = self.clone();
@@ -1173,6 +1190,7 @@ pub(super) fn contract(s: &Signature, types: &Types, unit: &str, text: &str) -> 
         class,
         text: text.to_owned(),
         parameters,
+        placed: false,
         aggregate: matches!(result, Shape::Record(_)),
         result,
         convention: s.convention,
@@ -1280,6 +1298,13 @@ mod tests {
         let method = "public: void __thiscall c_cart::add(long)";
         let kept = make(method).stack_only(&cleanup(4)).unwrap();
         assert!(kept.register(1).is_none() && kept.stack_word(1).is_some());
+        // Another register than the receiver's: the word can be the receiver.
+        let moved = Evidence {
+            used_registers: [0].into(),
+            registers: [0].into(),
+            ..cleanup(4)
+        };
+        assert!(make(method).stack_only(&moved).is_none());
         let float = Evidence {
             float_result: true,
             ..cleanup(8)

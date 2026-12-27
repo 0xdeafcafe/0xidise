@@ -268,6 +268,9 @@ impl Evidence {
                         && let Some(ty) = contracts::record_handle(&p.shape, symbols)
                     {
                         self.types.insert(*next, ty.to_owned());
+                        if let Some(flow) = self.flow.as_mut().filter(|_| contract.placed) {
+                            flow.placed.insert(*next);
+                        }
                     }
                     let s = Site {
                         typed_pointer: false,
@@ -1188,6 +1191,9 @@ pub(super) fn recover(
                     && let Some(ty) = contracts::record_handle(&p.shape, symbols)
                 {
                     evidence.types.insert(Base(*id, slot), ty.to_owned());
+                    if let Some(flow) = evidence.flow.as_mut().filter(|_| contract.placed) {
+                        flow.placed.insert(Base(*id, slot));
+                    }
                 }
             }
             if let Some(flow) = &mut evidence.flow {

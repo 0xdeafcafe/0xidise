@@ -335,6 +335,9 @@ pub(super) struct Flow {
     lost: BTreeMap<Base, Option<i32>>,
     /// Parameters whose symbol says they are no known record.
     closed: BTreeSet<Node>,
+    /// Parameters whose symbol gives them a type, but not a place. The code
+    /// leaves only one.
+    pub placed: BTreeSet<Base>,
     /// Record that the first result points to, by the function's symbol.
     declared: BTreeMap<u32, String>,
     id: u32,
@@ -2102,6 +2105,9 @@ impl Flow {
         let elements: BTreeMap<_, _> = (elements.into_iter())
             .filter_map(|(base, ty)| Some((base, ty?)))
             .collect();
+        let placed: Vec<_> = (std::mem::take(&mut self.placed).into_iter())
+            .map(&mut root)
+            .collect();
         let lost = (std::mem::take(&mut self.lost).into_iter())
             .map(|(base, at)| (root(base), at))
             .collect();
@@ -2290,6 +2296,15 @@ impl Flow {
         let mut trace = solver.trace(&rules, &nodes, accessed);
         for base in elements.keys() {
             trace.rules.insert(*base, "array");
+        }
+        for base in placed {
+            if let Some(rule) = trace
+                .rules
+                .get_mut(&base)
+                .filter(|rule| **rule == "declared")
+            {
+                *rule = "placed";
+            }
         }
         let types = nodes
             .iter()
