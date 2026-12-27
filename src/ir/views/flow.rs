@@ -7,6 +7,7 @@
 //! A value that might be something else stays untyped all the same.
 use super::{
     choices::{self, Content, Way},
+    locals::Local,
     *,
 };
 use crate::ir::blocks;
@@ -1426,6 +1427,8 @@ pub(super) struct Trace {
     pub roots: BTreeMap<Base, String>,
     /// Bases that point into the stack frame of a function.
     pub frames: BTreeSet<Base>,
+    /// Records that callees expect in the frame of a function.
+    pub locals: BTreeMap<u32, Vec<Local>>,
     /// Words that an access gets its address from, and that nothing gives a
     /// type: the record and the offset, or no record and a fixed address.
     pub holes: BTreeSet<(String, u32)>,
@@ -2381,6 +2384,18 @@ impl Solver<'_> {
         }
         trace.conflicts.sort();
         for (at, node) in nodes.iter().enumerate() {
+            if let Node::Local(id, at_frame) = *node
+                && let Some((ty, _)) = self.facts[at]
+                && let name = self.names[ty as usize].as_str()
+                && let Some(size) = self.table.apart(name)
+                && !self.weak[ty as usize]
+            {
+                trace.locals.entry(id).or_default().push(Local {
+                    at: at_frame,
+                    size,
+                    ty: name.to_owned(),
+                });
+            }
             let Node::Base(base) = node else { continue };
             if self.facts[at].is_none() {
                 if let Some(&(record, offset, step)) = self.strides.get(&(at as u32)) {

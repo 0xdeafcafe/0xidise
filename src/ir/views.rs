@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 mod choices;
 mod flow;
+mod locals;
 mod unnamed;
 mod walks;
 use flow::{DERIVED, Flow, Known};
@@ -554,8 +555,10 @@ impl Evidence {
         self.types = types;
         report.usage = self.usage(table);
         for (&id, visits) in &visits {
+            let locals = trace.locals.get(&id).map_or(&[][..], Vec::as_slice);
+            let locals = locals::kept(table, visits, locals);
             let visits = visits.accesses.iter();
-            let visits = visits.map(|v| self.visit(table, &trace, &report.usage, v));
+            let visits = visits.map(|v| self.visit(table, &trace, &report.usage, &locals, v));
             let visits = visits.collect();
             report.visits.insert(id, visits);
         }
@@ -716,14 +719,43 @@ impl Evidence {
         table: &crate::owners::Table,
         trace: &flow::Trace,
         usage: &Parts,
+        locals: &[locals::Local],
         &(spot, width, store): &(flow::Spot, u32, bool),
     ) -> crate::owners::Visit {
         use crate::owners::Reject;
         let (mut ty, mut at, mut source) = (None, 0, None);
         let mut rule = "";
         let mut stepped = None;
+        let declared = |name: &str, offset| match table.resolve_bytes(name, offset, width) {
+            Ok(_) => "field",
+            Err(Reject::Undeclared) => {
+                let place = table.vacant(name, offset, width);
+                let part = place.and_then(|(_, ty, at)| usage.get(ty)?.get(&(at, width)));
+                match part {
+                    Some(part) => part.declined.unwrap_or("declared from usage"),
+                    None => "undeclared field",
+                }
+            }
+            Err(Reject::Device) => "device memory",
+            Err(Reject::Opaque) => "union range",
+            Err(Reject::Packed) => crate::owners::PACKED,
+            Err(Reject::Width) => "other width",
+            Err(Reject::OutsideOwner) => "past base: derived or interior",
+            Err(Reject::Ambiguous | Reject::Union) => "undecided union",
+        };
         let outcome = match spot {
-            flow::Spot::Local(_) => "stack",
+            flow::Spot::Local(place) => {
+                let mut parts = locals
+                    .iter()
+                    .filter_map(|l| Some((l, l.part(place, width)?)));
+                match parts.next() {
+                    Some((local, offset)) => {
+                        (ty, at, rule) = (Some(local.ty.clone()), offset, "frame");
+                        declared(&local.ty, offset)
+                    }
+                    None => "stack",
+                }
+            }
             flow::Spot::Global(_) => "global",
             flow::Spot::Unknown => "computed",
             flow::Spot::At(base, offset) => {
@@ -737,24 +769,7 @@ impl Evidence {
                 }
                 if let Some(name) = self.types.get(&root) {
                     ty = Some(name.clone());
-                    match table.resolve_bytes(name, offset, width) {
-                        Ok(_) => "field",
-                        Err(Reject::Undeclared) => {
-                            let place = table.vacant(name, offset, width);
-                            let part =
-                                place.and_then(|(_, ty, at)| usage.get(ty)?.get(&(at, width)));
-                            match part {
-                                Some(part) => part.declined.unwrap_or("declared from usage"),
-                                None => "undeclared field",
-                            }
-                        }
-                        Err(Reject::Device) => "device memory",
-                        Err(Reject::Opaque) => "union range",
-                        Err(Reject::Packed) => crate::owners::PACKED,
-                        Err(Reject::Width) => "other width",
-                        Err(Reject::OutsideOwner) => "past base: derived or interior",
-                        Err(Reject::Ambiguous | Reject::Union) => "undecided union",
-                    }
+                    declared(name, offset)
                 } else if let Some((name, inside)) = inner {
                     ty = Some(name.clone());
                     at = inside;
