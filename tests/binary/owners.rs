@@ -1083,3 +1083,36 @@ fn a_narrow_word_added_to_a_pointer_is_never_the_pointer() {
     let rows = owned(&image, FIELDS).unnamed_tsv();
     assert!(rows.contains("\tCart0x10Target\t[u8]\t\t1\t"), "{rows}");
 }
+
+#[test]
+fn a_parameter_that_only_the_code_places_has_a_rule_of_its_own() {
+    // The symbol passes the cart on the stack, and the code takes it in EAX.
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0xe8, 23, 0, 0, 0,    // call 1020
+            0xc3, // ret
+        ],
+        &[
+            0x8b, 0x40, 12,   // mov eax,[eax+12]
+            0xc3, // ret
+        ],
+    );
+    let rows = "entry\tmodule\tmangled\tsignature\n\
+                00001020\tshop\t?total\tint __stdcall total(struct s_cart *)\n";
+    let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(rows).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let text =
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv();
+    assert!(
+        text.contains("00001020\tCart\t12\t4\tr\tplaced\n"),
+        "{text}"
+    );
+}
