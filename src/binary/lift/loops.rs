@@ -766,11 +766,16 @@ pub(super) fn discover(
                         cx.linked.insert(target);
                         cx.sites.insert(pc, state);
                     }
+                    let changed = state.written();
                     if state.xmm {
-                        xmm |= u64::from(u32::MAX);
+                        xmm |= u64::from(changed);
                     } else {
-                        xmm_preserved = 0;
-                        clobber = [pc; 8];
+                        xmm_preserved &= !changed;
+                        for (reg, site) in clobber.iter_mut().enumerate() {
+                            if (changed >> (4 * reg)) & 0xf != 0 {
+                                *site = pc;
+                            }
+                        }
                     }
                     // A host call replaces every register except the checked ESP.
                     for reg in RESULTS {

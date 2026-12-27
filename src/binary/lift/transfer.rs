@@ -1,5 +1,6 @@
 //! Hand the live machine state to a guest implementation outside this graph.
 //! The word layout is documented on [crate::ir::WordHost].
+use super::super::calls::lanes::Traffic;
 use super::*;
 
 /// RET cleanup of a tail transfer whose target is unknown here.
@@ -16,6 +17,20 @@ pub(in crate::binary) struct Site {
     pub partial: bool,
     /// Change in the number of live x87 values.
     pub x87: i8,
+    /// What the target can do with the vector registers, if all of it is known.
+    pub traffic: Option<Traffic>,
+}
+
+impl Site {
+    /// Lanes that the target may read.
+    fn read(self) -> u32 {
+        self.traffic.map_or(u32::MAX, |t| t.reads)
+    }
+
+    /// Lanes that can differ after the call.
+    pub(super) fn written(self) -> u32 {
+        self.traffic.map_or(u32::MAX, |t| t.writes)
+    }
 }
 
 const XMM_FLAG: u32 = 1 << 16;
@@ -82,11 +97,15 @@ impl Builder {
             // The host learns which lanes this function can vouch for. One
             // that still has its incoming value is listed outside the mask,
             // unless the target reads it. [vouch::settle] decides on those.
+            // A lane that the target can neither read nor write stays here.
             let entry = |n: usize| Some(Value::Slot(INPUTS.len() + n));
             let mut present = 0;
             let mut lanes = [0u32.into(); 32];
             for (n, lane) in self.state.xmm.into_iter().flatten().take(32).enumerate() {
                 let needed = site.needs & (1 << n) != 0;
+                if !needed && (site.read() | site.written()) & (1 << n) == 0 {
+                    continue;
+                }
                 match lane {
                     Some(value) => {
                         if needed || lane != entry(n) {
@@ -105,7 +124,7 @@ impl Builder {
     }
 
     /// Bind the extra result words in order after the seven registers.
-    fn receive(&mut self, site: Site, depth: u8) -> Result<Resume> {
+    fn receive(&mut self, site: Site, depth: u8, pc: u32) -> Result<Resume> {
         let words: Vec<[Value; 3]> = (0..depth)
             .map(|_| {
                 let first = self.state.next;
@@ -114,13 +133,19 @@ impl Builder {
             })
             .collect();
         if site.xmm {
-            for lane in self.state.xmm.iter_mut().flatten().take(32) {
-                *lane = Some(Value::Slot(self.state.next));
+            for (n, lane) in self.state.xmm.iter_mut().flatten().take(32).enumerate() {
+                if site.written() & (1 << n) != 0 {
+                    *lane = Some(Value::Slot(self.state.next));
+                }
                 self.state.next += 1;
             }
-            self.state.lost = [Loss::default(); 8];
+            for (reg, lost) in self.state.lost.iter_mut().enumerate() {
+                if site.written() >> (4 * reg) & 0xf == 0xf {
+                    *lost = Loss::default();
+                }
+            }
         } else {
-            self.state.xmm = [[None; 4]; VECTORS];
+            xmm_input::retain(&mut self.state, !site.written(), [pc; 8]);
         }
         let mut entry = Builder {
             state: self.state,
@@ -147,7 +172,7 @@ impl Builder {
         &mut self,
         arguments: &mut Vec<Value>,
         site: Site,
-        pc: Option<u32>,
+        (pc, by_site): (u32, bool),
         preserve_ebp: bool,
     ) -> Result<(Vec<Type>, Resume)> {
         let slot = arguments[4];
@@ -161,12 +186,12 @@ impl Builder {
         self.state.flags = None;
         self.state.status_ax = None;
         frame::host_results(&mut self.state, arguments, preserve_ebp);
-        if wide || pc.is_some() {
+        if wide || by_site {
             arguments.resize(11, 0u32.into());
-            arguments.push(pc.unwrap_or(0).into());
+            arguments.push(if by_site { pc } else { 0 }.into());
         }
         arguments.extend(tail);
-        let resume = self.receive(site, depth)?;
+        let resume = self.receive(site, depth, pc)?;
         Ok((Self::result_types(site, depth), resume))
     }
 
@@ -195,6 +220,7 @@ impl Builder {
             needs: 0,
             partial: false,
             x87: cx.fp_contract.1 as i8 - self.state.fp.depth() as i8,
+            traffic: None,
         };
         cx.can_carry(site)?;
         let mut arguments = self.state.regs.to_vec();
@@ -210,7 +236,7 @@ impl Builder {
         self.state.regs[4] = entry;
         self.state.flags = None;
         self.state.status_ax = None;
-        let resume = self.receive(site, depth)?;
+        let resume = self.receive(site, depth, pc)?;
         let fp = self.state.fp.results(cx.fp_contract.1)?;
         let exit = cx.finish(self.state, None, fp)?;
         Ok(Block {

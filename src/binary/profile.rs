@@ -85,6 +85,9 @@ pub struct Analysis {
     pub early_exits: bool,
     /// Name locals after fields, globals, saved registers and counters as well.
     pub name_by_rule: bool,
+    /// Pass and take back only the XMM lanes that a directly called function
+    /// can read and write, if everything it reaches is known.
+    pub narrow_lanes: bool,
     /// Group related functions using the bundled island classifier.
     pub learned_islands: bool,
     /// Recover bounded indirect branches with a runtime destination check.
@@ -131,6 +134,7 @@ impl Default for Analysis {
             drop_results: false,
             early_exits: false,
             name_by_rule: false,
+            narrow_lanes: false,
             learned_islands: true,
             jump_tables: true,
             stack_helpers: true,

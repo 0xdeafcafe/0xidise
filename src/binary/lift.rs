@@ -79,6 +79,8 @@ pub(super) struct Context<'a> {
     pub states: Option<&'a BTreeMap<u32, transfer::Site>>,
     // XMM lanes that each function reads before writing them.
     pub vectors: Option<&'a BTreeMap<u32, u32>>,
+    // XMM lanes that each function can touch at all, where that is known.
+    pub traffic: Option<&'a BTreeMap<u32, super::calls::lanes::Traffic>>,
     // Where the instruction at `pc` would have found its missing input.
     pub lost: Lost,
     // Set when `states` already holds every choice made by the first lift.
@@ -176,6 +178,9 @@ impl<'a> Context<'a> {
     /// final lift replays the choice, since more callees are known by then.
     fn exchange(&self, pc: u32, target: Option<u32>) -> transfer::Site {
         let mut site = self.site(pc);
+        if !self.settled {
+            site.traffic = target.and_then(|t| self.traffic?.get(&t)).copied();
+        }
         if !self.settled
             && let Some(abi) = target.and_then(|t| self.callees.get(&t))
         {
@@ -210,6 +215,7 @@ impl<'a> Context<'a> {
             xmm_outputs: 0,
             states: None,
             vectors: None,
+            traffic: None,
             lost: Lost::default(),
             settled: false,
             sites: BTreeMap::new(),
@@ -561,6 +567,7 @@ impl Context<'_> {
             xmm_outputs: self.xmm_outputs,
             states: self.states,
             vectors: self.vectors,
+            traffic: self.traffic,
             settled: self.settled,
             slots: self.slots,
             headers: self.headers,
@@ -1317,12 +1324,9 @@ impl State {
                     let (results, resume) = b.host_call(
                         &mut arguments,
                         state,
-                        by_site.then_some(pc),
+                        (pc, by_site),
                         cx.profile.target.preserve_host_ebp,
                     )?;
-                    if !state.xmm {
-                        b.state.lost = Loss::call(pc);
-                    }
                     b.state.fp_call = pc;
                     let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
                     let next = resume.before(next);

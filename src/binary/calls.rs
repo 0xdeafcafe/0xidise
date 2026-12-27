@@ -98,6 +98,7 @@ pub(super) fn lower(
         }
     }
     let vectors = lift::xmm_input::consumed(&d.entries, &d.code);
+    let traffic = (profile.analysis.narrow_lanes).then(|| lanes::traffic(d, profile, image));
     let mut batch = Batch::default();
     if profile.analysis.exclude_instruction_interiors {
         for (&entry, source) in &d.evidence {
@@ -197,6 +198,7 @@ pub(super) fn lower(
                     cx.image = Some(image);
                     cx.states = states.as_ref();
                     cx.vectors = Some(&vectors);
+                    cx.traffic = traffic.as_ref();
                     cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
                     cx.xmm_outputs = recovery.lanes.get(&id).copied().unwrap_or(0);
                     cx.host_sites = sites.get(&id);
@@ -512,6 +514,7 @@ pub(super) fn lower(
                             other.image = cx.image;
                             other.states = cx.states;
                             other.vectors = cx.vectors;
+                            other.traffic = cx.traffic;
                             other.fp_contract = cx.fp_contract;
                             other.xmm_outputs = cx.xmm_outputs;
                             other.host_sites = Some(given);
@@ -722,6 +725,7 @@ pub(super) fn lower(
                 cx.open = Some(&open);
                 cx.headers = Some(&headers);
                 cx.vectors = Some(&vectors);
+                cx.traffic = traffic.as_ref();
                 cx.blocks = true;
                 cx.explicit_stack = true;
                 cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
