@@ -687,9 +687,14 @@ impl Flow {
                 );
             }
         }
+        // A function lists only the registers it changes. The host gives all
+        // of them back, and then only the first is in the same place.
+        let listed = id.and_then(|id| self.kept.get(&id));
+        let aligned = listed.is_none_or(|kept| kept.len() == results.min(RESULTS.len()));
         let passed: Vec<Option<Vec<Source>>> = (0..results.min(RESULTS.len()))
             .map(|n| {
-                let inputs = self.passed.get(&(id?, n))?.iter();
+                let inputs = self.passed.get(&(id?, n)).filter(|_| aligned || n == 0)?;
+                let inputs = inputs.iter();
                 let held = |n: &u32| spills.get(&(stack? + 4 * *n as i32)).copied();
                 let source = |input: &Input| match input {
                     Input::Register(i) => arguments.get(*i).map(|&v| get(v)),
@@ -727,7 +732,9 @@ impl Flow {
                     return Known::new(self.merge(sources, slot + n).map(|(_, site)| site));
                 }
                 match id {
-                    Some(id) if n < RESULTS.len() => self.arrive(Node::Result(id, n), slot + n),
+                    Some(id) if n == 0 || aligned && n < RESULTS.len() => {
+                        self.arrive(Node::Result(id, n), slot + n)
+                    }
                     _ => Known::new(None),
                 }
             })
@@ -821,9 +828,11 @@ struct Scope {
 impl Flow {
     /// Input position whose value a call gives back as result `n`.
     fn same(&self, id: Option<u32>, n: usize, results: usize) -> Option<usize> {
-        match id.and_then(|id| self.kept.get(&id)) {
+        let listed = id.and_then(|id| self.kept.get(&id));
+        match listed.filter(|kept| kept.len() == results.min(RESULTS.len())) {
             Some(kept) => kept.get(n).copied().flatten(),
-            // Unlinked calls keep the registers that conventions save.
+            // Unlinked calls keep the registers that conventions save. So do
+            // calls through the host, which always gives every register back.
             None if results >= RESULTS.len() && (3..7).contains(&n) => Some(RESULTS[n]),
             None => None,
         }
@@ -2045,5 +2054,34 @@ impl Flow {
             })
             .collect();
         (types, trace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_through_the_host_does_not_read_a_shorter_result_list_by_place() {
+        let mut flow = Flow::default();
+        // It changes EAX, ECX and EDX, and returns only those.
+        flow.kept.insert(0x1020, vec![None, None, Some(6)]);
+        let saved: Vec<_> = (0..7).map(|n| flow.same(Some(0x1020), n, 7)).collect();
+        assert_eq!(
+            saved,
+            [None, None, None, Some(3), Some(5), Some(6), Some(7)]
+        );
+        // A linked call has the same list.
+        assert_eq!(flow.same(Some(0x1020), 2, 3), Some(6));
+        let arguments: Vec<_> = (0..8).map(Value::Slot).collect();
+        let get = |v| match v {
+            Value::Slot(i) => Known::new(Some(site(Base(0x1000, i), i))),
+            Value::Literal(..) => Known::new(None),
+        };
+        let target = Value::Literal(Type::U32, 0x1020);
+        let results = flow.call(target, &arguments, 7, None, get, &mut Spills::new(), 8);
+        let known: Vec<_> = results.iter().map(|k| k.site.is_some()).collect();
+        assert_eq!(known, [true, false, false, true, true, true, true]);
+        assert!(!flow.arriving.contains_key(&Node::Result(0x1020, 1)));
     }
 }
