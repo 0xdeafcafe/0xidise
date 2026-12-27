@@ -2,6 +2,7 @@
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
 mod depths;
 mod equations;
+pub(super) mod lanes;
 mod recover;
 pub(super) mod replay;
 pub(super) mod switch;
@@ -85,6 +86,7 @@ pub(super) fn lower(
         }
     }
     let vectors = lift::xmm_input::consumed(&d.entries, &d.code);
+    let traffic = (profile.analysis.narrow_lanes).then(|| lanes::traffic(d, profile, image));
     let mut batch = Batch::default();
     if profile.analysis.exclude_instruction_interiors {
         for (&entry, source) in &d.evidence {
@@ -185,6 +187,7 @@ pub(super) fn lower(
                     cx.image = Some(image);
                     cx.states = states.as_ref();
                     cx.vectors = Some(&vectors);
+                    cx.traffic = traffic.as_ref();
                     cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
                     cx.xmm_outputs = recovery.lanes.get(&id).copied().unwrap_or(0);
                     cx.host_sites = sites.get(&id);
@@ -491,6 +494,7 @@ pub(super) fn lower(
                         other.image = cx.image;
                         other.states = cx.states;
                         other.vectors = cx.vectors;
+                        other.traffic = cx.traffic;
                         other.fp_contract = cx.fp_contract;
                         other.xmm_outputs = cx.xmm_outputs;
                         other.host_sites = cx.host_sites;
@@ -651,6 +655,7 @@ pub(super) fn lower(
                 cx.open = Some(&open);
                 cx.headers = Some(&headers);
                 cx.vectors = Some(&vectors);
+                cx.traffic = traffic.as_ref();
                 cx.blocks = true;
                 cx.explicit_stack = true;
                 cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
@@ -1231,8 +1236,86 @@ enum Exits {
     Elsewhere,
 }
 
-fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<Exits> {
+/// Where control goes after one instruction of a guest function.
+enum Follow {
+    To(Vec<u32>),
+    /// A return that removes this many argument bytes.
+    Return(u16),
+    /// A trap, or the end of the known code.
+    Never,
+    /// A jump that nobody can follow.
+    Elsewhere,
+}
+
+fn fetch(d: &Discovery, image: &Image<'_>, pc: u32) -> Option<iced_x86::Instruction> {
+    (d.code.get(&pc).copied()).or_else(|| switch::decode(image, pc))
+}
+
+/// The successors of `i` in the function at `entry`, with calls stepped over.
+/// `None` if they can't be told.
+fn follow(
+    d: &Discovery,
+    entry: u32,
+    i: &iced_x86::Instruction,
+    profile: &Profile,
+    image: &Image<'_>,
+    budget: &mut usize,
+) -> Option<Follow> {
     use iced_x86::{Code, FlowControl};
+    let partial = profile.analysis.partial_cleanup;
+    let next = i.next_ip32();
+    if let Some(table) = switch::table(image, i, budget) {
+        let mut to = table.cases;
+        to.push(table.guard.near_branch32());
+        return Some(Follow::To(to));
+    }
+    if lift::direct_branch(i) {
+        let mut to = vec![i.near_branch32()];
+        if !i.is_jmp_short_or_near() {
+            to.push(next);
+        }
+        return Some(Follow::To(to));
+    }
+    Some(match i.code() {
+        Code::Retnd => Follow::Return(0),
+        Code::Retnd_imm16 => Follow::Return(i.immediate16()),
+        Code::Int_imm8 if i.immediate8() == 0x2d => {
+            // The kernel resumes after the INT3 that follows.
+            let trap = switch::decode(image, next)?;
+            let skip = trap.code() == Code::Int3;
+            Follow::To(vec![if skip { trap.next_ip32() } else { trap.ip32() }])
+        }
+        // Another function starts here, or nothing does. No path goes on.
+        Code::Int3 if partial && (d.entries.contains(&next) || !d.code.contains_key(&next)) => {
+            Follow::Never
+        }
+        // Code reloads CS this way. The segments of the image are flat.
+        Code::Jmp_ptr1632 => Follow::To(vec![i.far_branch32()]),
+        Code::Hlt if partial && i.flow_control() != FlowControl::Next => Follow::Never,
+        Code::Jmp_rm32 if partial => {
+            let base = i.memory_displacement32();
+            if i.op0_kind() == iced_x86::OpKind::Memory
+                && i.memory_base() == iced_x86::Register::None
+                && i.memory_index_scale() == 4
+                && let Some(cases) = switch::private_cases(image, entry, base, budget)
+            {
+                Follow::To(cases)
+            } else {
+                Follow::Elsewhere
+            }
+        }
+        _ => match i.flow_control() {
+            FlowControl::Next
+            | FlowControl::Call
+            | FlowControl::IndirectCall
+            | FlowControl::Interrupt => Follow::To(vec![next]),
+            FlowControl::Exception if partial => Follow::Never,
+            _ => return None,
+        },
+    })
+}
+
+fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<Exits> {
     let mut seen = BTreeSet::new();
     let mut work = vec![target];
     let mut budget = profile.analysis.max_expanded_instructions;
@@ -1243,73 +1326,20 @@ fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Op
             continue;
         }
         budget = budget.checked_sub(1)?;
-        let decoded;
-        let i = match d.code.get(&pc) {
-            Some(i) => i,
-            None => {
-                decoded = switch::decode(image, pc)?;
-                &decoded
+        let i = fetch(d, image, pc)?;
+        match follow(d, target, &i, profile, image, &mut budget)? {
+            Follow::To(next) => work.extend(next),
+            Follow::Return(n) => {
+                if (n != 0 && profile.target.abi == super::profile::Abi::Cdecl)
+                    || *result.get_or_insert(n) != n
+                {
+                    return None;
+                }
             }
-        };
-        if let Some(table) = switch::table(image, i, &mut budget) {
-            work.push(table.guard.near_branch32());
-            work.extend(table.cases);
-        } else if lift::direct_branch(i) {
-            work.push(i.near_branch32());
-            if !i.is_jmp_short_or_near() {
-                work.push(i.next_ip32());
-            }
-        } else if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
-            let n = if i.code() == Code::Retnd {
-                0
-            } else {
-                i.immediate16()
-            };
-            if (n != 0 && profile.target.abi == super::profile::Abi::Cdecl)
-                || *result.get_or_insert(n) != n
-            {
-                return None;
-            }
-        } else if i.code() == Code::Int_imm8 && i.immediate8() == 0x2d {
-            // The kernel resumes after the INT3 that follows.
-            let trap = switch::decode(image, i.next_ip32())?;
-            let skip = trap.code() == Code::Int3;
-            work.push(if skip { trap.next_ip32() } else { trap.ip32() });
-        } else if profile.analysis.partial_cleanup
-            && i.code() == Code::Int3
-            && (d.entries.contains(&i.next_ip32()) || !d.code.contains_key(&i.next_ip32()))
-        {
-            // Another function starts here, or nothing does. No path goes on.
-        } else if matches!(
-            i.flow_control(),
-            FlowControl::Next
-                | FlowControl::Call
-                | FlowControl::IndirectCall
-                | FlowControl::Interrupt
-        ) {
-            work.push(i.next_ip32());
-        } else if profile.analysis.partial_cleanup
-            && (i.flow_control() == FlowControl::Exception || i.code() == Code::Hlt)
-        {
-            // This path never returns, so it needs no cleanup.
-        } else if i.code() == Code::Jmp_ptr1632 {
-            // Code reloads CS this way. The segments of the image are flat.
-            work.push(i.far_branch32());
-        } else if profile.analysis.partial_cleanup && i.code() == Code::Jmp_rm32 {
-            // A tail jump must keep the cleanup of the other returns, so it adds
-            // no evidence.
-            let base = i.memory_displacement32();
-            if i.op0_kind() == iced_x86::OpKind::Memory
-                && i.memory_base() == iced_x86::Register::None
-                && i.memory_index_scale() == 4
-                && let Some(cases) = switch::private_cases(image, target, base, &mut budget)
-            {
-                work.extend(cases);
-            } else {
-                elsewhere = true;
-            }
-        } else {
-            return None;
+            Follow::Never => {}
+            // A tail jump must keep the cleanup of the other returns, so it
+            // adds no evidence.
+            Follow::Elsewhere => elsewhere = true,
         }
     }
     Some(match result {

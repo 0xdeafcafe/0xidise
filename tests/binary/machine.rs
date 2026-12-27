@@ -497,6 +497,9 @@ fn a_floating_maximum_and_a_remainder_loop() {
 
 #[test]
 fn a_debug_service_resumes_after_its_breakpoint() {
+    // int 0f3h; ret. No other vector has a known meaning.
+    let t = translate(&caller(&[0xcd, 0xf3, 0xc3], &[])).unwrap();
+    assert_eq!(t.skipped[&0x1000], "unsupported instruction");
     // mov eax,1; int 2dh; int3; inc eax; ret
     leaf(
         "debug-service",
@@ -547,4 +550,67 @@ fn a_class_test_picks_from_a_table() {
     assert!(events.ends_with("fnstsw r40/1"),"{events}");
 }"#,
     );
+}
+
+#[test]
+fn a_call_exchanges_only_the_lanes_that_the_target_can_touch() {
+    let narrow = "[analysis]\nbridge_calls=true\nnarrow_lanes=true";
+    // movss xmm0,[ecx]; movss xmm1,[ecx]; call helper; addss xmm1,xmm2
+    // movss [esi],xmm1; ret
+    let code = [
+        0xf3, 0x0f, 0x10, 0x01, 0xf3, 0x0f, 0x10, 0x09, 0xe8, 19, 0, 0, 0, 0xf3, 0x0f, 0x58, 0xca,
+        0xf3, 0x0f, 0x11, 0x0e, 0xc3,
+    ];
+    // movss [eax],xmm0; rdpmc; movss xmm2,[eax]; ret. RDPMC has no translation.
+    let helper = vec![
+        0xf3, 0x0f, 0x11, 0x00, 0x0f, 0x33, 0xf3, 0x0f, 0x10, 0x10, 0xc3,
+    ];
+    // The same with a CALL EDX after RDPMC, which can lead anywhere.
+    let mut open = helper.clone();
+    open.splice(6..6, [0xff, 0xd2]);
+    let main = r#"
+fn main(){
+    let mut h=Hooks::with_log(Ram::default(),Vec::new());
+    h.memory.data.insert(0x40,2f32.to_bits());
+    h.bind_guest_state(0x1020,0,|_,call,state|{
+        let xmm=state.xmm.as_mut().unwrap();
+        assert_eq!(xmm.present,PRESENT);
+        assert_eq!(xmm.words[0][0],2f32.to_bits());
+        xmm.words=[[9f32.to_bits();4];8];
+        xmm.words[2][0]=5f32.to_bits();
+        Ok(call.registers)
+    });
+    ROOT(1,0x40,3,4,0x100,6,0x80,8,&mut h).unwrap();
+    assert_eq!(h.memory.data[&0x80],(5f32+OWN).to_bits());
+}"#;
+    for (config, helper, present, own) in [
+        (narrow, &helper, "0xf", "2."),
+        (BRIDGED, &helper, "0xff", "9."),
+        (narrow, &open, "0xff", "9."),
+    ] {
+        let t = profiled(config, &code, helper);
+        assert!(!t.skipped.contains_key(&0x1000), "{:?}", t.skipped);
+        let main = main
+            .replace("ROOT", &t.graph.functions[&0x1000].symbol)
+            .replace("PRESENT", present)
+            .replace("OWN", own);
+        common::compile_and_run("narrow-lanes", &(t.source_with_hooks() + RAM + &main));
+    }
+
+    // movss xmm1,[ecx]; call helper; movss [esi],xmm1; ret
+    // helper: rdpmc; ret. An ordinary call will do.
+    let code = [
+        0xf3, 0x0f, 0x10, 0x09, 0xe8, 23, 0, 0, 0, 0xf3, 0x0f, 0x11, 0x0e, 0xc3,
+    ];
+    let t = profiled(narrow, &code, &[0x0f, 0x33, 0xc3]);
+    let main = r#"
+fn main(){
+    let mut h=Hooks::with_log(Ram::default(),Vec::new());
+    h.memory.data.insert(0x40,2f32.to_bits());
+    h.bind_guest(0x1020,0,|_,call|Ok(call.registers));
+    ROOT(1,0x40,3,4,0x100,6,0x80,8,&mut h).unwrap();
+    assert_eq!(h.memory.data[&0x80],2f32.to_bits());
+}"#
+    .replace("ROOT", &t.graph.functions[&0x1000].symbol);
+    common::compile_and_run("no-lanes", &(t.source_with_hooks() + RAM + &main));
 }

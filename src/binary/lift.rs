@@ -78,6 +78,8 @@ pub(super) struct Context<'a> {
     pub states: Option<&'a BTreeMap<u32, transfer::Site>>,
     // XMM lanes that each function reads before writing them.
     pub vectors: Option<&'a BTreeMap<u32, u32>>,
+    // XMM lanes that each function can touch at all, where that is known.
+    pub traffic: Option<&'a BTreeMap<u32, super::calls::lanes::Traffic>>,
     // Where the instruction at `pc` would have found its missing input.
     pub lost: Lost,
     // Set when `states` already holds every choice made by the first lift.
@@ -175,6 +177,9 @@ impl<'a> Context<'a> {
     /// final lift replays the choice, since more callees are known by then.
     fn exchange(&self, pc: u32, target: Option<u32>) -> transfer::Site {
         let mut site = self.site(pc);
+        if !self.settled {
+            site.traffic = target.and_then(|t| self.traffic?.get(&t)).copied();
+        }
         if !self.settled
             && let Some(abi) = target.and_then(|t| self.callees.get(&t))
         {
@@ -209,6 +214,7 @@ impl<'a> Context<'a> {
             xmm_outputs: 0,
             states: None,
             vectors: None,
+            traffic: None,
             lost: Lost::default(),
             settled: false,
             sites: BTreeMap::new(),
@@ -551,6 +557,7 @@ impl Context<'_> {
             xmm_outputs: self.xmm_outputs,
             states: self.states,
             vectors: self.vectors,
+            traffic: self.traffic,
             settled: self.settled,
             slots: self.slots,
             headers: self.headers,
@@ -755,6 +762,53 @@ fn reads_flags(i: &Instruction) -> bool {
 
 fn changes_flags(i: &Instruction) -> bool {
     i.rflags_modified() & FLAGS_MASK != 0
+}
+
+/// Condition results that code further on may still read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Conditions {
+    /// The arithmetic flags.
+    flags: bool,
+    /// The outcome of the last x87 comparison.
+    status: bool,
+}
+
+impl Conditions {
+    const NONE: Self = Self {
+        flags: false,
+        status: false,
+    };
+    const BOTH: Self = Self {
+        flags: true,
+        status: true,
+    };
+    /// C0, C2 and C3 of the x87 status word.
+    const STATUS: u32 = {
+        use iced_x86::RflagsBits as R;
+        R::C0 | R::C2 | R::C3
+    };
+
+    fn changed(i: &Instruction) -> Self {
+        Self {
+            flags: changes_flags(i),
+            status: i.rflags_modified() & Self::STATUS != 0,
+        }
+    }
+
+    /// Whether the instruction reads one of these.
+    fn read_by(self, i: &Instruction) -> bool {
+        self.flags && reads_flags(i) || self.status && i.rflags_read() & Self::STATUS != 0
+    }
+
+    /// Those that the instruction does not replace. Most x87 instructions
+    /// only leave the status bits undefined, and may sit between a comparison
+    /// and the read of its result.
+    fn after(self, i: &Instruction) -> Self {
+        Self {
+            flags: self.flags && !changes_flags(i),
+            status: self.status && i.rflags_written() & Self::STATUS == 0,
+        }
+    }
 }
 
 /// Rows of four words in the vector state.
@@ -1257,12 +1311,9 @@ impl State {
                     let (results, resume) = b.host_call(
                         &mut arguments,
                         state,
-                        by_site.then_some(pc),
+                        (pc, by_site),
                         cx.profile.target.preserve_host_ebp,
                     )?;
-                    if !state.xmm {
-                        b.state.lost = Loss::call(pc);
-                    }
                     b.state.fp_call = pc;
                     let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
                     let next = resume.before(next);
@@ -1967,7 +2018,9 @@ impl Builder {
                 self.write(al, value);
             }
             M::Sgdt => self.descriptor_table(i)?,
-            M::Int => {
+            // The debug service. Any other vector means that these bytes are not
+            // code, or that the function needs a host that we know nothing about.
+            M::Int if i.immediate8() == 0x2d => {
                 let operands = [0, 1, 2].map(|r| self.state.regs[r]);
                 let kind = crate::ir::Intrinsic::Interrupt(i.immediate8());
                 self.state.regs[0] = self.intrinsic(kind, &operands);

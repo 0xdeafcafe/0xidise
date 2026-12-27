@@ -190,6 +190,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.access_sites` | `--sites` writes `region_sites.tsv`, one row per guest memory access. It lifts each function a second time. Off by default. |
 | `analysis.replay_text` | `--replay-text` [runs the written Rust](#replaying-the-written-text) against the lifted functions and writes `text_replay.tsv`. Off by default. |
 | `analysis.drop_results` | `--drop-results` removes returned registers and XMM lanes that no caller reads. A function reached through a host call or from skipped code keeps all of them. An indirect caller must follow a calling convention and read only EAX, or EDX too with `EaxEdx`. Off by default. |
+| `analysis.narrow_lanes` | At a guest call with a known target, pass only the XMM lanes that the target can read and take back only those it can write. The caller keeps its own value in every other lane. A target that can reach an indirect call, an import or unknown code still exchanges all of them. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |

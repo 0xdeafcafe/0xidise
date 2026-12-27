@@ -244,6 +244,13 @@ impl Recovery {
         Step::Retry
     }
 
+    /// Ask a callee that returns nothing for one x87 value. It can also take
+    /// operands: a jump into a table of routines fits any number of results.
+    fn ask_result(&mut self, cx: &Context<'_>, target: u32) -> bool {
+        let (incoming, outgoing) = cx.callees[&target].fp_contract;
+        outgoing == 0 && self.ask(target, (incoming, 1))
+    }
+
     /// Lift a callee again with the x87 results that a caller relies on.
     fn ask(&mut self, target: u32, contract: (u8, u8)) -> bool {
         if self.frozen || !self.settled.insert(target) {
@@ -262,8 +269,7 @@ impl Recovery {
             return Step::Stuck;
         }
         if let Some(target) = cx.linked_at(code, pc) {
-            let none = cx.callees[&target].fp_contract == (0, 0);
-            return if none && self.ask(target, (0, 1)) {
+            return if self.ask_result(cx, target) {
                 Step::Later
             } else {
                 Step::Stuck
@@ -290,8 +296,7 @@ impl Recovery {
             return Step::Stuck;
         }
         if let Some(target) = cx.linked_at(code, pc)
-            && cx.callees[&target].fp_contract == (0, 0)
-            && self.ask(target, (0, 1))
+            && self.ask_result(cx, target)
         {
             return Step::Later;
         }

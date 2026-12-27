@@ -78,6 +78,9 @@ pub struct Analysis {
     pub recover_frames: bool,
     /// Drop registers and vector lanes that a function returns but no caller reads.
     pub drop_results: bool,
+    /// Pass and take back only the XMM lanes that a directly called function
+    /// can read and write, if everything it reaches is known.
+    pub narrow_lanes: bool,
     /// Group related functions using the bundled island classifier.
     pub learned_islands: bool,
     /// Recover bounded indirect branches with a runtime destination check.
@@ -120,6 +123,7 @@ impl Default for Analysis {
             replay_text: false,
             recover_frames: false,
             drop_results: false,
+            narrow_lanes: false,
             learned_islands: true,
             jump_tables: true,
             stack_helpers: true,
