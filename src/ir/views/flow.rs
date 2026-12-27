@@ -552,6 +552,50 @@ pub(super) struct Trace {
     pub conflicts: Vec<[String; 3]>,
     /// Bases that point into a record, where no field has a type to name.
     pub interior: BTreeMap<Base, (String, u32)>,
+    /// Where each base without a type came from.
+    pub origins: BTreeMap<Base, Origin>,
+}
+
+/// What an untyped address was made from, past any plain moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Origin {
+    /// Two types reach it.
+    Conflict,
+    /// A parameter that callers fill with untyped words.
+    Argument,
+    /// A parameter of a function nothing in the export calls.
+    Entry,
+    /// Loaded from a typed record, whose field has no type.
+    Field,
+    /// Loaded from memory that has no type itself.
+    Load,
+    Global,
+    /// Fixed table in memory without a declared element.
+    Table,
+    Result,
+    /// Moves through a typed record by a step that no part of it has.
+    Element,
+    /// Arithmetic that is not a pointer plus an offset or a stride.
+    Computed,
+    Nothing,
+}
+
+impl Origin {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Origin::Conflict => "types disagree",
+            Origin::Argument => "untyped argument",
+            Origin::Entry => "argument without callers",
+            Origin::Field => "field without a type",
+            Origin::Load => "loaded from untyped memory",
+            Origin::Global => "untyped global",
+            Origin::Table => "undeclared table",
+            Origin::Result => "untyped call result",
+            Origin::Element => "unknown stride",
+            Origin::Computed => "computed",
+            Origin::Nothing => "no source",
+        }
+    }
 }
 
 impl Node {
@@ -786,6 +830,88 @@ impl Solver<'_> {
         }
     }
 
+    /// Follow moves back from each untyped base to what made the address.
+    fn origins(&self, rules: &[Dense], nodes: &[Node]) -> BTreeMap<Base, Origin> {
+        let mut sources = vec![Vec::new(); nodes.len()];
+        for rule in rules {
+            // A use shows what an address is for, not where it came from.
+            if let Dense::All(to, _)
+            | Dense::Same(_, to)
+            | Dense::Field(.., to)
+            | Dense::Element(.., to)
+            | Dense::Indexed(.., to) = rule
+            {
+                sources[*to as usize].push(rule);
+            }
+        }
+        let typed = |node: u32| self.facts[node as usize].is_some();
+        let origin = |start: u32| {
+            let mut found = BTreeSet::new();
+            let mut seen = BTreeSet::from([start]);
+            let mut work = vec![start];
+            while let Some(node) = work.pop() {
+                if self.clashes.contains_key(&node) {
+                    found.insert(Origin::Conflict);
+                    continue;
+                }
+                let mut follow = |from: u32| {
+                    if !typed(from) && seen.insert(from) {
+                        work.push(from);
+                    }
+                };
+                for rule in &sources[node as usize] {
+                    match rule {
+                        Dense::All(_, from) => {
+                            for source in from {
+                                match source {
+                                    Some((from, _)) => follow(*from),
+                                    None => drop(found.insert(Origin::Computed)),
+                                }
+                            }
+                        }
+                        Dense::Same(from, _) => {
+                            let called = sources[*from as usize].iter().any(
+                                |rule| matches!(rule, Dense::All(_, from) if !from.is_empty()),
+                            );
+                            found.insert(match nodes[*from as usize] {
+                                _ if self.clashes.contains_key(from) => Origin::Conflict,
+                                Node::Register(..) | Node::Stack(..) if called => Origin::Argument,
+                                Node::Register(..) | Node::Stack(..) => Origin::Entry,
+                                Node::Result(..) => Origin::Result,
+                                Node::Global(_) => Origin::Global,
+                                Node::Base(_) => {
+                                    follow(*from);
+                                    continue;
+                                }
+                            });
+                        }
+                        Dense::Field(from, ..) => {
+                            found.insert(if typed(*from) {
+                                Origin::Field
+                            } else {
+                                Origin::Load
+                            });
+                        }
+                        Dense::Element(from, ..) if typed(*from) => {
+                            found.insert(Origin::Element);
+                        }
+                        Dense::Element(from, ..) => follow(*from),
+                        Dense::Indexed(..) => drop(found.insert(Origin::Table)),
+                        Dense::Use(..) => {}
+                    }
+                }
+            }
+            found.first().copied().unwrap_or(Origin::Nothing)
+        };
+        (nodes.iter().enumerate())
+            .filter(|(at, _)| self.facts[*at].is_none())
+            .filter_map(|(at, node)| match node {
+                Node::Base(base) => Some((*base, origin(at as u32))),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn trace(&mut self, rules: &[Dense], nodes: &[Node]) -> Trace {
         let mut trace = Trace::default();
         let mut reaching = BTreeMap::<u32, BTreeMap<u32, u32>>::new();
@@ -816,6 +942,7 @@ impl Solver<'_> {
                 self.clash(rules, nodes, to, [(x, a), (y, b)]);
             }
         }
+        trace.origins = self.origins(rules, nodes);
         for (to, row) in std::mem::take(&mut self.clashes) {
             if let (Node::Base(base), None) = (nodes[to as usize], self.facts[to as usize]) {
                 trace.clashes.insert(base);

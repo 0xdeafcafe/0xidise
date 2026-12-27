@@ -52,8 +52,6 @@ pub(crate) struct Widened {
     pub uses: Vec<Use>,
     /// Functions that need the parameter of a record, see [takers].
     pub takers: BTreeMap<(u32, String), bool>,
-    /// Bytes and direction of each access.
-    pub accesses: BTreeMap<u32, Vec<(u32, bool)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

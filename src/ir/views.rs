@@ -459,12 +459,17 @@ impl Evidence {
         }
         let mut flow = self.flow.take().unwrap();
         let visits = std::mem::take(&mut flow.visits);
-        let (found, trace) = flow.solve(table, &types, |b| self.root(b));
-        report.conflicts = trace.conflicts;
+        let (found, mut trace) = flow.solve(table, &types, |b| self.root(b));
+        report.conflicts = std::mem::take(&mut trace.conflicts);
         for (base, ty) in found {
             types.entry(base).or_insert(ty);
         }
         self.types = types;
+        for (&id, visits) in &visits {
+            let visits = visits.accesses.iter();
+            let visits = visits.map(|v| self.visit(table, &trace, v)).collect();
+            report.visits.insert(id, visits);
+        }
         if !table.extended.is_empty() {
             report.extended = self.extended(table, bodies, visits, &trace.interior);
         }
@@ -518,6 +523,52 @@ impl Evidence {
         report
     }
 
+    /// What the pass makes of one access.
+    fn visit(
+        &mut self,
+        table: &crate::owners::Table,
+        trace: &flow::Trace,
+        &(spot, width, store): &(flow::Spot, u32, bool),
+    ) -> crate::owners::Visit {
+        use crate::owners::Reject;
+        let (mut ty, mut at) = (None, 0);
+        let outcome = match spot {
+            flow::Spot::Local(_) => "stack",
+            flow::Spot::Global(_) => "global",
+            flow::Spot::Unknown => "computed",
+            flow::Spot::At(base, offset) => {
+                let root = self.root(base);
+                let inner = trace.interior.get(&root);
+                at = offset;
+                if let Some(name) = self.types.get(&root) {
+                    ty = Some(name.clone());
+                    match table.resolve_bytes(name, offset, width) {
+                        _ if !table.declares(name) => "no declared fields",
+                        Ok(_) => "field",
+                        Err(Reject::Undeclared) => "undeclared field",
+                        Err(Reject::Width) => "other width",
+                        Err(Reject::OutsideOwner) => "outside the record",
+                        Err(Reject::Ambiguous | Reject::Union) => "undecided union",
+                    }
+                } else if let Some((name, start)) = inner {
+                    ty = Some(name.clone());
+                    at = start.wrapping_add(offset);
+                    "inside a record"
+                } else {
+                    let origin = trace.origins.get(&root);
+                    origin.map_or("no source", |o| o.describe())
+                }
+            }
+        };
+        crate::owners::Visit {
+            width,
+            store,
+            ty,
+            offset: at,
+            outcome,
+        }
+    }
+
     /// Follow the fields that a package outside the program makes larger.
     fn extended(
         &mut self,
@@ -552,7 +603,6 @@ impl Evidence {
                 }
             }
         };
-        let mut accesses = BTreeMap::new();
         let mut places = BTreeMap::new();
         for (id, v) in visits {
             let body = widen::Body {
@@ -560,7 +610,6 @@ impl Evidence {
                 calls: v.calls,
             };
             places.insert(id, body);
-            accesses.insert(id, v.accesses.iter().map(|a| (a.1, a.2)).collect());
         }
         let fields: Vec<_> = (table.extended.iter())
             .map(|(ty, f)| (format!("{ty}.{}", f.name), types[ty.as_str()], f.clone()))
@@ -568,7 +617,6 @@ impl Evidence {
         widen::Widened {
             takers: widen::takers(&places, &fields),
             uses: widen::find(bodies, &places, &fields),
-            accesses,
         }
     }
 

@@ -221,3 +221,49 @@ fn declared_globals_type_what_is_read_through_them() {
     assert!(text.contains("\tItem\t8\t4\tr\telement\n"), "{text}");
     assert!(text.contains("\tItem\t8\t4\tr\tglobal\n"), "{text}");
 }
+
+#[test]
+fn each_access_site_says_how_it_fits_or_why_it_has_no_type() {
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x48, 4, // mov ecx,[eax+4]
+            0x8b, 0x51, 8, // mov edx,[ecx+8]
+            0x8b, 0x48, 16, // mov ecx,[eax+16]
+            0x03, 0x11, // add edx,[ecx]
+            0x8b, 0x4c, 0x24, 8, // mov ecx,[esp+8]
+            0x03, 0x51, 4, // add edx,[ecx+4]
+            0x03, 0x54, 0xc8, 32, // add edx,[eax+ecx*8+32]
+            0x89, 0xd0, // mov eax,edx
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let profile = Profile::from_toml("[analysis]\naccess_sites=true").unwrap();
+    let sites = |owners| {
+        let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+        let (external, facts) = (Externals::default(), Facts::default());
+        let t = translate_with_knowledge(&image, &profile, &external, signatures, owners, facts);
+        let name = format!("oxidise-outcomes-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        t.unwrap().write_project(&dir, false).unwrap();
+        let sites = std::fs::read_to_string(dir.join("region_sites.tsv")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        sites
+    };
+    let plain = sites(None);
+    assert!(plain.starts_with("entry\tinstruction\tregion\tview\toffset\twidth\taccess\ttarget\n"));
+    let text = sites(Some(owners::Table::from_tsv(OWNERS, FIELDS).unwrap()));
+    let outcome = |at: &str| {
+        let row = text.lines().find(|l| l.split('\t').nth(1) == Some(at));
+        let row = row.unwrap_or_else(|| panic!("{at}\n{text}"));
+        row.splitn(9, '\t').last().unwrap().to_owned()
+    };
+    assert_eq!(outcome("00001000"), "\t\tstack");
+    assert_eq!(outcome("00001004"), "Cart\t4\tfield");
+    assert_eq!(outcome("00001007"), "Item\t8\tfield");
+    assert_eq!(outcome("0000100a"), "Cart\t16\tundeclared field");
+    assert_eq!(outcome("0000100d"), "\t\tfield without a type");
+    assert_eq!(outcome("00001013"), "\t\targument without callers");
+    assert_eq!(outcome("00001016"), "\t\tunknown stride");
+}

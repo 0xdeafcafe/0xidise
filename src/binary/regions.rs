@@ -749,11 +749,20 @@ impl Regions {
         targets: &BTreeSet<u32>,
     ) -> String {
         let mut out =
-            String::from("entry\tinstruction\tregion\tview\toffset\twidth\taccess\ttarget\n");
+            String::from("entry\tinstruction\tregion\tview\toffset\twidth\taccess\ttarget");
+        if graph.owners.is_some() {
+            out += "\ttype\ttype_offset\toutcome";
+        }
+        out.push('\n');
         for (id, sites) in &self.sites {
+            let owned = graph.owners.as_ref().map(|report| {
+                let visits = report.visits.get(id).map_or(&[][..], Vec::as_slice);
+                let found = pair(sites, &shapes(visits)).into_iter();
+                found.map(|v| Some(&visits[v?])).collect::<Vec<_>>()
+            });
             let views = graph.accesses.get(id).map_or(&[][..], Vec::as_slice);
             let views = align(sites, views);
-            for (s, view) in sites.iter().zip(views) {
+            for (n, (s, view)) in sites.iter().zip(views).enumerate() {
                 let region = match s.region {
                     0..=3 => "frame",
                     4..=6 => "global",
@@ -772,7 +781,19 @@ impl Regions {
                 }
                 let access = if s.store { 'w' } else { 'r' };
                 let target = u8::from(targets.contains(id));
-                writeln!(out, "\t{}\t{access}\t{target}", s.width).unwrap();
+                write!(out, "\t{}\t{access}\t{target}", s.width).unwrap();
+                match owned.as_ref().map(|o| o[n]) {
+                    None => {}
+                    // Simplification removed it, or it could be one of several.
+                    Some(None) => out += "\t\t\tunmatched",
+                    Some(Some(v)) => match &v.ty {
+                        Some(ty) => {
+                            write!(out, "\t{ty}\t{}\t{}", v.offset, v.outcome).unwrap();
+                        }
+                        None => write!(out, "\t\t\t{}", v.outcome).unwrap(),
+                    },
+                }
+                out.push('\n');
             }
         }
         out
@@ -786,9 +807,9 @@ impl Regions {
     ) -> String {
         use crate::ir::Route;
         let mut at = BTreeMap::new();
-        for (id, kept) in extended(graph).iter().flat_map(|e| &e.accesses) {
+        for (id, visits) in graph.owners.iter().flat_map(|r| &r.visits) {
             let sites = self.sites.get(id).map_or(&[][..], Vec::as_slice);
-            for (s, v) in pair(sites, kept).into_iter().enumerate() {
+            for (s, v) in pair(sites, &shapes(visits)).into_iter().enumerate() {
                 if let (Some(v), Some(pc)) = (v, sites[s].instruction) {
                     at.insert((*id, v), pc);
                 }
@@ -864,6 +885,10 @@ impl Regions {
 
 fn extended(graph: &crate::ir::LinkedGraph) -> Option<&crate::ir::Widened> {
     graph.owners.as_ref().map(|r| &r.extended)
+}
+
+fn shapes(visits: &[crate::owners::Visit]) -> Vec<(u32, bool)> {
+    visits.iter().map(|v| (v.width, v.store)).collect()
 }
 
 fn align<'a>(sites: &[Site], views: &'a [crate::ir::AccessView]) -> Vec<Option<&'a (String, u32)>> {

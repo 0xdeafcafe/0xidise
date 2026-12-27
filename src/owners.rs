@@ -112,6 +112,17 @@ pub struct Access {
     pub rule: &'static str,
 }
 
+/// One access in a function's body, to match with the instruction it is from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Visit {
+    pub width: u32,
+    pub store: bool,
+    pub ty: Option<String>,
+    pub offset: u32,
+    /// How it fits its type, or what an untyped address was made from.
+    pub outcome: &'static str,
+}
+
 /// What the pass did with each access and each row of the table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -124,6 +135,8 @@ pub struct Report {
     pub accesses: Vec<Access>,
     /// A value, then two types that reach it, each with its way back.
     pub conflicts: Vec<[String; 3]>,
+    /// Every access of each function, in body order.
+    pub(crate) visits: BTreeMap<u32, Vec<Visit>>,
     pub(crate) extended: crate::ir::Widened,
 }
 
@@ -771,16 +784,20 @@ impl Table {
 
     /// Declared field holding exactly this access.
     pub fn resolve(&self, ty: &str, offset: u32, access: Type) -> Result<Place, Reject> {
+        self.resolve_bytes(ty, offset, access.bits() / 8)
+    }
+
+    pub(crate) fn resolve_bytes(&self, ty: &str, offset: u32, bytes: u32) -> Result<Place, Reject> {
         let Some(owner) = self.types.get(ty) else {
             return Err(Reject::Undeclared);
         };
         if owner
             .size
-            .is_some_and(|size| u64::from(offset) + u64::from(access.bits() / 8) > size.into())
+            .is_some_and(|size| u64::from(offset) + u64::from(bytes) > size.into())
         {
             return Err(Reject::OutsideOwner);
         }
-        self.within(owner, offset, access.bits() / 8)
+        self.within(owner, offset, bytes)
     }
 
     /// Owner starting at a constant offset plus a multiple of `step`, if the
