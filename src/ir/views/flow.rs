@@ -44,6 +44,7 @@ pub(super) enum Node {
     Global(u32),
 }
 
+#[derive(Clone)]
 enum Rule {
     /// Every value that arrives must have the type.
     All(Node, Vec<Source>),
@@ -258,7 +259,7 @@ fn site(base: Base, slot: usize) -> Site {
 
 type Spills = BTreeMap<i32, Known>;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Loop {
     slots: Vec<Option<Base>>,
     from: Vec<Vec<Source>>,
@@ -275,7 +276,7 @@ pub(super) enum Spot {
 }
 
 /// What a body does, in the order it is read.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Visits {
     /// Place, bytes and whether it writes.
     pub accesses: Vec<(Spot, u32, bool)>,
@@ -291,7 +292,7 @@ enum Input {
 }
 
 /// Rules for one batch, and the state of the function being read.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Flow {
     rules: Vec<Rule>,
     arriving: BTreeMap<Node, Vec<Source>>,
@@ -305,8 +306,12 @@ pub(super) struct Flow {
     first: usize,
     loops: Vec<Loop>,
     pub visits: BTreeMap<u32, Visits>,
+    /// Loads that no rule describes, with the place in the frame if known.
+    lost: BTreeMap<Base, Option<i32>>,
     /// Parameters whose symbol says they are no known record.
     closed: BTreeSet<Node>,
+    /// Record that the first result points to, by the function's symbol.
+    declared: BTreeMap<u32, String>,
     id: u32,
     count: usize,
 }
@@ -337,6 +342,11 @@ impl Flow {
             crate::signatures::Place::Register(i) => Node::Register(self.id, i),
             crate::signatures::Place::Stack(n) => Node::Stack(self.id, n),
         });
+    }
+
+    /// Take the type of the first result from the function's symbol.
+    pub fn declare(&mut self, ty: &str) {
+        self.declared.insert(self.id, ty.to_owned());
     }
 
     pub fn leave(&mut self) {
@@ -467,6 +477,8 @@ impl Flow {
             self.link(node, base);
         } else if let Some(s) = from {
             self.rules.push(Rule::Field(s.base, s.offset, base));
+        } else {
+            self.lost.insert(base, frame);
         }
         known
     }
@@ -1078,6 +1090,11 @@ pub(super) struct Trace {
     pub roots: BTreeMap<Base, String>,
     /// Bases that point into the stack frame of a function.
     pub frames: BTreeSet<Base>,
+    /// Words that an access gets its address from, and that nothing gives a
+    /// type: the record and the offset, or no record and a fixed address.
+    pub holes: BTreeSet<(String, u32)>,
+    /// Records without a name that meet another type, which can have one.
+    pub meetings: BTreeSet<(String, String)>,
 }
 
 impl Trace {
@@ -1151,6 +1168,8 @@ impl Node {
 
 struct Solver<'a> {
     table: &'a Table,
+    /// Loads that no rule describes.
+    lost: BTreeMap<Base, Option<i32>>,
     names: Vec<String>,
     /// Record and offset of a name that stands for a place inside it.
     interior: HashMap<u32, (u32, u32)>,
@@ -1167,6 +1186,12 @@ struct Solver<'a> {
     /// Both ways to a node, from when it was blocked. A loop can feed itself,
     /// and then the evidence goes with its type.
     clashes: BTreeMap<u32, [String; 3]>,
+    /// Names of records that only their use describes. Any other type is
+    /// better evidence, so these never stand against one.
+    weak: Vec<bool>,
+    /// Nodes that several records without a name reach.
+    torn: Vec<bool>,
+    meetings: BTreeSet<(u32, u32)>,
     /// Nodes that take the type of the sources that have one.
     open: Vec<bool>,
     /// Word that chose each table entry.
@@ -1190,6 +1215,8 @@ impl Solver<'_> {
             return id;
         }
         let id = self.names.len() as u32;
+        let record = name.split_once('+').map_or(name, |(record, _)| record);
+        self.weak.push(self.table.unnamed(record));
         self.names.push(name.into());
         self.ids.insert(name.into(), id);
         id
@@ -1235,13 +1262,52 @@ impl Solver<'_> {
             return Some(self.name(&inner));
         }
         // Keep the way back to the record when nothing names this part.
-        let size = self.table.types.get(name)?.size?;
+        let size = self.table.types.get(name)?.size;
+        let size = size.or(self.weak[record as usize].then_some(i32::MAX as u32))?;
         if step != 0 || offset >= size {
             return None;
         }
         let ty = self.name(&format!("{name}+{offset}"));
         self.interior.insert(ty, (record, offset));
         Some(ty)
+    }
+
+    /// The one record that two types both point to the start of. That is an
+    /// embedded record two ways lead to, or the first part of the larger one.
+    fn shared(&mut self, one: u32, other: u32) -> Option<u32> {
+        if one == other {
+            return Some(one);
+        }
+        let [one, other] = [one, other].map(|ty| self.starts(ty));
+        one.into_iter().find(|ty| other.contains(ty))
+    }
+
+    /// Every record that starts where a type points to, largest first. A
+    /// place inside a record counts from the smallest one that holds it.
+    fn starts(&mut self, ty: u32) -> Vec<u32> {
+        let (record, mut offset) = self.place(ty);
+        if self.weak[ty as usize] || private(&self.names[record as usize]) {
+            return vec![ty];
+        }
+        let (mut record, mut out) = (record, Vec::new());
+        loop {
+            if offset == 0 {
+                out.push(record);
+            }
+            let name = &self.names[record as usize];
+            let Some((child, rest)) = self.table.child(name, offset) else {
+                break;
+            };
+            let child = child.to_owned();
+            (record, offset) = (self.name(&child), rest);
+        }
+        if offset != 0 {
+            let name = format!("{}+{offset}", self.names[record as usize]);
+            let ty = self.name(&name);
+            self.interior.insert(ty, (record, offset));
+            out.push(ty);
+        }
+        out
     }
 
     /// Type that a source gives, `offset` bytes on.
@@ -1270,6 +1336,11 @@ impl Solver<'_> {
         }
         let (record, start) = self.place(ty);
         let place = (record, start.wrapping_add(offset), step);
+        if self.weak[record as usize]
+            && (self.strides.get(&to)).is_some_and(|old| !self.weak[old.0 as usize])
+        {
+            return false;
+        }
         self.strides.insert(to, place) != Some(place)
     }
 
@@ -1278,19 +1349,26 @@ impl Solver<'_> {
         Some(match *rule {
             Dense::All(to, ref from) => {
                 // Assume the missing ones agree. The check comes later.
-                let mut found: Option<u32> = None;
+                let (mut found, mut weak) = (None, None);
+                let mut torn = false;
                 for &(node, offset) in from.iter().flatten() {
                     let ty = match (fact(self, node), self.moved(node, offset)) {
                         (_, Some(ty)) => ty,
+                        (Some((ty, _)), None) if self.weak[ty as usize] => continue,
                         (Some(_), None) => return None,
                         (None, None) => continue,
                     };
-                    if found.is_some_and(|f| f != ty) {
-                        return None;
+                    if self.weak[ty as usize] {
+                        torn |= weak.is_some_and(|w| w != ty);
+                        weak = Some(ty);
+                        continue;
                     }
-                    found = Some(ty);
+                    found = Some(match found {
+                        Some(found) => self.shared(found, ty)?,
+                        None => ty,
+                    });
                 }
-                (to, Some((found?, false)))
+                (to, Some((found.or(weak.filter(|_| !torn))?, false)))
             }
             Dense::Use(from, to) => {
                 // What one caller passes says nothing about the others, so only
@@ -1369,7 +1447,39 @@ impl Solver<'_> {
             if self.fixed[at] || self.blocked[at] {
                 continue;
             }
+            let weak = |s: &Self, ty: u32| s.weak[ty as usize];
+            if weak(self, ty) && self.torn[at] {
+                continue;
+            }
+            // Two ways to an embedded record do not disagree.
+            let ty = match self.facts[at] {
+                Some((old, _)) if !weak(self, old) && !weak(self, ty) => {
+                    let shared = self.shared(old, ty);
+                    if shared.is_some_and(|shared| shared != old) {
+                        self.facts[at] = shared.map(|shared| (shared, direct));
+                        self.why[at] = Some(n);
+                        for &d in &self.dependents[at] {
+                            if !std::mem::replace(&mut queued[d as usize], true) {
+                                work.push(d);
+                            }
+                        }
+                        continue;
+                    }
+                    shared.unwrap_or(ty)
+                }
+                _ => ty,
+            };
             self.facts[at] = match self.facts[at] {
+                Some((old, _)) if old != ty && weak(self, ty) && !weak(self, old) => continue,
+                Some((old, _)) if old != ty && weak(self, ty) => {
+                    self.meet(old, ty);
+                    self.torn[at] = true;
+                    None
+                }
+                Some((old, _)) if old != ty && weak(self, old) => {
+                    self.why[at] = Some(n);
+                    Some((ty, direct))
+                }
                 Some((old, _)) if old != ty => {
                     let way = |s: &mut Self, n: u32, ty| {
                         let given = s.given(&rules[n as usize]);
@@ -1397,6 +1507,16 @@ impl Solver<'_> {
 }
 
 impl Solver<'_> {
+    /// Note that two types reach one place, at least one without a name.
+    fn meet(&mut self, one: u32, other: u32) {
+        let [one, other] = [one, other].map(|ty| self.place(ty));
+        // Two places in one record are a walk through it.
+        if one.0 != other.0 && one.1 == 0 && other.1 == 0 {
+            self.meetings
+                .insert((one.0.min(other.0), one.0.max(other.0)));
+        }
+    }
+
     /// Nodes a rule reads, with the type each one gives its target.
     fn given(&mut self, rule: &Dense) -> Vec<(u32, u32)> {
         match *rule {
@@ -1579,8 +1699,9 @@ impl Solver<'_> {
         };
         let root = |start: u32| {
             let mut seen = BTreeSet::from([start]);
-            let mut work = std::collections::VecDeque::from([start]);
-            while let Some(node) = work.pop_front() {
+            // The last call result on the way here is where the callee shows.
+            let mut work = std::collections::VecDeque::from([(start, None)]);
+            while let Some((node, via)) = work.pop_front() {
                 let place = nodes[node as usize];
                 if self.clashes.contains_key(&node) {
                     return format!("conflict at {}", place.describe());
@@ -1616,16 +1737,31 @@ impl Solver<'_> {
                         Dense::Use(..) => {}
                     }
                 }
+                let via = match place {
+                    Node::Result(..) => via.or(Some(place)),
+                    _ => via,
+                };
                 if next.is_empty() {
+                    let through = via.filter(|via| *via != place);
+                    let through =
+                        through.map_or(String::new(), |v| format!(" through {}", v.describe()));
                     return match place {
-                        Node::Base(_) => format!("no source at {}", place.describe()),
+                        Node::Base(b) => {
+                            let why = match self.lost.get(&b) {
+                                Some(Some(at)) => format!("frame word {at} lost"),
+                                Some(None) => "address unknown".into(),
+                                None => "no source".into(),
+                            };
+                            format!("{why} at {}{through}", place.describe())
+                        }
                         Node::Register(..) | Node::Stack(..) => {
                             format!("no caller, {}", place.describe())
                         }
                         _ => place.describe(),
                     };
                 }
-                work.extend(next.into_iter().filter(|n| seen.insert(*n)));
+                let next = next.into_iter().filter(|n| seen.insert(*n));
+                work.extend(next.map(|n| (n, via)));
             }
             "cycle".into()
         };
@@ -1684,15 +1820,56 @@ impl Solver<'_> {
             {
                 types.insert(ty, to);
             }
+            let (weak, named): (Vec<u32>, Vec<u32>) =
+                types.keys().partition(|ty| self.weak[**ty as usize]);
+            for (n, &one) in weak.iter().enumerate() {
+                for &other in weak[n + 1..].iter().chain(&named) {
+                    self.meet(one, other);
+                }
+            }
+            types.retain(|ty, _| !self.weak[*ty as usize]);
             let Some((&a, &x)) = types.first_key_value() else {
                 continue;
             };
             let record = self.place(a).0;
-            let other = types.iter().find(|(ty, _)| self.place(**ty).0 != record);
-            if let Some((&b, &y)) = other {
+            let other = types.iter().map(|(ty, from)| (*ty, *from));
+            let other: Vec<_> = other
+                .filter(|(ty, _)| self.place(*ty).0 != record)
+                .collect();
+            let other = (other.into_iter()).find(|(ty, _)| self.shared(a, *ty).is_none());
+            if let Some((b, y)) = other {
                 self.clash(rules, nodes, to, [(x, a), (y, b)]);
             }
         }
+        for rule in rules {
+            if let Dense::Same(from, to) = *rule
+                && addressed[to as usize]
+                && let Node::Global(at) = nodes[from as usize]
+                && self.facts[from as usize].is_none()
+                && !self.clashes.contains_key(&from)
+            {
+                trace.holes.insert((String::new(), at));
+            }
+            if let Dense::Field(from, offset, to) = *rule
+                && addressed[to as usize]
+                && self.facts[to as usize].is_none()
+                && !self.clashes.contains_key(&to)
+                && let Some((ty, _)) = self.facts[from as usize]
+                && !private(&self.names[ty as usize])
+            {
+                let (record, start) = self.place(ty);
+                let record = self.names[record as usize].clone();
+                (trace.holes).insert((record, start.wrapping_add(offset)));
+            }
+        }
+        trace.meetings = (std::mem::take(&mut self.meetings).into_iter())
+            .map(|(a, b)| {
+                (
+                    self.names[a as usize].clone(),
+                    self.names[b as usize].clone(),
+                )
+            })
+            .collect();
         trace.origins = self.origins(rules, nodes);
         trace.roots = self.roots(rules, nodes, &accessed);
         for (to, row) in std::mem::take(&mut self.clashes) {
@@ -1878,6 +2055,9 @@ impl Flow {
         let elements: BTreeMap<_, _> = (elements.into_iter())
             .filter_map(|(base, ty)| Some((base, ty?)))
             .collect();
+        let lost = (std::mem::take(&mut self.lost).into_iter())
+            .map(|(base, at)| (root(base), at))
+            .collect();
         let mut index = HashMap::<Node, u32>::new();
         let mut nodes = Vec::new();
         let mut dense = |node: Node| {
@@ -1943,12 +2123,17 @@ impl Flow {
             )
             .chain(elements.iter().map(|(b, ty)| (Node::Base(*b), *ty)))
             .chain([(Node::Base(FRAME), FRAME_TYPE)])
-            .map(|(node, ty)| (dense(node), ty))
+            .map(|(node, ty)| (dense(node), ty, true))
+            .collect();
+        // What the code returns can speak against a symbol.
+        let declared: Vec<_> = (self.declared.iter())
+            .map(|(&id, ty)| (dense(Node::Result(id, 0)), ty.as_str(), false))
             .collect();
         let accessed = accessed.iter().map(|b| dense(Node::Base(*b))).collect();
         let count = nodes.len();
         let mut solver = Solver {
             table,
+            lost,
             names: Vec::new(),
             interior: HashMap::new(),
             strides: HashMap::new(),
@@ -1958,6 +2143,9 @@ impl Flow {
             blocked: vec![false; count],
             why: vec![None; count],
             clashes: BTreeMap::new(),
+            weak: Vec::new(),
+            torn: vec![false; count],
+            meetings: BTreeSet::new(),
             open: nodes
                 .iter()
                 .map(|n| match n {
@@ -1990,16 +2178,24 @@ impl Flow {
             }
         }
         let mut start = vec![None; count];
-        for (node, ty) in seeds {
+        for (node, ty, sure) in seeds.into_iter().chain(declared) {
             let ty = solver.name(ty);
             start[node as usize] = Some((ty, true));
-            solver.fixed[node as usize] = true;
+            solver.fixed[node as usize] = sure && !solver.weak[ty as usize];
         }
         loop {
             // Blocking a node leaves facts that came from it, so start again
             // until a round blocks nothing.
-            let before = solver.blocked.iter().filter(|b| **b).count();
+            let stopped = |s: &Solver| {
+                let both = s.blocked.iter().zip(&s.torn);
+                both.map(|(b, t)| usize::from(*b) + usize::from(*t))
+                    .sum::<usize>()
+            };
+            let before = stopped(&solver);
             solver.facts.clone_from(&start);
+            for (fact, blocked) in solver.facts.iter_mut().zip(&solver.blocked) {
+                *fact = fact.filter(|_| !blocked);
+            }
             solver.why.fill(None);
             solver.strides.clear();
             solver.propagate(&rules, &nodes);
@@ -2015,8 +2211,12 @@ impl Flow {
                 let agrees = from.iter().all(|s| {
                     let fact = s.and_then(|(node, _)| solver.facts[node as usize]);
                     let held = s.and_then(|(node, offset)| solver.moved(node, offset));
-                    match held.or(fact.map(|_| u32::MAX)) {
-                        Some(held) => held == ty,
+                    let held = held.or(fact.map(|_| u32::MAX));
+                    // A record without a name is no evidence against one.
+                    let yields = fact.is_some_and(|(held, _)| solver.weak[held as usize]);
+                    match held.filter(|held| *held == ty || !yields) {
+                        Some(u32::MAX) => false,
+                        Some(held) => solver.shared(held, ty) == Some(ty),
                         // Callers without a type do not speak against one.
                         None => {
                             solver.open[at]
@@ -2024,7 +2224,9 @@ impl Flow {
                         }
                     }
                 });
-                if !agrees {
+                if !agrees && solver.weak[ty as usize] {
+                    solver.torn[at] = true;
+                } else if !agrees {
                     let given = solver.given(rule);
                     if let Some(other) = given.iter().find(|g| g.1 != ty)
                         && let Some(one) = given.iter().find(|g| g.1 == ty)
@@ -2034,7 +2236,7 @@ impl Flow {
                     solver.blocked[at] = true;
                 }
             }
-            if solver.blocked.iter().filter(|b| **b).count() == before {
+            if stopped(&solver) == before {
                 break;
             }
         }

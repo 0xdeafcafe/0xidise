@@ -227,9 +227,40 @@ pub struct Report {
     pub(crate) extended: crate::ir::Widened,
     /// Type, listed name and used name.
     pub(crate) renames: Vec<[String; 3]>,
+    /// Records behind fields that no source gives a type.
+    pub unnamed: Vec<Unnamed>,
 }
 
 impl Report {
+    /// Records without a name, one row for each field that points to one.
+    pub fn unnamed_tsv(&self) -> String {
+        let mut out = String::from(
+            "owner\toffset\trecord\tkind\tunclear\taccesses\tfunctions\tparts\tcandidates\texample\n",
+        );
+        for r in &self.unnamed {
+            let parts: Vec<_> = r.parts.iter().map(|(at, w)| format!("{at}:{w}")).collect();
+            let candidates: Vec<_> = r.candidates.iter().map(String::as_str).collect();
+            for (owner, offset) in &r.origins {
+                let (owner, offset) = match owner.as_str() {
+                    "" => ("global", format!("{offset:08x}")),
+                    owner => (owner, offset.to_string()),
+                };
+                out += &format!(
+                    "{owner}\t{offset}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    r.name,
+                    r.kind,
+                    r.unclear.unwrap_or_default(),
+                    r.accesses,
+                    r.functions.len(),
+                    parts.join(" "),
+                    candidates.join(" "),
+                    (r.functions.first()).map_or(String::new(), |id| format!("{id:08x}")),
+                );
+            }
+        }
+        out
+    }
+
     /// Declared fields that go by another name than the table gives them.
     pub fn renames_tsv(&self) -> String {
         let mut out = String::from("type\tfield\trenamed\n");
@@ -374,6 +405,35 @@ pub struct Table {
     pub(crate) renames: Vec<[String; 3]>,
     /// Field names of single words at fixed addresses.
     pub(crate) words: BTreeMap<u32, String>,
+    /// Records that no source names. Only what the program does with a word
+    /// that points to one describes it.
+    unnamed: BTreeSet<String>,
+}
+
+/// What a word points to, by the accesses that go through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shape {
+    /// One record, or as many bytes apart as there are.
+    Record(Option<u32>),
+    /// Numbers of this many bytes in a row.
+    Row(u32),
+}
+
+/// A record without a name of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unnamed {
+    pub name: String,
+    /// Fields that point to it, or fixed addresses without a record.
+    pub origins: BTreeSet<(String, u32)>,
+    pub kind: String,
+    /// Why the accesses do not agree on one shape.
+    pub unclear: Option<&'static str>,
+    /// Offset and width of each access that does not move by a step.
+    pub parts: BTreeSet<(u32, u32)>,
+    pub accesses: u32,
+    pub functions: BTreeSet<u32>,
+    /// Types that reach a place this one reaches too.
+    pub candidates: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1044,6 +1104,60 @@ impl Table {
     }
 
     /// Owner behind the word at an offset.
+    /// Whether only its use describes this record.
+    pub(crate) fn unnamed(&self, ty: &str) -> bool {
+        self.unnamed.contains(ty)
+    }
+
+    /// Whether a word at an offset can point to a record without a name.
+    pub(crate) fn can_point(&self, ty: &str, offset: u32) -> bool {
+        if ty.is_empty() {
+            let array = self.globals.range(..=offset).next_back();
+            let array = array.and_then(|(at, g)| Some(at + g.array?.0));
+            return !self.globals.contains_key(&offset)
+                && !self.arrays.contains_key(&offset)
+                && array.is_none_or(|end| offset >= end);
+        }
+        let free = match self.resolve_bytes(ty, offset, 4) {
+            Ok(_) => true,
+            Err(Reject::Undeclared) => self.vacant(ty, offset, 4).is_some(),
+            Err(_) => false,
+        };
+        free && offset <= i32::MAX as u32
+            && !placeholder(ty)
+            && self.reference(ty, offset).is_none()
+    }
+
+    /// Add a record without a name, and the fields that point to it.
+    pub(crate) fn add_unnamed(
+        &mut self,
+        name: &str,
+        shape: Shape,
+        origins: &BTreeSet<(String, u32)>,
+    ) {
+        let mut owner = Owner::default();
+        match shape {
+            Shape::Record(size) => owner.size = size,
+            Shape::Row(width) => {
+                owner.tail = Some(Tail {
+                    offset: 0,
+                    stride: width,
+                    element: Kind::Scalar(format!("u{}", width * 8)),
+                });
+            }
+        }
+        self.types.insert(name.to_owned(), owner);
+        self.unnamed.insert(name.to_owned());
+        for origin in origins {
+            if origin.0.is_empty() {
+                let ty = name.to_owned();
+                self.globals.insert(origin.1, Global { ty, array: None });
+            } else {
+                self.pointers.insert(origin.clone(), name.to_owned());
+            }
+        }
+    }
+
     pub fn pointee(&self, ty: &str, offset: u32) -> Option<String> {
         let declared = self.resolve(ty, offset, Type::U32).ok();
         declared.and_then(|place| place.pointee).or_else(|| {
@@ -1194,6 +1308,27 @@ impl Table {
             return Err(Reject::OutsideOwner);
         }
         self.within(owner, offset, bytes)
+    }
+
+    /// The one record embedded at an offset, and how far into it that is.
+    pub(crate) fn child(&self, ty: &str, offset: u32) -> Option<(&str, u32)> {
+        let mut fields = (self.types.get(ty)?.fields.iter())
+            .filter(|f| f.offset <= offset && offset - f.offset < f.width);
+        let f = fields.next()?;
+        // Union members can each hold a record here.
+        if fields.next().is_some() {
+            return None;
+        }
+        let (mut kind, mut size, mut at) = (&f.kind, f.width, offset - f.offset);
+        while let Kind::Array(element, count) = kind {
+            size /= count;
+            at %= size;
+            kind = element;
+        }
+        match kind {
+            Kind::Owner(name) => Some((name, at)),
+            _ => None,
+        }
     }
 
     /// Owner starting at a constant offset plus a multiple of `step`, if the

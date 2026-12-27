@@ -372,6 +372,7 @@ fn binary() -> Result<(), String> {
             ("rejects.tsv", report.rejects_tsv()),
             ("owner_sites.tsv", report.sites_tsv()),
             ("usage-fields.tsv", report.usage_tsv()),
+            ("unnamed-records.tsv", report.unnamed_tsv()),
             ("field-renames.tsv", report.renames_tsv()),
         ] {
             let path = dir.join(name);

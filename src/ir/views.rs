@@ -4,6 +4,7 @@ use super::{validate::Plan, *};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 mod flow;
+mod unnamed;
 use flow::{DERIVED, Flow, Known};
 
 /// A proposed grouping of accesses, without assumptions about alignment,
@@ -115,6 +116,9 @@ struct Evidence {
     types: BTreeMap<Base, String>,
     /// Present only with an owner table.
     flow: Option<Flow>,
+    /// A caller's word and the parameter it fills. One caller says nothing
+    /// about the others, so with an owner table these wait for its types.
+    links: Vec<(Base, Base)>,
     /// Accesses per function whose address has no base at all.
     unknown: BTreeMap<u32, u32>,
 }
@@ -133,6 +137,10 @@ impl Evidence {
 
     fn forward(&mut self, caller: Base, callee: Base) {
         if self.parents.contains_key(&callee) {
+            if self.flow.is_some() {
+                self.links.push((caller, callee));
+                return;
+            }
             let a = self.root(caller);
             let b = self.root(callee);
             match (self.types.get(&a), self.types.get(&b)) {
@@ -472,7 +480,7 @@ impl Evidence {
         &mut self,
         table: &crate::owners::Table,
         bodies: &[(u32, Function, Plan)],
-    ) -> crate::owners::Report {
+    ) -> (crate::owners::Report, crate::owners::Table) {
         let mut report = crate::owners::Report {
             renames: table.renames.clone(),
             ..Default::default()
@@ -506,7 +514,29 @@ impl Evidence {
                 _ => None,
             })
             .collect();
-        let (found, mut trace) = flow.solve(table, &types, &accessed, |b| self.root(b));
+        let mut search = unnamed::Search::new(table);
+        let (found, mut trace) = loop {
+            let (found, trace) =
+                (flow.clone()).solve(&search.table, &types, &accessed, |b| self.root(b));
+            let mut held: BTreeMap<_, _> = types.iter().map(|(b, ty)| (*b, ty)).collect();
+            held.extend(found.iter().map(|(b, ty)| (*b, ty)));
+            let accesses = visits.iter().flat_map(|(&id, v)| {
+                (v.accesses.iter()).filter_map(move |&(spot, width, _)| match spot {
+                    flow::Spot::At(base, offset) => Some((id, base, offset, width)),
+                    _ => None,
+                })
+            });
+            let accesses = accesses.map(|(id, base, offset, width)| {
+                let root = self.root(base);
+                (id, root, offset, width)
+            });
+            if !search.learn(&held, &trace, accesses) {
+                break (found, trace);
+            }
+        };
+        report.unnamed = search.report();
+        let table = search.table;
+        let table = &table;
         report.conflicts = std::mem::take(&mut trace.conflicts);
         for (base, ty) in found {
             types.entry(base).or_insert(ty);
@@ -602,7 +632,15 @@ impl Evidence {
             }
         });
         self.accesses = accesses;
-        report
+        // Both sides have what the evidence gives them, so only now can one
+        // view stand for both.
+        for (caller, callee) in std::mem::take(&mut self.links) {
+            let [a, b] = [caller, callee].map(|base| self.root(base));
+            if self.types.get(&a) == self.types.get(&b) {
+                self.forward(caller, callee);
+            }
+        }
+        (report, table.clone())
     }
 
     /// Parts of each type that the program uses and the table leaves out.
@@ -683,6 +721,10 @@ impl Evidence {
                 let inner = trace.inner(table, root, offset);
                 at = offset;
                 rule = trace.rules.get(&root).copied().unwrap_or("declared");
+                let known = self.types.get(&root).or(inner.map(|i| i.0));
+                if known.is_some_and(|ty| table.unnamed(ty)) {
+                    rule = "unnamed record";
+                }
                 if let Some(name) = self.types.get(&root) {
                     ty = Some(name.clone());
                     match table.resolve_bytes(name, offset, width) {
@@ -706,7 +748,7 @@ impl Evidence {
                 } else if let Some((name, inside)) = inner {
                     ty = Some(name.clone());
                     at = inside;
-                    if trace.strides.contains_key(&root) {
+                    if trace.strides.contains_key(&root) && !table.unnamed(name) {
                         rule = "element";
                     }
                     "inside a record"
@@ -1149,6 +1191,11 @@ pub(super) fn recover(
                 }
             }
             if let Some(flow) = &mut evidence.flow {
+                if let Some(ty) = contracts::record_handle(&contract.result, symbols)
+                    && !crate::owners::placeholder(ty)
+                {
+                    flow.declare(ty);
+                }
                 for p in &contract.parameters {
                     if contracts::record_handle(&p.shape, symbols).is_none() {
                         flow.close(&p.place);
@@ -1170,9 +1217,13 @@ pub(super) fn recover(
             flow.leave();
         }
     }
+    let mut described = None;
     if let Some(table) = owners {
-        *report = Some(evidence.apply_owners(table, bodies));
+        let (found, table) = evidence.apply_owners(table, bodies);
+        *report = Some(found);
+        described = Some(table);
     }
+    let owners = described.as_ref();
     let mut layouts = BTreeMap::<Base, Layout>::new();
     let kept = evidence.join_types(&mut layouts, owners);
     for (s, ty, store, reader) in std::mem::take(&mut evidence.accesses) {

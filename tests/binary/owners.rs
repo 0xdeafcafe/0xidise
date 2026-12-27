@@ -272,7 +272,7 @@ fn each_access_site_says_how_it_fits_or_why_it_has_no_type() {
     );
     assert_eq!(
         outcome("0000100d"),
-        "\t\tfield without a type\tfield Cart+16\t"
+        "Cart0x10Target\t0\tdeclared from usage\t\tunnamed record"
     );
     assert_eq!(
         outcome("00001013"),
@@ -852,4 +852,184 @@ fn an_array_without_a_count_types_every_element_a_step_reaches() {
     let text = accesses(FIELDS);
     // Past the end of the listed bytes, whatever the index is.
     assert!(text.contains("\tCart\t72\t4\tr\telement\n"), "{text}");
+}
+
+#[test]
+fn a_field_without_a_type_points_to_a_record_that_its_use_describes() {
+    // The word at 16 has no type. The callee reads two fields behind it.
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0xff, 0x70, 16, // push [eax+16]
+            0xe8, 20, 0, 0, 0,    // call 1020
+            0xc3, // ret
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x50, 8, // mov edx,[eax+8]
+            0x89, 0x50, 12, // mov [eax+12],edx
+            0xc2, 4, 0, // ret 4
+        ],
+    );
+    let report = owned(&image, FIELDS);
+    let text = report.accesses_tsv();
+    for row in ["Cart0x10Target\t8\t4\tr\t", "Cart0x10Target\t12\t4\tw\t"] {
+        assert!(text.contains(row), "{text}");
+    }
+    let rows = report.unnamed_tsv();
+    let row = "Cart\t16\tCart0x10Target\trecord\t\t2\t1\t8:4 12:4\t\t00001020\n";
+    assert!(rows.contains(row), "{rows}");
+    // A type with a name takes its place.
+    let named = FIELDS.to_owned() + "Cart\tlast\t16\t4\tu32\tItem\ttest\n";
+    let report = owned(&image, &named);
+    assert!(report.accesses_tsv().contains("\tItem\t8\t4\tr\t"));
+    assert!(!report.unnamed_tsv().contains("Target"));
+}
+
+#[test]
+fn steps_behind_a_field_tell_numbers_from_records() {
+    let image = |shift: u8, at: u8| {
+        caller(
+            &[
+                0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+                0x8b, 0x40, 16, // mov eax,[eax+16]
+                0x8b, 0x4c, 0x24, 8, // mov ecx,[esp+8]
+                0xc1, 0xe1, shift, // shl ecx,shift
+                0x8b, 0x44, 0x08, at,   // mov eax,[eax+ecx+at]
+                0xc3, // ret
+            ],
+            &[0xc3],
+        )
+    };
+    let rows = owned(&image(2, 0), FIELDS).unnamed_tsv();
+    assert!(rows.contains("\tCart0x10Target\t[u32]\t\t1\t"), "{rows}");
+    let report = owned(&image(4, 8), FIELDS);
+    let rows = report.unnamed_tsv();
+    let row = "\tCart0x10Target\t[record of 16]\t\t1\t";
+    assert!(rows.contains(row), "{rows}");
+    let text = report.accesses_tsv();
+    assert!(text.contains("\tCart0x10Target\t8\t4\tr\t"), "{text}");
+}
+
+fn owned(image: &[u8], fields: &str) -> owners::Report {
+    let owners = owners::Table::from_tsv(OWNERS, fields).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    translate_with_knowledge(image, &profile, &external, signatures, Some(owners), known)
+        .unwrap()
+        .graph
+        .owners
+        .unwrap()
+}
+
+#[test]
+fn a_global_without_a_type_points_to_a_record_that_its_use_describes() {
+    let image = caller(
+        &[
+            0xa1, 0x80, 0x10, 0, 0, // mov eax,[1080]
+            0x8b, 0x40, 20,   // mov eax,[eax+20]
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let rows = owned(&image, FIELDS).unnamed_tsv();
+    let row = "global\t00001080\tGlobal00001080Target\trecord\t\t1\t1\t20:4\t\t00001000\n";
+    assert!(rows.contains(row), "{rows}");
+}
+
+#[test]
+fn two_ways_to_an_embedded_record_do_not_disagree() {
+    // One caller passes the record at 16 of a cart, the other the item at 32
+    // of a crate. Both hold the same kind of label.
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8d, 0x48, 16, // lea ecx,[eax+16]
+            0x8b, 0x40, 4, // mov eax,[eax+4]
+            0x83, 0x7c, 0x24, 8, 0, // cmp dword [esp+8],0
+            0x74, 3, // je 1014
+            0x8d, 0x48, 4, // lea ecx,[eax+4]
+            0x8b, 0x41, 8,    // mov eax,[ecx+8]
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let owners = OWNERS.to_owned() + "Label\t\t12\tshop\tshared\ttest\n";
+    let fields = FIELDS.replace("Item\tprice\t8\t4\tf32\t\ttest\n", "")
+        + "Cart\tlabel\t16\t12\tLabel\t\ttest\nItem\tlabel\t4\t12\tLabel\t\ttest\nLabel\tink\t8\t4\tu32\t\ttest\n";
+    let owners = owners::Table::from_tsv(&owners, &fields).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let report =
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap();
+    let text = report.accesses_tsv();
+    assert!(text.contains("\tLabel\t8\t4\tr\t"), "{text}");
+    assert!(report.conflicts.is_empty(), "{}", report.conflicts_tsv());
+}
+
+#[test]
+fn a_symbol_says_what_a_function_returns() {
+    // Nothing in the callee shows where its result comes from.
+    let image = caller(
+        &[
+            0xe8, 27, 0, 0, 0, // call 1020
+            0x8b, 0x40, 12,   // mov eax,[eax+12]
+            0xc3, // ret
+        ],
+        &[
+            0xa1, 0x80, 0x10, 0, 0, // mov eax,[1080]
+            0x83, 0xc0, 8,    // add eax,8
+            0xc3, // ret
+        ],
+    );
+    let read = |rows: &str| {
+        let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+        let signatures = Some(signatures::Table::from_tsv(rows).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv()
+    };
+    let named = ROWS.to_owned() + "00001020\tshop\t?open\tstruct s_cart * __cdecl open(void)\n";
+    let text = read(&named);
+    assert!(
+        text.contains("00001000\tCart\t12\t4\tr\tresult\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn one_caller_does_not_speak_for_the_others() {
+    // The first call passes a cart and the second an item.
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4,    // mov eax,[esp+4]
+            0x50, // push eax
+            0xe8, 22, 0, 0, 0, // call 1020
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0xff, 0x70, 4, // push [eax+4]
+            0xe8, 10, 0, 0, 0,    // call 1020
+            0xc3, // ret
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x40, 12, // mov eax,[eax+12]
+            0xc2, 4, 0, // ret 4
+        ],
+    );
+    let report = owned(&image, FIELDS);
+    let text = report.accesses_tsv();
+    assert!(text.contains("00001020\t\t12\t4\tr\t"), "{text}");
+    let rows = report.conflicts_tsv();
+    assert!(rows.contains("00001020 argument 1\tCart < "), "{rows}");
 }
