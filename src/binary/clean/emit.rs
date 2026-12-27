@@ -77,6 +77,20 @@ impl Emit<'_> {
         out
     }
 
+    /// Fields that hold a float or an array of them in every type that has them.
+    pub fn floats(&self) -> BTreeSet<String> {
+        let types = self.types();
+        let types = types
+            .iter()
+            .filter(|ty| !self.tables.variants.contains_key(*ty));
+        let all: Vec<_> = types.flat_map(|ty| self.fields(ty)).collect();
+        let float = |f: &Field| f.rust.trim_start_matches('[').starts_with("f32");
+        let (floats, others): (Vec<_>, Vec<_>) = all.into_iter().partition(float);
+        let others: BTreeSet<_> = others.into_iter().map(|f| f.name).collect();
+        let floats = floats.into_iter().map(|f| f.name);
+        floats.filter(|name| !others.contains(name)).collect()
+    }
+
     /// The code of each kind of tag, and the name of its constant.
     pub fn groups(&self) -> BTreeMap<u32, String> {
         let variants: BTreeSet<_> = self.tables.variants.values().flatten().collect();
@@ -400,6 +414,8 @@ impl Emit<'_> {
         let ascii = |n: &u32| n.to_be_bytes().iter().all(u8::is_ascii_alphanumeric);
         let groups: Vec<_> = literals.iter().filter(|n| ascii(n)).collect();
         _ = writeln!(out, "const LITERALS: &[u32] = &{literals:?};");
+        let typed: Vec<_> = names.values().map(|n| format!("src/{n}.rs")).collect();
+        _ = writeln!(out, "const TYPED: &[&str] = &{typed:?};");
         _ = writeln!(out, "const GROUPS: &[u32] = &{groups:?};");
         let out = &mut out;
         let handles = self.handles.map(super::handles::Handles::types);
@@ -440,10 +456,18 @@ impl Emit<'_> {
             }
             if let Some(all) = self.tables.variants.get(&ty) {
                 let n = all.len();
+                let mut kinds = String::new();
                 _ = writeln!(out, "impl Layout for {ty} {{ const SIZE: u32 = 4;");
                 _ = writeln!(
                     out,
-                    "fn random(r: &mut Rng) -> Self {{ match r.kind({n}, &[{}]) {{",
+                    "fn random(r: &mut Rng) -> Self {{
+                    static TAKES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                    let takes = *TAKES.get_or_init(|| (0..{n}).map(|kind| Rng::takes(|r| _ = Self::of(kind, r))).max().unwrap());
+                    let kind = r.kind({n}, &[{}]);
+                    let to = r.at + takes;
+                    let it = Self::of(kind, r);
+                    if !r.quiet {{ r.pass(to); }}
+                    it }}",
                     all.iter()
                         .enumerate()
                         .filter_map(|(n, v)| {
@@ -456,6 +480,8 @@ impl Emit<'_> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+                kinds +=
+                    &format!("impl {ty} {{ fn of(kind: u32, r: &mut Rng) -> Self {{ match kind {{");
                 for (n, v) in all.iter().enumerate() {
                     let n = if n + 1 == all.len() {
                         "_".into()
@@ -463,18 +489,18 @@ impl Emit<'_> {
                         n.to_string()
                     };
                     let case = camel(&variant(v));
-                    _ = writeln!(out, "{n} => Self::{case}({v}::random(r)),");
+                    kinds += &format!("{n} => Self::{case}({v}::random(r)),\n");
                 }
                 _ = writeln!(
                     out,
-                    "}} }}\nfn store(&self, m: &mut Mem, at: u32) {{ match self {{"
+                    "fn store(&self, m: &mut Mem, at: u32) {{ match self {{"
                 );
                 for v in all {
                     let case = camel(&variant(v));
                     _ = writeln!(out, "Self::{case}(it) => it.store(m, at),");
                 }
                 let most = all.iter().map(|v| self.size(v)).max().unwrap_or(4);
-                _ = writeln!(out, "}} }} }}\nconst _: u32 = {most};");
+                _ = writeln!(out, "}} }} }}\nconst _: u32 = {most};\n{kinds} }} }} }}");
                 continue;
             }
             let fields = self.fields(&ty);
@@ -597,6 +623,7 @@ impl Emit<'_> {
             }
         }
         let mut args = Vec::new();
+        let mut high = Vec::new();
         if let Some(c) = self.shared.filter(|_| f.context) {
             let fields = c.fields.iter().map(|(name, (field, ty))| {
                 let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
@@ -637,10 +664,20 @@ impl Emit<'_> {
                 "u32" => format!("{raw_name}"),
                 "f32" => format!("f32::from_bits({raw_name})"),
                 "bool" => format!("{raw_name} as u8 != 0"),
-                ty if self.is_handle(ty) => format!("{ty}({raw_name})"),
+                ty if self.is_handle(ty) => {
+                    high.push(raw_name.clone());
+                    format!("{ty}({raw_name})")
+                }
                 ty => format!("{raw_name} as {ty}"),
             });
         }
+        // An index with the top bit of its half set is before the list.
+        let high = high.iter().map(|raw| {
+            format!(
+                "if {raw} as u16 > 0x7fff && {raw} != u32::MAX {{ note(\"index above 0x7fff\"); }}"
+            )
+        });
+        let high: String = high.collect();
         // None if the original left the memory made up for it.
         let fallible = text(&raw.sig.output).contains("Result");
         let (open, close) = match fallible {
@@ -673,7 +710,7 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "CALLS.with(|c| c.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear());"
+            "CALLS.with(|c| c.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); {high}"
         );
         let wrap = |body: &str| {
             format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
@@ -834,7 +871,8 @@ const HARNESS: &str = include_str!("replay.rs.txt");
 
 /// What the lifted code of a group needs. It is a crate of its own, because it
 /// is large and stays the same while the typed code changes.
-pub(super) const LIFTED: &str = r#"//! The lifted form of each function, to compare the typed one with.
+pub(super) const LIFTED: &str = concat!(
+    r#"//! The lifted form of each function, to compare the typed one with.
 #![allow(warnings)]
 
 pub trait Memory {
@@ -843,16 +881,10 @@ pub trait Memory {
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
 }
 
-/// Arithmetic on the bits of single floats.
-pub struct Float32;
-impl Float32 {
-    pub fn add(a: u32, b: u32) -> u32 { (f32::from_bits(a) + f32::from_bits(b)).to_bits() }
-    pub fn sub(a: u32, b: u32) -> u32 { (f32::from_bits(a) - f32::from_bits(b)).to_bits() }
-    pub fn mul(a: u32, b: u32) -> u32 { (f32::from_bits(a) * f32::from_bits(b)).to_bits() }
-    pub fn div(a: u32, b: u32) -> u32 { (f32::from_bits(a) / f32::from_bits(b)).to_bits() }
-}
-
-"#;
+"#,
+    include_str!("../../ir/float32.rs"),
+    "\n"
+);
 
 /// A lifted function for one type of memory, so that its crate compiles it
 /// and not each program that calls it.

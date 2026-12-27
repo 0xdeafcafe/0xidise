@@ -2,7 +2,8 @@
 //! it against the lifted code.
 
 use super::{
-    Binding, Clean, Export, absent, context, emit, flow, handles, kinds, own, surface, tidy, total,
+    Binding, Clean, Export, absent, context, emit, floats, flow, handles, kinds, own, surface,
+    tidy, total,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -82,6 +83,7 @@ pub(super) fn group(
         program,
         |owner, field| emit.element(owner, field),
     );
+    let sums = floats::settle(&mut good, &symbols, &emit.floats());
     let shared = context::settle(&mut good, &symbols);
     good.values_mut().for_each(context::once);
     good.values_mut().for_each(tidy::settle);
@@ -92,12 +94,22 @@ pub(super) fn group(
         ..emit
     };
     let mut owners = emit.owners(good.values().any(|f| f.stops));
+    if !sums.is_empty() {
+        owners.push_str(floats::DECLARED);
+    }
     owners.push_str(&groups);
     owners.push_str(&handles.declare(&found));
     owners.push_str(&context::methods(&found, &handles, |owner, field| {
         emit.element(owner, field)
     }));
-    let noted = owners.clone() + &kinds::methods(&readers, true);
+    // The replay counts what is found, to tell how far a case got.
+    let noted = owners
+        .replace(
+            ".ok_or(Outside::Index)",
+            ".inspect(|_| crate::step_on()).ok_or(Outside::Index)",
+        )
+        .replace("=> Ok(it)", "=> { crate::step_on(); Ok(it) }")
+        + &kinds::methods(&readers, true);
     owners.push_str(&kinds::methods(&readers, false));
     let mut list = String::new();
     let mut names = BTreeMap::new();

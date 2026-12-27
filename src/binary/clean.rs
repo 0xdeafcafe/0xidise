@@ -5,6 +5,7 @@ mod absent;
 pub mod bind;
 mod context;
 mod emit;
+mod floats;
 mod flow;
 mod group;
 mod handles;

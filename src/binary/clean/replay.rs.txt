@@ -14,6 +14,13 @@ thread_local! {
     static KINDS: RefCell<std::collections::BTreeSet<&'static str>> = const { RefCell::new(std::collections::BTreeSet::new()) };
 }
 /// A payload of this kind was read before its kind was known.
+thread_local! {
+    static STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// Called for every element and tag that the typed code finds.
+pub fn step_on() {
+    STEPS.with(|s| s.set(s.get() + 1));
+}
 pub fn note(kind: &'static str) {
     KINDS.with(|k| _ = k.borrow_mut().insert(kind));
 }
@@ -41,9 +48,9 @@ pub struct Mem {
     touched: Vec<(u32, u32)>,
     /// Where each drawn value was put, and what the original read.
     leaves: Vec<u32>,
-    reads: std::collections::BTreeSet<u32>,
+    reads: Vec<u32>,
     /// Each virtual object: address, its answers, the current one.
-    objects: Vec<(u32, u32, u32)>,
+    objects: Vec<(u32, u32, u32, u32)>,
     calls: Vec<(u32, u32)>,
     armed: bool,
 }
@@ -95,11 +102,10 @@ impl Mem {
         Verdict::Same
     }
     fn object<T: Layout>(&mut self, id: u32, answers: &[T]) {
-        assert_eq!(T::SIZE, 4);
-        let at = self.take(4 * answers.len() as u32);
-        for (n, x) in answers.iter().enumerate() { x.store(self, at + 4 * n as u32); }
+        let at = self.take(T::SIZE * answers.len() as u32);
+        for (n, x) in answers.iter().enumerate() { x.store(self, at + T::SIZE * n as u32); }
         self.put(id, 4, LOW);
-        self.objects.push((id, at, 0));
+        self.objects.push((id, at, 0, T::SIZE));
     }
 }
 
@@ -107,13 +113,15 @@ impl Memory for Mem {
     type Error = ();
     fn read(&mut self, at: u32, width: u32) -> Result<u32, ()> {
         if at >= MARK {
-            for &(id, answers, now) in &self.objects {
+            for &(id, answers, now, size) in &self.objects {
                 let Some(rest) = (at - MARK).checked_sub(id) else { continue };
-                if rest & 15 == 15 && rest >> 4 < 256 { return Ok(answers + now * 4); }
+                if rest & 15 == 15 && rest >> 4 < 256 { return Ok(answers + now * size); }
             }
             return Err(());
         }
-        self.reads.insert(at);
+        // No case needs nearly as many. It loops through memory of others.
+        if self.reads.len() > 20_000 { return Err(()); }
+        self.reads.push(at);
         let mut bytes = [0; 4];
         bytes[..width as usize].copy_from_slice(self.span(at, width).ok_or(())?);
         Ok(u32::from_le_bytes(bytes))
@@ -139,7 +147,7 @@ impl Memory for Mem {
 /// Draws the values of a case. Each value takes one entry of `tape`, so a kept
 /// tape gives the same case again, and changing an entry changes one value.
 /// Small words come mostly from `pool`, so that indices agree.
-pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32 }
+pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32, passed: Vec<usize> }
 
 fn step(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -151,7 +159,7 @@ fn pick(state: &mut u64, n: usize) -> usize { (step(state) >> 32) as usize % n }
 
 impl Rng {
     fn new(tape: Vec<u64>, fresh: u64) -> Self {
-        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0 };
+        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0, passed: Vec::new() };
         r.value();
         r.pool = [r.next() % 8, r.next() % 8];
         r
@@ -161,10 +169,12 @@ impl Rng {
     /// The tape entries that can matter: values the original read, and those
     /// that are not in memory, such as arguments.
     fn hot(&self, m: &Mem) -> Vec<usize> {
-        let mut cold: std::collections::BTreeSet<_> = self.leaves.iter().flatten().copied().collect();
+        let reads: std::collections::HashSet<u32> = m.reads.iter().copied().collect();
+        let mut cold: std::collections::HashSet<_> = self.leaves.iter().flatten().copied().collect();
         for (entry, at) in self.leaves.iter().zip(&m.leaves) {
-            if let Some(entry) = entry && m.reads.contains(at) { cold.remove(entry); }
+            if let Some(entry) = entry && reads.contains(at) { cold.remove(entry); }
         }
+        cold.extend(&self.passed);
         (0..self.at).filter(|n| !cold.contains(n)).collect()
     }
     /// Go on to the next entry of the tape.
@@ -172,6 +182,20 @@ impl Rng {
         if self.at == self.tape.len() { self.tape.push(step(&mut self.fresh)); }
         self.state = self.tape[self.at] | 1;
         self.at += 1;
+    }
+    /// Leave out the entries up to `to`. Payloads of every kind take equally
+    /// many, so that a change of kind does not move all that comes after it.
+    fn pass(&mut self, to: usize) {
+        self.tape.resize(self.tape.len().max(to), 0);
+        self.passed.extend(self.at..to);
+        self.at = self.at.max(to);
+    }
+    /// How many entries something takes.
+    fn takes(draw: impl FnOnce(&mut Self)) -> usize {
+        let mut r = Self::new(Vec::new(), 1);
+        let from = r.at;
+        draw(&mut r);
+        r.at - from
     }
     fn next(&mut self) -> u32 { (step(&mut self.state) >> 32) as u32 }
     /// A kind of payload: half of the time the one that fits the tag's group.
@@ -219,8 +243,9 @@ impl Rng {
         if self.quiet { return 0.0; }
         self.value();
         match self.next() % 64 {
-            0 => f32::NAN,
-            1 => f32::INFINITY,
+            // Quiet and signalling, with either sign.
+            0 => f32::from_bits([0x7fc0_0000, 0xffc0_0000, 0x7f81_2345, 0xffd5_4321][self.next() as usize % 4]),
+            1 => [f32::INFINITY, f32::NEG_INFINITY][self.next() as usize % 2],
             2 => -0.0,
             3..=8 => (self.next() % 4096) as f32,
             _ => ((self.next() % 65) as f32 - 32.0) / 8.0,
@@ -283,7 +308,9 @@ fn stopped(why: Outside, both: bool) -> Verdict {
 
 fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &mut Mem, &mut Mem) -> Verdict) {
     if !only.is_empty() && !only.iter().any(|o| o == name) { return; }
-    std::panic::set_hook(Box::new(|_| {}));
+    // Those of the functions under test are counted, others are mistakes here.
+    let show = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |why| if !why.location().is_some_and(|l| TYPED.contains(&l.file())) { show(why) }));
     let (mut a, mut b) = (Mem::new(), Mem::new());
     let (mut same, mut total, mut skipped) = (0, 0, 0);
     let mut refused = std::collections::BTreeMap::new();
@@ -293,13 +320,15 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
     // for each set of blocks is kept, and changed a little where it matters.
     let mut good = Vec::<(Vec<u64>, Vec<usize>)>::new();
     let mut paths = std::collections::BTreeSet::new();
+    let mut stopped_at = std::collections::BTreeMap::new();
+    let mut deepest = std::collections::BTreeMap::new();
     let mut classes = std::collections::BTreeMap::new();
     // The kept cases that reached a block or an outcome first.
     let (mut new, mut known) = (Vec::new(), std::collections::BTreeSet::new());
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let start = std::time::Instant::now();
     for seed in 1u64.. {
-        let seconds = if seen.len() < blocks { 60 } else { 20 };
+        let seconds = if seen.len() < blocks || !classes.is_empty() { 60 } else { 20 };
         if total >= 20_000 || start.elapsed().as_secs() >= seconds { break; }
         a.reset();
         b.reset();
@@ -316,7 +345,8 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
             for _ in 0..1 << pick(&mut state, 5) {
                 let at = match pick(&mut state, 8) {
                     0 => pick(&mut state, tape.len()),
-                    _ => hot[pick(&mut state, hot.len())],
+                    _ if !hot.is_empty() => hot[pick(&mut state, hot.len())],
+                    _ => pick(&mut state, tape.len()),
                 };
                 // Sometimes the value of another place, so that the two agree.
                 tape[at] = match pick(&mut state, 4) {
@@ -328,21 +358,37 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         let mut r = Rng::new(tape, step(&mut state));
         match case(&mut r, &mut a, &mut b) {
             Verdict::Skip => { skipped += 1; continue; }
-            Verdict::Stopped(why) => { *refused.entry(why).or_insert(0) += 1; continue; }
+            Verdict::Stopped(why) => {
+                *refused.entry(why).or_insert(0) += 1;
+                KINDS.with(|k| k.borrow().iter().for_each(|kind| *stopped_at.entry((*kind, why)).or_insert(0) += 1));
+                // One that got further than the others is worth going on from.
+                let path: Vec<_> = HITS.with(|h| h.borrow().iter().filter(|h| h.0 == id).map(|h| h.1).collect());
+                let steps = STEPS.with(|s| s.get());
+                let best = deepest.entry(path).or_insert(0);
+                if steps > *best {
+                    *best = steps;
+                    new.push(good.len());
+                    good.push((r.tape.clone(), r.hot(&a)));
+                }
+                continue;
+            }
             Verdict::Same => {
                 same += 1;
+                let mut fresh = false;
                 // The kind of payload and the interface that this case used.
                 let via: std::collections::BTreeSet<_> = CALLS.with(|c| c.borrow().iter().map(|c| c.0).collect());
                 for kind in KINDS.with(|k| k.borrow().clone()) {
                     let class: &mut (u32, std::collections::BTreeSet<usize>) = classes.entry((kind, via.clone())).or_default();
                     class.0 += 1;
+                    let before = class.1.len();
                     HITS.with(|h| class.1.extend(h.borrow().iter().filter(|h| h.0 == id && h.1 < PARTS).map(|h| h.1)));
+                    fresh |= class.1.len() > before;
                 }
                 let path: Vec<_> = HITS.with(|h| h.borrow().iter().filter(|h| h.0 == id).map(|h| h.1).collect());
-                if paths.insert(path.clone()) {
+                if paths.insert(path.clone()) || fresh {
                     let before = known.len();
                     known.extend(path);
-                    if known.len() > before { new.push(good.len()); }
+                    if known.len() > before || fresh { new.push(good.len()); }
                     good.push((r.tape.clone(), r.hot(&a)));
                 }
             }
@@ -352,8 +398,9 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         HITS.with(|h| seen.extend(h.borrow().iter().filter(|h| h.0 == id && h.1 < PARTS).map(|h| h.1)));
     }
     for ((kind, via), (cases, reached)) in &classes {
-        println!("  {name} payload {kind}, interfaces called {via:x?}: {cases} compared, {} blocks {reached:?}", reached.len());
+        println!("  {name} {kind}, interfaces called {via:x?}: {cases} compared, {} blocks {reached:?}", reached.len());
     }
+    for ((kind, why), cases) in &stopped_at { println!("  {name} {kind}, error {why}: {cases}"); }
     let missed: Vec<_> = (0..blocks).filter(|n| !seen.contains(n)).collect();
     println!("{name}\t{same}/{total}\t{}/{blocks}\toriginal left memory {skipped}, errors {refused:?}\tmissed {missed:?}", seen.len());
 }
