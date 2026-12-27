@@ -180,7 +180,7 @@ fn isolated_data_requires_padding_or_a_frame_and_preserves_the_original_slot() {
 #[test]
 fn a_refused_fragment_names_the_function_that_contains_it() {
     // test eax,eax; 1002: je +1; ret; inc eax; ret
-    let mut image = fixture(&[0x1002]);
+    let mut image = fixture(&[0x1000, 0x1002]);
     image[0x100..0x107].copy_from_slice(&[0x85, 0xc0, 0x74, 1, 0xc3, 0x40, 0xc3]);
     let t = translate(&image).unwrap();
     assert_eq!(t.skipped[&0x1002], "unknown condition flags");

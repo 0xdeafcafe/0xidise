@@ -425,7 +425,7 @@ fn unproven_transfers_cannot_leave_a_dangling_rust_call() {
         ),
         (
             &[0x85, 0xc0, 0xe8, 25, 0, 0, 0, 0x74, 0, 0xc3],
-            &[0x85, 0xc9, 0x74, 1, 0xc3, 0xc3], // branchy helper
+            &[0xe8, 27, 0, 0, 0, 0xc3], // a helper with a call of its own
             "unknown condition flags",
         ),
         (&[0xe8, 0xfb, 0xff, 0xff, 0xff], &[], "recursive call"),
@@ -433,7 +433,11 @@ fn unproven_transfers_cannot_leave_a_dangling_rust_call() {
         (&[0xff, 0xd0], &[], "indirect or unsupported call"),
     ] {
         let t = translate(&caller(code, callee)).unwrap();
-        assert_eq!(t.skipped[&0x1000], reason);
+        assert_eq!(
+            t.skipped.get(&0x1000),
+            Some(&reason),
+            "{code:x?} {callee:x?}"
+        );
         assert!(t.graph.boundaries.is_empty());
         assert!(!t.graph.functions.contains_key(&0x1000));
     }
@@ -985,17 +989,21 @@ fn incompatible_float_modes_do_not_disable_integer_or_bitwise_paths() {
 
 #[test]
 fn runtime_control_changes_are_reported_even_after_an_earlier_blocker() {
-    let t = profiled("", &[0xd9, 0x28, 0x0f, 0xae, 0x10, 0xc3], &[]);
-    assert_eq!(t.skipped[&0x1000], "runtime x87 control change");
+    // rdpmc; fldcw [eax]; ldmxcsr [eax]; ret
+    let code = [0x0f, 0x33, 0xd9, 0x28, 0x0f, 0xae, 0x10, 0xc3];
+    let t = profiled("", &code, &[]);
+    assert_eq!(t.skipped[&0x1000], "unsupported instruction");
     assert_eq!(t.controls.len(), 2);
     assert!(
         t.control_report()
-            .contains("00001002\tLdmxcsr_m32\truntime MXCSR change")
+            .contains("00001004\tLdmxcsr_m32\truntime MXCSR change")
     );
-    // LDMXCSR runs through the host, which rejects an incompatible mode.
-    let t = profiled("", &[0xe8, 27, 0, 0, 0, 0xc3], &[0x0f, 0xae, 0x10, 0xc3]);
-    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
-    assert!(t.graph.functions[&0x1000].uses_machine);
+    // Both run through the host, which rejects an incompatible mode.
+    for helper in [&[0x0f, 0xae, 0x10, 0xc3][..], &[0xd9, 0x28, 0xc3]] {
+        let t = profiled("", &[0xe8, 27, 0, 0, 0, 0xc3], helper);
+        assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+        assert!(t.graph.functions[&0x1000].uses_machine);
+    }
 }
 
 #[test]

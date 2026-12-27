@@ -298,6 +298,7 @@ pub(super) fn follow(
     if cx.blocks
         || call.code() != Code::Call_rel32_32
         || cx.profile.analysis.max_call_depth == 0
+        || cx.profile.analysis.max_leaf_instructions == 0
         || b.state.region.is_some()
         || b.state.volatile != 0
         || b.state.followed.is_some()

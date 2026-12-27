@@ -138,8 +138,8 @@ fn main() {
 
 #[test]
 fn x87_leaf_calls_keep_extended_values_and_real_stack_accesses() {
-    // fld1, call empty helper, fstp [ecx]. A non-leaf or a change
-    // of rounding mode may not silently inherit this assumption.
+    // fld1, call empty helper, fstp [ecx]. A non-leaf may not silently
+    // inherit this assumption.
     let live = [0xd9, 0xe8, 0xe8, 25, 0, 0, 0, 0xd9, 0x19, 0xc3];
     assert!(
         profiled("", &live, &[0xc3])
@@ -147,12 +147,15 @@ fn x87_leaf_calls_keep_extended_values_and_real_stack_accesses() {
             .functions
             .contains_key(&0x1000)
     );
-    for helper in [&[0xff, 0xd0, 0xc3][..], &[0xd9, 0x28, 0xc3], &[0x50, 0xc3]] {
+    for helper in [&[0xff, 0xd0, 0xc3][..], &[0x50, 0xc3]] {
         assert_eq!(
             profiled("", &live, helper).skipped[&0x1000],
             "unsupported callee"
         );
     }
+    // The host has to accept a change of rounding mode.
+    let t = profiled("", &live, &[0xd9, 0x28, 0xc3]);
+    assert!(t.graph.functions[&0x1000].uses_machine);
     // The helper returns (2^24 + 1) in ST(0). Rounding at the boundary
     // would lose the 1 and produce zero after the caller's subtraction.
     let caller_code = [0xe8, 27, 0, 0, 0, 0xd8, 0x20, 0xd9, 0x19, 0xc3];
