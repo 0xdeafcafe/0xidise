@@ -120,6 +120,8 @@ type Pass = (Vec<Known>, Words);
 /// Loops inside each other that are followed exactly.
 const NESTED: usize = 4;
 const STACK: usize = 4;
+/// Passes in one function that are followed with their exact values.
+const PASSES: usize = 4096;
 
 fn saved(register: usize) -> bool {
     matches!(INPUTS[register], "ebx" | "ebp" | "esi" | "edi")
@@ -134,6 +136,9 @@ struct Walk<'a> {
     /// State at each way back to the start of the innermost loop.
     back: Vec<Pass>,
     depth: usize,
+    /// Whether a branch since the start of this pass can go both ways.
+    open: bool,
+    passes: usize,
     anchor: Option<Anchor>,
 }
 
@@ -241,10 +246,14 @@ impl Walk<'_> {
             {
                 self.align(at, !keep)
             }
-            Op::Binary(op @ (Binary::Eq | Binary::Ult), a, b)
+            Op::Binary(op @ (Binary::Eq | Binary::Ne | Binary::Ult), a, b)
                 if let (Number(a), Number(b)) = (self.get(a), self.get(b)) =>
             {
-                Number(u32::from(if op == Binary::Eq { a == b } else { a < b }))
+                Number(u32::from(match op {
+                    Binary::Eq => a == b,
+                    Binary::Ne => a != b,
+                    _ => a < b,
+                }))
             }
             Op::Binary(
                 Binary::Eq | Binary::Ne | Binary::Ult | Binary::Ule | Binary::Slt | Binary::Sle,
@@ -345,6 +354,7 @@ impl Walk<'_> {
             }
             match &b.exit {
                 Exit::Join { yes, no, next, .. } => {
+                    self.open = true;
                     let (types, a, left) = self.block(yes, words.clone())?;
                     let (_, b_known, right) = self.block(no, words)?;
                     for (ty, known) in types.into_iter().zip(list(&a, &b_known)) {
@@ -357,6 +367,7 @@ impl Walk<'_> {
                     Number(0) => b = no,
                     Number(_) => b = yes,
                     _ => {
+                        self.open = true;
                         self.block(yes, words.clone());
                         b = no;
                     }
@@ -415,7 +426,9 @@ impl Walk<'_> {
 
     /// The code after a loop is inside its body, so only the ways back count
     /// for the state that the next pass starts with. A loop over basic blocks
-    /// keeps one state for each block.
+    /// keeps one state for each block. A pass that can only go one way is
+    /// followed with its exact values, so a count that is known, as in most
+    /// `rep stosd`, says which words the loop writes.
     fn repeat(&mut self, initial: &[Value], body: &Block, words: Words) {
         let types: Vec<_> = (initial.iter())
             .map(|v| match v {
@@ -437,17 +450,27 @@ impl Walk<'_> {
             _ => None,
         };
         let around = std::mem::take(&mut self.back);
+        let open = self.open;
         self.depth += 1;
         let mut states = BTreeMap::from([(block(&start.0), start.clone())]);
         let mut work: BTreeSet<_> = states.keys().copied().collect();
         while let Some(key) = work.pop_first() {
-            let (held, words) = states[&key].clone();
-            for (&ty, &known) in types.iter().zip(&held) {
-                self.push(ty, known);
-            }
-            self.block(body, words);
-            self.truncate(outer);
-            for (values, words) in std::mem::take(&mut self.back) {
+            let (mut held, mut words) = states[&key].clone();
+            let back = loop {
+                for (&ty, &known) in types.iter().zip(&held) {
+                    self.push(ty, known);
+                }
+                self.open = false;
+                self.block(body, words);
+                self.truncate(outer);
+                let mut back = std::mem::take(&mut self.back);
+                if self.open || back.len() != 1 || self.passes == 0 {
+                    break back;
+                }
+                self.passes -= 1;
+                (held, words) = back.remove(0);
+            };
+            for (values, words) in back {
                 let key = block(&values);
                 // Each round loses at least one value, or is the last.
                 let next = match states.get(&key) {
@@ -465,6 +488,8 @@ impl Walk<'_> {
             }
         }
         self.depth -= 1;
+        // The caller of this may go on in more than one way from here.
+        self.open = open || self.open;
         self.back = around;
     }
 }
@@ -523,6 +548,8 @@ pub(super) fn find(functions: &BTreeMap<u32, Function>, fixed: &BTreeSet<u32>) -
             returns: None,
             back: Vec::new(),
             depth: 0,
+            open: false,
+            passes: PASSES,
             anchor: None,
         };
         walk.block(&f.body, Words::default());

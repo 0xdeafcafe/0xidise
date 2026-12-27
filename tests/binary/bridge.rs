@@ -846,3 +846,20 @@ fn an_interrupt_given_a_frame_address_keeps_the_saved_registers() {
     ];
     assert!(!returned("", &code).contains(&"esi"));
 }
+
+#[test]
+fn a_counted_fill_keeps_the_registers_saved_above_it() {
+    // push edi; sub esp,16; mov edi,esp; COUNT; rep stosd; add esp,16; pop edi; ret
+    let method = |count: &[u8]| {
+        let mut code = vec![0x57, 0x83, 0xec, 0x10, 0x8b, 0xfc];
+        code.extend(count);
+        code.extend([0xf3, 0xab, 0x83, 0xc4, 0x10, 0x5f, 0xc3]);
+        code
+    };
+    // mov ecx,4 fills the local array and nothing else.
+    assert_eq!(returned("", &method(&[0xb9, 4, 0, 0, 0])), ["ecx"]);
+    // mov ecx,5 also fills the word that EDI comes back from.
+    assert_eq!(returned("", &method(&[0xb9, 5, 0, 0, 0])), ["ecx", "edi"]);
+    // mov ecx,edx can fill any number of words.
+    assert_eq!(returned("", &method(&[0x8b, 0xca])), ["ecx", "edi"]);
+}
