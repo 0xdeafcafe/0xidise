@@ -727,7 +727,8 @@ The workspace writer then [names locals](src/ir/project/locals.rs) after the fie
 | Read below `ebp` | `frame_8` |
 | Stack slot | Whatever was last stored there on every path, else `local_12` for its depth |
 | Register that the callee provably returns unchanged | The value that went in |
-| Variable with one constant step | `index`, `cursor`, `offset` or `remaining` |
+| Variable with one constant step, also across calls that keep it | `index`, `cursor`, `offset` or `remaining` |
+| Variable that only ever takes one register | That register |
 | Cast, or the result of a branch or loop | The name that all its sources share |
 | Vector lane returned by a call | `xmm3_1` |
 | Named value plus or minus a constant | `esi_plus_20`, `esi_less_20` |

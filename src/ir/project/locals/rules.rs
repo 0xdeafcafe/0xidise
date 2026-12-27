@@ -153,7 +153,7 @@ impl<'f, 'a> Body<'f, 'a> {
                 body.define(i, world, interfaces);
             }
         }
-        body.counters();
+        body.counters(world);
         body
     }
 
@@ -399,14 +399,65 @@ impl<'f, 'a> Body<'f, 'a> {
         Some(())
     }
 
+    /// Whether a call hands this register back as it got it.
+    fn kept(callee: &str, position: usize, register: &str, world: &World) -> bool {
+        // A callee that is not in the export follows the usual convention.
+        if world.results.contains_key(callee) {
+            world.keeps(callee, position)
+        } else {
+            SAVED.contains(&register)
+        }
+    }
+
+    /// The binding whose value this one still holds, past the calls that keep
+    /// it and the slots it was stored in.
+    fn root(&self, mut n: usize, world: &World) -> usize {
+        loop {
+            n = match &self.origins[n] {
+                Some(Origin::Slot(_, Some(source))) => *source,
+                Some(Origin::Call {
+                    callee,
+                    position,
+                    register,
+                    given: Some(given),
+                }) if Self::kept(callee, *position, register, world) => *given,
+                _ => return n,
+            };
+        }
+    }
+
+    /// The register that every new value of a variable comes from.
+    fn register(&self, n: usize, world: &World) -> Option<String> {
+        let mut shared = None;
+        for value in self.joins.get(&n)? {
+            if self.literal(value).is_some() {
+                continue;
+            }
+            let source = self.bare(value)?;
+            if self.root(source, world) == n {
+                continue;
+            }
+            let register = match &self.origins[source] {
+                Some(Origin::Call { register, .. }) => register.as_str(),
+                _ if self.f.bindings[source].fixed => self.f.name(source),
+                _ => return None,
+            };
+            if !RETURNED.contains(&register) || *shared.get_or_insert(register) != register {
+                return None;
+            }
+        }
+        shared.map(str::to_owned)
+    }
+
     /// The one name that every value of a join goes by.
-    fn joined(&self, n: usize, bases: &[Option<String>]) -> Option<String> {
+    fn joined(&self, n: usize, bases: &[Option<String>], world: &World) -> Option<String> {
         let plain = |name: &str| name.strip_prefix("next_").unwrap_or(name).to_owned();
         let mut shared = None;
         for value in self.joins.get(&n)? {
             let source = self.bare(value);
             // Unchanged on this path, or a constant.
-            if source == Some(n) || self.literal(value).is_some() {
+            let same = source.is_some_and(|source| self.root(source, world) == n);
+            if same || self.literal(value).is_some() {
                 continue;
             }
             let name = plain(bases[source?].as_deref()?);
@@ -651,7 +702,7 @@ impl<'f, 'a> Body<'f, 'a> {
     }
 
     /// A variable whose every change is the same step.
-    fn counters(&mut self) {
+    fn counters(&mut self, world: &World) {
         let f = self.f;
         for (n, binding) in f.bindings.iter().enumerate() {
             let first = binding.uses[0];
@@ -663,7 +714,11 @@ impl<'f, 'a> Body<'f, 'a> {
             let mut addressed = false;
             for &i in &binding.uses[1..] {
                 if let Some(value) = assigned(f, i) {
-                    steps.insert(self.step(n, &value));
+                    // A path that leaves it alone is no step.
+                    let same = self.bare(&value).is_some_and(|m| self.root(m, world) == n);
+                    if !same {
+                        steps.insert(self.step(n, &value, world));
+                    }
                     values.push(value);
                 }
                 addressed |=
@@ -683,18 +738,20 @@ impl<'f, 'a> Body<'f, 'a> {
     }
 
     /// How far a new value is from the variable, and whether it is below it.
-    fn step(&self, variable: usize, value: &Range<usize>) -> Option<(u32, bool)> {
+    fn step(&self, variable: usize, value: &Range<usize>, world: &World) -> Option<(u32, bool)> {
         let f = self.f;
         // The step can have a name of its own.
         if let Some(n) = self.bare(value) {
+            let n = self.root(n, world);
             let first = f.bindings[n].uses[0];
             if n == variable || f.bindings[n].fixed || f.text(first - 1) != "let" {
                 return None;
             }
             let from = first + 2;
-            return self.step(variable, &(from..statement(f, from)));
+            return self.step(variable, &(from..statement(f, from)), world);
         }
-        if f.of[value.start] != Some(variable) || f.text(value.start + 1) != "." {
+        let base = f.of[value.start].map(|base| self.root(base, world));
+        if base != Some(variable) || f.text(value.start + 1) != "." {
             return None;
         }
         let arguments = f.arguments(value.start + 3);
@@ -1104,12 +1161,7 @@ fn pick(
             register,
             given,
         }) => {
-            // A callee that is not in the export follows the usual convention.
-            let kept = if !world.results.contains_key(callee) {
-                SAVED.contains(&register.as_str())
-            } else {
-                world.keeps(callee, *position)
-            };
+            let kept = Body::kept(callee, *position, register, world);
             if register.starts_with("xmm") {
                 Some((register.clone(), Rule::Lane))
             } else {
@@ -1187,8 +1239,12 @@ fn pick(
         }
         _ => None,
     };
-    let joined = || body.joined(n, later).map(|name| (name, Rule::Joined));
-    own.or_else(joined).or_else(step).or_else(place)
+    let joined = || (body.joined(n, later, world)).map(|name| (name, Rule::Joined));
+    let register = || body.register(n, world).map(|name| (name, Rule::Register));
+    own.or_else(joined)
+        .or_else(step)
+        .or_else(place)
+        .or_else(register)
 }
 
 #[cfg(test)]
@@ -1334,6 +1390,31 @@ pub fn sub_7<E>(stack: u32, ebp: u32, esi: u32, host: &mut impl WordHost<Error =
             "{text}"
         );
         assert!(text.contains("state_2 = esi_plus_20;"), "{text}");
+    }
+
+    #[test]
+    fn a_loop_variable_is_followed_through_calls_that_keep_it() {
+        let text = named(
+            "\
+pub fn sub_8<E>(eax: u32, ecx: u32, edx: u32, ebx: u32, stack: u32, ebp: u32, host: &mut impl WordHost<Error = E>) -> Result<u32, E> {
+    let mut state_3 = 0u32;
+    let mut state_4 = ecx;
+    let mut state_5 = ebx;
+    loop {
+        let [result_2, _, _, ebx_2, _, esi, edi] = host.dispatch_words::<7>(eax, &[eax, ecx, edx, eax, stack, ebp, state_3, state_4])?;
+        let value_2 = esi.wrapping_add(1);
+        if value_2 == result_2 {
+            return Ok(state_5);
+        }
+        (state_3, state_4, state_5) = (value_2, edi, ebx_2);
+    }
+}
+",
+            &[],
+        );
+        assert!(text.contains("let mut index = 0u32;"), "{text}");
+        assert!(text.contains("let mut ecx_2 = ecx;"), "{text}");
+        assert!(text.contains("let mut ebx = ebx;"), "{text}");
     }
 
     #[test]
