@@ -1417,3 +1417,28 @@ fn a_row_can_type_a_parameter_that_the_symbol_leaves_open() {
         assert!(owners.clone().add_parameters(&wrong).is_err());
     }
 }
+
+#[test]
+fn a_loop_over_a_table_moves_by_the_step_in_the_code() {
+    let mut image = caller(&[], &[]);
+    let code = [
+        0xb9, 4, 0x30, 0x40, 0, // mov ecx,403004
+        0x8b, 0x41, 8, // L: mov eax,[ecx+8]
+        0x83, 0xc1, 16, // add ecx,16
+        0x81, 0xf9, 0x44, 0x30, 0x40, 0, // cmp ecx,403044
+        0x7c, 0xf2, // jl L
+        0xc3, // ret
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    let mut owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let header = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n";
+    let row = "00403004\t64\tShop\tshown\tarray\t16\t4\tItem\ttest\n";
+    owners.add_globals(&format!("{header}{row}")).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let text = t.unwrap().graph.owners.unwrap().accesses_tsv();
+    // The address itself is no multiple of 16.
+    assert!(text.contains("\tItem\t8\t4\tr\tglobal\n"), "{text}");
+}

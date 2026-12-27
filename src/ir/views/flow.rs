@@ -165,7 +165,11 @@ impl Known {
 
     /// An arithmetic result without a place of its own.
     pub fn result(op: Op, get: impl Fn(Value) -> Self) -> Self {
-        Self::new(None).with(Self::progress(op, get))
+        match Self::progress(op, get) {
+            // Numbers make a number, which no step describes.
+            (0, n) => Self::literal(n as u32),
+            series => Self::new(None).with(series),
+        }
     }
 
     /// What holds for both values.
@@ -2403,6 +2407,8 @@ impl Solver<'_> {
                 && let name = &self.names[ty as usize]
                 && !(self.weak[ty as usize] || private(name) || self.interior.contains_key(&ty))
                 && !crate::owners::placeholder(name)
+                // The function has to read it.
+                && !self.dependents[at].is_empty()
             {
                 let input = match *node {
                     Node::Register(_, i) => crate::signatures::REGISTERS[i].to_lowercase(),
