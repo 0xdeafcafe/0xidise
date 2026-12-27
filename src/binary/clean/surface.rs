@@ -69,9 +69,39 @@ fn integer(value: i128, suffix: &str) -> Expr {
     syn::parse_str(&format!("{sign}{digits}{separator}{suffix}")).unwrap()
 }
 
+/// `owner.rows[..].field` without the indices, or nothing if it is no place.
+pub(super) fn place_key(e: &Expr) -> Option<String> {
+    Some(match bare(e) {
+        Expr::Path(_) => path_name(e)?,
+        Expr::Field(f) => {
+            let member = f.member.to_token_stream();
+            format!("{}.{member}", place_key(&f.base)?)
+        }
+        Expr::Index(i) => format!("{}[]", place_key(&i.expr)?),
+        Expr::MethodCall(m) if m.args.is_empty() => {
+            format!("{}.{}()", place_key(&m.receiver)?, m.method)
+        }
+        _ => return None,
+    })
+}
+
 /// The type an expression certainly has.
-fn type_of(e: &Expr, types: &BTreeMap<String, String>) -> Option<String> {
+pub(super) fn type_of(e: &Expr, types: &BTreeMap<String, String>) -> Option<String> {
+    let last = |b: &Block| match b.stmts.last()? {
+        Stmt::Expr(e, None) => type_of(e, types),
+        _ => None,
+    };
     match bare(e) {
+        Expr::If(i) => last(&i.then_branch).or_else(|| type_of(&i.else_branch.as_ref()?.1, types)),
+        Expr::Block(b) => last(&b.block),
+        Expr::Field(f) => {
+            let member = f.member.to_token_stream();
+            let ty = |key: String| types.get(&key).cloned();
+            ty(place_key(e)?)
+                .or_else(|| ty(format!(".{member}")))
+                .filter(|t| !t.is_empty())
+        }
+        Expr::Index(_) => types.get(&place_key(e)?).cloned(),
         Expr::Cast(c) => Some(c.ty.to_token_stream().to_string()),
         Expr::Path(_) => match path_name(e) {
             Some(name) => types.get(&name).cloned(),
@@ -237,20 +267,20 @@ impl Tidy<'_> {
                     let ty = &c.ty;
                     let known = self.ty(from).and_then(|t| bits(&t));
                     if width <= middle {
-                        return Some(parse_quote!(#from as #ty));
+                        return Some(parse_quote!((#from) as #ty));
                     }
                     // Widened without a sign, then again.
                     if known.is_some_and(|k| k < middle)
                         && self.ty(from).is_some_and(|t| !t.starts_with('i'))
                     {
-                        return Some(parse_quote!(#from as #ty));
+                        return Some(parse_quote!((#from) as #ty));
                     }
                 }
                 if let Some((middle, from)) = self.widened(&c.expr) {
                     let ty = &c.ty;
                     // Whatever has a lossless conversion is unsigned.
                     if width <= 16 {
-                        return Some(parse_quote!(#from as #ty));
+                        return Some(parse_quote!((#from) as #ty));
                     }
                     bits(&self.ty(from)?)?;
                     if width <= bits(&middle)? && self.ty(from)?.starts_with(['u', 'b']) {
@@ -394,7 +424,7 @@ impl Tidy<'_> {
                 if let Some(sum) = sum {
                     let v = integer((sum & (u64::MAX >> (64 - width))).into(), &ty);
                     let from = &m.receiver;
-                    return Some(parse_quote!(#from #op #v));
+                    return Some(parse_quote!((#from) #op #v));
                 }
             }
             // Same bits, so compare the originals.
@@ -407,13 +437,13 @@ impl Tidy<'_> {
                 if let Some(n) = n {
                     let shift = 128 - from_width;
                     let v = integer((i128::from(n) << shift) >> shift, "");
-                    return from.starts_with('i').then(|| parse_quote!(#x #op #v));
+                    return from.starts_with('i').then(|| parse_quote!((#x) #op #v));
                 }
                 if let Expr::Cast(r) = bare(&b.right)
                     && self.ty(&r.expr).as_deref() == Some(&from)
                 {
                     let y = &r.expr;
-                    return Some(parse_quote!(#x #op #y));
+                    return Some(parse_quote!((#x) #op (#y)));
                 }
             }
             let flag = match bare(&b.left) {
@@ -1112,6 +1142,34 @@ fn drop_words(b: &mut Block) {
     }
 }
 
+/// Take out conversions that change nothing, given the types of parameters.
+pub(super) fn tidy(b: &mut Block, types: &BTreeMap<String, String>) {
+    for _ in 0..100 {
+        let mut variables = Variables {
+            types: types.clone(),
+            seen: types.keys().cloned().collect(),
+            ..Variables::default()
+        };
+        variables.visit_block(b);
+        let mut tidy = Tidy {
+            types: &variables.types,
+            limits: &variables.limits,
+            fixed: types,
+            changed: false,
+        };
+        tidy.visit_block_mut(b);
+        if !tidy.changed {
+            break;
+        }
+    }
+}
+
+pub(super) fn polish(b: &mut Block) {
+    thread_state(b);
+    Plain.visit_block_mut(b);
+    Plain::block(b);
+}
+
 pub(super) fn finish(id: u32, source: &str, world: &World<'_>) -> Result<(String, String), String> {
     let face = &world.faces[&id];
     let mut f: syn::ItemFn = syn::parse_str(source).map_err(|e| format!("cannot parse: {e}"))?;
@@ -1212,27 +1270,8 @@ pub(super) fn finish(id: u32, source: &str, world: &World<'_>) -> Result<(String
     Uses(&uses).visit_block_mut(&mut f.block);
     prologue.append(&mut f.block.stmts);
     f.block.stmts = prologue;
-    for _ in 0..100 {
-        let mut variables = Variables {
-            types: types.clone(),
-            seen: types.keys().cloned().collect(),
-            ..Variables::default()
-        };
-        variables.visit_block(&f.block);
-        let mut tidy = Tidy {
-            types: &variables.types,
-            limits: &variables.limits,
-            fixed: &types,
-            changed: false,
-        };
-        tidy.visit_block_mut(&mut f.block);
-        if !tidy.changed {
-            break;
-        }
-    }
-    thread_state(&mut f.block);
-    Plain.visit_block_mut(&mut f.block);
-    Plain::block(&mut f.block);
+    tidy(&mut f.block, &types);
+    polish(&mut f.block);
     f.sig.ident = ident(name);
     f.sig.inputs = inputs.into_iter().collect();
     let result: syn::Type = syn::parse_str(&face.result.rust()).unwrap();

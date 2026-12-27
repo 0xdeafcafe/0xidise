@@ -1,0 +1,710 @@
+//! Text for a bound group: the owner types, each function, and a program that
+//! compares them with the lifted code. It fills the owners with made-up
+//! values, writes those to memory where the original keeps them, runs both
+//! and compares every byte, result and virtual call.
+use super::flow::text;
+use super::own::{Answer, Known, Owned, Tables, snake, variant};
+use super::surface::{ident, number};
+use crate::owners::Kind;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use syn::visit::Visit;
+use syn::visit_mut::{self, VisitMut};
+use syn::{Expr, Stmt, parse_quote};
+
+struct Field {
+    name: String,
+    offset: u32,
+    width: u32,
+    rust: String,
+    pad: bool,
+}
+
+pub(super) struct Emit<'a> {
+    pub tables: &'a Tables<'a>,
+    pub known: &'a Known,
+}
+
+fn sized(width: u32) -> String {
+    match width {
+        1 => "u8".into(),
+        2 => "u16".into(),
+        8 => "u64".into(),
+        _ => "u32".into(),
+    }
+}
+
+impl Emit<'_> {
+    fn is_trait(&self, ty: &str) -> bool {
+        self.tables.methods.values().any(|m| m.owner == ty)
+    }
+
+    fn kind(&self, kind: &Kind, width: u32) -> String {
+        match kind {
+            Kind::Unknown => format!("[u8; {width}]"),
+            Kind::Scalar(s) => match (s.as_str(), width) {
+                ("bool" | "u8" | "i8", 1) | ("u16" | "i16", 2) => s.clone(),
+                ("u64" | "i64" | "f64", 8) | ("u32" | "i32" | "f32", 4) => s.clone(),
+                _ => sized(width),
+            },
+            Kind::Array(e, n) => format!("[{}; {n}]", self.kind(e, width / (*n).max(1))),
+            Kind::Owner(o) => o.clone(),
+        }
+    }
+
+    fn link(&self, owner: &str, field: &str, ty: &str) -> Option<String> {
+        let held = (owner.to_owned(), field.to_owned());
+        if !self.known.followed.contains(&held) {
+            return None;
+        }
+        Some(if self.known.many.contains(&held) {
+            format!("Vec<{ty}>")
+        } else {
+            ty.to_owned()
+        })
+    }
+
+    /// The fields of a type in order, gaps included.
+    fn fields(&self, ty: &str) -> Vec<Field> {
+        let mut out = Vec::new();
+        let own: Vec<_> = self
+            .tables
+            .globals
+            .iter()
+            .filter(|g| g.owner == ty)
+            .collect();
+        for g in &own {
+            let rust = match (&g.array, g.kind.as_str()) {
+                (Some((_, n)), _) => format!("[{}; {n}]", g.rust_type),
+                (None, "pointer") => self
+                    .link(ty, &g.field, &g.rust_type)
+                    .unwrap_or_else(|| "u32".into()),
+                _ if self.is_trait(&g.rust_type) => format!("Box<dyn {}>", g.rust_type),
+                _ => g.rust_type.clone(),
+            };
+            out.push(Field {
+                name: g.field.clone(),
+                offset: g.address,
+                width: g.bytes,
+                rust,
+                pad: false,
+            });
+        }
+        if !own.is_empty() {
+            return out;
+        }
+        let Some(owner) = self.tables.owners.types.get(ty) else {
+            return out;
+        };
+        let mut at = 0;
+        let mut fields: Vec<_> = owner.fields.iter().collect();
+        fields.sort_by_key(|f| f.offset);
+        let gap = |out: &mut Vec<Field>, from: u32, to: u32| {
+            if from < to {
+                out.push(Field {
+                    name: format!("gap_{from:x}"),
+                    offset: from,
+                    width: to - from,
+                    rust: format!("[u8; {}]", to - from),
+                    pad: true,
+                });
+            }
+        };
+        for f in fields {
+            if f.offset < at {
+                continue;
+            }
+            gap(&mut out, at, f.offset);
+            let link = f.pointee.as_ref().and_then(|p| self.link(ty, &f.name, p));
+            out.push(Field {
+                name: f.name.clone(),
+                offset: f.offset,
+                width: f.width,
+                rust: link.unwrap_or_else(|| self.kind(&f.kind, f.width)),
+                pad: f.name.starts_with("pad_"),
+            });
+            at = f.offset + f.width;
+        }
+        gap(&mut out, at, owner.size.unwrap_or(at));
+        out
+    }
+
+    fn size(&self, ty: &str) -> u32 {
+        let owner = self.tables.owners.types.get(ty);
+        owner.and_then(|o| o.size).unwrap_or_else(|| {
+            let fields = self.fields(ty);
+            fields.iter().map(|f| f.offset + f.width).max().unwrap_or(4)
+        })
+    }
+
+    /// Every program type inside another.
+    fn inside(rust: &str) -> Vec<String> {
+        rust.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
+            .filter(|w| !["Vec", "Box"].contains(w))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn roots(&self) -> BTreeSet<String> {
+        let globals = &self.tables.globals;
+        let used: BTreeSet<_> = self.known.roots.values().flat_map(|r| r.keys()).collect();
+        let owners = globals.iter().map(|g| g.owner.clone());
+        owners.filter(|o| used.contains(&snake(o))).collect()
+    }
+
+    fn types(&self) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut work: Vec<String> = self.roots().into_iter().collect();
+        work.extend(self.known.inputs.values().cloned());
+        while let Some(ty) = work.pop() {
+            if !seen.insert(ty.clone()) {
+                continue;
+            }
+            if let Some(all) = self.tables.variants.get(&ty) {
+                work.extend(all.iter().cloned());
+            }
+            for m in self.tables.methods.values().filter(|m| m.owner == ty) {
+                work.extend(m.result.clone());
+            }
+            for f in self.fields(&ty) {
+                work.extend(Self::inside(&f.rust));
+            }
+        }
+        seen
+    }
+
+    pub fn owners(&self) -> String {
+        let mut out = String::from("//! What the functions here work on.\n\n");
+        for ty in self.types() {
+            if self.is_trait(&ty) {
+                _ = writeln!(out, "pub trait {ty} {{");
+                for m in self.tables.methods.values().filter(|m| m.owner == ty) {
+                    match &m.result {
+                        Some(r) => _ = writeln!(out, "fn {}(&self) -> &{r};", m.name),
+                        None => {
+                            let args = (0..m.arguments).map(|n| format!(", argument_{n}: u32"));
+                            let args = args.collect::<String>().replace("argument_0", "argument");
+                            _ = writeln!(out, "fn {}(&mut self{args});", m.name);
+                        }
+                    }
+                }
+                out.push_str("}\n\n");
+                continue;
+            }
+            if let Some(all) = self.tables.variants.get(&ty) {
+                _ = writeln!(out, "/// What a tag holds. Its index decides which.");
+                _ = writeln!(out, "#[derive(Clone, Debug)]\npub enum {ty} {{");
+                for v in all {
+                    _ = writeln!(out, "{}({v}),", camel(&variant(v)));
+                }
+                _ = writeln!(out, "}}\n\nimpl {ty} {{");
+                for v in all {
+                    let (name, case) = (variant(v), camel(&variant(v)));
+                    let what = name.replace('_', " ");
+                    _ = writeln!(
+                        out,
+                        "pub fn {name}(&self) -> &{v} {{ match self {{ Self::{case}(it) => it, _ => panic!(\"the tag is no {what}\") }} }}"
+                    );
+                }
+                out.push_str("}\n\n");
+                continue;
+            }
+            let fields = self.fields(&ty);
+            if !fields.iter().any(|f| f.rust.contains("dyn ")) {
+                out.push_str("#[derive(Clone, Debug)]\n");
+            }
+            _ = writeln!(out, "pub struct {ty} {{");
+            for f in fields {
+                _ = writeln!(out, "pub {}: {},", ident(&f.name), f.rust);
+            }
+            out.push_str("}\n\n");
+        }
+        out
+    }
+
+    pub fn signature(&self, name: &str, f: &Owned) -> String {
+        let mut life = "";
+        let answer = match &f.answer {
+            Answer::Unit => None,
+            Answer::Bool => Some("bool".into()),
+            Answer::Word => Some(f.results[0].clone()),
+            Answer::Index { nullable, .. } => Some(match nullable {
+                true => "Option<usize>".into(),
+                false => "usize".to_owned(),
+            }),
+            Answer::Object { ty, nullable, .. } => {
+                life = "'a";
+                let one = match self.is_trait(ty) {
+                    true => format!("&'a mut dyn {ty}"),
+                    false => format!("&'a {ty}"),
+                };
+                Some(if *nullable {
+                    format!("Option<{one}>")
+                } else {
+                    one
+                })
+            }
+        };
+        let args: Vec<_> = f
+            .inputs
+            .iter()
+            .map(|(name, ty)| match &f.answer {
+                Answer::Object { root, .. } if root == name => {
+                    format!("{name}: {}", ty.replacen('&', "&'a ", 1))
+                }
+                _ => format!("{name}: {ty}"),
+            })
+            .collect();
+        let skip = usize::from(answer.is_some());
+        let outs = f.results.iter().skip(skip).cloned();
+        let all: Vec<String> = answer.into_iter().chain(outs).collect();
+        let arrow = match &all[..] {
+            [] => String::new(),
+            [one] => format!(" -> {one}"),
+            all => format!(" -> ({})", all.join(", ")),
+        };
+        let life = if life.is_empty() { "" } else { "<'a>" };
+        format!("pub fn {name}{life}({}){arrow}", args.join(", "))
+    }
+
+    /// A program that compares the group with its lifted form.
+    pub fn replay(
+        &self,
+        names: &BTreeMap<u32, String>,
+        raw: &BTreeMap<u32, syn::ItemFn>,
+        group: &BTreeMap<u32, Owned>,
+    ) -> String {
+        let mut out = String::from(HARNESS);
+        let mut literals = BTreeSet::new();
+        for f in group.values() {
+            struct Numbers<'a>(&'a mut BTreeSet<u32>);
+            impl<'a> Visit<'a> for Numbers<'_> {
+                fn visit_expr(&mut self, e: &'a Expr) {
+                    self.0.extend(number(e).map(|n| n as u32));
+                    syn::visit::visit_expr(self, e);
+                }
+            }
+            Numbers(&mut literals).visit_block(&f.block);
+        }
+        let literals: Vec<_> = literals.into_iter().collect();
+        let ascii = |n: &u32| n.to_be_bytes().iter().all(u8::is_ascii_alphanumeric);
+        let groups: Vec<_> = literals.iter().filter(|n| ascii(n)).collect();
+        _ = writeln!(out, "const LITERALS: &[u32] = &{literals:?};");
+        _ = writeln!(out, "const GROUPS: &[u32] = &{groups:?};");
+        let out = &mut out;
+        let mut objects = Vec::new();
+        for ty in self.types() {
+            if self.is_trait(&ty) {
+                let mut reads = String::new();
+                for m in self.tables.methods.values().filter(|m| m.owner == ty) {
+                    match &m.result {
+                        Some(r) => {
+                            _ = writeln!(
+                                reads,
+                                "fn {}(&self) -> &{r} {{ &self.answers[self.now] }}",
+                                m.name
+                            );
+                            _ = writeln!(
+                                out,
+                                "struct Mock {{ id: u32, now: usize, answers: Vec<{r}>, calls: Vec<u32> }}"
+                            );
+                        }
+                        None => {
+                            _ = writeln!(
+                                reads,
+                                "fn {}(&mut self, a: u32) {{ self.calls.push(a); self.now = a as usize & 3; CALLS.with(|c| c.borrow_mut().push((self.id, a))); }}",
+                                m.name
+                            );
+                        }
+                    }
+                }
+                _ = writeln!(out, "impl {ty} for Mock {{ {reads} }}");
+                continue;
+            }
+            if let Some(all) = self.tables.variants.get(&ty) {
+                let n = all.len();
+                _ = writeln!(out, "impl Layout for {ty} {{ const SIZE: u32 = 4;");
+                _ = writeln!(
+                    out,
+                    "fn random(r: &mut Rng) -> Self {{ match r.below({n}) {{"
+                );
+                for (n, v) in all.iter().enumerate() {
+                    let n = if n + 1 == all.len() {
+                        "_".into()
+                    } else {
+                        n.to_string()
+                    };
+                    let case = camel(&variant(v));
+                    _ = writeln!(out, "{n} => Self::{case}({v}::random(r)),");
+                }
+                _ = writeln!(
+                    out,
+                    "}} }}\nfn store(&self, m: &mut Mem, at: u32) {{ match self {{"
+                );
+                for v in all {
+                    let case = camel(&variant(v));
+                    _ = writeln!(out, "Self::{case}(it) => it.store(m, at),");
+                }
+                let most = all.iter().map(|v| self.size(v)).max().unwrap_or(4);
+                _ = writeln!(out, "}} }} }}\nconst _: u32 = {most};");
+                continue;
+            }
+            let fields = self.fields(&ty);
+            let root = self.tables.globals.iter().any(|g| g.owner == ty);
+            _ = writeln!(
+                out,
+                "impl Layout for {ty} {{ const SIZE: u32 = {};",
+                self.size(&ty)
+            );
+            _ = writeln!(out, "fn random(r: &mut Rng) -> Self {{ Self {{");
+            for f in &fields {
+                let name = ident(&f.name);
+                if f.pad {
+                    _ = writeln!(out, "{name}: [0; {}],", f.width);
+                } else if f.rust.starts_with("Box<") {
+                    let id = f.offset;
+                    _ = writeln!(
+                        out,
+                        "{name}: Box::new(Mock {{ id: {id}, now: 0, answers: (0..4).map(|_| Layout::random(r)).collect(), calls: Vec::new() }}),"
+                    );
+                    objects.push((ty.clone(), f.name.clone(), id));
+                } else if f.name == "group" {
+                    _ = writeln!(out, "{name}: r.group(),");
+                } else {
+                    _ = writeln!(out, "{name}: Layout::random(r),");
+                }
+            }
+            _ = writeln!(out, "}} }}\nfn store(&self, m: &mut Mem, at: u32) {{");
+            for f in fields.iter().filter(|f| !f.pad) {
+                let name = ident(&f.name);
+                let at = if root {
+                    format!("{:#x}", f.offset)
+                } else {
+                    format!("at + {}", f.offset)
+                };
+                if f.rust.starts_with("Box<") {
+                    let id = f.offset;
+                    _ = writeln!(
+                        out,
+                        "let mock = unsafe {{ &*(&raw const *self.{name} as *const Mock) }}; m.object({id}, &mock.answers);"
+                    );
+                    continue;
+                }
+                let linked = f.rust.starts_with(|c: char| c.is_ascii_uppercase())
+                    && {
+                        let inner = Self::inside(&f.rust);
+                        !f.rust.starts_with("Vec<")
+                            && !matches!(self.tables.owners.types.get(&ty).and_then(|o| o
+                            .fields
+                            .iter()
+                            .find(|x| x.name == f.name)), Some(x) if matches!(x.kind, Kind::Owner(_)))
+                            && !(root
+                                && self.tables.globals.iter().any(|g| {
+                                    g.owner == ty && g.field == f.name && g.kind != "pointer"
+                                }))
+                            && !inner.is_empty()
+                    };
+                if linked {
+                    // The original keeps only its address here.
+                    let to = &f.rust;
+                    let most = match self.tables.variants.get(to) {
+                        Some(all) => all.iter().map(|v| self.size(v)).max().unwrap_or(4),
+                        None => self.size(to),
+                    };
+                    _ = writeln!(
+                        out,
+                        "let to = m.take({most}); m.put({at}, 4, to); self.{name}.store(m, to);"
+                    );
+                } else {
+                    _ = writeln!(out, "self.{name}.store(m, {at});");
+                }
+            }
+            _ = writeln!(out, "_ = at; }} }}");
+        }
+        _ = writeln!(out, "struct World {{");
+        for o in self.roots() {
+            _ = writeln!(out, "{}: {o},", snake(&o));
+        }
+        _ = writeln!(
+            out,
+            "}}\nimpl World {{ fn random(r: &mut Rng) -> Self {{ Self {{"
+        );
+        for o in self.roots() {
+            _ = writeln!(out, "{}: Layout::random(r),", snake(&o));
+        }
+        _ = writeln!(out, "}} }}\nfn store(&self, m: &mut Mem) {{");
+        for o in self.roots() {
+            _ = writeln!(out, "self.{}.store(m, 0);", snake(&o));
+        }
+        _ = writeln!(out, "}} }}");
+        for (id, f) in group {
+            self.case(out, &names[id], *id, &raw[id], f);
+        }
+        _ = writeln!(
+            out,
+            "fn main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
+        );
+        for (id, f) in group {
+            let blocks = blocks(&f.block);
+            _ = writeln!(
+                out,
+                "run(&only, \"{id:08x}\", {id}, {blocks}, case_{id:08x});"
+            );
+        }
+        _ = writeln!(out, "}}");
+        out.clone()
+    }
+
+    fn case(&self, out: &mut String, name: &str, id: u32, raw: &syn::ItemFn, f: &Owned) {
+        _ = writeln!(
+            out,
+            "fn case_{id:08x}(r: &mut Rng, a: &mut Mem, b: &mut Mem) -> Verdict {{\nlet mut w = World::random(r); w.store(a);"
+        );
+        let mut raw_args = Vec::new();
+        for i in &raw.sig.inputs {
+            let syn::FnArg::Typed(t) = i else { continue };
+            let name = text(&t.pat);
+            if name != "memory" {
+                raw_args.push(format!("raw_{name}"));
+            }
+        }
+        let mut args = Vec::new();
+        let mut lifted = raw_args.clone().into_iter();
+        for (n, (name, ty)) in f.inputs.iter().enumerate() {
+            if n < f.owners {
+                let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
+                args.push(format!("{by}w.{name}"));
+                continue;
+            }
+            // Both list the inputs in the same order.
+            let raw_name = lifted.next().unwrap();
+            if let Some(inner) = ty.strip_prefix('&') {
+                let inner = inner.trim_start_matches("mut ");
+                _ = writeln!(
+                    out,
+                    "let mut {name} = {inner}::random(r); let {raw_name} = a.take({inner}::SIZE); {name}.store(a, {raw_name});"
+                );
+                let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
+                args.push(format!("{by}{name}"));
+                continue;
+            }
+            let from = if ty == "f32" {
+                "r.float().to_bits()"
+            } else {
+                "r.word()"
+            };
+            _ = writeln!(out, "let {raw_name}: u32 = {from};");
+            args.push(match ty.as_str() {
+                "u32" => format!("{raw_name}"),
+                "f32" => format!("f32::from_bits({raw_name})"),
+                "bool" => format!("{raw_name} as u8 != 0"),
+                ty => format!("{raw_name} as {ty}"),
+            });
+        }
+        let fallible = text(&raw.sig.output).contains("Result");
+        let try_raw = if fallible {
+            raw_args.push("a".into());
+            "Ok(raw)"
+        } else {
+            "raw"
+        };
+        _ = writeln!(out, "a.arm();");
+        _ = writeln!(
+            out,
+            "let {try_raw} = raw::{}({}) else {{ return Verdict::Skip }};",
+            raw.sig.ident,
+            raw_args.join(", ")
+        );
+        if !fallible {
+            // Irrefutable, so spell it without `else`.
+            let end = out.rfind(" else { return Verdict::Skip };").unwrap();
+            out.truncate(end);
+            out.push_str(";\n");
+        }
+        if let Answer::Object { root, .. } = &f.answer {
+            let held = self
+                .tables
+                .globals
+                .iter()
+                .filter(|g| snake(&g.owner) == *root);
+            for g in held {
+                _ = writeln!(
+                    out,
+                    "let at_{} = &raw const *w.{root}.{} as *const ();",
+                    g.field, g.field
+                );
+            }
+        }
+        _ = writeln!(
+            out,
+            "CALLS.with(|c| c.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear());"
+        );
+        // The panic of a wrong variant or index only says the case makes no sense.
+        let wrap = |body: &str| {
+            format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
+        };
+        let call = format!("{name}::{name}({})", args.join(", "));
+        let parts = f.results.len();
+        let outs = parts - usize::from(f.answer != Answer::Unit);
+        let raw_first = if outs == 0 { "raw" } else { "raw.0" };
+        let first = if parts > 1 { "own.0" } else { "own" };
+        let same = match &f.answer {
+            Answer::Unit => "true".into(),
+            Answer::Bool => format!("({raw_first} as u8) == u8::from({first})"),
+            // Callers read no more than this type of it.
+            Answer::Word => format!("{raw_first} as {} == {first}", f.results[0]),
+            Answer::Index {
+                owner,
+                field,
+                ty,
+                nullable,
+            } => {
+                let g = self
+                    .tables
+                    .globals
+                    .iter()
+                    .find(|g| g.owner == *owner && g.field == *field);
+                let at = g.unwrap().address;
+                let size = self.size(ty);
+                let i = if *nullable { "i" } else { "own" };
+                let one = format!("{raw_first} == base + {i} as u32 * {size}");
+                _ = writeln!(out, "let base = a.peek({at:#x});");
+                if *nullable {
+                    format!("match {first} {{ None => {raw_first} == 0, Some(i) => {one} }}")
+                } else {
+                    one
+                }
+            }
+            Answer::Object { root, .. } => {
+                let held = self
+                    .tables
+                    .globals
+                    .iter()
+                    .filter(|g| snake(&g.owner) == *root);
+                let arms: Vec<_> = held
+                    .map(|g| {
+                        format!(
+                            "({raw_first} == {:#x} && own == Some(at_{}))",
+                            g.address, g.field
+                        )
+                    })
+                    .collect();
+                format!(
+                    "({raw_first} == 0 && own.is_none()) || {}",
+                    arms.join(" || ")
+                )
+            }
+        };
+        let call = match &f.answer {
+            Answer::Object { .. } => wrap(&format!("{call}.map(|x| &raw const *x as *const ())")),
+            _ => wrap(&call),
+        };
+        _ = writeln!(
+            out,
+            "let own = match {call} {{ Ok(own) => own, Err(p) => return stopped(p) }};"
+        );
+        _ = writeln!(out, "let mut same = {same}; _ = (&raw, &own);");
+        for n in 0..outs {
+            let own = if parts > 1 {
+                format!("own.{}", n + parts - outs)
+            } else {
+                "own".into()
+            };
+            _ = writeln!(out, "same &= raw.{} == {own} as u32;", n + 1);
+        }
+        _ = writeln!(out, "w.store(b);");
+        for (name, ty) in f.inputs.iter().skip(f.owners) {
+            if let Some(inner) = ty.strip_prefix('&') {
+                let inner = inner.trim_start_matches("mut ");
+                _ = writeln!(out, "let at = b.take({inner}::SIZE); {name}.store(b, at);");
+            }
+        }
+        _ = writeln!(
+            out,
+            "if !same {{ return Verdict::Result }}\na.compare(b) }}"
+        );
+    }
+}
+
+pub(super) fn camel(name: &str) -> String {
+    name.split('_')
+        .map(|w| w[..1].to_uppercase() + &w[1..])
+        .collect()
+}
+
+/// Count each side of every branch, and mark it when it runs.
+pub(super) fn instrument(id: u32, b: &mut syn::Block) {
+    struct Mark(u32, usize);
+    impl VisitMut for Mark {
+        fn visit_block_mut(&mut self, b: &mut syn::Block) {
+            let (id, n) = (self.0, self.1);
+            self.1 += 1;
+            for s in &mut b.stmts {
+                if let Stmt::Expr(Expr::If(i), _) = s
+                    && i.else_branch.is_none()
+                {
+                    i.else_branch = Some((Default::default(), Box::new(parse_quote!({}))));
+                }
+            }
+            visit_mut::visit_block_mut(self, b);
+            b.stmts.insert(0, parse_quote!(crate::hit(#id, #n);));
+        }
+    }
+    Mark(id, 0).visit_block_mut(b);
+}
+
+fn blocks(b: &syn::Block) -> usize {
+    let mut b = b.clone();
+    instrument(0, &mut b);
+    text(&b).matches("crate :: hit").count()
+}
+
+const HARNESS: &str = include_str!("replay.rs.txt");
+
+struct Callees<'a> {
+    symbols: &'a BTreeMap<String, u32>,
+    found: BTreeSet<u32>,
+}
+
+impl<'a> Visit<'a> for Callees<'_> {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        self.found.extend(super::words::callee(e, self.symbols));
+        syn::visit::visit_expr(self, e);
+    }
+}
+
+pub(super) fn callees(b: &syn::Block, symbols: &BTreeMap<String, u32>) -> BTreeSet<u32> {
+    let mut callees = Callees {
+        symbols,
+        found: BTreeSet::new(),
+    };
+    callees.visit_block(b);
+    callees.found
+}
+
+/// Call each function by its final name. Returns the ones called.
+pub(super) fn call_by_name(
+    b: &mut syn::Block,
+    symbols: &BTreeMap<String, u32>,
+    homes: &BTreeMap<u32, (String, String)>,
+) -> BTreeSet<u32> {
+    struct Names<'a>(
+        &'a BTreeMap<String, u32>,
+        &'a BTreeMap<u32, (String, String)>,
+    );
+    impl VisitMut for Names<'_> {
+        fn visit_expr_mut(&mut self, e: &mut Expr) {
+            visit_mut::visit_expr_mut(self, e);
+            if let Some(id) = super::words::callee(e, self.0)
+                && let Expr::Call(c) = e
+            {
+                let name = ident(&self.1[&id].1);
+                *c.func = parse_quote!(#name);
+            }
+        }
+    }
+    let found = callees(b, symbols);
+    Names(symbols, homes).visit_block_mut(b);
+    found
+}

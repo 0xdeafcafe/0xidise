@@ -196,6 +196,9 @@ fn a_pointer_only_written_through_becomes_a_result() {
         owners: Default::default(),
         globals: Vec::new(),
         methods: Default::default(),
+        inputs: BTreeMap::new(),
+        names: BTreeMap::new(),
+        variants: BTreeMap::new(),
     };
     let export = clean(
         &image,
@@ -211,4 +214,102 @@ fn a_pointer_only_written_through_becomes_a_result() {
     let caller = export.functions.iter().find(|f| f.entry == 0x1060).unwrap();
     let body = caller.source.replace(char::is_whitespace, "");
     assert!(!body.contains("memory"), "{body}");
+}
+
+// Takes the next of eight rows of 12 bytes, or returns null, at 0x10a0.
+const TAKE: &[u8] = &[
+    0xa1, 0, 0, 0x46, 0, // mov eax,[460000]
+    0x83, 0xf8, 8, // cmp eax,8
+    0x7d, 0x1a, // jge 1c
+    0x8d, 0x48, 1, // lea ecx,[eax+1]
+    0x89, 0x0d, 0, 0, 0x46, 0, // mov [460000],ecx
+    0x6b, 0xc0, 12, // imul eax,eax,12
+    0x03, 0x05, 4, 0, 0x46, 0, // add eax,[460004]
+    0xc7, 0x40, 4, 0, 0, 0, 0,    // mov dword [eax+4],0
+    0xc3, // ret
+    0x33, 0xc0, // xor eax,eax
+    0xc3,
+];
+
+/// Addresses become fields of the owner that the tables declare there, and the
+/// program that comes along agrees with the lifted code.
+#[test]
+fn globals_and_pointers_become_fields_of_their_owners() {
+    let image = image(&[(0xa0, TAKE)]);
+    let globals = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource
+00460000\t4\tRowList\tcount\tscalar\t\t\ti32\tt
+00460004\t4\tRowList\trows\tpointer\t\t\tListRow\tt
+";
+    let owners = "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity
+ListRow\tlist_row\t12\ta\tb\tt\t\t
+";
+    let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam
+ListRow\tkey\t0\t4\tu32\t\tt\t\t
+ListRow\tstate\t4\t4\ti32\t\tt\t\t
+";
+    let binding = Binding {
+        owners: oxidise::owners::Table::from_tsv(owners, fields).unwrap(),
+        globals: oxidise::binary::clean::bind::globals(globals).unwrap(),
+        methods: Default::default(),
+        inputs: BTreeMap::new(),
+        names: BTreeMap::new(),
+        variants: BTreeMap::new(),
+    };
+    let run = |binding: &Binding| {
+        let names = [(0x10a0, "take_row".to_owned())].into();
+        clean(
+            &image,
+            &[0x10a0].into(),
+            &profile(),
+            None,
+            &names,
+            Some(binding),
+        )
+        .unwrap()
+    };
+    let export = run(&binding);
+    let [f] = &export.functions[..] else {
+        panic!("{:?}", export.refused);
+    };
+    let source = f.source.replace(char::is_whitespace, "");
+    assert!(source.contains("row_list:&mutRowList"), "{source}");
+    assert!(source.contains("->Option<usize>"), "{source}");
+    assert!(source.contains("].state=0"), "{source}");
+    assert!(
+        !source.contains("memory") && !source.contains("0x46"),
+        "{source}"
+    );
+
+    let root = std::env::temp_dir().join(format!("oxidise-bound-{}", std::process::id()));
+    for (path, text) in &export.extra {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let program = root.join("replay.exe");
+    let built = std::process::Command::new("rustc")
+        .args(["--edition", "2024", "-O", "-o"])
+        .args([&program, &root.join("replay/src/main.rs")])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let output = std::process::Command::new(program).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("\t20000/20000\t"), "{text}");
+    std::fs::remove_dir_all(root).unwrap();
+
+    // Without the row's type the address stays an address.
+    let mut untyped = binding;
+    untyped.globals.pop();
+    let export = run(&untyped);
+    assert!(export.functions.is_empty());
+    assert!(
+        export.refused[&0x10a0].contains("no typed base"),
+        "{:?}",
+        export.refused
+    );
 }

@@ -2,13 +2,20 @@
 //! one result, no guest memory, host or stack pointer. Anything else is
 //! refused with a reason.
 pub mod bind;
+mod emit;
+mod flow;
+mod names;
+mod own;
+mod read;
 mod surface;
+mod words;
 use super::image::Image;
 use super::lift::INPUTS;
 use super::{Externals, Profile, STACK, calls, frames, methods, regions, shape};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Symbols, Type, Value};
 use crate::signatures::{Contract, Place, Shape, Table};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::sync::Arc;
 
 pub struct Clean {
@@ -28,11 +35,19 @@ pub struct Binding {
     pub owners: crate::owners::Table,
     pub globals: Vec<bind::Global>,
     pub methods: methods::Methods,
+    /// Type a pointer input leads to, by entry and lifted name.
+    pub inputs: BTreeMap<(u32, String), String>,
+    /// Names for inputs that nothing in the code explains.
+    pub names: BTreeMap<(u32, String), String>,
+    /// What a pointer to one of several types may lead to.
+    pub variants: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
 pub struct Export {
     pub functions: Vec<Clean>,
+    /// Types of a bound group and a program that replays it: path, text.
+    pub extra: Vec<(String, String)>,
     pub refused: BTreeMap<u32, String>,
 }
 
@@ -693,6 +708,7 @@ pub fn clean(
     let mut resolve = |id| Ok(functions.remove(&id).map(|f| (f, None)));
     let mut linker = ir::Linker::default();
     let graph = if binding.is_some() {
+        linker.keep_nesting();
         linker.link_from(done.keys().copied(), &mut resolve)
     } else {
         linker.link_named(done.keys().copied(), &mut resolve)
@@ -721,6 +737,11 @@ pub fn clean(
             taken.insert((module.clone(), name.clone()));
         }
         homes.insert(id, (module, name));
+    }
+    if let Some(binding) = binding {
+        group(&mut export, binding, &graph, &homes)?;
+        missing(&mut export, entries, &batch);
+        return Ok(export);
     }
     // The simplified body may no longer read everything it was given.
     for (id, face) in &mut faces {
@@ -817,6 +838,11 @@ pub fn clean(
         }
     }
     export.functions.retain(|f| wanted.contains(&f.entry));
+    missing(&mut export, entries, &batch);
+    Ok(export)
+}
+
+fn missing(export: &mut Export, entries: &BTreeSet<u32>, batch: &calls::Batch) {
     for id in entries {
         if let Some(why) = batch.skipped.get(id) {
             export.refused.insert(*id, why.to_string());
@@ -824,7 +850,124 @@ pub fn clean(
             export.refused.insert(*id, "no function starts here".into());
         }
     }
-    Ok(export)
+}
+
+/// Write a closed group on the program's own types.
+fn group(
+    export: &mut Export,
+    binding: &Binding,
+    graph: &ir::LinkedGraph,
+    homes: &BTreeMap<u32, (String, String)>,
+) -> Result<(), String> {
+    let mut raw = BTreeMap::new();
+    let mut symbols = BTreeMap::new();
+    let mut lifted = String::from("use crate::{Float32, Memory};\n");
+    for (&id, f) in &graph.functions {
+        if export
+            .refused
+            .get(&id)
+            .is_some_and(|w| !w.starts_with("reads a register"))
+        {
+            continue;
+        }
+        let f: syn::ItemFn =
+            syn::parse_str(&f.source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
+        symbols.insert(f.sig.ident.to_string(), id);
+        lifted.push_str(&flow::text(&f));
+        lifted.push('\n');
+        raw.insert(id, f);
+    }
+    let mut functions = raw.clone();
+    functions.values_mut().for_each(flow::simplify);
+    let tables = own::Tables {
+        owners: &binding.owners,
+        globals: &binding.globals,
+        methods: &binding.methods,
+        inputs: &binding.inputs,
+        variants: &binding.variants,
+        names: &binding.names,
+    };
+    let (known, bound) = own::group(&tables, &symbols, &mut functions);
+    let mut good = BTreeMap::new();
+    for (id, result) in bound {
+        match result {
+            Ok(f) => {
+                export.refused.remove(&id);
+                good.insert(id, f);
+            }
+            Err(why) => _ = export.refused.insert(id, why),
+        }
+    }
+    // A caller goes with a callee that cannot be written.
+    loop {
+        let lost = good.iter().find_map(|(&id, f)| {
+            let to = emit::callees(&f.block, &symbols);
+            let gone = to.into_iter().find(|to| !good.contains_key(to))?;
+            Some((id, format!("calls {gone:08x}, which is refused")))
+        });
+        let Some((id, why)) = lost else { break };
+        good.remove(&id);
+        export.refused.insert(id, why);
+    }
+    let emit = emit::Emit {
+        tables: &tables,
+        known: &known,
+    };
+    let owners = emit.owners();
+    let mut list = String::new();
+    let mut names = BTreeMap::new();
+    for (&id, f) in &good {
+        let (module, name) = &homes[&id];
+        names.insert(id, name.clone());
+        let mut block = f.block.clone();
+        let to = emit::call_by_name(&mut block, &symbols, homes);
+        let uses: String = to
+            .iter()
+            .map(|to| {
+                let (home, name) = &homes[to];
+                format!("use crate::{home}::{name};\n")
+            })
+            .collect();
+        let head = emit.signature(name, f);
+        let source = format!(
+            "use crate::owners::*;\n{uses}\n{head} {}\n",
+            flow::text(&block)
+        );
+        emit::instrument(id, &mut block);
+        let uses: String = to
+            .iter()
+            .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
+            .collect();
+        export.extra.push((
+            format!("replay/src/{name}.rs"),
+            format!(
+                "use crate::owners::*;\n{uses}\n{head} {}\n",
+                flow::text(&block)
+            ),
+        ));
+        _ = writeln!(list, "mod {name};");
+        export.functions.push(Clean {
+            entry: id,
+            name: name.clone(),
+            signature: head.trim_start_matches("pub ").to_owned(),
+            file: format!("{module}/{name}.rs"),
+            source,
+            adapter: None,
+        });
+    }
+    let main = emit.replay(&names, &raw, &good);
+    let cargo = "[package]\nname = \"replay\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[workspace]\n\n[profile.dev]\ndebug = false\nopt-level = 1\n";
+    for (path, text) in [
+        ("src/owners.rs", owners.clone()),
+        ("replay/src/owners.rs", owners),
+        ("replay/src/raw.rs", lifted),
+        ("replay/src/list.rs", list),
+        ("replay/src/main.rs", main),
+        ("replay/Cargo.toml", cargo.to_owned()),
+    ] {
+        export.extra.push((path.into(), text));
+    }
+    Ok(())
 }
 
 /// Every call result that some later operation reads.

@@ -58,10 +58,46 @@ impl super::Binding {
             let path = dir.join(name);
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
+        let optional = |name: &str| match dir.join(name).exists() {
+            true => read(name),
+            false => Ok(String::new()),
+        };
         Ok(Self {
             owners: crate::owners::Table::load(dir)?,
             globals: globals(&read("globals.tsv")?)?,
             methods: super::methods::from_tsv(&read("methods.tsv")?)?,
+            inputs: inputs("params.tsv", &optional("params.tsv")?)?,
+            names: inputs("names.tsv", &optional("names.tsv")?)?,
+            variants: {
+                let mut out = std::collections::BTreeMap::<String, Vec<String>>::new();
+                for (union, variant, _) in rows(&optional("variants.tsv")?) {
+                    out.entry(union.into()).or_default().push(variant.into());
+                }
+                out
+            },
         })
     }
+}
+
+/// Columns `entry input`, then a type or name.
+fn inputs(
+    file: &str,
+    text: &str,
+) -> Result<std::collections::BTreeMap<(u32, String), String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (entry, input, value) in rows(text) {
+        let entry = u32::from_str_radix(entry, 16)
+            .map_err(|_| format!("{file}: {entry} is not an entry"))?;
+        out.insert((entry, input.to_owned()), value.to_owned());
+    }
+    Ok(out)
+}
+
+/// The first three columns below the header.
+fn rows(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    text.lines().skip(1).map(|line| {
+        let mut f = line.split('\t');
+        let mut next = || f.next().unwrap_or_default();
+        (next(), next(), next())
+    })
 }

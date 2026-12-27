@@ -2470,7 +2470,9 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             contracts::tidy(source, &bindings)
         );
     }
-    if let Some((text, _)) = flat::apply(&source) {
+    if !plan.nested
+        && let Some((text, _)) = flat::apply(&source)
+    {
         source = text;
     }
     if plan.early_exits

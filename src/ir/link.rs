@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Linker {
     pub(super) learned_cleanup: bool,
     pub(super) early_exits: bool,
+    pub(super) nested: bool,
     trace_views: bool,
     pub(super) structure: Option<std::sync::Arc<StringIndex>>,
     tail_loops: bool,
@@ -242,6 +243,12 @@ impl Linker {
     pub fn with_learned_cleanup(mut self) -> Self {
         self.learned_cleanup = true;
         self
+    }
+
+    /// Keep every branch as `if` and `else`, for a reader that merges the code
+    /// they share. Guards hide where two branches end alike.
+    pub(crate) fn keep_nesting(&mut self) {
+        self.nested = true;
     }
 
     /// Also report which view each access goes through.

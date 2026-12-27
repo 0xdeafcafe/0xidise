@@ -936,7 +936,14 @@ fn clean() -> Result<(), String> {
     let list = |names: &mut dyn Iterator<Item = &str>| {
         names.map(|n| format!("pub mod {n};\n")).collect::<String>()
     };
-    write(&out.join("src/lib.rs"), &list(&mut modules.keys().copied()))?;
+    let mut lib = list(&mut modules.keys().copied());
+    for (path, text) in &export.extra {
+        write(&out.join(path), text)?;
+        if path == "src/owners.rs" {
+            lib.push_str("pub mod owners;\n");
+        }
+    }
+    write(&out.join("src/lib.rs"), &lib)?;
     for (module, mut names) in modules {
         names.sort_unstable();
         let uses: String = names
@@ -963,10 +970,14 @@ fn clean() -> Result<(), String> {
         &out.join("refused.tsv"),
         &format!("entry\treason\n{}", refused.collect::<String>()),
     )?;
+    // The lifted code is only there to be compared with.
+    let extra = export.extra.iter().map(|(path, _)| path);
+    let extra = extra.filter(|p| p.ends_with(".rs") && !p.ends_with("/raw.rs"));
     let sources = export
         .functions
         .iter()
-        .map(|f| out.join("src").join(&f.file));
+        .map(|f| out.join("src").join(&f.file))
+        .chain(extra.map(|p| out.join(p)));
     let status = std::process::Command::new("rustfmt")
         .args(["--edition", "2024"])
         .args(sources)

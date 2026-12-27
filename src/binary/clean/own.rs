@@ -1,0 +1,1869 @@
+//! Accesses to guest memory become fields of the program's own objects, as
+//! the tables of a [Binding](super::Binding) describe them. In the emitted
+//! Rust every address is a sum. Its base is a global or a pointer whose type
+//! is known, and the rest has to land on a declared field. One address that
+//! does not refuses the function.
+use super::bind::Global;
+use super::flow::{leaves, text};
+use super::surface::{bare, ident, number, path_name, place_key};
+use crate::binary::methods::{BASE, Methods};
+use crate::owners::{Kind, Table};
+use std::collections::{BTreeMap, BTreeSet};
+use syn::visit::Visit;
+use syn::visit_mut::{self, VisitMut};
+use syn::{Block, Expr, Pat, Stmt, UnOp, parse_quote};
+
+pub(super) struct Tables<'a> {
+    pub owners: &'a Table,
+    pub globals: &'a [Global],
+    pub methods: &'a Methods,
+    /// Pointer inputs that no caller in the group gives a type.
+    pub inputs: &'a BTreeMap<(u32, String), String>,
+    /// What a pointer to one of several types may lead to.
+    pub variants: &'a BTreeMap<String, Vec<String>>,
+    /// Names for inputs that nothing in the code explains.
+    pub names: &'a BTreeMap<(u32, String), String>,
+}
+
+/// `constant + Σ factor * term`, modulo 2^32.
+#[derive(Clone, Default)]
+struct Sum {
+    constant: u32,
+    terms: Vec<(u32, String, Expr)>,
+}
+
+impl Sum {
+    fn term(e: Expr) -> Self {
+        Self {
+            constant: 0,
+            terms: vec![(1, text(&e), e)],
+        }
+    }
+
+    fn plus(mut self, other: Self, by: u32) -> Self {
+        let constant = other.constant.wrapping_mul(by);
+        self.constant = self.constant.wrapping_add(constant);
+        for (n, key, e) in other.terms {
+            let n = n.wrapping_mul(by);
+            match self.terms.iter_mut().find(|t| t.1 == key) {
+                Some(t) => t.0 = t.0.wrapping_add(n),
+                None => self.terms.push((n, key, e)),
+            }
+        }
+        self.terms.retain(|t| t.0 != 0);
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum To {
+    /// One object of a type.
+    One(String),
+    /// The first of a row of them.
+    Many(String),
+    /// An object known by its methods.
+    Methods(String),
+    /// Its table of functions.
+    Functions,
+}
+
+#[derive(Clone)]
+struct Pointer {
+    to: To,
+    /// The place it leads to, or a variable that already is a reference.
+    path: Expr,
+    reference: bool,
+    /// The parameter the path starts at.
+    root: String,
+    /// The field that holds the pointer.
+    held: Option<(String, String)>,
+}
+
+impl Pointer {
+    fn key(&self) -> String {
+        format!("{:?} {}", self.to, text(&self.path))
+    }
+    fn borrow(&self, mutable: bool) -> Expr {
+        let path = &self.path;
+        // Its implementation is not known, so the owner holds a box.
+        let boxed: Expr;
+        let path = match self.to {
+            To::Methods(_) if !self.reference => {
+                boxed = parse_quote!(*#path);
+                &boxed
+            }
+            _ => path,
+        };
+        if self.reference || path_name(path).is_some() {
+            path.clone()
+        } else if mutable {
+            parse_quote!(&mut #path)
+        } else {
+            parse_quote!(&#path)
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Var {
+    sum: Option<Sum>,
+    pointer: Option<Pointer>,
+    /// Null if the callee found nothing. Not a pointer until that is tested.
+    maybe: Option<Pointer>,
+    /// Read through a pointer whose type is still open.
+    origin: Option<(String, u32)>,
+    /// What it was set to, if it never changes.
+    value: Option<Expr>,
+}
+
+/// What a function returns in place of EAX.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Answer {
+    /// Nothing, or the same number on every path.
+    #[default]
+    Unit,
+    Bool,
+    Word,
+    /// The position of an element in a collection of an owner.
+    Index {
+        owner: String,
+        field: String,
+        ty: String,
+        nullable: bool,
+    },
+    Object {
+        ty: String,
+        /// The owner that holds it.
+        root: String,
+        nullable: bool,
+    },
+}
+
+/// Facts about the whole group. Every pass over it adds some.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Known {
+    /// Pointer fields that lead to more than one element.
+    pub many: BTreeSet<(String, String)>,
+    /// How each pointer of an open type is used: offset, width, and whether
+    /// the word there is a pointer itself.
+    open: BTreeMap<(u32, String), BTreeSet<(u32, u32, bool)>>,
+    pub inputs: BTreeMap<(u32, String), String>,
+    pub answers: BTreeMap<u32, Answer>,
+    /// Functions whose result some caller reads beyond the low byte.
+    wide: BTreeSet<u32>,
+    /// The owners each function needs, and whether it changes them.
+    pub roots: BTreeMap<u32, BTreeMap<String, bool>>,
+    /// Pointer inputs that a function writes through.
+    pub written: BTreeSet<(u32, String)>,
+    /// Pointer fields that something reads through.
+    pub followed: BTreeSet<(String, String)>,
+}
+
+pub(super) struct Bound {
+    pub block: Block,
+    /// Rust type of each place it reads or writes.
+    pub types: BTreeMap<String, String>,
+}
+
+/// `ItemTable` as `item_table`.
+pub(super) fn snake(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && !out.is_empty() {
+            out.push('_');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// The name of a variant without what all of them have.
+pub(super) fn variant(name: &str) -> String {
+    let short = name
+        .strip_suffix("Payload")
+        .or_else(|| name.strip_suffix("Definition"));
+    snake(short.unwrap_or(name))
+}
+
+struct Place {
+    path: Expr,
+    root: String,
+    rust: String,
+    pointee: Option<String>,
+    held: Option<(String, String)>,
+}
+
+pub(super) struct Walk<'a> {
+    pub tables: &'a Tables<'a>,
+    pub symbols: &'a BTreeMap<String, u32>,
+    /// Names of each function's inputs as emitted, in order.
+    pub signatures: &'a BTreeMap<u32, Vec<String>>,
+    pub known: &'a Known,
+    pub next: Known,
+    pub id: u32,
+    vars: BTreeMap<String, Var>,
+    types: BTreeMap<String, String>,
+    pub error: Option<String>,
+    /// Arguments of a method call seen so far.
+    pushed: Vec<Expr>,
+    /// Variables compared with zero somewhere.
+    tested: BTreeSet<String>,
+    /// Variables read beyond their low byte.
+    whole: BTreeSet<String>,
+    answers: Vec<Seen>,
+}
+
+enum Seen {
+    Number(u64),
+    Bool,
+    LowBool,
+    Word,
+    Index(String, String, String),
+    Object(String, String),
+}
+
+struct Value {
+    expr: Expr,
+    pointer: Option<Pointer>,
+    origin: Option<(String, u32)>,
+}
+
+type Outcome<T> = Result<T, String>;
+
+fn size_of(owners: &Table, kind: &Kind) -> Option<u32> {
+    Some(match kind {
+        Kind::Unknown => return None,
+        Kind::Scalar(s) => match s.as_str() {
+            "bool" | "u8" | "i8" => 1,
+            "u16" | "i16" => 2,
+            "u64" | "i64" | "f64" => 8,
+            _ => 4,
+        },
+        Kind::Array(e, n) => size_of(owners, e)? * n,
+        Kind::Owner(o) => owners.types.get(o)?.size?,
+    })
+}
+
+fn named(ty: &str) -> Kind {
+    if ty.starts_with(|c: char| c.is_ascii_uppercase()) {
+        Kind::Owner(ty.into())
+    } else {
+        Kind::Scalar(ty.into())
+    }
+}
+
+/// A place as the word a register would hold.
+fn word(path: &Expr, rust: &str) -> Expr {
+    match rust {
+        "u32" => path.clone(),
+        "f32" => parse_quote!(#path.to_bits()),
+        "i32" => parse_quote!((#path as u32)),
+        "i16" => parse_quote!((#path as u16 as u32)),
+        "i8" => parse_quote!((#path as u8 as u32)),
+        _ => parse_quote!(u32::from(#path)),
+    }
+}
+
+fn typed(value: Expr, rust: &str) -> Expr {
+    match rust {
+        "u32" => value,
+        "f32" => parse_quote!(f32::from_bits(#value)),
+        "bool" => parse_quote!(((#value) as u8) != 0u8),
+        _ => {
+            let ty = ident(rust);
+            parse_quote!((#value) as #ty)
+        }
+    }
+}
+
+fn index(constant: i32, terms: &[(u32, Expr)]) -> Expr {
+    let mut sum: Option<Expr> = None;
+    for (n, e) in terms {
+        let part: Expr = if *n == 1 {
+            e.clone()
+        } else {
+            let n: Expr = syn::parse_str(&format!("{n}u32")).unwrap();
+            parse_quote!(#e.wrapping_mul(#n))
+        };
+        sum = Some(match sum {
+            None => part,
+            Some(s) => parse_quote!(#s.wrapping_add(#part)),
+        });
+    }
+    let whole = |n: i32| -> Expr { syn::parse_str(&n.unsigned_abs().to_string()).unwrap() };
+    match sum {
+        None => whole(constant),
+        Some(s) if constant == 0 => parse_quote!(#s as usize),
+        Some(s) => {
+            let n = whole(constant);
+            if constant > 0 {
+                parse_quote!(#s.wrapping_add(#n) as usize)
+            } else {
+                parse_quote!(#s.wrapping_sub(#n) as usize)
+            }
+        }
+    }
+}
+
+impl<'a> Walk<'a> {
+    pub fn new(
+        tables: &'a Tables<'a>,
+        symbols: &'a BTreeMap<String, u32>,
+        signatures: &'a BTreeMap<u32, Vec<String>>,
+        known: &'a Known,
+        id: u32,
+    ) -> Self {
+        Self {
+            tables,
+            symbols,
+            signatures,
+            known,
+            next: known.clone(),
+            id,
+            vars: BTreeMap::new(),
+            types: BTreeMap::new(),
+            error: None,
+            pushed: Vec::new(),
+            tested: BTreeSet::new(),
+            whole: BTreeSet::new(),
+            answers: Vec::new(),
+        }
+    }
+
+    pub fn run(&mut self, block: &Block) -> Bound {
+        self.next.roots.entry(self.id).or_default();
+        for name in &self.signatures[&self.id] {
+            let key = (self.id, name.clone());
+            let given = self.tables.inputs.get(&key);
+            if let Some(ty) = given.or_else(|| self.known.inputs.get(&key)).cloned() {
+                self.next.inputs.insert(key, ty.clone());
+                let x = ident(name);
+                let pointer = Pointer {
+                    to: self.lead(ty),
+                    path: parse_quote!(#x),
+                    reference: true,
+                    root: name.clone(),
+                    held: None,
+                };
+                let var = Var {
+                    pointer: Some(pointer),
+                    ..Var::default()
+                };
+                self.vars.insert(name.clone(), var);
+            }
+        }
+        struct Tested<'b>(&'b mut BTreeSet<String>);
+        impl<'b> Visit<'b> for Tested<'_> {
+            fn visit_expr_binary(&mut self, b: &'b syn::ExprBinary) {
+                if number(&b.right) == Some(0) {
+                    self.0.extend(path_name(&b.left));
+                }
+                syn::visit::visit_expr_binary(self, b);
+            }
+        }
+        Tested(&mut self.tested).visit_block(block);
+        struct Whole<'b>(&'b mut BTreeSet<String>);
+        impl<'b> Visit<'b> for Whole<'_> {
+            fn visit_expr(&mut self, e: &'b Expr) {
+                if let Expr::Cast(c) = e
+                    && text(&c.ty) == "u8"
+                    && path_name(&c.expr).is_some()
+                {
+                    return;
+                }
+                self.0.extend(path_name(e));
+                syn::visit::visit_expr(self, e);
+            }
+        }
+        Whole(&mut self.whole).visit_block(block);
+        let stmts = self.block(block, true);
+        let answer = self.answer();
+        self.next.answers.insert(self.id, answer);
+        Bound {
+            block: parse_quote!({ #(#stmts)* }),
+            types: std::mem::take(&mut self.types),
+        }
+    }
+
+    fn lead(&self, ty: String) -> To {
+        if self.tables.methods.values().any(|m| m.owner == ty) {
+            To::Methods(ty)
+        } else {
+            To::One(ty)
+        }
+    }
+
+    fn answer(&self) -> Answer {
+        let all = &self.answers;
+        let numbers: BTreeSet<_> = all
+            .iter()
+            .filter_map(|a| match a {
+                Seen::Number(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        let only =
+            |f: &dyn Fn(&Seen) -> bool| all.iter().all(|a| matches!(a, Seen::Number(_)) || f(a));
+        let nullable = numbers.contains(&0);
+        let null = numbers.iter().all(|n| *n == 0);
+        for a in all {
+            match a {
+                Seen::Index(o, f, t)
+                    if null && only(&|a| matches!(a, Seen::Index(x, y, _) if x == o && y == f)) =>
+                {
+                    return Answer::Index {
+                        owner: o.clone(),
+                        field: f.clone(),
+                        ty: t.clone(),
+                        nullable,
+                    };
+                }
+                Seen::Object(t, root)
+                    if null
+                        && only(&|a| matches!(a, Seen::Object(x, y) if x == t && y == root)) =>
+                {
+                    return Answer::Object {
+                        ty: t.clone(),
+                        root: root.clone(),
+                        nullable,
+                    };
+                }
+                _ => {}
+            }
+        }
+        if only(&|_| false) && numbers.len() <= 1 {
+            return Answer::Unit;
+        }
+        let low = !self.known.wide.contains(&self.id);
+        if numbers.iter().all(|n| *n <= 1)
+            && only(&|a| matches!(a, Seen::Bool) || low && matches!(a, Seen::LowBool))
+        {
+            return Answer::Bool;
+        }
+        Answer::Word
+    }
+
+    fn fail(&mut self, why: String) {
+        self.error.get_or_insert(why);
+    }
+
+    fn touch(&mut self, root: &str, write: bool) {
+        let owned = self.tables.globals.iter().any(|g| snake(&g.owner) == root);
+        if owned {
+            let roots = self.next.roots.get_mut(&self.id).unwrap();
+            *roots.entry(root.to_owned()).or_default() |= write;
+        } else if write {
+            let key = (self.id, root.to_owned());
+            if self.next.inputs.contains_key(&key) {
+                self.next.written.insert(key);
+            } else {
+                self.fail(format!("writes through the shared reference `{root}`"));
+            }
+        }
+    }
+
+    fn linear(&mut self, e: &Expr) -> Sum {
+        if let Some(n) = number(e) {
+            return Sum {
+                constant: n as u32,
+                terms: Vec::new(),
+            };
+        }
+        match bare(e) {
+            Expr::MethodCall(m) => {
+                let name = m.method.to_string();
+                let arg = m.args.first().cloned();
+                match (name.as_str(), arg) {
+                    ("wrapping_add", Some(a)) => {
+                        let b = self.linear(&a);
+                        return self.linear(&m.receiver).plus(b, 1);
+                    }
+                    ("wrapping_sub", Some(a)) => {
+                        let b = self.linear(&a);
+                        return self.linear(&m.receiver).plus(b, u32::MAX);
+                    }
+                    ("wrapping_mul", Some(a)) => {
+                        if let Some(n) = number(&a) {
+                            return Sum::default().plus(self.linear(&m.receiver), n as u32);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Binary(b) if matches!(b.op, syn::BinOp::Shl(_)) => {
+                if let Some(n @ 0..32) = number(&b.right) {
+                    return Sum::default().plus(self.linear(&b.left), 1 << n);
+                }
+            }
+            Expr::Path(_) => {
+                let var = path_name(e).and_then(|n| self.vars.get(&n));
+                if let Some(sum) = var.and_then(|v| v.sum.clone()) {
+                    return sum;
+                }
+                if var.is_some_and(|v| v.pointer.is_some() || v.origin.is_some()) {
+                    return Sum::term(bare(e).clone());
+                }
+            }
+            _ => {}
+        }
+        Sum::term(self.expr(e.clone()))
+    }
+
+    /// Where a sum starts, and what is left of it.
+    fn base(&mut self, sum: Sum) -> Outcome<(Pointer, u32, Vec<(u32, Expr)>)> {
+        let var = |t: &(u32, String, Expr)| (t.0 == 1).then(|| path_name(&t.2)).flatten();
+        let found: Vec<_> = sum
+            .terms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| Some((i, self.vars.get(&var(t)?)?.pointer.clone()?)))
+            .collect();
+        let rest = |skip: Option<usize>| {
+            sum.terms
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != skip)
+                .map(|(_, t)| (t.0, t.2.clone()))
+                .collect::<Vec<_>>()
+        };
+        match &found[..] {
+            [(i, p)] => Ok((p.clone(), sum.constant, rest(Some(*i)))),
+            [] => {
+                let at = |g: &&Global| {
+                    sum.constant
+                        .checked_sub(g.address)
+                        .is_some_and(|n| n < g.bytes)
+                };
+                let Some(g) = self.tables.globals.iter().find(at) else {
+                    let open: Vec<_> = sum
+                        .terms
+                        .iter()
+                        .filter_map(|t| self.vars.get(&var(t)?)?.origin.clone())
+                        .collect();
+                    for (name, offset) in open {
+                        let uses = self.next.open.entry((self.id, name)).or_default();
+                        uses.insert((offset, 4, true));
+                    }
+                    let terms: Vec<_> = sum.terms.iter().map(|t| t.1.as_str()).collect();
+                    return Err(format!(
+                        "no typed base in {:#x} + {}",
+                        sum.constant,
+                        terms.join(" + ")
+                    ));
+                };
+                let root = snake(&g.owner);
+                let (owner, field) = (ident(&root), ident(&g.field));
+                let to = match g.array {
+                    Some(_) => To::Many(g.rust_type.clone()),
+                    None => self.lead(g.rust_type.clone()),
+                };
+                let pointer = Pointer {
+                    to,
+                    path: parse_quote!(#owner.#field),
+                    reference: false,
+                    root,
+                    held: (g.kind == "pointer").then(|| (g.owner.clone(), g.field.clone())),
+                };
+                Ok((pointer, sum.constant - g.address, rest(None)))
+            }
+            _ => Err("adds two pointers".into()),
+        }
+    }
+
+    /// Follow an offset into nested fields and elements. Without a width,
+    /// stop at an object.
+    fn place(&mut self, sum: Sum, width: Option<u32>) -> Outcome<Place> {
+        let key: Vec<_> = sum.terms.iter().map(|t| t.1.clone()).collect();
+        let (base, mut at, mut terms) = self.base(sum)?;
+        let Pointer {
+            to,
+            mut path,
+            root,
+            held,
+            ..
+        } = base;
+        // The word of a pointer global is the pointer.
+        if let Some((owner, field)) = held.clone()
+            && !key.iter().any(|k| {
+                self.vars
+                    .get(k)
+                    .is_some_and(|v| v.pointer.as_ref().is_some_and(|p| p.held == held))
+            })
+        {
+            if at != 0 || !terms.is_empty() || width != Some(4) {
+                return Err(format!("reads inside the pointer {owner}.{field}"));
+            }
+            let (To::One(ty) | To::Many(ty) | To::Methods(ty)) = to else {
+                return Err("points at functions".into());
+            };
+            return Ok(Place {
+                path,
+                root,
+                rust: "u32".into(),
+                pointee: Some(ty),
+                held,
+            });
+        }
+        let mut kind = match &to {
+            To::One(ty) | To::Methods(ty) => {
+                let kind = named(ty);
+                let size = size_of(self.tables.owners, &kind);
+                if let Some(held) = &held
+                    && size.is_some_and(|n| !terms.is_empty() || at >= n)
+                {
+                    // It has to lead to a row. The next pass will know.
+                    self.next.many.insert(held.clone());
+                    return Err(format!("{}.{} leads to a row", held.0, held.1));
+                }
+                kind
+            }
+            To::Many(ty) => Kind::Array(Box::new(named(ty)), u32::MAX),
+            To::Functions => return Err("reads a table of functions".into()),
+        };
+        let mut from = held;
+        let mut pointee = None;
+        loop {
+            match kind {
+                Kind::Array(element, _) => {
+                    let size = size_of(self.tables.owners, &element)
+                        .ok_or_else(|| format!("no size for the elements of {}", text(&path)))?;
+                    let (whole, part): (Vec<_>, Vec<_>) = terms
+                        .into_iter()
+                        .partition(|(n, _)| (*n as i32) % size as i32 == 0);
+                    let whole: Vec<_> = whole
+                        .into_iter()
+                        .map(|(n, e)| ((n as i32 / size as i32) as u32, e))
+                        .collect();
+                    let first = (at as i32).div_euclid(size as i32);
+                    let i = index(first, &whole);
+                    at = (at as i32).rem_euclid(size as i32) as u32;
+                    terms = part;
+                    path = parse_quote!(#path[#i]);
+                    kind = *element;
+                }
+                Kind::Owner(ty) => {
+                    if width.is_none() && at == 0 && terms.is_empty() {
+                        return Ok(Place {
+                            path,
+                            root,
+                            rust: ty,
+                            pointee: None,
+                            held: from,
+                        });
+                    }
+                    let owner = self.tables.owners.types.get(&ty);
+                    let owner = owner.ok_or_else(|| format!("{ty} has no table"))?;
+                    let inside = |f: &&crate::owners::Field| {
+                        at.checked_sub(f.offset).is_some_and(|n| n < f.width)
+                    };
+                    let fields: Vec<_> = owner.fields.iter().filter(inside).collect();
+                    let [f] = fields[..] else {
+                        return Err(format!("{ty} has no single field at {at}"));
+                    };
+                    at -= f.offset;
+                    let name = ident(&f.name);
+                    path = parse_quote!(#path.#name);
+                    pointee = f.pointee.clone();
+                    from = Some((ty, f.name.clone()));
+                    kind = f.kind.clone();
+                }
+                Kind::Scalar(rust) => {
+                    let size = size_of(self.tables.owners, &Kind::Scalar(rust.clone()));
+                    if at != 0 || !terms.is_empty() || size != width {
+                        return Err(format!("{} read as another width or place", text(&path)));
+                    }
+                    self.typed(&path, &rust);
+                    return Ok(Place {
+                        path,
+                        root,
+                        rust,
+                        pointee,
+                        held: from,
+                    });
+                }
+                Kind::Unknown => return Err(format!("{} has no type", text(&path))),
+            }
+        }
+    }
+
+    /// Note the type of a place, also by its last field if all agree on that.
+    fn typed(&mut self, path: &Expr, rust: &str) {
+        if let Some(key) = place_key(path) {
+            self.types.insert(key, rust.into());
+        }
+        if let Expr::Field(f) = path {
+            let short = format!(".{}", text(&f.member));
+            match self.types.get(&short) {
+                Some(old) if old != rust => {
+                    // An empty type matches nothing.
+                    self.types.insert(short, String::new());
+                }
+                _ => {
+                    self.types.insert(short, rust.into());
+                }
+            }
+        }
+    }
+
+    /// The object at an address, if it is one.
+    fn pointer(&mut self, sum: Sum) -> Outcome<Pointer> {
+        if sum.constant == 0
+            && let [(1, name, _)] = &sum.terms[..]
+            && let Some(p) = self.vars.get(name).and_then(|v| v.pointer.clone())
+        {
+            return Ok(p);
+        }
+        let place = self.place(sum, None)?;
+        Ok(Pointer {
+            to: self.lead(place.rust),
+            path: place.path,
+            reference: false,
+            root: place.root,
+            held: None,
+        })
+    }
+
+    /// Whether a sum has a typed base, so that it is an address.
+    fn address(&self, sum: &Sum) -> bool {
+        let base = |t: &(u32, String, Expr)| {
+            t.0 == 1 && self.vars.get(&t.1).is_some_and(|v| v.pointer.is_some())
+        };
+        sum.terms.iter().any(base)
+            || self.tables.globals.iter().any(|g| {
+                sum.constant
+                    .checked_sub(g.address)
+                    .is_some_and(|n| n < g.bytes)
+            })
+    }
+
+    /// `[object] + slot`, as [crate::binary::methods] marks it.
+    fn method(&mut self, sum: &Sum) -> Option<(Pointer, u32, u32)> {
+        let split = |rest: u32| (rest >> 4, rest & 15);
+        if let [(1, name, _)] = &sum.terms[..] {
+            let p = self.vars.get(name)?.pointer.clone()?;
+            let (slot, n) = split(sum.constant.checked_sub(BASE)?);
+            return (matches!(p.to, To::Methods(_)) && self.tables.methods.contains_key(&slot))
+                .then_some((p, slot, n));
+        }
+        if !sum.terms.is_empty() {
+            return None;
+        }
+        let at = sum.constant.checked_sub(BASE)?;
+        self.tables.globals.iter().find_map(|g| {
+            let (slot, n) = split(at.checked_sub(g.address)?);
+            let m = self.tables.methods.get(&slot)?;
+            // The next object can be closer than one slot.
+            if m.owner != g.rust_type || n >= m.arguments && n != 15 {
+                return None;
+            }
+            let (owner, field) = (ident(&snake(&g.owner)), ident(&g.field));
+            let pointer = Pointer {
+                to: To::Methods(m.owner.clone()),
+                path: parse_quote!(#owner.#field),
+                reference: false,
+                root: snake(&g.owner),
+                held: None,
+            };
+            Some((pointer, slot, n))
+        })
+    }
+
+    /// The address and width of `memory.read(..)?`.
+    fn read(e: &Expr) -> Option<(&Expr, u32)> {
+        let Expr::Try(t) = bare(e) else { return None };
+        let Expr::MethodCall(m) = bare(&t.expr) else {
+            return None;
+        };
+        if path_name(&m.receiver)? != "memory" || m.method != "read" {
+            return None;
+        }
+        Some((m.args.first()?, number(m.args.last()?)? as u32))
+    }
+
+    fn target(&self, e: &Expr) -> Option<u32> {
+        let e = match bare(e) {
+            Expr::Try(t) => bare(&t.expr),
+            e => e,
+        };
+        let Expr::Call(c) = e else { return None };
+        let Expr::Path(p) = &*c.func else {
+            return None;
+        };
+        let name = p.path.segments.last()?.ident.to_string();
+        self.symbols.get(&name).copied()
+    }
+
+    /// Rewrite an expression that yields no pointer.
+    fn expr(&mut self, e: Expr) -> Expr {
+        let mut e = e;
+        Words(self).visit_expr_mut(&mut e);
+        e
+    }
+
+    fn call(&mut self, e: &Expr, id: u32) -> Expr {
+        let e = match bare(e) {
+            Expr::Try(t) => bare(&t.expr),
+            e => e,
+        };
+        let Expr::Call(c) = e else { unreachable!() };
+        let signatures = self.signatures;
+        let mut args: Vec<Expr> = Vec::new();
+        let roots = self.known.roots.get(&id).cloned().unwrap_or_default();
+        for (root, mutable) in &roots {
+            self.touch(root, *mutable);
+            args.push(ident_expr(root));
+        }
+        let given = c
+            .args
+            .iter()
+            .filter(|a| path_name(a).as_deref() != Some("memory"));
+        for (name, a) in signatures[&id].iter().zip(given) {
+            let key = (id, name.clone());
+            let sum = self.linear(a);
+            if self.address(&sum) || self.next.inputs.contains_key(&key) {
+                match self.pointer(sum) {
+                    Ok(p) => {
+                        let (To::One(ty) | To::Methods(ty)) = p.to.clone() else {
+                            self.fail("passes a row".into());
+                            continue;
+                        };
+                        let old = self.next.inputs.insert(key.clone(), ty.clone());
+                        if old.is_some_and(|old| old != ty) {
+                            self.fail(format!("passes {ty} for `{name}` of {id:08x}"));
+                        }
+                        let mutable = self.known.written.contains(&key);
+                        self.touch(&p.root, mutable);
+                        args.push(p.borrow(mutable));
+                    }
+                    Err(why) => self.fail(why),
+                }
+                continue;
+            }
+            args.push(self.expr(a.clone()));
+        }
+        let f = &c.func;
+        parse_quote!(#f(#(#args),*))
+    }
+
+    /// Bind one variable to a value. Pointers need no variable of their own.
+    fn bind(&mut self, name: &str, mutable: bool, init: &Expr) -> Vec<Stmt> {
+        let x = ident(name);
+        // `memory.read(..)? as u8`
+        let inner = match bare(init) {
+            Expr::Cast(c) if Self::read(&c.expr).is_some() => &c.expr,
+            e => e,
+        };
+        if let Some((address, width)) = Self::read(inner) {
+            let sum = self.linear(address);
+            if let Some((p, slot, 15)) = self.method(&sum) {
+                let m = &self.tables.methods[&slot];
+                let call = ident(&m.name);
+                self.touch(&p.root, false);
+                let path = &p.path;
+                let result = m.result.clone().unwrap_or_default();
+                let pointer = Pointer {
+                    to: self.lead(result),
+                    path: parse_quote!(#x),
+                    reference: true,
+                    root: name.into(),
+                    held: None,
+                };
+                self.vars.entry(name.into()).or_default().pointer = Some(pointer);
+                return vec![parse_quote!(let #x = #path.#call();)];
+            }
+            if self.functions(&sum, width) {
+                let pointer = Pointer {
+                    to: To::Functions,
+                    path: parse_quote!(#x),
+                    reference: true,
+                    root: name.into(),
+                    held: None,
+                };
+                self.vars.entry(name.into()).or_default().pointer = Some(pointer);
+                return Vec::new();
+            }
+            if let Some(open) = self.open(&sum, width) {
+                if let Err(why) = open {
+                    self.fail(why);
+                    let from = sum.terms.first().map(|t| (t.1.clone(), sum.constant));
+                    self.vars.entry(name.into()).or_default().origin = from;
+                    return Vec::new();
+                }
+            }
+            match self.place(sum, Some(width)) {
+                Ok(place) => {
+                    self.touch(&place.root, false);
+                    if let Some(ty) = place.pointee {
+                        self.next.followed.extend(place.held.clone());
+                        let many = place
+                            .held
+                            .as_ref()
+                            .is_some_and(|h| self.known.many.contains(h));
+                        let to = if many { To::Many(ty) } else { self.lead(ty) };
+                        let pointer = Pointer {
+                            to,
+                            path: place.path,
+                            reference: false,
+                            root: place.root,
+                            held: place.held,
+                        };
+                        self.vars.entry(name.into()).or_default().pointer = Some(pointer);
+                        return Vec::new();
+                    }
+                    let value = word(&place.path, &place.rust);
+                    let value: Expr = match bare(init) {
+                        Expr::Cast(c) => {
+                            let ty = &c.ty;
+                            parse_quote!((#value) as #ty)
+                        }
+                        _ => value,
+                    };
+                    return vec![if mutable {
+                        parse_quote!(let mut #x = #value;)
+                    } else {
+                        parse_quote!(let #x = #value;)
+                    }];
+                }
+                Err(why) => {
+                    self.fail(why);
+                    return Vec::new();
+                }
+            }
+        }
+        if let Some(id) = self.target(init) {
+            let call = self.call(init, id);
+            if self.whole.contains(name) {
+                self.next.wide.insert(id);
+            }
+            let answer = self.known.answers.get(&id).cloned().unwrap_or_default();
+            let (pointer, nullable) = match answer {
+                Answer::Index {
+                    owner,
+                    field,
+                    ty,
+                    nullable,
+                } => {
+                    let (o, f) = (ident(&snake(&owner)), ident(&field));
+                    let pointer = Pointer {
+                        to: To::One(ty),
+                        path: parse_quote!(#o.#f[#x]),
+                        reference: false,
+                        root: snake(&owner),
+                        held: None,
+                    };
+                    (pointer, nullable)
+                }
+                Answer::Object { ty, nullable, .. } => {
+                    let pointer = Pointer {
+                        to: self.lead(ty.clone()),
+                        path: parse_quote!(#x),
+                        reference: true,
+                        root: name.into(),
+                        held: None,
+                    };
+                    (pointer, nullable)
+                }
+                Answer::Unit => {
+                    // The same number whatever happens.
+                    let zero = Sum::default();
+                    self.vars.entry(name.into()).or_default().sum = Some(zero);
+                    return vec![parse_quote!(#call;)];
+                }
+                Answer::Bool => {
+                    return vec![parse_quote!(let #x = u32::from(#call);)];
+                }
+                Answer::Word => return vec![parse_quote!(let #x = #call;)],
+            };
+            let var = self.vars.entry(name.into()).or_default();
+            if !nullable {
+                var.pointer = Some(pointer);
+                return vec![parse_quote!(let #x = #call;)];
+            }
+            if self.tested.contains(name) {
+                var.maybe = Some(pointer);
+                return vec![parse_quote!(let #x = #call;)];
+            }
+            var.pointer = Some(pointer);
+            let why = "the caller tested for this case";
+            return vec![parse_quote!(let #x = #call.expect(#why);)];
+        }
+        if let Expr::If(i) = bare(init) {
+            return self.choose(&parse_quote!(#x), i);
+        }
+        let sum = self.linear(init);
+        if self.address(&sum) {
+            let var = self.vars.entry(name.into()).or_default();
+            var.sum = Some(sum);
+            return Vec::new();
+        }
+        let value = self.expr(init.clone());
+        if mutable {
+            return vec![parse_quote!(let mut #x = #value;)];
+        }
+        self.vars.entry(name.into()).or_default().value = Some(value.clone());
+        // A sum of parts can still become an index.
+        let plain =
+            matches!(&sum.terms[..], [(1, key, _)] if sum.constant == 0 && *key == text(&value));
+        if !plain {
+            self.vars.entry(name.into()).or_default().sum = Some(sum);
+        }
+        vec![parse_quote!(let #x = #value;)]
+    }
+
+    /// Whether a word is the table of functions of an object.
+    fn functions(&self, sum: &Sum, width: u32) -> bool {
+        if width != 4 {
+            return false;
+        }
+        if let [(1, name, _)] = &sum.terms[..] {
+            let pointer = self.vars.get(name).and_then(|v| v.pointer.as_ref());
+            return match pointer.map(|p| &p.to) {
+                Some(To::Methods(_)) => sum.constant == 0,
+                Some(To::Functions) => true,
+                _ => false,
+            };
+        }
+        let methods = &self.tables.methods;
+        sum.terms.is_empty()
+            && self.tables.globals.iter().any(|g| {
+                g.address == sum.constant && methods.values().any(|m| m.owner == g.rust_type)
+            })
+    }
+
+    /// Settle the type behind a pointer that may lead to one of several.
+    fn open(&mut self, sum: &Sum, width: u32) -> Option<Outcome<()>> {
+        let (name, p) = sum.terms.iter().find_map(|t| {
+            let p = self.vars.get(&t.1)?.pointer.clone()?;
+            (t.0 == 1).then(|| (t.1.clone(), p))
+        })?;
+        let To::One(ty) = &p.to else { return None };
+        let variants = self.tables.variants.get(ty)?;
+        let key = (self.id, name.clone());
+        let uses = self.next.open.entry(key.clone()).or_default();
+        uses.insert((sum.constant, width, false));
+        let uses = self.known.open.get(&key).cloned().unwrap_or_default();
+        let owners = self.tables.owners;
+        let fits = |ty: &&String| {
+            let fields = owners.types.get(*ty).map_or(&[][..], |o| &o.fields);
+            uses.iter().all(|(at, width, pointer)| {
+                fields.iter().any(|f| {
+                    f.offset == *at && f.width == *width && (!pointer || f.pointee.is_some())
+                })
+            })
+        };
+        let found: Vec<_> = variants.iter().filter(fits).collect();
+        let [one] = found[..] else {
+            return Some(Err(format!("{} could be any of {found:?}", text(&p.path))));
+        };
+        let (path, call) = (&p.path, ident(&variant(one)));
+        let pointer = Pointer {
+            to: To::One(one.clone()),
+            path: parse_quote!(#path.#call()),
+            ..p.clone()
+        };
+        let pointer = Pointer {
+            held: None,
+            ..pointer
+        };
+        self.vars.get_mut(&name).unwrap().pointer = Some(pointer);
+        Some(Ok(()))
+    }
+
+    /// `let p = if c { a } else { b };` for one or several values.
+    fn choose(&mut self, pattern: &Pat, i: &syn::ExprIf) -> Vec<Stmt> {
+        let names: Vec<String> = match pattern {
+            Pat::Ident(p) => vec![p.ident.to_string()],
+            Pat::Tuple(t) => t
+                .elems
+                .iter()
+                .map(|p| match p {
+                    Pat::Ident(p) => p.ident.to_string(),
+                    _ => String::new(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut leaves: Vec<Vec<Value>> = Vec::new();
+        let mut e = self.arms(i, names.len(), &mut leaves);
+        let mut kept = Vec::new();
+        for (n, name) in names.iter().enumerate() {
+            let pointers: Vec<_> = leaves.iter().filter_map(|l| l[n].pointer.clone()).collect();
+            let Some(first) = pointers.first().cloned() else {
+                kept.push((n, false));
+                continue;
+            };
+            // Beside a pointer, a word of an open type is one too.
+            for (name, offset) in leaves.iter().filter_map(|l| l[n].origin.clone()) {
+                let uses = self.next.open.entry((self.id, name)).or_default();
+                uses.insert((offset, 4, true));
+            }
+            let same_type = pointers.iter().all(|p| p.to == first.to);
+            if pointers.len() != leaves.len() || !same_type {
+                self.fail(format!("`{name}` is only sometimes a pointer to one type"));
+                continue;
+            }
+            let x = ident(name);
+            let same = pointers.iter().all(|p| p.key() == first.key());
+            let pointer = if same && !first.reference {
+                first
+            } else {
+                if matches!(first.to, To::Many(_)) {
+                    self.fail(format!("`{name}` is one of several rows"));
+                }
+                kept.push((n, true));
+                Pointer {
+                    path: parse_quote!(#x),
+                    reference: true,
+                    root: name.clone(),
+                    held: None,
+                    to: first.to,
+                }
+            };
+            self.vars.entry(name.clone()).or_default().pointer = Some(pointer);
+        }
+        struct Fill<'b>(&'b [Vec<Value>], &'b [(usize, bool)]);
+        impl VisitMut for Fill<'_> {
+            fn visit_block_mut(&mut self, b: &mut Block) {
+                visit_mut::visit_block_mut(self, b);
+                let Some(Stmt::Expr(Expr::Macro(m), None)) = b.stmts.last() else {
+                    return;
+                };
+                let leaf: usize = m.mac.tokens.to_string().parse().unwrap();
+                let values: Vec<Expr> = self
+                    .1
+                    .iter()
+                    .map(|&(n, pointer)| {
+                        let v = &self.0[leaf][n];
+                        match &v.pointer {
+                            Some(p) if pointer => p.borrow(false),
+                            _ => v.expr.clone(),
+                        }
+                    })
+                    .collect();
+                b.stmts.pop();
+                match &values[..] {
+                    [] => {}
+                    [one] => b.stmts.push(Stmt::Expr(one.clone(), None)),
+                    _ => b.stmts.push(parse_quote!((#(#values),*))),
+                }
+            }
+        }
+        Fill(&leaves, &kept).visit_expr_mut(&mut e);
+        let kept: Vec<_> = kept.iter().map(|(n, _)| ident(&names[*n])).collect();
+        match &kept[..] {
+            [] => {
+                let empty = matches!(&e, Expr::If(i) if i.then_branch.stmts.is_empty()
+                    && i.else_branch.as_ref().is_none_or(|(_, e)| matches!(&**e,
+                        Expr::Block(b) if b.block.stmts.is_empty())));
+                if empty {
+                    Vec::new()
+                } else {
+                    vec![Stmt::Expr(e, None)]
+                }
+            }
+            [x] => vec![parse_quote!(let #x = #e;)],
+            _ => vec![parse_quote!(let (#(#kept),*) = #e;)],
+        }
+    }
+
+    fn arms(&mut self, i: &syn::ExprIf, count: usize, leaves: &mut Vec<Vec<Value>>) -> Expr {
+        let cond = self.expr((*i.cond).clone());
+        let yes = self.arm(&i.then_branch, count, leaves);
+        let no: Expr = match i.else_branch.as_ref().map(|(_, e)| &**e) {
+            Some(Expr::If(i)) => self.arms(i, count, leaves),
+            Some(Expr::Block(b)) => {
+                let b = self.arm(&b.block, count, leaves);
+                parse_quote!(#b)
+            }
+            _ => {
+                self.fail("a value without its other arm".into());
+                parse_quote!({})
+            }
+        };
+        parse_quote!(if #cond #yes else #no)
+    }
+
+    fn arm(&mut self, b: &Block, count: usize, leaves: &mut Vec<Vec<Value>>) -> Block {
+        let Some((Stmt::Expr(last, None), before)) = b.stmts.split_last() else {
+            let stmts = self.block(b, false);
+            return parse_quote!({ #(#stmts)* });
+        };
+        let before = Block {
+            stmts: before.to_vec(),
+            ..b.clone()
+        };
+        let mut stmts = self.block(&before, false);
+        if let Expr::If(i) = last {
+            let e = self.arms(i, count, leaves);
+            stmts.push(Stmt::Expr(e, None));
+            return parse_quote!({ #(#stmts)* });
+        }
+        let parts: Vec<Expr> = match last {
+            Expr::Tuple(t) if count != 1 => t.elems.iter().cloned().collect(),
+            e => vec![e.clone()],
+        };
+        let mut values = Vec::new();
+        for (n, e) in parts.into_iter().enumerate() {
+            // A read right here still needs a name.
+            let e = if Self::read(&e).is_some() {
+                let name = format!("chosen_{}_{n}", leaves.len());
+                stmts.extend(self.bind(&name, false, &e));
+                ident_expr(&name)
+            } else {
+                e
+            };
+            let sum = self.linear(&e);
+            let pointer = if self.address(&sum) {
+                self.pointer(sum).map_err(|why| self.fail(why)).ok()
+            } else {
+                None
+            };
+            let var = path_name(&e).and_then(|n| self.vars.get(&n));
+            let origin = var.and_then(|v| v.origin.clone());
+            let expr = if pointer.is_some() || origin.is_some() {
+                e
+            } else {
+                self.expr(e)
+            };
+            values.push(Value {
+                expr,
+                pointer,
+                origin,
+            });
+        }
+        let leaf = leaves.len();
+        let leaf: Expr = syn::parse_str(&format!("leaf!({leaf})")).unwrap();
+        leaves.push(values);
+        stmts.push(Stmt::Expr(leaf, None));
+        parse_quote!({ #(#stmts)* })
+    }
+
+    /// The value of `Ok(..)`, as this function now returns it.
+    fn result(&mut self, e: &Expr) -> Expr {
+        let value = match bare(e) {
+            Expr::Call(c) if path_name(&c.func).as_deref() == Some("Ok") => c.args[0].clone(),
+            e => e.clone(),
+        };
+        let mut parts: Vec<Expr> = match bare(&value) {
+            Expr::Tuple(t) => t.elems.iter().cloned().collect(),
+            e => vec![e.clone()],
+        };
+        let outs: Vec<_> = parts
+            .split_off(1)
+            .into_iter()
+            .map(|e| self.expr(e))
+            .collect();
+        let first = parts.pop().unwrap();
+        let sum = self.linear(&first);
+        let mut pointer = None;
+        if self.address(&sum) {
+            match self.pointer(sum) {
+                Ok(p) => pointer = Some(p),
+                Err(why) => self.fail(why),
+            }
+        }
+        let class = match &pointer {
+            Some(p) => match (&p.to, &p.path) {
+                (To::One(ty), Expr::Index(i)) if let Expr::Field(f) = &*i.expr => {
+                    let field = match &f.member {
+                        syn::Member::Named(n) => n.to_string(),
+                        syn::Member::Unnamed(_) => String::new(),
+                    };
+                    let owner = self
+                        .tables
+                        .globals
+                        .iter()
+                        .find(|g| snake(&g.owner) == p.root);
+                    let owner = owner.map(|g| g.owner.clone()).unwrap_or_default();
+                    Seen::Index(owner, field, ty.clone())
+                }
+                (To::One(ty) | To::Methods(ty), _) => Seen::Object(ty.clone(), p.root.clone()),
+                _ => Seen::Word,
+            },
+            None => self.classify(&first),
+        };
+        let value: Option<Expr> = match self.known.answers.get(&self.id) {
+            Some(Answer::Index { nullable, .. }) => match (&pointer, nullable) {
+                (Some(p), nullable) => {
+                    let Expr::Index(i) = &p.path else {
+                        unreachable!()
+                    };
+                    self.touch(&p.root, false);
+                    let i = &i.index;
+                    Some(if *nullable {
+                        parse_quote!(Some(#i))
+                    } else {
+                        parse_quote!(#i)
+                    })
+                }
+                (None, _) => Some(parse_quote!(None)),
+            },
+            Some(Answer::Object { nullable, ty, .. }) => match &pointer {
+                Some(p) => {
+                    let mutable = self.lead(ty.clone()) == To::Methods(ty.clone());
+                    self.touch(&p.root, mutable);
+                    let e = p.borrow(mutable);
+                    Some(if *nullable { parse_quote!(Some(#e)) } else { e })
+                }
+                None => Some(parse_quote!(None)),
+            },
+            Some(Answer::Bool) => {
+                let e = self.expr(first.clone());
+                Some(super::words::convert(&e, "bool"))
+            }
+            Some(Answer::Unit) => None,
+            _ => Some(self.expr(first.clone())),
+        };
+        self.answers.push(class);
+        let all: Vec<_> = value.into_iter().chain(outs).collect();
+        match &all[..] {
+            [one] => one.clone(),
+            _ => parse_quote!((#(#all),*)),
+        }
+    }
+
+    fn classify(&self, e: &Expr) -> Seen {
+        if let Some(n) = number(e) {
+            return Seen::Number(n);
+        }
+        let flag = |e: &Expr| {
+            matches!(bare(e), Expr::Call(c) if text(&c.func).replace(' ', "") == "u32::from"
+                && matches!(bare(&c.args[0]), Expr::Binary(b) if matches!(b.op,
+                    syn::BinOp::Eq(_) | syn::BinOp::Ne(_) | syn::BinOp::Lt(_)
+                    | syn::BinOp::Le(_) | syn::BinOp::Gt(_) | syn::BinOp::Ge(_))))
+        };
+        if flag(e) {
+            return Seen::Bool;
+        }
+        if let Expr::Binary(b) = bare(e)
+            && matches!(b.op, syn::BinOp::BitOr(_))
+            && flag(&b.right)
+            && let Expr::Binary(high) = bare(&b.left)
+            && matches!(high.op, syn::BinOp::BitAnd(_))
+            && number(&high.right) == Some(0xffff_ff00)
+        {
+            return Seen::LowBool;
+        }
+        if let Expr::Path(_) = bare(e)
+            && let Some(name) = path_name(e)
+            && let Some(Some(value)) = self.vars.get(&name).map(|v| &v.value)
+        {
+            return self.classify(value);
+        }
+        Seen::Word
+    }
+
+    /// `if x == 0 { .. }` where a callee may have found nothing.
+    fn missing(&self, i: &syn::ExprIf) -> Option<(String, bool)> {
+        let Expr::Binary(b) = bare(&i.cond) else {
+            return None;
+        };
+        let name = path_name(&b.left)?;
+        self.vars.get(&name)?.maybe.as_ref()?;
+        match (&b.op, number(&b.right)?) {
+            (syn::BinOp::Eq(_), 0) => Some((name, true)),
+            (syn::BinOp::Ne(_), 0) => Some((name, false)),
+            _ => None,
+        }
+    }
+
+    fn block(&mut self, b: &Block, tail: bool) -> Vec<Stmt> {
+        let mut out: Vec<Stmt> = Vec::new();
+        let count = b.stmts.len();
+        for (n, s) in b.stmts.iter().enumerate() {
+            let last = tail && n + 1 == count;
+            match s {
+                Stmt::Local(l) => {
+                    let Some(init) = &l.init else {
+                        self.fail("a variable without a value".into());
+                        continue;
+                    };
+                    match &l.pat {
+                        Pat::Ident(p) => {
+                            let name = p.ident.to_string();
+                            out.extend(self.bind(&name, p.mutability.is_some(), &init.expr));
+                        }
+                        Pat::Wild(_) => {
+                            if let Some((address, width)) = Self::read(&init.expr) {
+                                let sum = self.linear(address);
+                                if !self.functions(&sum, width) {
+                                    if let Some(Err(why)) = self.open(&sum, width) {
+                                        self.fail(why);
+                                    } else if let Err(why) = self.place(sum, Some(width)) {
+                                        self.fail(why);
+                                    }
+                                }
+                            } else if let Some(id) = self.target(&init.expr) {
+                                let call = self.call(&init.expr, id);
+                                out.push(parse_quote!(#call;));
+                            }
+                        }
+                        Pat::Tuple(t) => {
+                            if let Expr::If(i) = bare(&init.expr) {
+                                out.extend(self.choose(&l.pat, i));
+                                continue;
+                            }
+                            let Some(id) = self.target(&init.expr) else {
+                                self.fail("takes something else apart".into());
+                                continue;
+                            };
+                            let call = self.call(&init.expr, id);
+                            if let Some(Pat::Ident(p)) = t.elems.first()
+                                && self.whole.contains(&p.ident.to_string())
+                            {
+                                self.next.wide.insert(id);
+                            }
+                            let answer = self.known.answers.get(&id).cloned();
+                            let mut parts: Vec<_> = t.elems.iter().cloned().collect();
+                            match answer.unwrap_or_default() {
+                                Answer::Unit => {
+                                    parts.remove(0);
+                                }
+                                Answer::Bool => {
+                                    if let Pat::Ident(p) = &parts[0] {
+                                        let x = &p.ident;
+                                        let flag = Var {
+                                            sum: Some(Sum::term(parse_quote!(u32::from(#x)))),
+                                            ..Var::default()
+                                        };
+                                        self.vars.insert(x.to_string(), flag);
+                                        self.types.insert(x.to_string(), "bool".into());
+                                    }
+                                }
+                                Answer::Word => {}
+                                _ => self.fail("returns a pointer and more".into()),
+                            }
+                            out.push(match &parts[..] {
+                                [one] => parse_quote!(let #one = #call;),
+                                _ => parse_quote!(let (#(#parts),*) = #call;),
+                            });
+                        }
+                        _ => self.fail("an unknown pattern".into()),
+                    }
+                }
+                Stmt::Expr(Expr::If(i), semi) => {
+                    if let Some((name, none)) = self.missing(i) {
+                        let x = ident(&name);
+                        let no = i.else_branch.as_ref().map(|(_, e)| match &**e {
+                            Expr::Block(b) => b.block.clone(),
+                            e => parse_quote!({ #e }),
+                        });
+                        let (nothing, found) = if none {
+                            (Some(i.then_branch.clone()), no)
+                        } else {
+                            (no, Some(i.then_branch.clone()))
+                        };
+                        let nothing = nothing.unwrap_or_else(|| parse_quote!({}));
+                        let leaving = last || leaves(&nothing);
+                        let mut gone = self.block(&nothing, last);
+                        if last && let Some(Stmt::Expr(e, None)) = gone.last().cloned() {
+                            gone.pop();
+                            gone.push(parse_quote!(return #e;));
+                        }
+                        let var = self.vars.get_mut(&name).unwrap();
+                        var.pointer = var.maybe.take();
+                        if leaving {
+                            out.push(parse_quote!(let Some(#x) = #x else { #(#gone)* };));
+                            if let Some(found) = found {
+                                out.extend(self.block(&found, last));
+                            }
+                        } else {
+                            let found = found.unwrap_or_else(|| parse_quote!({}));
+                            let found = self.block(&found, last);
+                            out.push(if gone.is_empty() {
+                                parse_quote!(if let Some(#x) = #x { #(#found)* })
+                            } else {
+                                parse_quote!(if let Some(#x) = #x { #(#found)* } else { #(#gone)* })
+                            });
+                        }
+                        continue;
+                    }
+                    let cond = self.expr((*i.cond).clone());
+                    let yes = self.block(&i.then_branch, last);
+                    let no = i.else_branch.as_ref().map(|(_, e)| match &**e {
+                        Expr::Block(b) => self.block(&b.block, last),
+                        e => self.block(&parse_quote!({ #e }), last),
+                    });
+                    let e: Expr = match no {
+                        None => parse_quote!(if #cond { #(#yes)* }),
+                        Some(no) if no.is_empty() => parse_quote!(if #cond { #(#yes)* }),
+                        Some(no) => parse_quote!(if #cond { #(#yes)* } else { #(#no)* }),
+                    };
+                    out.push(Stmt::Expr(e, *semi));
+                }
+                Stmt::Expr(Expr::Loop(l), semi) => {
+                    let mut l = l.clone();
+                    l.body.stmts = self.block(&l.body, false);
+                    out.push(Stmt::Expr(Expr::Loop(l), *semi));
+                }
+                Stmt::Expr(Expr::Return(r), _) => {
+                    let value = self.result(r.expr.as_ref().unwrap());
+                    out.push(parse_quote!(return #value;));
+                }
+                Stmt::Expr(Expr::Assign(a), _) => out.extend(self.assign(a)),
+                Stmt::Expr(Expr::Try(t), Some(_)) => out.extend(self.write(&t.expr)),
+                Stmt::Expr(e @ (Expr::Continue(_) | Expr::Break(_)), semi) => {
+                    out.push(Stmt::Expr(e.clone(), *semi));
+                }
+                Stmt::Expr(e, None) if last => {
+                    let value = self.result(e);
+                    out.push(Stmt::Expr(value, None));
+                }
+                _ => self.fail(format!("cannot follow `{}`", text(s))),
+            }
+        }
+        out
+    }
+
+    fn assign(&mut self, a: &syn::ExprAssign) -> Vec<Stmt> {
+        let pairs: Vec<(Expr, Expr)> = match (&*a.left, &*a.right) {
+            (Expr::Tuple(l), Expr::Tuple(r)) => l
+                .elems
+                .iter()
+                .cloned()
+                .zip(r.elems.iter().cloned())
+                .collect(),
+            (l, r) => vec![(l.clone(), r.clone())],
+        };
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for (l, r) in pairs {
+            let name = path_name(&l).unwrap_or_default();
+            let var = self.vars.get(&name).cloned().unwrap_or_default();
+            if var.pointer.is_some() || var.sum.is_some() {
+                let new = self.linear(&r);
+                let old = self.linear(&l);
+                let (new, old) = (self.pointer(new), self.pointer(old));
+                match (new, old) {
+                    (Ok(p), Ok(q)) if p.key() == q.key() => {}
+                    _ => self.fail(format!("`{name}` leads somewhere else each time")),
+                }
+                continue;
+            }
+            left.push(l);
+            right.push(self.expr(r));
+        }
+        match (&left[..], &right[..]) {
+            ([], _) => Vec::new(),
+            ([l], [r]) => vec![parse_quote!(#l = #r;)],
+            _ => vec![parse_quote!((#(#left),*) = (#(#right),*);)],
+        }
+    }
+
+    fn write(&mut self, e: &Expr) -> Vec<Stmt> {
+        let Expr::MethodCall(m) = bare(e) else {
+            self.fail(format!("cannot follow `{}`", text(e)));
+            return Vec::new();
+        };
+        let args: Vec<_> = m.args.iter().collect();
+        let (true, [address, width, value]) = (m.method == "write", &args[..]) else {
+            self.fail(format!("cannot follow `{}`", text(e)));
+            return Vec::new();
+        };
+        let sum = self.linear(address);
+        if let Some((p, slot, n)) = self.method(&sum) {
+            let m = &self.tables.methods[&slot];
+            let value = self.expr((*value).clone());
+            self.pushed.push(value);
+            if n + 1 < m.arguments {
+                return Vec::new();
+            }
+            let args = std::mem::take(&mut self.pushed);
+            if m.result.is_some() {
+                self.fail("a method with arguments and a result".into());
+            }
+            self.touch(&p.root, true);
+            let (path, call) = (&p.path, ident(&m.name));
+            return vec![parse_quote!(#path.#call(#(#args),*);)];
+        }
+        let width = number(width).unwrap_or(0) as u32;
+        if let Some(Err(why)) = self.open(&sum, width) {
+            self.fail(why);
+            return Vec::new();
+        }
+        match self.place(sum, Some(width)) {
+            Ok(place) => {
+                if place.pointee.is_some() {
+                    self.fail(format!("changes the pointer {}", text(&place.path)));
+                }
+                self.touch(&place.root, true);
+                let value = typed(self.expr((*value).clone()), &place.rust);
+                let path = &place.path;
+                vec![parse_quote!(#path = #value;)]
+            }
+            Err(why) => {
+                self.fail(why);
+                Vec::new()
+            }
+        }
+    }
+}
+
+fn ident_expr(name: &str) -> Expr {
+    let x = ident(name);
+    parse_quote!(#x)
+}
+
+/// Reads and arithmetic inside an expression.
+struct Words<'w, 'a>(&'w mut Walk<'a>);
+
+impl VisitMut for Words<'_, '_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        if let Some((address, width)) = Walk::read(e) {
+            let sum = self.0.linear(address);
+            *e = match self.0.place(sum, Some(width)) {
+                Ok(p) if p.pointee.is_none() => {
+                    self.0.touch(&p.root, false);
+                    word(&p.path, &p.rust)
+                }
+                Ok(p) => {
+                    self.0.fail(format!("uses the pointer {}", text(&p.path)));
+                    parse_quote!(0u32)
+                }
+                Err(why) => {
+                    self.0.fail(why);
+                    parse_quote!(0u32)
+                }
+            };
+            return;
+        }
+        if let Some(name) = path_name(e)
+            && let Some(var) = self.0.vars.get(&name)
+        {
+            if var.pointer.is_some() || var.maybe.is_some() {
+                self.0
+                    .fail(format!("uses the address in `{name}` as a number"));
+            } else if let Some(sum) = &var.sum
+                && self.0.address(sum)
+            {
+                self.0
+                    .fail(format!("uses the address in `{name}` as a number"));
+            } else if self.0.types.get(&name).is_some_and(|t| t == "bool") {
+                let x = ident(&name);
+                *e = parse_quote!(u32::from(#x));
+            }
+            return;
+        }
+        if let Expr::Call(c) = e {
+            // SSE arithmetic on words that hold floats.
+            let name = text(&c.func).replace(' ', "");
+            let op: Option<syn::BinOp> = match name.as_str() {
+                "Float32::add" => Some(parse_quote!(+)),
+                "Float32::sub" => Some(parse_quote!(-)),
+                "Float32::mul" => Some(parse_quote!(*)),
+                "Float32::div" => Some(parse_quote!(/)),
+                _ => None,
+            };
+            if let Some(op) = op {
+                visit_mut::visit_expr_call_mut(self, c);
+                let (a, b) = (&c.args[0], &c.args[1]);
+                *e = parse_quote!((f32::from_bits(#a) #op f32::from_bits(#b)).to_bits());
+                return;
+            }
+            if name.starts_with("Float32") {
+                self.0.fail(format!("needs {name}"));
+            }
+        }
+        if let Expr::Try(_) = e {
+            self.0.fail(format!("cannot follow `{}`", text(e)));
+            return;
+        }
+        if let Expr::Unary(u) = e
+            && matches!(u.op, UnOp::Not(_))
+        {
+            self.visit_expr_mut(&mut u.expr);
+            return;
+        }
+        visit_mut::visit_expr_mut(self, e);
+    }
+}
+
+/// Bind every function of a group. Runs until nothing new is learnt about any
+/// of them, because each depends on what the others take and return.
+pub(super) fn bind(
+    tables: &Tables<'_>,
+    symbols: &BTreeMap<String, u32>,
+    functions: &BTreeMap<u32, syn::ItemFn>,
+) -> (Known, BTreeMap<u32, Result<Bound, String>>) {
+    let signatures: BTreeMap<u32, Vec<String>> = functions
+        .iter()
+        .map(|(&id, f)| {
+            let names = f.sig.inputs.iter().filter_map(|a| match a {
+                syn::FnArg::Typed(t) => match &*t.pat {
+                    Pat::Ident(p) => Some(p.ident.to_string()),
+                    _ => None,
+                },
+                syn::FnArg::Receiver(_) => None,
+            });
+            (id, names.filter(|n| n != "memory").collect())
+        })
+        .collect();
+    let mut known = Known::default();
+    let mut round = 0;
+    loop {
+        round += 1;
+        let mut out = BTreeMap::new();
+        let mut learnt = known.clone();
+        for (&id, f) in functions {
+            let mut walk = Walk::new(tables, symbols, &signatures, &learnt, id);
+            let bound = walk.run(&f.block);
+            let result = match walk.error.take() {
+                Some(why) => Err(why),
+                None => Ok(bound),
+            };
+            let result = result.map(|mut b| {
+                super::flow::merge(&signatures[&id], &mut b.block);
+                b
+            });
+            let next = std::mem::take(&mut walk.next);
+            learnt = next;
+            out.insert(id, result);
+        }
+        if learnt == known || round == 32 {
+            return (known, out);
+        }
+        known = learnt;
+    }
+}
+
+/// What stands for a register that a call left undefined.
+fn leftover(b: &Block) -> Option<u64> {
+    struct Find(Option<u64>);
+    impl<'a> Visit<'a> for Find {
+        fn visit_expr_lit(&mut self, l: &'a syn::ExprLit) {
+            let n = number(&Expr::Lit(l.clone()));
+            let mark = u64::from(crate::binary::methods::CLOBBERED) >> 8;
+            self.0 = self.0.or(n.filter(|n| n >> 8 == mark));
+        }
+    }
+    let mut find = Find(None);
+    find.visit_block(b);
+    find.0
+}
+
+/// One function of a group in its final types.
+pub(super) struct Owned {
+    pub block: Block,
+    /// Owners first, then the other inputs: name, type.
+    pub inputs: Vec<(String, String)>,
+    /// How many of them are owners.
+    pub owners: usize,
+    pub answer: Answer,
+    /// Type of each part of the result. Empty for an index or object.
+    pub results: Vec<String>,
+}
+
+/// Bind a closed group and give every word its type.
+pub(super) fn group(
+    tables: &Tables<'_>,
+    symbols: &BTreeMap<String, u32>,
+    functions: &mut BTreeMap<u32, syn::ItemFn>,
+) -> (Known, BTreeMap<u32, Result<Owned, String>>) {
+    super::words::trim(functions, symbols);
+    let (known, bound) = bind(tables, symbols, functions);
+    let mut out = BTreeMap::new();
+    let mut typed = BTreeMap::new();
+    for (id, result) in bound {
+        let b = match result {
+            Ok(b) => b,
+            Err(why) => {
+                out.insert(id, Err(why));
+                continue;
+            }
+        };
+        let mut inputs = Vec::new();
+        for (root, mutable) in &known.roots[&id] {
+            let owner = tables.globals.iter().find(|g| snake(&g.owner) == *root);
+            let owner = &owner.unwrap().owner;
+            let by = if *mutable { "&mut " } else { "&" };
+            inputs.push((root.clone(), format!("{by}{owner}")));
+        }
+        for a in &functions[&id].sig.inputs {
+            let syn::FnArg::Typed(t) = a else { continue };
+            let name = text(&t.pat);
+            if name == "memory" {
+                continue;
+            }
+            let key = (id, name.clone());
+            let ty = match known.inputs.get(&key) {
+                Some(ty) if known.written.contains(&key) => format!("&mut {ty}"),
+                Some(ty) => format!("&{ty}"),
+                None => "u32".into(),
+            };
+            inputs.push((name, ty));
+        }
+        let answer = match &known.answers[&id] {
+            Answer::Unit => None,
+            Answer::Word => Some("u32".to_owned()),
+            Answer::Bool => Some("bool".to_owned()),
+            Answer::Index { .. } | Answer::Object { .. } => Some(String::new()),
+        };
+        let words = match &functions[&id].sig.output {
+            syn::ReturnType::Type(_, t) => {
+                let commas = text(t).matches(',').count();
+                // One belongs to `Result<_, E>`.
+                commas - usize::from(text(t).starts_with("Result"))
+            }
+            syn::ReturnType::Default => 0,
+        };
+        let outs = std::iter::repeat_n("u32".to_owned(), words);
+        let results: Vec<_> = answer.into_iter().chain(outs).collect();
+        typed.insert(
+            id,
+            super::words::Typed {
+                block: b.block,
+                inputs,
+                types: b.types,
+                results,
+                stems: BTreeMap::new(),
+            },
+        );
+    }
+    super::words::settle(&mut typed, symbols, super::surface::tidy);
+    for f in typed.values_mut() {
+        super::read::finish(&mut f.block);
+    }
+    super::words::signs(&mut typed, symbols, super::surface::tidy);
+    super::words::results(&mut typed, symbols, super::surface::tidy);
+    super::words::settle(&mut typed, symbols, super::surface::tidy);
+    for f in typed.values_mut() {
+        super::read::counted(&mut f.block, &f.types);
+        super::read::finish(&mut f.block);
+    }
+    let answers = known.answers.iter().filter_map(|(&id, a)| {
+        let ty = match a {
+            // The last word says what it is.
+            Answer::Index { ty, .. } => &ty[ty.rfind(|c: char| c.is_uppercase())?..],
+            Answer::Object { ty, .. } => ty.strip_suffix("Interface").unwrap_or(ty),
+            _ => return None,
+        };
+        Some((id, snake(ty)))
+    });
+    super::names::choose(&mut typed, symbols, &answers.collect(), tables.names);
+    for (id, mut f) in typed {
+        let mutable = f.inputs.iter().filter(|(_, t)| t.starts_with("&mut"));
+        let mutable = mutable.map(|(n, _)| n.clone()).collect();
+        super::names::inline(&mut f.block, &mutable);
+        super::names::renumber(&mut f);
+        let mut types = f.types.clone();
+        types.extend(f.inputs.iter().cloned());
+        super::surface::tidy(&mut f.block, &types);
+        super::names::updates(&mut f.block);
+        super::read::finish(&mut f.block);
+        super::surface::polish(&mut f.block);
+        if let Some(left) = leftover(&f.block) {
+            out.insert(id, Err(format!("reads a register nobody set ({left:#x})")));
+            continue;
+        }
+        out.insert(
+            id,
+            Ok(Owned {
+                block: f.block,
+                owners: known.roots[&id].len(),
+                inputs: f.inputs,
+                answer: known.answers[&id].clone(),
+                results: f.results,
+            }),
+        );
+    }
+    (known, out)
+}
