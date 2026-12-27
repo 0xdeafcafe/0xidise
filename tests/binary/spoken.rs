@@ -298,3 +298,49 @@ fn a_function_that_always_writes_over_constants_is_still_compared() {
     let machine = &report.machine[&0x1000];
     assert_eq!((machine.equal, machine.undecided.len()), (0, 1));
 }
+
+#[test]
+fn a_function_that_loses_only_lanes_is_not_equal() {
+    let row = |only_lanes| {
+        let mut report = Report::default();
+        let result = oxidise::binary::spoken::Original {
+            equal: 3,
+            different: Some("input 4: xmm0_1: code 1 / lifted 0".into()),
+            lanes: 2,
+            only_lanes,
+            ..Default::default()
+        };
+        report.machine.insert(0x1000, result);
+        report.machine_tsv().lines().nth(1).unwrap().to_owned()
+    };
+    let rest = "3\t2\t0\t\tinput 4: xmm0_1: code 1 / lifted 0";
+    assert_eq!(row(true), format!("00001000\tlanes\t{rest}"));
+    assert_eq!(row(false), format!("00001000\tdifferent\t{rest}"));
+}
+
+#[test]
+fn blocks_before_a_write_over_constants_are_searched_and_counted() {
+    // cmp ecx,12345678h; jne done; cmp edx,9abcdefh; jne done; inc eax;
+    // done: mov byte [1040h],5; test eax,eax; jz end; mov [ecx],eax; end: ret
+    let mut code = vec![0x81, 0xf9, 0x78, 0x56, 0x34, 0x12, 0x75, 0x09];
+    code.extend([0x81, 0xfa, 0xef, 0xcd, 0xab, 0x09, 0x75, 0x01]);
+    code.extend([0x40, 0xc6, 0x05, 0x40, 0x10, 0, 0, 5]);
+    let (verdict, blocks, entered) = covered("before", &[&code[..], &[0xc3]].concat());
+    assert_eq!((verdict, entered), (Verdict::Equal, blocks));
+    // What follows the write says nothing.
+    code.extend([0x85, 0xc0, 0x74, 0x02, 0x89, 0x01, 0xc3]);
+    let (report, text) = report("after", &code, str::to_owned);
+    assert_eq!(report.verdicts[&0x1000], Verdict::Equal, "{text}");
+    let (blocks, entered) = report.blocks[&0x1000];
+    assert!(entered < blocks, "{entered} of {blocks}\n{text}");
+}
+
+#[test]
+fn a_search_leads_a_pointer_away_from_constants() {
+    // cmp ecx,1040h; ja store; mov ecx,1040h; store: mov byte [ecx],5; ret
+    let mut code = vec![0x81, 0xf9, 0x40, 0x10, 0, 0, 0x77, 0x05];
+    code.extend([0xb9, 0x40, 0x10, 0, 0, 0xc6, 0x01, 5, 0xc3]);
+    let (report, text) = report("steer", &code, str::to_owned);
+    assert_eq!(report.verdicts[&0x1000], Verdict::Equal, "{text}");
+    assert!(report.machine[&0x1000].equal > 0);
+}

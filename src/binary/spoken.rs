@@ -101,9 +101,10 @@ impl Report {
 
     /// One row per function that ran from its machine code.
     pub fn machine_tsv(&self) -> String {
-        let mut out = String::from("entry\tverdict\tequal\tundecided\tlost\tdetail\n");
+        let mut out = String::from("entry\tverdict\tequal\tlanes\tundecided\tlost\tdetail\n");
         for (id, m) in &self.machine {
             let verdict = match (&m.different, m.equal) {
+                (Some(_), _) if m.only_lanes => "lanes",
                 (Some(_), _) => "different",
                 (None, 0) => "undecided",
                 _ => "equal",
@@ -117,8 +118,9 @@ impl Report {
             let undecided: usize = m.undecided.values().sum();
             writeln!(
                 out,
-                "{id:08x}\t{verdict}\t{}\t{undecided}\t{}\t{detail}",
+                "{id:08x}\t{verdict}\t{}\t{}\t{undecided}\t{}\t{detail}",
                 m.equal,
+                m.lanes,
                 m.lost
                     .iter()
                     .map(String::as_str)
@@ -174,8 +176,19 @@ pub struct Original {
     /// Registers the machine code changed that the lifted function does not
     /// return. Harmless only if no caller reads them.
     pub lost: BTreeSet<String>,
+    /// Runs where only vector lanes came back different.
+    pub lanes: usize,
+    /// Whether `different` is about lanes alone.
+    pub only_lanes: bool,
     /// Runs that say nothing, by reason.
     pub undecided: BTreeMap<String, usize>,
+}
+
+/// The first difference of one run.
+enum Apart {
+    /// Only vector lanes that the function returns.
+    Lanes(String),
+    Other(String),
 }
 
 /// Compare every function that `dir` holds with its lifted form.
@@ -398,7 +411,7 @@ impl<'a> Bench<'a> {
         code: &mut Code,
         guessed: &mut Option<String>,
         lost: &mut BTreeSet<String>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<Apart>, String> {
         let mut m = self.real(world, case);
         let inputs = self.inputs(case, &mut m);
         let mut registers = [0; 8];
@@ -465,7 +478,9 @@ impl<'a> Bench<'a> {
         run.flags(flags.unwrap_or(0));
         let end = run.run(self.id, &mut code.decoded, &mut code.visited);
         if let Err(Stop::Target(code, lifted)) = end {
-            return Ok(Some(format!("call: code {code:x} / lifted {lifted:x}")));
+            return Ok(Some(Apart::Other(format!(
+                "call: code {code:x} / lifted {lifted:x}"
+            ))));
         }
         let end = end.map_err(|stop| match stop {
             Stop::Instruction(name) => format!("no {name} here"),
@@ -477,10 +492,10 @@ impl<'a> Bench<'a> {
         })?;
         let own = world.extra.get(&self.id);
         if end.slack != 0 && !own.is_some_and(|names| names.contains(&"esp")) {
-            return Ok(Some(format!(
+            return Ok(Some(Apart::Other(format!(
                 "esp: the code returns {:x} further up",
                 end.slack
-            )));
+            ))));
         }
         if answered != m.stubs.len() {
             return Err("ends in code without a lifted form".into());
@@ -503,6 +518,8 @@ impl<'a> Bench<'a> {
         }
         let extra = own.into_iter().flatten();
         let names = std::iter::once(&"eax").chain(extra);
+        // A wrong lane must not hide a wrong register or wrong memory.
+        let mut lanes = None;
         for (n, (name, value)) in names.zip(&values).enumerate() {
             let slot = super::lift::INPUTS
                 .iter()
@@ -513,22 +530,25 @@ impl<'a> Bench<'a> {
                 _ if *name == "st0" || *name == "st1" => {
                     let n = usize::from(*name == "st1");
                     let Some(x) = end.stack.iter().rev().nth(n) else {
-                        return Ok(Some(format!(
+                        return Ok(Some(Apart::Other(format!(
                             "{name}: missing in the code{}",
                             parting(&end, &m)
-                        )));
+                        ))));
                     };
                     let y = m.extended(*value);
                     if x.to_bytes() != y.to_bytes() {
-                        return Ok(Some(format!(
+                        return Ok(Some(Apart::Other(format!(
                             "{name}: code {x:x?} / lifted {y:x?}{}",
                             parting(&end, &m)
-                        )));
+                        ))));
                     }
                     continue;
                 }
                 _ => continue,
             };
+            if lanes.is_some() && lane(name).is_some() {
+                continue;
+            }
             if found != value.bits as u32 {
                 let volatile = matches!(*name, "ecx" | "edx") || lane(name).is_some();
                 let why = if volatile && self.is_stale(world, case, n) {
@@ -536,11 +556,15 @@ impl<'a> Bench<'a> {
                 } else {
                     ""
                 };
-                return Ok(Some(format!(
+                let text = format!(
                     "{name}: code {found:x} / lifted {:x}{why}{}",
                     value.bits,
                     parting(&end, &m)
-                )));
+                );
+                if lane(name).is_none() {
+                    return Ok(Some(Apart::Other(text)));
+                }
+                lanes = Some(Apart::Lanes(text));
             }
         }
         // What lies below the return address is dead.
@@ -553,14 +577,14 @@ impl<'a> Bench<'a> {
                 .copied()
                 .unwrap_or_else(|| before.byte(at));
             if found != m.byte(at) {
-                return Ok(Some(format!(
+                return Ok(Some(Apart::Other(format!(
                     "byte at {at:x}: code {found:x} / lifted {:x}{}",
                     m.byte(at),
                     parting(&end, &m)
-                )));
+                ))));
             }
         }
-        Ok(None)
+        Ok(lanes)
     }
 
     /// Run the text like `lifted` ran. Says whether both came to an end, and
@@ -571,6 +595,7 @@ impl<'a> Bench<'a> {
         lifted: &Machine,
         inputs: &[Word],
         entered: &mut BTreeSet<usize>,
+        until: usize,
     ) -> Result<(bool, usize), Verdict> {
         let mut m = self.start(case, lifted.links.is_some());
         for word in inputs.iter().filter(|w| w.ty == Type::F80) {
@@ -579,8 +604,9 @@ impl<'a> Bench<'a> {
         }
         let kept = &self.graph.functions[&self.id].used_inputs;
         let arguments: Vec<_> = kept.iter().map(|&k| inputs[k]).collect();
-        let ran =
-            run::Run::new(self.program, self.graph, &mut m, self.room).start(self.code, &arguments);
+        let ran = run::Run::new(self.program, self.graph, &mut m, self.room)
+            .until(until)
+            .start(self.code, &arguments);
         entered.extend(ran.entered.iter().copied());
         let ended = judge(self.graph, &lifted.trace, &m.trace, &ran, case.n)?;
         Ok((ended, m.steps))
@@ -661,9 +687,16 @@ fn compare(bench: &mut Bench, report: &mut Report) -> Verdict {
                     *total.undecided.entry(why).or_default() += 1;
                 }
                 (Ok(None), _) => total.equal += 1,
-                (Ok(Some(why)), None) => {
+                (Ok(Some(Apart::Other(why))), None) => {
                     total.different = Some(format!("input {}: {why}", case.n));
+                    total.only_lanes = false;
                     break;
+                }
+                (Ok(Some(Apart::Lanes(why))), None) => {
+                    total.lanes += 1;
+                    total.only_lanes = true;
+                    let first = || format!("input {}: {why}", case.n);
+                    total.different.get_or_insert_with(first);
                 }
                 (Err(why), _) => *total.undecided.entry(why).or_default() += 1,
             }
@@ -689,7 +722,7 @@ fn compare(bench: &mut Bench, report: &mut Report) -> Verdict {
             report.runs += 1;
             runs += 1;
             spent += lifted.steps;
-            match bench.text(case, &lifted, &inputs, &mut BTreeSet::new()) {
+            match bench.text(case, &lifted, &inputs, &mut BTreeSet::new(), 0) {
                 Ok((done, steps)) => {
                     ended += usize::from(done);
                     spent += steps;
@@ -768,16 +801,14 @@ fn search(
             None => break,
         };
         let (mut lifted, inputs) = bench.lifted(&case, false);
-        let trail = lifted.trail.take().unwrap_or_default();
-        // Nothing in the image writes its constants. A run that does reaches
-        // blocks that no real one can.
+        let mut trail = lifted.trail.take().unwrap_or_default();
+        // Nothing in the image writes its constants. After such a write a run
+        // reaches blocks that no real one can, so it counts only up to there.
         let is_fixed = |at: &u32| bench.fixed.iter().any(|r| r.contains(at));
-        if (lifted.trace.iter()).any(|e| matches!(e, Event::Write(at, ..) if is_fixed(at))) {
-            seen.unreal |= bench.text(&case, &lifted, &inputs, &mut BTreeSet::new())?.0;
-            spent += if plain { 0 } else { 2 * lifted.steps };
-            (runs, stale) = (runs + 1, stale + 1);
-            continue;
-        }
+        let is_unreal = |e: &Event| matches!(e, Event::Write(at, ..) if is_fixed(at));
+        let unreal = lifted.trace.iter().position(is_unreal);
+        let until = unreal.unwrap_or(usize::MAX);
+        trail.tests.retain(|t| t.when <= until);
         // The search has a budget of its own.
         spent += if plain { 0 } else { lifted.steps };
         runs += 1;
@@ -789,11 +820,15 @@ fn search(
             new |= sides.insert((t.key, t.held));
         }
         if new {
-            let (ended, steps) = bench.text(&case, &lifted, &inputs, entered)?;
-            seen.finished |= ended;
+            let (ended, steps) = bench.text(&case, &lifted, &inputs, entered, until)?;
+            if unreal.is_some() {
+                seen.unreal |= ended;
+            } else {
+                seen.finished |= ended;
+                seen.cases.push(case.clone());
+            }
             spent += if plain { 0 } else { steps };
             report.events += lifted.trace.len();
-            seen.cases.push(case.clone());
         }
         stale = if entered.len() > before { 0 } else { stale + 1 };
         if entered.len() >= seen.live && seen.finished {

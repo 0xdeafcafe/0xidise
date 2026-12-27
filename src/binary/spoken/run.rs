@@ -87,6 +87,8 @@ pub struct Run<'r, 'm> {
     depth: usize,
     entered: BTreeSet<usize>,
     linked: Vec<(usize, u32)>,
+    /// Trace position after which blocks no longer count.
+    until: usize,
     /// Linked calls running now.
     links: usize,
 }
@@ -114,8 +116,14 @@ impl<'r, 'm> Run<'r, 'm> {
             depth: 0,
             entered: BTreeSet::new(),
             linked: Vec::new(),
+            until: usize::MAX,
             links: 0,
         }
+    }
+
+    pub fn until(mut self, until: usize) -> Self {
+        self.until = until;
+        self
     }
 
     pub fn start(mut self, code: &Code, inputs: &[Word]) -> Ran {
@@ -238,7 +246,9 @@ impl<'r, 'm> Run<'r, 'm> {
     }
 
     fn body(&mut self, body: &Body, slots: &mut Vec<Value>) -> Eval {
-        self.entered.insert(body.id);
+        if self.machine.trace.len() <= self.until {
+            self.entered.insert(body.id);
+        }
         let mut last = Value::Unit;
         for step in &body.steps {
             last = self.node(step, slots)?;

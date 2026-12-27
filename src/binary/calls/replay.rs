@@ -215,6 +215,9 @@ impl Word {
     }
 }
 
+/// Answer for a vector word that nobody knows. It stands out if it is used.
+const UNKNOWN: u32 = 0x7fad_c0de;
+
 impl<'a> Machine<'a> {
     pub fn new(seed: u64, image: &'a dyn Fn(u32) -> Option<u8>) -> Self {
         Self {
@@ -351,19 +354,24 @@ impl<'a> Machine<'a> {
         let when = self.trace.len();
         let trail = self.trail.as_mut()?;
         match op {
-            Op::CheckFrame { .. } => trail.test(a.bits == b.bits, a, Some(b)),
+            Op::CheckFrame { .. } => trail.test(a.bits == b.bits, a, Some(b), when),
             Op::CheckTarget { expected, .. } => {
                 let to = Word::new(Type::U32, expected.into());
-                trail.test(a.bits == to.bits, a, Some(to));
+                trail.test(a.bits == to.bits, a, Some(to), when);
             }
-            Op::Divide { .. } => trail.test(c.bits != 0, c, None),
-            Op::Select { .. } => trail.test(a.bits != 0, a, None),
-            Op::Store { .. } => trail.store(a.bits as u32, b, when),
+            Op::Divide { .. } => trail.test(c.bits != 0, c, None, when),
+            Op::Select { .. } => trail.test(a.bits != 0, a, None, when),
+            Op::Store { .. } => trail.store(a.bits as u32, a, b, when),
             Op::Wide {
                 lane,
                 store: Some(_),
                 ..
-            } => trail.store((a.bits as u32).wrapping_add(4 * u32::from(lane)), b, when),
+            } => trail.store(
+                (a.bits as u32).wrapping_add(4 * u32::from(lane)),
+                a,
+                b,
+                when,
+            ),
             _ => {}
         }
         let before = slots.len();
@@ -900,12 +908,13 @@ impl<'a> Machine<'a> {
             Value::Slot(i) => slots[i],
             Value::Literal(ty, bits) => Word { ty, bits, from: 0 },
         };
+        let when = self.trace.len();
         if let Some(trail) = &mut self.trail
             && let Exit::Branch { condition, .. } | Exit::Join { condition, .. } = &block.exit
         {
             let word = get(condition);
             (trail.block, trail.step) = (std::ptr::from_ref(block).addr(), block.ops.len());
-            trail.test(word.bits != 0, word, None);
+            trail.test(word.bits != 0, word, None, when);
         }
         match &block.exit {
             Exit::Branch { condition, yes, no } => {
@@ -1156,7 +1165,9 @@ impl<'a> Machine<'a> {
             all.extend([low as u32, (low >> 32) as u32, x.sign_exponent()]);
         }
         if vectors {
-            all.extend(xmm.map(|x| x.unwrap_or(0)));
+            // Nobody may use a word that the caller did not know and the
+            // target did not write.
+            all.extend(xmm.map(|x| x.unwrap_or(UNKNOWN)));
         }
         let answer = results.iter().zip(all);
         Some(

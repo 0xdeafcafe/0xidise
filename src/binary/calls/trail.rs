@@ -39,6 +39,8 @@ pub(in crate::binary) struct Test {
     pub held: bool,
     pub a: Word,
     pub b: Option<Word>,
+    /// Position in the trace.
+    pub when: usize,
 }
 
 #[derive(Default)]
@@ -99,7 +101,7 @@ impl Trail {
         word.from = self.nodes.len() as u32;
     }
 
-    pub fn test(&mut self, held: bool, a: Word, b: Option<Word>) {
+    pub fn test(&mut self, held: bool, a: Word, b: Option<Word>, when: usize) {
         if a.from == 0 && b.is_none_or(|b| b.from == 0) {
             return;
         }
@@ -107,11 +109,23 @@ impl Trail {
         let n = self.kept.entry((key, held)).or_default();
         *n += 1;
         if *n <= ROUNDS {
-            self.tests.push(Test { key, held, a, b });
+            self.tests.push(Test {
+                key,
+                held,
+                a,
+                b,
+                when,
+            });
         }
     }
 
-    pub fn store(&mut self, at: u32, word: Word, when: usize) {
+    /// `base` is where the address came from.
+    pub fn store(&mut self, at: u32, base: Word, word: Word, when: usize) {
+        if self.is_fixed(at) {
+            // Look for inputs that write elsewhere.
+            let here = Word::new(Type::U32, base.bits);
+            self.test(true, base, Some(here), when);
+        }
         self.seen.insert(at, when);
         self.stored.insert(at, word);
     }
