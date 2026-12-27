@@ -266,7 +266,10 @@ fn each_access_site_says_how_it_fits_or_why_it_has_no_type() {
     assert_eq!(outcome("00001000"), "\t\tstack\t\t");
     assert_eq!(outcome("00001004"), "Cart\t4\tfield\t\tdeclared");
     assert_eq!(outcome("00001007"), "Item\t8\tfield\t\tfield");
-    assert_eq!(outcome("0000100a"), "Cart\t16\tdeclared from usage\t\tdeclared");
+    assert_eq!(
+        outcome("0000100a"),
+        "Cart\t16\tdeclared from usage\t\tdeclared"
+    );
     assert_eq!(
         outcome("0000100d"),
         "\t\tfield without a type\tfield Cart+16\t"
@@ -580,4 +583,45 @@ fn a_type_from_one_caller_does_not_reach_another() {
     let has = |row: &str| text.lines().any(|l| l.starts_with(row));
     assert!(has("00001000\tCart\t4\t4\tr\t"), "{text}");
     assert!(has("00001040\t") && !has("00001040\tCart"), "{text}");
+}
+
+#[test]
+fn a_register_saved_around_a_loop_that_calls_comes_back() {
+    let mut image = caller(
+        &[
+            0x56, // push esi
+            0x8b, 0x74, 0x24, 8, // mov esi,[esp+8]
+            0xe8, 0x36, 0, 0, 0, // call 1040
+            0x8b, 0x46, 4,    // mov eax,[esi+4]
+            0x5e, // pop esi
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let helper = [
+        0x55, // push ebp
+        0x8b, 0xec, // mov ebp,esp
+        0x83, 0xe4, 0xf0, // and esp,-16
+        0x56, // push esi
+        0xbe, 3, 0, 0, 0, // mov esi,3
+        0xe8, 0x2f, 0, 0, 0, // call 1080
+        0x4e, // dec esi
+        0x75, 0xf8, // jnz the call
+        0x5e, // pop esi
+        0x8b, 0xe5, // mov esp,ebp
+        0x5d, // pop ebp
+        0xc3, // ret
+    ];
+    image[0x140..0x140 + helper.len()].copy_from_slice(&helper);
+    image[0x180] = 0xc3;
+    let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let t = t.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let text = t.graph.owners.unwrap().accesses_tsv();
+    let row = "00001000\tCart\t4\t4\tr\t";
+    assert!(text.lines().any(|l| l.starts_with(row)), "{text}");
 }

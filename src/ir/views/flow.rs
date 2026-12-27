@@ -628,15 +628,9 @@ impl Flow {
             Some(at) => spills.retain(|&held, _| held > at),
             None => spills.clear(),
         }
-        let kept = id.and_then(|id| self.kept.get(&id)).cloned();
         (0..results)
             .map(|n| {
-                let same = match &kept {
-                    Some(kept) => kept.get(n).copied().flatten(),
-                    // Unlinked calls keep the registers that conventions save.
-                    None if results >= RESULTS.len() && (3..7).contains(&n) => Some(RESULTS[n]),
-                    None => None,
-                };
+                let same = self.same(id, n, results);
                 if let Some(&v) = same.and_then(|i| arguments.get(i)) {
                     let known = get(v);
                     let mut out = Known {
@@ -722,59 +716,155 @@ impl Flow {
     }
 }
 
-/// Frame words a loop body can change, and the highest stack pointer it
-/// passes to a call. `scope` has the frame offset of each slot so far.
-pub(super) fn written(
-    body: &Block,
-    plan: &Plan,
-    scope: &mut Vec<Option<i32>>,
-    words: &mut BTreeSet<i32>,
-    low: &mut i32,
-) {
-    let outer = scope.len();
-    let exact = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
-    for &op in &body.ops {
-        if let Op::Store { address, .. } = op
-            && let Some(at) = frame_offset(&exact, scope, address)
-        {
-            words.extend(at - 3..at + 4);
-        }
-        if op.produces_value() {
-            let at = Known::moved(op, |v| match v {
-                Value::Slot(i) => Known {
-                    at: scope[i],
-                    ..Known::new(None)
-                },
-                Value::Literal(_, n) => Known::literal(n as u32),
-            });
-            scope.push(exact(Value::Slot(scope.len())).or(at));
+/// Frame words that a loop body can change.
+pub(super) struct Touched {
+    pub words: BTreeSet<i32>,
+    /// Highest stack pointer passed to a call.
+    pub low: i32,
+}
+
+impl Default for Touched {
+    fn default() -> Self {
+        Self {
+            words: BTreeSet::new(),
+            low: i32::MIN,
         }
     }
-    match &body.exit {
-        Exit::Call { arguments, .. } | Exit::CallMany { arguments, .. } => {
-            let at = arguments
-                .get(4)
-                .and_then(|&v| frame_offset(&exact, scope, v));
-            *low = (*low).max(at.unwrap_or(i32::MAX));
+}
+
+type Offsets = Vec<Option<i32>>;
+
+/// Loops inside each other that are followed. Each can take three readings.
+const NESTED: usize = 4;
+
+impl Flow {
+    /// Input position whose value a call gives back as result `n`.
+    fn same(&self, id: Option<u32>, n: usize, results: usize) -> Option<usize> {
+        match id.and_then(|id| self.kept.get(&id)) {
+            Some(kept) => kept.get(n).copied().flatten(),
+            // Unlinked calls keep the registers that conventions save.
+            None if results >= RESULTS.len() && (3..7).contains(&n) => Some(RESULTS[n]),
+            None => None,
         }
-        _ => {}
     }
-    let slots = body.exit.child_slots();
-    let children: Vec<(&Block, usize)> = match &body.exit {
-        Exit::Branch { yes, no, .. } => vec![(yes, 0), (no, 0)],
-        Exit::Join { yes, no, next, .. } => vec![(yes, 0), (no, 0), (next, slots)],
-        Exit::Loop { body: next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
-            vec![(next, slots)]
+
+    /// Frame offsets that a loop's slots have on every pass. `scope` has the
+    /// offsets of the slots outside.
+    pub fn looped(
+        &self,
+        body: &Block,
+        plan: &Plan,
+        scope: &mut Offsets,
+        initial: Offsets,
+        out: &mut Touched,
+        depth: usize,
+    ) -> Offsets {
+        let start = scope.len();
+        let mut held = initial;
+        for round in 0.. {
+            if round == 2 || depth >= NESTED {
+                held.fill(None);
+            }
+            let (mut seen, mut next) = (Touched::default(), held.clone());
+            scope.extend(&held);
+            self.written(body, plan, scope, &mut seen, &mut next, depth + 1);
+            scope.truncate(start);
+            if next == held {
+                out.words.append(&mut seen.words);
+                out.low = out.low.max(seen.low);
+                break;
+            }
+            held = next;
         }
-        _ => vec![],
-    };
-    let inner = scope.len();
-    for ((child, slots), plan) in children.into_iter().zip(&plan.children) {
-        scope.resize(inner + slots, None);
-        written(child, plan, scope, words, low);
-        scope.truncate(inner);
+        held
     }
-    scope.truncate(outer);
+
+    /// Read one block of a loop. Slots of `repeat` that a pass changes are
+    /// cleared. Returns what a join arm yields.
+    fn written(
+        &self,
+        body: &Block,
+        plan: &Plan,
+        scope: &mut Offsets,
+        out: &mut Touched,
+        repeat: &mut Offsets,
+        depth: usize,
+    ) -> Option<Offsets> {
+        let outer = scope.len();
+        let exact = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
+        for &op in &body.ops {
+            if let Op::Store { address, .. } = op
+                && let Some(at) = frame_offset(&exact, scope, address)
+            {
+                out.words.extend(at - 3..at + 4);
+            }
+            if op.produces_value() {
+                let at = Known::moved(op, |v| match v {
+                    Value::Slot(i) => Known {
+                        at: scope[i],
+                        ..Known::new(None)
+                    },
+                    Value::Literal(_, n) => Known::literal(n as u32),
+                });
+                scope.push(exact(Value::Slot(scope.len())).or(at));
+            }
+        }
+        let list = |scope: &Offsets, values: &[Value]| -> Offsets {
+            (values.iter())
+                .map(|&v| frame_offset(&exact, scope, v))
+                .collect()
+        };
+        let mut yielded = None;
+        match &body.exit {
+            Exit::Branch { yes, no, .. } => {
+                for (arm, plan) in [yes, no].into_iter().zip(&plan.children) {
+                    self.written(arm, plan, scope, out, repeat, depth);
+                }
+            }
+            Exit::Join { yes, no, next, .. } => {
+                let a = self.written(yes, &plan.children[0], scope, out, repeat, depth);
+                let b = self.written(no, &plan.children[1], scope, out, repeat, depth);
+                let (a, b) = a.zip(b).expect("join arms yield");
+                scope.extend(a.iter().zip(&b).map(|(a, b)| a.filter(|_| a == b)));
+                yielded = self.written(next, &plan.children[2], scope, out, repeat, depth);
+            }
+            Exit::Loop { initial, body } => {
+                let initial = list(scope, initial);
+                self.looped(body, &plan.children[0], scope, initial, out, depth);
+            }
+            Exit::Call {
+                target,
+                arguments,
+                next,
+            }
+            | Exit::CallMany {
+                target,
+                arguments,
+                next,
+                ..
+            } => {
+                let given = list(scope, arguments);
+                let at = given.get(4).copied().flatten();
+                out.low = out.low.max(at.unwrap_or(i32::MAX));
+                let id = match target {
+                    Value::Literal(_, id) => Some(*id as u32),
+                    Value::Slot(_) => None,
+                };
+                let count = body.exit.child_slots();
+                scope.extend((0..count).map(|n| *given.get(self.same(id, n, count)?)?));
+                yielded = self.written(next, &plan.children[0], scope, out, repeat, depth);
+            }
+            Exit::Continue(values) => {
+                for (held, at) in repeat.iter_mut().zip(list(scope, values)) {
+                    *held = held.filter(|_| *held == at);
+                }
+            }
+            Exit::Yield(values) => yielded = Some(list(scope, values)),
+            _ => {}
+        }
+        scope.truncate(outer);
+        yielded
+    }
 }
 
 fn frame_offset(

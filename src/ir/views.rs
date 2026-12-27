@@ -395,11 +395,16 @@ impl Evidence {
             }
             Exit::Loop { initial, body } => {
                 let start = list(&scope, initial);
+                let mut held = scope.iter().map(|k| k.at).collect();
+                let first = start.iter().map(|k| k.at).collect();
+                let mut touched = flow::Touched::default();
+                let child = &plan.children[0];
+                let steady = flow!().looped(body, child, &mut held, first, &mut touched, 0);
                 scope.extend(flow!().start(start, outer));
-                let (mut words, mut low) = (BTreeSet::new(), i32::MIN);
-                let mut held: Vec<_> = scope.iter().map(|k| k.at).collect();
-                flow::written(body, &plan.children[0], &mut held, &mut words, &mut low);
-                spills.retain(|at, _| *at > low && !words.contains(at));
+                for (slot, at) in scope[outer..].iter_mut().zip(steady) {
+                    slot.at = at;
+                }
+                spills.retain(|at, _| *at > touched.low && !touched.words.contains(at));
                 self.scan(
                     body,
                     &mut plan.children[0],
