@@ -5,6 +5,7 @@
 //!
 //! Every binding keeps its own scope. Afterwards both texts must resolve to
 //! the same bindings, token by token, or the function keeps its old names.
+mod rules;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Words that say what a value is, but not what it is for.
@@ -54,10 +55,15 @@ const GENERIC: [&str; 42] = [
 ];
 const REGISTERS: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
 
-/// Parameter names of every function in the export, by its last path segment.
-/// A name with two different definitions says nothing.
+/// What names can be taken from outside a function.
 #[derive(Default)]
-pub(super) struct Interfaces(BTreeMap<String, Option<Vec<String>>>);
+pub(super) struct Interfaces {
+    /// Parameter names of every function in the export, by its last path
+    /// segment. A name with two different definitions says nothing.
+    parameters: BTreeMap<String, Option<Vec<String>>>,
+    /// Set to also use the rules that read whole bodies.
+    pub rules: Option<rules::World>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Token<'a> {
@@ -126,6 +132,8 @@ struct Binding {
     uses: Vec<usize>,
     /// Bound outside the body, so its name belongs to the interface.
     fixed: bool,
+    /// Tokens between which the name is in scope.
+    scope: std::ops::Range<usize>,
 }
 
 struct Function<'a> {
@@ -158,6 +166,7 @@ impl<'a> Function<'a> {
                     bindings.push(Binding {
                         uses: vec![i],
                         fixed: true,
+                        scope: 0..tokens.len(),
                     });
                     of[i] = Some(n);
                     scopes[0].push((name, n));
@@ -186,11 +195,17 @@ impl<'a> Function<'a> {
                 }
                 "}" | ")" | "]" => {
                     nesting = nesting.checked_sub(1)?;
-                    scopes.pop();
+                    for (_, n) in scopes.pop()? {
+                        bindings[n].scope.end = i;
+                    }
                 }
                 ";" => {
                     if pending.last().is_some_and(|p| p.0 == nesting) {
-                        scopes.last_mut()?.extend(pending.pop()?.1);
+                        let names = pending.pop()?.1;
+                        for (_, n) in &names {
+                            bindings[*n].scope.start = i;
+                        }
+                        scopes.last_mut()?.extend(names);
                     }
                 }
                 "let" => {
@@ -214,6 +229,7 @@ impl<'a> Function<'a> {
                             bindings.push(Binding {
                                 uses: vec![i],
                                 fixed: false,
+                                scope: i..tokens.len(),
                             });
                             of[i] = Some(n);
                             names.push((token.text, n));
@@ -339,7 +355,7 @@ impl Interfaces {
             let names = (0..f.bindings.len())
                 .map(|n| f.name(n).to_owned())
                 .collect();
-            self.0
+            self.parameters
                 .entry(name)
                 .and_modify(|old| {
                     if old.as_ref() != Some(&names) {
@@ -351,7 +367,7 @@ impl Interfaces {
     }
 
     fn parameter(&self, function: &str, index: usize) -> Option<&str> {
-        self.0
+        self.parameters
             .get(function)?
             .as_ref()?
             .get(index)
@@ -424,6 +440,8 @@ fn usable(name: &str) -> bool {
 enum Clue {
     /// Read from or stored to a named field.
     Field(String),
+    /// Stored to a named field, which says where it goes and not what it is.
+    Stored(String),
     Parameter(String),
     Returned(String),
     /// Computed from another binding.
@@ -448,7 +466,7 @@ fn clues(f: &Function<'_>, interfaces: &Interfaces) -> BTreeMap<usize, BTreeSet<
                 if let [_, value] = arguments.as_slice()
                     && let Some(name) = callee.strip_prefix("set_").and_then(field)
                 {
-                    add(bare(value), Clue::Field(name));
+                    add(bare(value), Clue::Stored(name));
                 }
             } else {
                 for (n, argument) in arguments.iter().enumerate() {
@@ -538,6 +556,9 @@ fn statement(f: &Function<'_>, from: usize) -> usize {
     f.tokens.len()
 }
 
+pub use rules::RULES;
+pub(crate) use rules::World;
+
 /// Names given and names that are still just numbered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Names {
@@ -547,6 +568,8 @@ pub struct Names {
     pub numbered: usize,
     /// Functions that kept all their names.
     pub declined: usize,
+    /// Locals named by each rule in [RULES].
+    pub by_rule: [usize; RULES.len()],
 }
 
 impl Names {
@@ -555,12 +578,20 @@ impl Names {
         self.named += other.named;
         self.numbered += other.numbered;
         self.declined += other.declined;
+        for (sum, n) in self.by_rule.iter_mut().zip(other.by_rule) {
+            *sum += n;
+        }
     }
 }
 
 fn rename(text: &str, interfaces: &Interfaces) -> Option<(String, Names)> {
     let f = Function::read(text)?;
     let clues = clues(&f, interfaces);
+    if let Some(world) = &interfaces.rules {
+        let (names, mut count) = rules::choose(&f, &clues, world, interfaces);
+        count.numbered = left(&f, &names);
+        return Some((written(text, &f, &names)?, count));
+    }
     let mut names: Vec<String> = (0..f.bindings.len())
         .map(|n| f.name(n).to_owned())
         .collect();
@@ -583,10 +614,10 @@ fn rename(text: &str, interfaces: &Interfaces) -> Option<(String, Names)> {
         let stated = |pick: fn(&Clue) -> Option<&String>| {
             let mut all = found.iter().filter_map(pick);
             let first = all.next()?;
-            all.next().is_none().then(|| first.clone())
+            all.all(|other| other == first).then(|| first.clone())
         };
         let stated = stated(|c| match c {
-            Clue::Field(s) => Some(s),
+            Clue::Field(s) | Clue::Stored(s) => Some(s),
             _ => None,
         })
         .or_else(|| {
@@ -616,9 +647,18 @@ fn rename(text: &str, interfaces: &Interfaces) -> Option<(String, Names)> {
             count.named += 1;
         }
     }
-    count.numbered = (names.iter().zip(&f.bindings))
+    count.numbered = left(&f, &names);
+    Some((written(text, &f, &names)?, count))
+}
+
+fn left(f: &Function<'_>, names: &[String]) -> usize {
+    (names.iter().zip(&f.bindings))
         .filter(|(name, binding)| !binding.fixed && numbered(name))
-        .count();
+        .count()
+}
+
+/// The function with new names, if every name still means the same binding.
+fn written(text: &str, f: &Function<'_>, names: &[String]) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for (token, binding) in f.tokens.iter().zip(&f.of) {
@@ -635,7 +675,7 @@ fn rename(text: &str, interfaces: &Interfaces) -> Option<(String, Names)> {
         && new.tokens.len() == f.tokens.len()
         && (new.tokens.iter().zip(&f.tokens).zip(&f.of))
             .all(|((a, b), of)| of.is_some() || a.text == b.text);
-    same.then_some((out, count))
+    same.then_some(out)
 }
 
 /// Rename the locals of every function in a file.
@@ -659,6 +699,41 @@ pub(super) fn apply(text: &str, interfaces: &Interfaces) -> (String, Names) {
     }
     out.push_str(&text[at..]);
     (out, count)
+}
+
+/// Name the locals of every file. Interfaces come first, so a call can name
+/// its arguments whichever file defines the callee.
+pub(super) fn name_all(mut files: Vec<&mut String>, rules: Option<rules::World>) -> Names {
+    let mut interfaces = Interfaces::default();
+    for text in &files {
+        interfaces.read(text);
+    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let size = files.len().div_ceil(workers).max(1);
+    if let Some(mut world) = rules {
+        world.follow(&files, &interfaces, size);
+        interfaces.rules = Some(world);
+    }
+    let mut names = Names::default();
+    std::thread::scope(|scope| {
+        let running: Vec<_> = (files.chunks_mut(size))
+            .map(|part| {
+                scope.spawn(|| {
+                    let mut names = Names::default();
+                    for text in part {
+                        let (renamed, found) = apply(text, &interfaces);
+                        **text = renamed;
+                        names.add(found);
+                    }
+                    names
+                })
+            })
+            .collect();
+        for part in running {
+            names.add(part.join().expect("naming worker"));
+        }
+    });
+    names
 }
 
 #[cfg(test)]
@@ -744,5 +819,62 @@ pub fn sub_1(a: u32) {
         );
         assert!(new.contains("let word = if a"), "{new}");
         assert!(new.contains("g(word);"), "{new}");
+    }
+}
+
+#[cfg(test)]
+mod export {
+    use super::*;
+
+    /// OXIDISE_EXPORT=dir [OXIDISE_TARGETS=list] [OXIDISE_TO=dir] cargo test --release
+    /// names_of_an_export -- --ignored --nocapture
+    /// Rename an export that is already on disk and count what each rule named.
+    #[test]
+    #[ignore = "needs an export"]
+    fn names_of_an_export() {
+        let dir = std::path::PathBuf::from(std::env::var("OXIDISE_EXPORT").unwrap());
+        let time = std::time::Instant::now();
+        let index = std::fs::read_to_string(dir.join("index.tsv")).unwrap();
+        let entries = std::fs::read_to_string(dir.join("entries.tsv")).unwrap();
+        let extra: BTreeMap<&str, &str> = entries
+            .lines()
+            .skip(1)
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .map(|r| (r[0], r[7]))
+            .collect();
+        let mut world = rules::World::default();
+        let mut paths = BTreeSet::new();
+        for line in index.lines().skip(1) {
+            let row: Vec<_> = line.split('\t').collect();
+            paths.insert(row[3]);
+            let extra = extra.get(row[0]).copied().unwrap_or_default();
+            let results = std::iter::once("eax").chain(extra.split(',').filter(|r| !r.is_empty()));
+            let name = row[1].rsplit("::").next().unwrap();
+            world
+                .results
+                .insert(name.to_owned(), results.map(str::to_owned).collect());
+        }
+        let mut texts: Vec<_> = (paths.iter())
+            .map(|p| std::fs::read_to_string(dir.join(p)).unwrap())
+            .collect();
+        println!("read {:?}", time.elapsed());
+        let names = name_all(texts.iter_mut().collect(), Some(world));
+        println!(
+            "named {:?} {} of {}, {} declined",
+            time.elapsed(),
+            names.named,
+            names.locals,
+            names.declined
+        );
+        for (rule, n) in RULES.iter().zip(names.by_rule) {
+            println!("{n:8} {rule}");
+        }
+        if let Some(to) = std::env::var_os("OXIDISE_TO") {
+            for (path, text) in paths.iter().zip(&texts) {
+                let path = std::path::Path::new(&to).join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
     }
 }

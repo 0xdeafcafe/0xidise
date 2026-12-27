@@ -360,6 +360,8 @@ pub struct Table {
     /// Type, listed name and used name of each field whose name reads as one
     /// of the generated accessors.
     pub(crate) renames: Vec<[String; 3]>,
+    /// Field names of single words at fixed addresses.
+    pub(crate) words: BTreeMap<u32, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -608,6 +610,9 @@ impl Table {
                 return Err(fail(format!("overlaps {other}")));
             }
             last = Some((end, field.into()));
+            if matches!(kind, "scalar" | "pointer") {
+                self.words.insert(address, field.to_owned());
+            }
             let array = match kind {
                 "scalar" => None,
                 "pointer" if bytes == 4 => None,

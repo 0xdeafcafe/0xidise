@@ -10,7 +10,8 @@ mod typed;
 mod view_files;
 mod wiring;
 use super::{HOST_SOURCE, LinkedGraph, MEMORY_SOURCE, RecoveredStruct, RustFunction, symbols};
-pub use locals::Names;
+pub(crate) use locals::World;
+pub use locals::{Names, RULES};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -57,7 +58,7 @@ impl LinkedGraph {
     /// Every directly linked definition must be present. Unresolved host
     /// boundaries use the shared guest interface and keep their error paths.
     pub fn write_project(&self, dir: &Path) -> io::Result<Project> {
-        self.write_workspace(dir, None, &[], None, None, None)
+        self.write_workspace(dir, None, &[], None, None, None, None)
     }
 
     /// Use the same grouping evidence as a binary export. Existing symbols,
@@ -67,7 +68,7 @@ impl LinkedGraph {
         dir: &Path,
         index: &super::StringIndex,
     ) -> io::Result<Project> {
-        self.write_workspace(dir, None, &[], Some(index), None, None)
+        self.write_workspace(dir, None, &[], Some(index), None, None, None)
     }
 
     fn packages(
@@ -258,6 +259,7 @@ impl LinkedGraph {
         context: Option<&super::StringIndex>,
         matches: Option<&crate::retrieval::Matches>,
         runner: Option<&BTreeMap<String, Vec<u8>>>,
+        rules: Option<World>,
     ) -> io::Result<Project> {
         if self.functions.is_empty() && runner.is_none() {
             return Err(invalid("no supported functions"));
@@ -681,7 +683,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             "/target/\n"
         };
         files.add(".gitignore", ignore.into());
-        project.names = files.name_locals();
+        project.names = files.name_locals(rules);
         let wiring = wiring::verify(
             &files.source["index.tsv"],
             files.source.get("entries.tsv").map(String::as_str),
@@ -727,8 +729,8 @@ impl Files {
     }
     /// Name the locals of every recovered function. Interfaces come first, so a
     /// call can name its arguments whichever file defines the callee.
-    fn name_locals(&mut self) -> Names {
-        let mut files: Vec<_> = (self.source.iter_mut())
+    fn name_locals(&mut self, rules: Option<World>) -> Names {
+        let files: Vec<_> = (self.source.iter_mut())
             .filter(|(path, _)| {
                 path.starts_with("crates/")
                     && !path.starts_with("crates/runtime/")
@@ -736,32 +738,7 @@ impl Files {
             })
             .map(|(_, text)| text)
             .collect();
-        let mut interfaces = locals::Interfaces::default();
-        for text in &files {
-            interfaces.read(text);
-        }
-        let workers = std::thread::available_parallelism().map_or(1, usize::from);
-        let size = files.len().div_ceil(workers).max(1);
-        let mut names = Names::default();
-        std::thread::scope(|scope| {
-            let running: Vec<_> = (files.chunks_mut(size))
-                .map(|part| {
-                    scope.spawn(|| {
-                        let mut names = Names::default();
-                        for text in part {
-                            let (renamed, found) = locals::apply(text, &interfaces);
-                            **text = renamed;
-                            names.add(found);
-                        }
-                        names
-                    })
-                })
-                .collect();
-            for part in running {
-                names.add(part.join().expect("naming worker"));
-            }
-        });
-        names
+        locals::name_all(files, rules)
     }
     fn save(self, dir: &Path, runner: Option<&BTreeMap<String, Vec<u8>>>) -> io::Result<()> {
         // Never merge with a user's edited export or follow a pre-existing

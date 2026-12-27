@@ -88,6 +88,8 @@ pub struct Translation {
     /// When a caller consumes a changed register, its callee returns a
     /// tuple. The first field is EAX, followed by these registers in order.
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
+    /// Declared names of words at fixed addresses.
+    words: BTreeMap<u32, String>,
     /// Entries whose last result is ESP after RET. They run inside a live frame.
     pub stack_results: BTreeSet<u32>,
     /// Every discovered entry that was not translated, with its first blocker.
@@ -242,7 +244,23 @@ impl Translation {
                 .then_some(&self.context),
             matches,
             self.runner.as_ref().map(|r| &r.files),
+            self.profile.analysis.name_by_rule.then(|| self.world()),
         )
+    }
+
+    /// What the naming rules need to know from outside the emitted text.
+    fn world(&self) -> crate::ir::World {
+        let mut world = crate::ir::World::default();
+        for (id, f) in &self.graph.functions {
+            let name = f.symbol.rsplit("::").next().unwrap();
+            let extra = self.extra_registers.get(id).into_iter().flatten();
+            let results = std::iter::once(&"eax").chain(extra);
+            world
+                .results
+                .insert(name.to_owned(), results.map(|r| (*r).to_owned()).collect());
+        }
+        world.globals.clone_from(&self.words);
+        world
     }
 
     /// Outcome of applying the symbol table to every entry it names.
@@ -760,6 +778,9 @@ fn translate_impl(
         })
         .filter_map(|&id| Some((id, calls::return_cleanup(&discovery, id, profile, &image)?)))
         .collect();
+    let words = owners
+        .as_ref()
+        .map_or_else(BTreeMap::new, |o| o.words.clone());
     let mut symbols = Symbols {
         strings: discovery.strings,
         ..Symbols::default()
@@ -864,6 +885,7 @@ fn translate_impl(
         proposals,
         blocked_at,
         blocked_by,
+        words,
         extra_registers,
         stack_results,
         skipped,

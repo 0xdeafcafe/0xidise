@@ -250,7 +250,7 @@ fn digest(dir: &std::path::Path, root: &std::path::Path, hash: &mut u64) {
 fn without_signatures_an_export_is_unchanged() {
     // Digests of the exports written without signatures. Update
     // them only with a deliberate change to the tool's own recovery.
-    // Last updated for flattened branches and two settings in profile.txt.
+    // Last updated for the name_by_rule setting in profile.txt.
     for (config, expected) in [
         ("", PLAIN),
         ("[analysis]\nstructural_recovery=true", LEARNED),

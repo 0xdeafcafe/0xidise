@@ -191,6 +191,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.access_sites` | `--sites` writes `region_sites.tsv`, one row per guest memory access. It lifts each function a second time. Off by default. |
 | `analysis.replay_text` | `--replay-text` [runs the written Rust](#replaying-the-written-text) against the lifted functions and writes `text_replay.tsv`. Off by default. |
 | `analysis.drop_results` | `--drop-results` removes returned registers and XMM lanes that no caller reads. A function reached through a host call or from skipped code keeps all of them, and so does one whose address occurs anywhere in the image, since a call by address can read any register. Off by default. |
+| `analysis.name_by_rule` | `--name-by-rule` [names more locals](#project-layout) after globals, offsets, saved registers and counters. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |
@@ -715,6 +716,20 @@ The lifter can merge registers and defined XMM lanes. A balanced push and pop ca
 A function with no structured form becomes a loop over its basic blocks. With structural recovery on, [the emitter](src/ir/emit/nest.rs) turns that loop back into nested loops, branches and early exits. Assignments that no path reads again go. It compares the flow graph of the result with the original and keeps the old loop if they differ, if a loop has two entries, or if an unreached block still makes a direct call.
 
 The workspace writer then [names locals](src/ir/project/locals.rs) after the field they are read from or stored to, the parameter they are passed as, or the function that returned them. Conflicting evidence or a name already in use leaves the generated name. Every name must still refer to the same binding afterwards.
+
+`--name-by-rule`, or `analysis.name_by_rule`, adds [more rules](src/ir/project/locals/rules.rs). It is off by default. They look at where each value comes from:
+
+| Value | Name |
+| --- | --- |
+| Word at a fixed address | Its field in `globals.tsv`, else `global_4e0300` |
+| Read at an offset | The view's field, else `field_44` |
+| Stack slot | Whatever was last stored there on every path |
+| Register that the callee provably returns unchanged | The value that went in |
+| Variable with one constant step | `index`, `cursor`, `offset` or `remaining` |
+| Cast, or the result of a branch or loop | The name that all its sources share |
+| Vector lane returned by a call | `xmm3_1` |
+
+A value that is stored to one field and passed as another parameter gets neither name. An inner name can hide an outer one that is no longer read there. Otherwise a repeated name gets a number. A name is a hint: it proves nothing about the type of a value. After the export, the command prints how many names each rule gave.
 
 With `branch_joins` on, the first 24 continuations along a path after calls, joins or straight-line early returns don't consume `max_branch_depth`. Further continuations count towards that limit. The instruction budget counts a shared tail once. With the option off, each branch gets its own tail and each continuation consumes a level.
 
