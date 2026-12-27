@@ -11,6 +11,7 @@ mod floats;
 mod flow;
 mod group;
 mod handles;
+mod idioms;
 mod kinds;
 mod names;
 mod own;
@@ -37,6 +38,9 @@ pub struct Clean {
     pub source: String,
     /// Places the parameters for [super::replay] if there is no symbol to do it.
     pub adapter: Option<String>,
+    /// Bit patterns that became a call or test. Both forms were compared on
+    /// every word.
+    pub idioms: Vec<&'static str>,
 }
 
 /// What the guest's own objects are, so accesses to them become fields.
@@ -812,7 +816,7 @@ pub fn clean(
         };
         if !contracts.contains_key(&id)
             && !export.refused.contains_key(&id)
-            && let Ok((_, source)) = surface::finish(id, &f.source, &world)
+            && let Ok((_, source, _)) = surface::finish(id, &f.source, &world)
         {
             tighter.push((id, surface::tighter(&source, &faces[&id])));
         }
@@ -832,7 +836,7 @@ pub fn clean(
             continue;
         }
         match surface::finish(id, &f.source, &world) {
-            Ok((signature, source)) => {
+            Ok((signature, source, idioms)) => {
                 let (module, name) = &homes[&id];
                 let symbol = contracts.contains_key(&id);
                 export.functions.push(Clean {
@@ -842,6 +846,7 @@ pub fn clean(
                     file: format!("{module}/{name}.rs"),
                     source,
                     adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
+                    idioms,
                 });
             }
             Err(why) => {

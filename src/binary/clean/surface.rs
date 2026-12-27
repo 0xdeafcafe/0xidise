@@ -1171,7 +1171,11 @@ pub(super) fn polish(b: &mut Block) {
     Plain::block(b);
 }
 
-pub(super) fn finish(id: u32, source: &str, world: &World<'_>) -> Result<(String, String), String> {
+pub(super) fn finish(
+    id: u32,
+    source: &str,
+    world: &World<'_>,
+) -> Result<(String, String, Vec<&'static str>), String> {
     let face = &world.faces[&id];
     let mut f: syn::ItemFn = syn::parse_str(source).map_err(|e| format!("cannot parse: {e}"))?;
     let mut names = Names::default();
@@ -1273,6 +1277,7 @@ pub(super) fn finish(id: u32, source: &str, world: &World<'_>) -> Result<(String
     f.block.stmts = prologue;
     tidy(&mut f.block, &types);
     polish(&mut f.block);
+    let idioms = super::idioms::settle(&mut f.block, &types);
     f.sig.ident = ident(name);
     f.sig.inputs = inputs.into_iter().collect();
     let result: syn::Type = syn::parse_str(&face.result.rust()).unwrap();
@@ -1306,7 +1311,7 @@ pub(super) fn finish(id: u32, source: &str, world: &World<'_>) -> Result<(String
     }
     text.push_str(&f.to_token_stream().to_string());
     text.push('\n');
-    Ok((signature, text))
+    Ok((signature, text, idioms))
 }
 
 /// Narrower types for parameters that every use converts the same way.

@@ -2,8 +2,8 @@
 //! it against the lifted code.
 
 use super::{
-    Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, kinds,
-    own, surface, tidy, total,
+    Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, idioms,
+    kinds, own, surface, tidy, total,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -112,6 +112,12 @@ pub(super) fn group(
     let shared = context::settle(&mut good, &symbols);
     good.values_mut().for_each(context::once);
     good.values_mut().for_each(tidy::settle);
+    let mut used: BTreeMap<u32, Vec<_>> = (good.iter_mut())
+        .map(|(&id, f)| {
+            let types = f.inputs.iter().cloned().collect();
+            (id, idioms::settle(&mut f.block, &types))
+        })
+        .collect();
     let groups = tidy::groups(&mut good, &emit.groups());
     let emit = emit::Emit {
         shared: shared.as_ref(),
@@ -179,6 +185,7 @@ pub(super) fn group(
             file: format!("{module}/{name}.rs"),
             source,
             adapter: None,
+            idioms: used.remove(&id).unwrap_or_default(),
         });
     }
     let main = emit.replay(&names, &raw, &good);

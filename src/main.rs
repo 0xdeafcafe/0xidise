@@ -1016,6 +1016,19 @@ fn clean() -> Result<(), String> {
         &out.join("refused.tsv"),
         &format!("entry\treason\n{}", refused.collect::<String>()),
     )?;
+    let idioms = export.functions.iter().flat_map(|f| {
+        let row = |what| {
+            format!(
+                "{:08x}\t{what}\tboth forms compared on all 2^32 values\n",
+                f.entry
+            )
+        };
+        f.idioms.iter().map(row).collect::<Vec<_>>()
+    });
+    write(
+        &out.join("idioms.tsv"),
+        &format!("entry\tidiom\tproof\n{}", idioms.collect::<String>()),
+    )?;
     // The lifted code is only there to be compared with.
     let extra = export.extra.iter().map(|(path, _)| path);
     let extra = extra.filter(|p| p.ends_with(".rs") && !p.contains("/lifted/"));
