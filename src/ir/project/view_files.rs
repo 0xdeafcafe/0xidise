@@ -161,6 +161,7 @@ mod tests {
                 (3, "points".into()),
             ]),
             pages: BTreeMap::from([(3, 5), (4, 6)]),
+            part: None,
         };
         let pages = pages(&unit);
         let map: BTreeMap<_, _> = pages

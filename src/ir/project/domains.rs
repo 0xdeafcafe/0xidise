@@ -6,6 +6,11 @@ use std::fmt::Write as _;
 
 type Edges = BTreeMap<String, BTreeSet<String>>;
 
+/// Lines of functions in one crate, as far as calls allow. The compiler's
+/// memory grows with the crate, since it keeps the body of every generic
+/// function until the end.
+const CRATE_LINES: usize = 100_000;
+
 // Kosaraju with explicit stacks so a long chain of wrappers is harmless.
 // Run on the proposed packages, not functions. Grouping a DAG can create cycles.
 fn components(edges: &Edges) -> Vec<Vec<&str>> {
@@ -206,6 +211,113 @@ fn levels<'a>(
         }
     }
     rank
+}
+
+/// Cut every (pool, rank) pair that is too long for one crate. Going from
+/// callees to callers, each component joins the last part or starts the next,
+/// so calls inside a pair only lead to the same part or an earlier one. No
+/// call leaves a pair and comes back, so the parts can't form a cycle.
+fn parts<'a>(
+    groups: &[Vec<&'a str>],
+    ranks: &BTreeMap<&str, usize>,
+    loose: &BTreeMap<String, String>,
+    lines: impl Fn(&str) -> usize,
+    budget: usize,
+) -> BTreeMap<&'a str, usize> {
+    let mut last = BTreeMap::<(&str, usize), (usize, usize)>::new();
+    let mut result = BTreeMap::new();
+    for group in groups.iter().rev() {
+        let Some(pool) = pool(group, loose) else {
+            continue;
+        };
+        let size = group.iter().map(|&node| lines(node)).sum::<usize>();
+        let (part, filled) = last.entry((pool, ranks[group[0]])).or_insert((1, 0));
+        if *filled > 0 && *filled + size > budget {
+            *part += 1;
+            *filled = 0;
+        }
+        *filled += size;
+        result.insert(group[0], *part);
+    }
+    result
+}
+
+fn lines(unit: &Unit) -> usize {
+    let functions = unit.functions.values();
+    functions.map(|f| f.source.lines().count()).sum()
+}
+
+/// Name and first address of domains that have to share a crate.
+fn title(parts: &[&str], units: &BTreeMap<String, Unit>) -> (String, u32) {
+    let topics = parts
+        .iter()
+        .filter_map(|s| s.strip_prefix("topic_"))
+        .collect::<Vec<_>>();
+    let id = parts
+        .iter()
+        .map(|&s| *units[s].functions.keys().next().unwrap())
+        .min()
+        .unwrap();
+    let short = topics.iter().map(|t| t.len() + 1).sum::<usize>() <= 80;
+    let name = if !topics.is_empty() && short {
+        format!("group_{}", topics.join("_"))
+    } else {
+        format!("group_{id:08x}")
+    };
+    (name, id)
+}
+
+/// Named domains that call each other share a crate, and that can be too long
+/// for the compiler. Their functions seldom call each other in a cycle, so
+/// let each one stand alone in a pool under the shared name. Returns whether
+/// anything changed.
+fn dissolve(
+    edges: &Edges,
+    units: &mut BTreeMap<String, Unit>,
+    owner: &mut BTreeMap<u32, String>,
+    loose: &mut BTreeMap<String, String>,
+    budget: usize,
+) -> bool {
+    let mut large = Vec::new();
+    for group in components(edges) {
+        let size = group.iter().map(|&node| lines(&units[node])).sum::<usize>();
+        if size > budget && pool(&group, loose).is_none() {
+            let name = match group.as_slice() {
+                [node] => (*node).to_owned(),
+                _ => {
+                    let (name, id) = title(&group, units);
+                    let used = units.contains_key(&name) || loose.values().any(|l| *l == name);
+                    if used {
+                        format!("cluster_{id:08x}")
+                    } else {
+                        name
+                    }
+                }
+            };
+            large.extend(group.iter().map(|&node| (node.to_owned(), name.clone())));
+        }
+    }
+    let changed = !large.is_empty();
+    for (node, pool) in large {
+        if let Some(old) = loose.get_mut(&node) {
+            *old = pool;
+            continue;
+        }
+        let mut unit = units.remove(&node).unwrap();
+        for (id, f) in std::mem::take(&mut unit.functions) {
+            let key = format!("loose_{id:08x}");
+            let mut alone = Unit::default();
+            alone.functions.insert(id, f);
+            alone
+                .sections
+                .extend(unit.sections.remove(&id).map(|s| (id, s)));
+            alone.pages.extend(unit.pages.remove(&id).map(|p| (id, p)));
+            units.insert(key.clone(), alone);
+            owner.insert(id, key.clone());
+            loose.insert(key, pool.clone());
+        }
+    }
+    changed
 }
 
 /// One crate for each subsystem. Cargo needs an acyclic graph, so
@@ -593,7 +705,20 @@ pub(super) fn arrange<'a>(
         }
     }
 
-    let links = connect(graph, &owner, &views, proposed.keys());
+    let links = loop {
+        let links = connect(graph, &owner, &views, proposed.keys());
+        if !graph.homes.is_empty()
+            || !dissolve(
+                &links.edges,
+                &mut proposed,
+                &mut owner,
+                &mut loose,
+                CRATE_LINES,
+            )
+        {
+            break links;
+        }
+    };
     let Links {
         edges,
         calls,
@@ -614,8 +739,16 @@ pub(super) fn arrange<'a>(
     let mut taken = edges.keys().cloned().collect::<BTreeSet<_>>();
     let groups = components(&edges);
     let ranks = levels(&groups, &edges, &loose);
+    let cut = parts(
+        &groups,
+        &ranks,
+        &loose,
+        |n| lines(&proposed[n]),
+        CRATE_LINES,
+    );
     let named = (!graph.homes.is_empty()).then(|| crates(&groups, &edges, &loose));
     for parts in groups {
+        let mut part = None;
         let anchored = parts
             .iter()
             .copied()
@@ -625,35 +758,27 @@ pub(super) fn arrange<'a>(
             named[parts[0]].to_owned()
         } else if let Some(pool) = pool(&parts, &loose) {
             let rank = ranks[parts[0]];
-            if rank == 0 {
-                pool.to_owned()
-            } else {
-                format!("{pool}_layer_{rank}")
+            let mut name = pool.to_owned();
+            if rank > 0 {
+                write!(name, "_layer_{rank}").unwrap();
             }
+            let n = cut[parts[0]];
+            if n > 1 {
+                part = Some((name.clone(), n));
+                write!(name, "_part_{n}").unwrap();
+            }
+            name
         } else if anchored.len() == 1 {
             anchored[0].to_owned()
         } else {
-            let topics = parts
-                .iter()
-                .filter_map(|s| s.strip_prefix("topic_"))
-                .collect::<Vec<_>>();
-            let id = parts
-                .iter()
-                .map(|&s| *proposed[s].functions.keys().next().unwrap())
-                .min()
-                .unwrap();
-            let mut n =
-                if !topics.is_empty() && topics.iter().map(|t| t.len() + 1).sum::<usize>() <= 80 {
-                    format!("group_{}", topics.join("_"))
-                } else {
-                    format!("group_{id:08x}")
-                };
+            let (mut n, id) = title(&parts, &proposed);
             if !taken.insert(n.clone()) {
                 n = format!("cluster_{id:08x}");
             }
             n
         };
         let merged = result.entry(name.clone()).or_insert_with(Unit::default);
+        merged.part = part;
         for part in parts {
             let unit = proposed.remove(part).unwrap();
             writeln!(
@@ -740,6 +865,84 @@ pub(super) fn arrange<'a>(
         }
     }
     result
+}
+
+#[test]
+fn long_domains_that_call_each_other_come_apart() {
+    use crate::ir::{Block, Function};
+    // a::one calls b::one and b::two calls a::two. Only the domains form a
+    // cycle.
+    let mut functions = Vec::new();
+    for _ in 0..4 {
+        let body = Block::returning(0u32.into());
+        let inputs = vec![];
+        functions.push(Function { inputs, body }.compile().unwrap());
+    }
+    let mut units = BTreeMap::<String, Unit>::new();
+    let mut owner = BTreeMap::new();
+    for (id, f) in (0u32..).zip(&functions) {
+        let name = if id < 2 { "topic_a" } else { "topic_b" };
+        let unit = units.entry(name.into()).or_default();
+        unit.functions.insert(id, f);
+        unit.sections.insert(id, format!("section_{id}"));
+        owner.insert(id, name.to_owned());
+    }
+    let both = |from: &str, to: &str| (from.to_owned(), BTreeSet::from([to.to_owned()]));
+    let edges = Edges::from([both("topic_a", "topic_b"), both("topic_b", "topic_a")]);
+    let mut loose = BTreeMap::new();
+    let total = units.values().map(lines).sum::<usize>();
+    assert!(!dissolve(&edges, &mut units, &mut owner, &mut loose, total));
+    assert!(dissolve(
+        &edges,
+        &mut units,
+        &mut owner,
+        &mut loose,
+        total - 1
+    ));
+    assert_eq!(units.len(), 4);
+    for id in 0..4 {
+        assert_eq!(loose[&owner[&id]], "group_a_b");
+        assert_eq!(units[&owner[&id]].sections[&id], format!("section_{id}"));
+    }
+}
+
+#[test]
+fn a_long_pool_is_cut_without_a_cycle() {
+    let names = ["a", "b", "c", "d", "e"].map(str::to_owned);
+    let loose: BTreeMap<_, _> = names.iter().map(|n| (n.clone(), "pool".into())).collect();
+    // Every direction of the ten possible calls. The last three nodes can
+    // call each other in a cycle, which has to stay together.
+    for mask in 0..(1u32 << 10) {
+        let mut edges: Edges = names.iter().map(|n| (n.clone(), BTreeSet::new())).collect();
+        let mut bit = 0;
+        for i in 0..5 {
+            for j in i + 1..5 {
+                let (from, to) = if mask >> bit & 1 == 0 { (i, j) } else { (j, i) };
+                edges
+                    .get_mut(&names[from])
+                    .unwrap()
+                    .insert(names[to].clone());
+                bit += 1;
+            }
+        }
+        let groups = components(&edges);
+        let ranks = levels(&groups, &edges, &loose);
+        let cut = parts(&groups, &ranks, &loose, |_| 40, 100);
+        let part: BTreeMap<_, _> = groups
+            .iter()
+            .flat_map(|g| g.iter().map(|&n| (n, cut[g[0]])))
+            .collect();
+        for (from, targets) in &edges {
+            for to in targets {
+                assert!(part[to.as_str()] <= part[from.as_str()], "{mask:#x}");
+            }
+        }
+        for n in part.values() {
+            let members = part.iter().filter(|(_, p)| *p == n);
+            let whole = groups.iter().any(|g| g.len() > 2);
+            assert!(whole || members.count() <= 2, "{mask:#x}");
+        }
+    }
 }
 
 #[test]

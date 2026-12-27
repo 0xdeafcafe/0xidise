@@ -39,6 +39,8 @@ struct Unit<'a> {
     sections: BTreeMap<u32, String>,
     /// Shared guest types defined here, with the module holding their methods.
     types: BTreeMap<&'a str, &'a str>,
+    /// The crate that this one was cut from, and its number from 2.
+    part: Option<(String, usize)>,
 }
 
 #[derive(Default)]
@@ -643,6 +645,14 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             files.add("islands.tsv", grouping);
             readme.push_str("\n[Crate dependencies](dependencies.tsv) shows which proposed crates had to stay together. Shared private types require both directions.\n");
             files.add("dependencies.tsv", dependencies);
+            let mut rows = String::from("crate\tparent\tpart\n");
+            for (name, unit) in &units {
+                if let Some((parent, n)) = &unit.part {
+                    writeln!(rows, "{name}\t{parent}\t{n}").unwrap();
+                }
+            }
+            readme.push_str("\n[Crate parts](crate-parts.tsv) lists the crates cut from one that was too long to compile. The first part keeps the name, and later ones add `_part_2`, `_part_3` and so on.\n");
+            files.add("crate-parts.tsv", rows);
         }
         if !self.relations.is_empty() {
             readme.push_str("\n[Shared views](relations.tsv) lists layout and callback evidence. A view is a guest address and grants no exclusive access.\n");
