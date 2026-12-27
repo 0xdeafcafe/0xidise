@@ -2281,6 +2281,7 @@ pub(super) fn reasons(
 fn ready(functions: &mut BTreeMap<u32, syn::ItemFn>, symbols: &BTreeMap<String, u32>) {
     super::words::trim(functions, symbols);
     for f in functions.values_mut() {
+        super::prepare::matches(&mut f.block);
         super::prepare::divisions(&mut f.block);
         super::runs::settle(&mut f.block);
     }

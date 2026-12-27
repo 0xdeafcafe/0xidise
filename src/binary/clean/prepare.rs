@@ -63,6 +63,65 @@ fn is_reader(c: &syn::ExprClosure) -> bool {
     m.method == "read" && path_name(&m.receiver).as_deref() == Some("memory") && inputs == args
 }
 
+/// One arm of a `match` on a word, as a test of that word.
+fn arm(x: &Expr, p: &Pat) -> Option<Expr> {
+    match p {
+        Pat::Lit(l) => Some(parse_quote!(#x == #l)),
+        Pat::Path(c) => Some(parse_quote!(#x == #c)),
+        Pat::Range(r) if matches!(r.limits, syn::RangeLimits::Closed(_)) => {
+            let (low, high) = (r.start.as_ref()?, r.end.as_ref()?);
+            Some(parse_quote!(#x >= #low && #x <= #high))
+        }
+        Pat::Or(o) => {
+            let mut tests = Vec::new();
+            for p in &o.cases {
+                tests.push(arm(x, p)?);
+            }
+            Some(parse_quote!(#(#tests)||*))
+        }
+        _ => None,
+    }
+}
+
+/// A `match` on a word is a chain of tests, which is what gets bound. The
+/// lifted code writes one for a jump table and for a run of compares.
+pub(super) fn matches(b: &mut Block) {
+    struct Chain;
+    impl VisitMut for Chain {
+        fn visit_expr_mut(&mut self, e: &mut Expr) {
+            visit_mut::visit_expr_mut(self, e);
+            let Expr::Match(m) = &*e else { return };
+            let x = &*m.expr;
+            let Some((last, tests)) = m.arms.split_last() else {
+                return;
+            };
+            if path_name(x).is_none() || !matches!(last.pat, Pat::Wild(_)) {
+                return;
+            }
+            let body = |a: &syn::Arm| -> Block {
+                match &*a.body {
+                    Expr::Block(b) if b.label.is_none() => b.block.clone(),
+                    e => parse_quote!({ #e }),
+                }
+            };
+            let other = body(last);
+            let mut rest: Option<Expr> = (!other.stmts.is_empty()).then(|| parse_quote!(#other));
+            for a in tests.iter().rev() {
+                let Some(test) = arm(x, &a.pat) else { return };
+                let then = body(a);
+                rest = Some(match rest {
+                    Some(other) => parse_quote!(if #test #then else #other),
+                    None => parse_quote!(if #test #then),
+                });
+            }
+            if let Some(chain) = rest {
+                *e = chain;
+            }
+        }
+    }
+    Chain.visit_block_mut(b);
+}
+
 /// The dividend and the divisor, if the division cannot fail.
 fn division(e: &Expr) -> Option<(Expr, u32, bool)> {
     let Expr::Try(t) = bare(e) else { return None };
@@ -229,6 +288,40 @@ mod tests {
         let mut b: Block = syn::parse_str(source).unwrap();
         divisions(&mut b);
         same(&b, source);
+    }
+
+    #[test]
+    fn a_match_on_a_word_becomes_tests() {
+        let mut b: Block = parse_quote!({
+            match word {
+                5u32..=8u32 => {
+                    memory.write(a, 4, 1u32)?;
+                    Ok(1u32)
+                }
+                2u32 | u32::MAX => Ok(2u32),
+                _ => Ok(0u32),
+            }
+        });
+        matches(&mut b);
+        same(
+            &b,
+            "{ if word >= 5u32 && word <= 8u32 { memory.write(a, 4, 1u32)?; Ok(1u32) }
+               else if word == 2u32 || word == u32::MAX { Ok(2u32) } else { Ok(0u32) } }",
+        );
+        // Nothing to do in the last arm: no `else`.
+        let mut b: Block = parse_quote!({
+            match word {
+                1u32 => {
+                    f();
+                }
+                _ => {}
+            }
+        });
+        matches(&mut b);
+        same(
+            &b,
+            "{ if word == 1u32 { f(); } }",
+        );
     }
 
     #[test]
