@@ -6,6 +6,7 @@ pub(super) mod lanes;
 mod recover;
 pub(super) mod replay;
 mod results;
+mod saves;
 pub(super) mod switch;
 pub(super) mod trail;
 mod vectors;
@@ -999,7 +1000,15 @@ pub(super) fn lower(
         }
         return Ok(batch);
     }
-    let mut same = restored(&batch);
+    let same = restored(&batch);
+    saves::reuse(&mut batch.functions, &same);
+    let mut same: Restored = (same.into_iter())
+        .map(|(id, same)| {
+            let names = (batch.extra_registers[&id].iter()).zip(same.iter().skip(1));
+            let names = names.filter(|(_, same)| same.is_some());
+            (id, names.map(|(name, _)| *name).collect())
+        })
+        .collect();
     if profile.analysis.recover_frames {
         recover_frames(&mut batch, profile, &none, false)?;
     }
@@ -1052,9 +1061,9 @@ pub(super) fn recover_frames(
     drop_results(batch, profile, pinned, closed, &BTreeMap::new())
 }
 
-/// Extra registers that always equal their input at the return, by the rules
-/// for private stack slots in [super::frames].
-fn restored(batch: &Batch) -> Restored {
+/// Results that always equal the same register at the entry, by the rules for
+/// private stack slots in [super::frames] or by [saves].
+fn restored(batch: &Batch) -> saves::Same {
     let mut fixed = batch.stack_results.clone();
     fixed.extend(batch.frame_blocks.keys());
     let mut functions = batch.functions.clone();
@@ -1065,21 +1074,22 @@ fn restored(batch: &Batch) -> Restored {
         &batch.extra_registers,
         &mut BTreeMap::new(),
     );
-    let mut out = Restored::new();
+    let mut out = saves::find(&batch.functions, &fixed);
     for (id, names) in &batch.extra_registers {
         if fixed.contains(id) {
             continue;
         }
-        let same = super::frames::unchanged_results(&functions[id].body);
-        let input = |name: &str| lift::INPUTS.iter().position(|n| *n == name);
-        let same: BTreeSet<_> = (names.iter().zip(same.iter().skip(1)))
-            .filter(|&(name, slot)| slot.is_some() && input(name) == *slot)
-            .map(|(name, _)| *name)
-            .collect();
-        if !same.is_empty() {
-            out.insert(*id, same);
+        let private = super::frames::unchanged_results(&functions[id].body);
+        let same = out.entry(*id).or_default();
+        same.resize(same.len().max(private.len()), None);
+        for (n, same) in same.iter_mut().enumerate() {
+            let own = n.checked_sub(1).and_then(|n| names.get(n));
+            let own = own.and_then(|name| lift::INPUTS.iter().position(|n| n == name));
+            let found = [*same, private.get(n).copied().flatten()];
+            *same = own.filter(|_| found.contains(&own));
         }
     }
+    out.retain(|id, _| batch.extra_registers.contains_key(id));
     out
 }
 

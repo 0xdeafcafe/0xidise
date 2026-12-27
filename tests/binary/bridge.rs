@@ -764,3 +764,58 @@ fn lane_access_covers_every_path_and_every_callee() {
     let t = translate_with_profile(&caller(&code, &open), &profile).unwrap();
     assert_eq!(t.lane_access, "entry\treads\twrites\n");
 }
+
+#[test]
+fn a_saved_register_survives_a_call_by_address() {
+    // 1000: call 1020; mov eax,ebx; add eax,esi; ret
+    // 1020: push esi; mov esi,1; push edx; mov ecx,esi; call [eax]; pop esi; ret
+    let code = [0xe8, 27, 0, 0, 0, 0x8b, 0xc3, 0x03, 0xc6, 0xc3];
+    let method = [
+        0x56, 0xbe, 1, 0, 0, 0, 0x52, 0x8b, 0xce, 0xff, 0x10, 0x5e, 0xc3,
+    ];
+    let mut image = fixture(&[0x1000, 0x1020]);
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x120..0x120 + method.len()].copy_from_slice(&method);
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    // The caller goes on with its own EBX and ESI.
+    assert_eq!(t.extra_registers[&0x1020], ["ecx", "edx"]);
+    for register in ["ebx", "ebp", "esi", "edi"] {
+        let row = format!("00001020\t{register}\trestored\t\t\n");
+        assert!(t.results.contains(&row), "{}", t.results);
+    }
+
+    // mov [esp+4],edx in place of the push and pop leaves ESI changed.
+    let method = [
+        0xbe, 1, 0, 0, 0, 0x52, 0x8b, 0xce, 0xff, 0x10, 0x89, 0x54, 0x24, 4, 0xc3,
+    ];
+    image[0x120..0x120 + method.len()].copy_from_slice(&method);
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    assert!(t.extra_registers[&0x1020].contains(&"esi"));
+}
+
+#[test]
+fn a_saved_register_that_the_function_overwrites_is_a_result() {
+    // push esi; mov esi,1; mov [esp+edx*4],eax; pop esi; ret. The index can
+    // reach the saved word.
+    let wild = [0x56, 0xbe, 1, 0, 0, 0, 0x89, 0x04, 0x94, 0x5e, 0xc3];
+    // push esi; mov esi,1; mov [esp],eax; pop esi; ret
+    let direct = [0x56, 0xbe, 1, 0, 0, 0, 0x89, 0x04, 0x24, 0x5e, 0xc3];
+    // The same with a loop that writes the word on its later passes only.
+    // push esi; mov ecx,esp; L: mov [ecx],esi; mov esi,1; dec edx; jne L; pop esi; ret
+    let looped = [
+        0x56, 0x8b, 0xcc, 0x89, 0x31, 0xbe, 1, 0, 0, 0, 0x4a, 0x75, 0xf6, 0x5e, 0xc3,
+    ];
+    for method in [&wild[..], &direct, &looped] {
+        let mut image = fixture(&[0x1020, 0x1020]);
+        image[0x100..0x106].copy_from_slice(&[0xe8, 27, 0, 0, 0, 0xc3]);
+        image[0x120..0x120 + method.len()].copy_from_slice(method);
+        let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+        assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+        assert!(
+            t.extra_registers[&0x1020].contains(&"esi"),
+            "{method:x?} {}",
+            t.results
+        );
+    }
+}
