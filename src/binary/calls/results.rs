@@ -164,6 +164,42 @@ pub(super) fn report(
         }
         .unwrap();
     }
+    if let Ok(path) = std::env::var("OX_RESULTS") {
+        // MEASUREMENT ONLY, never committed.
+        let mut own = BTreeMap::new();
+        for &id in batch.functions.keys() {
+            let mut set = BTreeSet::new();
+            for pc in crate::binary::regions::reach(image, &d.code, vec![id]) {
+                let i = &d.code[&pc];
+                if i.is_call_near() || i.is_call_near_indirect() { continue }
+                for used in info.info(i).used_registers() {
+                    if matches!(used.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess) { continue }
+                    let full = used.register().full_register32();
+                    let named = |r: usize| (lift::index(full) == Ok(r)).then_some(lift::INPUTS[r]);
+                    set.extend(lift::RESULTS.into_iter().find_map(named));
+                }
+            }
+            own.insert(id, set);
+        }
+        loop {
+            let mut grew = false;
+            for (&id, f) in &batch.functions {
+                let mut callees = Vec::new();
+                crate::binary::regions::callees(&f.body, &batch.functions, &mut callees);
+                for c in callees {
+                    let add = own[&c].clone();
+                    let to = own.get_mut(&id).unwrap();
+                    let n = to.len();
+                    to.extend(add);
+                    grew |= to.len() != n;
+                }
+            }
+            if !grew { break }
+        }
+        let list: String = own.iter().map(|(id, s)| format!("{id:08x}\t{}\n", s.iter().copied().collect::<Vec<_>>().join(","))).collect();
+        std::fs::write(format!("{path}/writes.tsv"), list).unwrap();
+        std::fs::write(format!("{path}/results.tsv"), &rows).unwrap();
+    }
     rows
 }
 

@@ -693,9 +693,24 @@ impl Linker {
             views::children(b, p, |child, plan| visit(child, plan, outputs, demand));
             p.count_live(b, outputs);
             if let Some(link) = &p.link {
+                // MEASUREMENT ONLY: one more result position marks a call.
+                demand(link.target, usize::MAX);
                 for i in 0..b.exit.call_results().len() {
                     if p.children[0].uses[p.types.len() + i] != 0 {
                         demand(link.target, i);
+                    }
+                }
+            } else if b.exit.call_results().len() >= 7 {
+                // MEASUREMENT ONLY.
+                demand(u32::MAX, usize::MAX);
+                let n = b.exit.call_results().len();
+                let lanes = if n >= 39 { n - 32 } else { n };
+                if n >= 39 {
+                    demand(u32::MAX, usize::MAX - 1);
+                }
+                for i in (0..7).chain(lanes..n) {
+                    if p.children[0].uses[p.types.len() + i] != 0 {
+                        demand(u32::MAX, if i < 7 { i } else { 100 + i - lanes });
                     }
                 }
             }

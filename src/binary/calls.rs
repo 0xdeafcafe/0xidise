@@ -819,6 +819,7 @@ pub(super) fn lower(
         // A call by address goes through the host and takes every register
         // back. No table of direct callers shows what it reads.
         batch.outside = outside(d, &batch, Some(image));
+        pinned_by(d, &batch, image); // MEASUREMENT ONLY
         for id in &batch.outside {
             if let (Some(outputs), Some(abi)) = (needed.get_mut(id), abis.get(id)) {
                 for (output, changed) in outputs.iter_mut().zip(abi.changed) {
@@ -839,6 +840,7 @@ pub(super) fn lower(
                     (!explicit_outputs.contains_key(&id)).then_some(STACK),
                     &outputs,
                     |callee, index| {
+                        if callee == u32::MAX { return; } // MEASUREMENT ONLY
                         // Extended outputs follow the ordinary registers and
                         // are always retained, including in compact signatures.
                         if index >= lift::RESULTS.len() {
@@ -1015,6 +1017,8 @@ pub(super) fn lower(
     let every = batch.functions.keys().copied().collect();
     let pinned = if trim { &none } else { &every };
     // A register that comes back unchanged is no result, whoever calls.
+    lane_uses(&batch);
+    sites_that_read(&batch, profile, &same)?;
     drop_results(&mut batch, profile, pinned, false, &same)?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
@@ -1091,6 +1095,71 @@ fn restored(batch: &Batch) -> saves::Same {
 
 type Restored = BTreeMap<u32, BTreeSet<&'static str>>;
 
+/// MEASUREMENT ONLY. One row per function: why it counts as reached from outside.
+fn pinned_by(d: &Discovery, batch: &Batch, image: &Image<'_>) {
+    use std::fmt::Write;
+    let Ok(dir) = std::env::var("OX_CAUSES") else { return };
+    let host: BTreeSet<u32> = batch.host_reasons.keys().map(|&(_, t)| t).collect();
+    let unknown = results::called_from_unknown_code(d, image, batch);
+    let mentioned = image.mentioned(batch.functions.keys().copied());
+    let mut immediate = BTreeSet::new();
+    for i in d.code.values() {
+        for n in 0..i.op_count() {
+            if matches!(i.op_kind(n), iced_x86::OpKind::Immediate32) {
+                immediate.insert(i.immediate32());
+            }
+        }
+        immediate.insert(i.memory_displacement32());
+    }
+    let (mut data, mut code) = (BTreeSet::new(), BTreeSet::new());
+    for s in &image.sections {
+        for (n, w) in s.bytes.windows(4).enumerate() {
+            if (s.base + n as u32) % 4 == 0 {
+                let word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                if s.code { code.insert(word); } else { data.insert(word); }
+            }
+        }
+    }
+    let mut rows = String::from("entry\toutside\thost_call\tunknown_code\trefused_code\timmediate\tdata_word\tcode_word\tmentioned\n");
+    // Refused code alone: walk with nothing else that pins a function.
+    let refused = refused(d, batch);
+    for id in batch.functions.keys() {
+        let f = |s: &BTreeSet<u32>| u8::from(s.contains(id));
+        writeln!(rows, "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", f(&batch.outside), f(&host), f(&unknown), f(&refused), f(&immediate), f(&data), f(&code), f(&mentioned)).unwrap();
+    }
+    std::fs::write(format!("{dir}/causes.tsv"), rows).unwrap();
+    std::process::exit(0);
+}
+
+/// MEASUREMENT ONLY. The walk of `outside` by itself.
+fn refused(d: &Discovery, batch: &Batch) -> BTreeSet<u32> {
+    use iced_x86::FlowControl;
+    let mut out = BTreeSet::new();
+    let mut work: Vec<u32> = batch.skipped.keys().copied().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(at) = work.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        // A converted function reached by a jump goes on for the refused one.
+        if batch.functions.contains_key(&at) {
+            out.insert(at);
+            continue;
+        }
+        let Some(i) = d.code.get(&at) else { continue };
+        if lift::direct_branch(i) || i.is_call_near() {
+            work.push(i.near_branch32());
+        }
+        if !matches!(
+            i.flow_control(),
+            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
+        ) {
+            work.push(i.next_ip32());
+        }
+    }
+    out
+}
+
 /// Functions that a host call or the code of a refused function leads to, and
 /// those whose address the program can store or pass on. The last need the
 /// `image`. They matter where calls by address convert.
@@ -1128,6 +1197,231 @@ pub(super) fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -
         }
     }
     out
+}
+
+
+/// MEASUREMENT ONLY. What becomes of each lane that a call hands back.
+fn lane_uses(batch: &Batch) {
+    use crate::ir::Exit;
+    const OP: u8 = 1;
+    const CALL: u8 = 2;
+    const HOST: u8 = 4;
+    const LOOP: u8 = 8;
+    const JOIN: u8 = 16;
+    const RETURN: u8 = 32;
+    struct Scan<'a> {
+        batch: &'a Batch,
+        uses: Vec<(usize, u8)>,
+    }
+    type Env = Vec<Option<usize>>;
+    impl Scan<'_> {
+        fn mark(&mut self, env: &Env, v: ir::Value, how: u8) {
+            if let ir::Value::Slot(n) = v
+                && let Some(id) = env[n]
+            {
+                self.uses[id].1 |= how;
+            }
+        }
+        fn block(&mut self, mut b: &ir::Block, env: &mut Env) {
+            let outer = env.len();
+            loop {
+                for &op in &b.ops {
+                    let mut copy = op;
+                    copy.map_values(&mut |v| {
+                        self.mark(env, v, OP);
+                        v
+                    });
+                    if op.produces_value() {
+                        env.push(None);
+                    }
+                }
+                let added = b.exit.child_slots();
+                let all = |s: &mut Self, env: &Env, vs: &[ir::Value], how| {
+                    vs.iter().for_each(|&v| s.mark(env, v, how));
+                };
+                match &b.exit {
+                    Exit::Branch { condition, yes, no } => {
+                        self.mark(env, *condition, OP);
+                        self.block(yes, env);
+                        b = no;
+                    }
+                    Exit::Join { condition, yes, no, next } => {
+                        self.mark(env, *condition, OP);
+                        self.block(yes, env);
+                        self.block(no, env);
+                        env.extend((0..added).map(|_| None));
+                        b = next;
+                    }
+                    Exit::Loop { initial, body } => {
+                        all(self, env, initial, LOOP);
+                        env.extend((0..added).map(|_| None));
+                        b = body;
+                    }
+                    Exit::Continue(vs) => {
+                        all(self, env, vs, LOOP);
+                        break;
+                    }
+                    Exit::Yield(vs) => {
+                        all(self, env, vs, JOIN);
+                        break;
+                    }
+                    Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => {
+                        self.mark(env, *v, RETURN);
+                        break;
+                    }
+                    Exit::ReturnMany { values, .. } => {
+                        all(self, env, values, RETURN);
+                        break;
+                    }
+                    Exit::TailCall { arguments, .. } => {
+                        all(self, env, arguments, HOST);
+                        break;
+                    }
+                    Exit::Call { target, arguments, next } | Exit::CallMany { target, arguments, next, .. } => {
+                        let callee = match target {
+                            ir::Value::Literal(_, id) => Some(*id as u32),
+                            ir::Value::Slot(_) => None,
+                        };
+                        let callee = callee.filter(|id| {
+                            (self.batch.functions.get(id)).is_some_and(|f| f.inputs.len() == arguments.len())
+                        });
+                        all(self, env, arguments, if callee.is_some() { CALL } else { HOST });
+                        for n in 0..added {
+                            let lane = match callee {
+                                Some(id) => (self.batch.extra_registers.get(&id))
+                                    .and_then(|names| names.get(n.checked_sub(1)?))
+                                    .is_some_and(|name| XMM_LANES.contains(name)),
+                                None => added >= 39 && n >= added - 32,
+                            };
+                            env.push(lane.then(|| {
+                                self.uses.push((usize::from(callee.is_none()), 0));
+                                self.uses.len() - 1
+                            }));
+                        }
+                        b = next;
+                    }
+                }
+            }
+            env.truncate(outer);
+        }
+    }
+    let mut scan = Scan { batch, uses: vec![] };
+    for f in batch.functions.values() {
+        scan.block(&f.body, &mut vec![None; f.inputs.len()]);
+    }
+    for kind in 0..2 {
+        let mut counts = BTreeMap::<&str, usize>::new();
+        for &(_, how) in scan.uses.iter().filter(|u| u.0 == kind) {
+            let name = match how {
+                0 => "never used",
+                h if h & (OP | CALL) != 0 => "read by an instruction or a converted callee",
+                HOST => "only passed to the next host call",
+                RETURN => "only returned",
+                LOOP => "only carried by a loop",
+                _ => "only passed on, in several of these ways",
+            };
+            *counts.entry(name).or_default() += 1;
+        }
+        eprintln!("SITES lane uses, {}: {counts:?}", ["converted callee", "call by address or host"][kind]);
+    }
+}
+
+/// MEASUREMENT ONLY. Suppose that no function called by address returns ECX,
+/// EDX and the rest. Which results of calls by address are then still read?
+fn sites_that_read(batch: &Batch, profile: &Profile, same: &Restored) -> Result<(), String> {
+    let order = super::regions::callee_first(&batch.functions);
+    let mut force = [true, false, false, false, false, false, false];
+    let mut keep = BTreeMap::new();
+    for (&id, f) in &batch.functions {
+        let names = (batch.extra_registers.get(&id)).map_or(&[][..], Vec::as_slice);
+        let odd = batch.stack_results.contains(&id)
+            || batch.frame_blocks.contains_key(&id)
+            || super::frames::results(&f.body) != Some(names.len() + 1);
+        let mut flags = vec![true];
+        let free = |n: &&str| lift::INPUTS.contains(n) || XMM_LANES.contains(n);
+        flags.extend(names.iter().map(|n| odd || !free(n)));
+        keep.insert(id, flags);
+    }
+    for round in 0.. {
+        let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
+        let mut changed = false;
+        let mut readers = [0usize; 7];
+        // Lanes handed back at each kind of call, and those read afterwards.
+        let (mut back, mut read) = ([0usize; 2], [0usize; 2]);
+        let lane = |callee: u32, index: usize| {
+            let names = batch.extra_registers.get(&callee);
+            names.is_some_and(|n| index > 0 && n.get(index - 1).is_some_and(|n| XMM_LANES.contains(n)))
+        };
+        let (mut sites, mut first) = (0usize, vec![Vec::new(); 7]);
+        for id in &order {
+            let outputs = keep[id].clone();
+            links
+                .track_results(
+                    *id,
+                    &batch.functions[id],
+                    (!batch.stack_results.contains(id)).then_some(STACK),
+                    &outputs,
+                    |callee, index| {
+                        if callee != u32::MAX && index == usize::MAX {
+                            let names = batch.extra_registers.get(&callee);
+                            back[0] += names.map_or(0, |n| n.iter().filter(|n| XMM_LANES.contains(n)).count());
+                            return;
+                        }
+                        if callee != u32::MAX && lane(callee, index) {
+                            read[0] += 1;
+                        }
+                        if callee == u32::MAX {
+                            if index == usize::MAX {
+                                sites += 1;
+                            } else if index == usize::MAX - 1 {
+                                back[1] += 32;
+                            } else if index >= 100 {
+                                read[1] += 1;
+                            } else {
+                                readers[index] += 1;
+                                first[index].push(*id);
+                            }
+                        } else if let Some(slot) =
+                            keep.get_mut(&callee).and_then(|f| f.get_mut(index))
+                        {
+                            changed |= !*slot;
+                            *slot = true;
+                        }
+                    },
+                )
+                .map_err(|e| format!("measurement at {id:#x}: {e}"))?;
+        }
+        if changed {
+            continue;
+        }
+        eprintln!("SITES round {round} calls by address {sites} readers {readers:?} forced {force:?}");
+        eprintln!("SITES lanes back from converted callees {} read {}; from calls by address {} read {}", back[0], read[0], back[1], read[1]);
+        for (n, list) in first.iter().enumerate().skip(1) {
+            let list: BTreeSet<_> = list.iter().collect();
+            eprintln!("SITES {} functions {} {:x?}", lift::INPUTS[lift::RESULTS[n]], list.len(), list.iter().take(12).collect::<Vec<_>>());
+        }
+        // A register that some site reads has to come back from every target.
+        let mut grew = false;
+        for n in 1..7 {
+            if readers[n] != 0 && !force[n] {
+                (force[n], grew) = (true, true);
+            }
+        }
+        if !grew {
+            break;
+        }
+        for id in &batch.outside {
+            let names = (batch.extra_registers.get(id)).map_or(&[][..], Vec::as_slice);
+            for (i, name) in names.iter().enumerate() {
+                let n = lift::RESULTS.iter().position(|&r| lift::INPUTS[r] == *name);
+                let proven = same.get(id).is_some_and(|s| s.contains(name));
+                if n.is_some_and(|n| force[n]) && !proven {
+                    keep.get_mut(id).unwrap()[i + 1] = true;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Drop the integer registers and vector lanes that no caller needs back. The
