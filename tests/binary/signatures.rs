@@ -54,8 +54,8 @@ fn translate_with(rows: &str) -> Translation {
     .unwrap()
 }
 
-const PLAIN: u64 = 0xc349_f223_a7f6_3242;
-const LEARNED: u64 = 0xf89e_c61f_ef33_90e1;
+const PLAIN: u64 = 0xbd60_13b5_9ec7_d0e5;
+const LEARNED: u64 = 0xebc8_0dc5_e185_026c;
 
 const BUS: &str = r#"
 #[derive(Default, Clone, PartialEq, Debug)]

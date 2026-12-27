@@ -710,7 +710,8 @@ impl<'f, 'a> Body<'f, 'a> {
                 continue;
             }
             let mut steps = BTreeSet::new();
-            let mut values = vec![first + 2..statement(f, first + 2)];
+            let initial = first + 2..statement(f, first + 2);
+            let mut values = vec![initial];
             let mut addressed = false;
             for &i in &binding.uses[1..] {
                 if let Some(value) = assigned(f, i) {

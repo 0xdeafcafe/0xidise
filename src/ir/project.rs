@@ -251,6 +251,7 @@ impl LinkedGraph {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_workspace(
         &self,
         dir: &Path,
