@@ -1,0 +1,473 @@
+//! Words that only find an element of one list, or that are the address of a
+//! function, as a type of their own.
+//!
+//! A word is such a handle if it reaches a lookup, or is stored in, compared
+//! with or passed to something that does. It is a callback if the address of a
+//! known function reaches it. Everywhere else its number is read
+//! out again, so the change is one of types and never of values.
+
+use super::context::{Lookups, locals, singular};
+use super::own::Owned;
+use super::surface::{bare, number, path_name};
+use super::words::callee;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use syn::visit::{self, Visit};
+use syn::visit_mut::{self, VisitMut};
+use syn::{Block, Expr, Stmt, parse_quote};
+
+#[derive(Default)]
+pub(super) struct Handles {
+    /// Handle type of each looked up list, by owner and field.
+    pub lists: BTreeMap<(String, String), String>,
+    /// Handle type of the fields that hold one, whatever type has them.
+    pub fields: BTreeMap<String, String>,
+    /// Those with a place that tests for no element.
+    none: BTreeSet<String>,
+    /// Functions of the program that something points at: address and name.
+    callbacks: BTreeMap<u32, String>,
+}
+
+/// A word that is the address of a function.
+const CALLBACK: &str = "Callback";
+
+impl Handles {
+    pub fn is(&self, ty: &str) -> bool {
+        self.types().contains(ty)
+    }
+
+    /// Every type here.
+    pub fn types(&self) -> BTreeSet<&str> {
+        let callback = (!self.callbacks.is_empty()).then_some(CALLBACK);
+        self.lists
+            .values()
+            .map(String::as_str)
+            .chain(callback)
+            .collect()
+    }
+
+    pub fn declare(&self, found: &Lookups) -> String {
+        let mut out = String::new();
+        if !self.callbacks.is_empty() {
+            _ = writeln!(
+                out,
+                "/// The address of a function of the program.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct {CALLBACK}(pub u32);\n\nimpl {CALLBACK} {{"
+            );
+            for (at, name) in &self.callbacks {
+                let name = name.to_uppercase();
+                _ = writeln!(out, "pub const {name}: Self = Self({at:#x});");
+            }
+            out.push_str("}\n\n");
+        }
+        for (key, ty) in &self.lists {
+            let none = match self.none.contains(ty) {
+                true => "/// No element.\npub const NONE: Self = Self(u32::MAX);\n",
+                false => "",
+            };
+            let index = match found[key].signed {
+                true => "usize::try_from(self.0 as i16).map_err(|_| Outside::Index)",
+                false => "Ok(usize::from(self.0 as u16))",
+            };
+            _ = writeln!(
+                out,
+                "/// Finds an element of `{}::{}`. The low half is its place there.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct {ty}(pub u32);\n\nimpl {ty} {{\n{none}pub fn index(self) -> Result<usize, Outside> {{ {index} }}\n}}\n",
+                key.0, key.1
+            );
+        }
+        out
+    }
+}
+
+/// `TagEntry` as `TagIndex`.
+fn name(element: &str) -> String {
+    format!("{}Index", element.strip_suffix("Entry").unwrap_or(element))
+}
+
+/// The values an expression can end with.
+fn leaves<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let last = |b: &'a Block, out: &mut Vec<&'a Expr>| {
+        if let Some(Stmt::Expr(e, None)) = b.stmts.last() {
+            leaves(e, out);
+        }
+    };
+    match bare(e) {
+        Expr::If(i) => {
+            last(&i.then_branch, out);
+            if let Some((_, other)) = &i.else_branch {
+                leaves(other, out);
+            }
+        }
+        Expr::Block(b) => last(&b.block, out),
+        e => out.push(e),
+    }
+}
+
+/// What a function calls a place that can hold a handle.
+struct Places<'a> {
+    id: u32,
+    /// Inputs, and variables bound once with `let`.
+    names: BTreeSet<String>,
+    /// Fields that are a plain word wherever they occur.
+    words: &'a BTreeSet<String>,
+}
+
+impl<'a> Places<'a> {
+    fn new(id: u32, f: &Owned, words: &'a BTreeSet<String>) -> Self {
+        #[derive(Default)]
+        struct Bound(BTreeMap<String, usize>, BTreeSet<String>);
+        impl<'a> Visit<'a> for Bound {
+            fn visit_pat_ident(&mut self, p: &'a syn::PatIdent) {
+                *self.0.entry(p.ident.to_string()).or_default() += 1;
+            }
+            fn visit_local(&mut self, l: &'a syn::Local) {
+                if let syn::Pat::Ident(p) = &l.pat {
+                    self.1.insert(p.ident.to_string());
+                }
+                visit::visit_local(self, l);
+            }
+        }
+        let mut bound = Bound::default();
+        for (name, _) in &f.inputs {
+            *bound.0.entry(name.clone()).or_default() += 1;
+            bound.1.insert(name.clone());
+        }
+        bound.visit_block(&f.block);
+        let types = locals(f);
+        let names = bound
+            .1
+            .into_iter()
+            .filter(|n| bound.0[n] == 1 && types.get(n).is_some_and(|t| t == "u32"));
+        Self {
+            id,
+            names: names.collect(),
+            words,
+        }
+    }
+
+    fn local(&self, name: &str) -> Option<String> {
+        self.names
+            .contains(name)
+            .then(|| format!("{:08x} {name}", self.id))
+    }
+
+    fn of(&self, e: &Expr) -> Option<String> {
+        match bare(e) {
+            Expr::Path(_) => self.local(&path_name(e)?),
+            Expr::Field(f) => {
+                let syn::Member::Named(name) = &f.member else {
+                    return None;
+                };
+                let name = name.to_string();
+                self.words.contains(&name).then(|| format!(".{name}"))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Places that hold the same kind of value.
+#[derive(Default)]
+struct Classes(BTreeMap<String, String>);
+
+impl Classes {
+    fn find(&self, key: &str) -> String {
+        let mut key = key.to_owned();
+        while let Some(up) = self.0.get(&key) {
+            key.clone_from(up);
+        }
+        key
+    }
+
+    fn join(&mut self, a: &str, b: &str) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.0.insert(a, b);
+        }
+    }
+}
+
+struct Learn<'a> {
+    places: Places<'a>,
+    inputs: &'a BTreeMap<u32, Vec<Option<String>>>,
+    methods: &'a BTreeMap<String, String>,
+    symbols: &'a BTreeMap<String, u32>,
+    classes: &'a mut Classes,
+    functions: &'a BTreeMap<u32, String>,
+    /// Handle type that a place has to have.
+    seeds: &'a mut Vec<(String, String)>,
+}
+
+impl Learn<'_> {
+    fn flow(&mut self, to: Option<String>, e: &Expr) {
+        let Some(to) = to else { return };
+        let mut all = Vec::new();
+        leaves(e, &mut all);
+        for e in all {
+            if let Some(from) = self.places.of(e) {
+                self.classes.join(&from, &to);
+            } else if number(e).is_some_and(|n| self.functions.contains_key(&(n as u32))) {
+                self.seeds.push((to.clone(), CALLBACK.into()));
+            }
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Learn<'_> {
+    fn visit_local(&mut self, l: &'a syn::Local) {
+        visit::visit_local(self, l);
+        if let (syn::Pat::Ident(p), Some(init)) = (&l.pat, &l.init) {
+            self.flow(self.places.local(&p.ident.to_string()), &init.expr);
+        }
+    }
+
+    fn visit_expr(&mut self, e: &'a Expr) {
+        visit::visit_expr(self, e);
+        if let Some(id) = callee(e, self.symbols)
+            && let Expr::Call(c) = e
+            && let Some(inputs) = self.inputs.get(&id)
+        {
+            for (to, arg) in inputs.iter().zip(&c.args) {
+                self.flow(to.clone(), arg);
+            }
+        }
+        match e {
+            Expr::Assign(a) => self.flow(self.places.of(&a.left), &a.right),
+            Expr::Binary(b) if matches!(b.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) => {
+                self.flow(self.places.of(&b.left), &b.right);
+            }
+            Expr::MethodCall(m) if m.args.len() == 1 => {
+                if let Some(ty) = self.methods.get(&m.method.to_string()) {
+                    let mut all = Vec::new();
+                    leaves(&m.args[0], &mut all);
+                    let places = all.into_iter().filter_map(|e| self.places.of(e));
+                    self.seeds.extend(places.map(|p| (p, ty.clone())));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Put<'a> {
+    places: Places<'a>,
+    inputs: &'a BTreeMap<u32, Vec<Option<String>>>,
+    methods: &'a BTreeMap<String, String>,
+    symbols: &'a BTreeMap<String, u32>,
+    types: &'a BTreeMap<String, String>,
+    none: &'a mut BTreeSet<String>,
+    functions: &'a BTreeMap<u32, String>,
+    callbacks: &'a mut BTreeMap<u32, String>,
+}
+
+impl Put<'_> {
+    fn ty(&self, place: Option<String>) -> Option<String> {
+        self.types.get(&place?).cloned()
+    }
+
+    /// Visit what a place is reached through, but leave the place a handle.
+    fn inner(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Field(f) => self.visit_expr_mut(&mut f.base),
+            Expr::Paren(p) => self.inner(&mut p.expr),
+            Expr::Group(g) => self.inner(&mut g.expr),
+            _ => {}
+        }
+    }
+
+    fn last(&mut self, b: &mut Block, ty: &str) {
+        let n = b.stmts.len();
+        for (i, s) in b.stmts.iter_mut().enumerate() {
+            match s {
+                Stmt::Expr(e, None) if i + 1 == n => self.want(e, ty),
+                s => self.visit_stmt_mut(s),
+            }
+        }
+    }
+
+    /// Make a value of type `ty`.
+    fn want(&mut self, e: &mut Expr, ty: &str) {
+        if self.ty(self.places.of(e)).as_deref() == Some(ty) {
+            return self.inner(e);
+        }
+        match e {
+            Expr::Paren(p) => return self.want(&mut p.expr, ty),
+            Expr::Group(g) => return self.want(&mut g.expr, ty),
+            Expr::Block(b) => return self.last(&mut b.block, ty),
+            Expr::If(i) if i.else_branch.is_some() => {
+                self.visit_expr_mut(&mut i.cond);
+                self.last(&mut i.then_branch, ty);
+                return self.want(&mut i.else_branch.as_mut().unwrap().1, ty);
+            }
+            // Leaves the function or the loop.
+            Expr::Return(_) | Expr::Continue(_) | Expr::Break(_) => {
+                return self.visit_expr_mut(e);
+            }
+            _ => {}
+        }
+        let x = quote::format_ident!("{ty}");
+        let at = number(e).map(|n| n as u32);
+        if let Some((at, name)) = at.and_then(|at| self.functions.get_key_value(&at))
+            && ty == CALLBACK
+        {
+            self.callbacks.insert(*at, name.clone());
+            let name = quote::format_ident!("{}", name.to_uppercase());
+            *e = parse_quote!(#x::#name);
+            return;
+        }
+        let none = ty != CALLBACK
+            && (number(e).is_some_and(|n| n as u32 == u32::MAX)
+                || super::flow::text(e).replace(' ', "") == "u32::MAX");
+        if none {
+            self.none.insert(ty.to_owned());
+            *e = parse_quote!(#x::NONE);
+        } else {
+            self.visit_expr_mut(e);
+            *e = parse_quote!(#x(#e));
+        }
+    }
+
+    fn to(&mut self, ty: Option<String>, e: &mut Expr) {
+        match ty {
+            Some(ty) => self.want(e, &ty),
+            None => self.visit_expr_mut(e),
+        }
+    }
+}
+
+impl VisitMut for Put<'_> {
+    fn visit_local_mut(&mut self, l: &mut syn::Local) {
+        let ty = match &l.pat {
+            syn::Pat::Ident(p) => self.ty(self.places.local(&p.ident.to_string())),
+            _ => None,
+        };
+        if let Some(init) = &mut l.init {
+            self.to(ty, &mut init.expr);
+            if let Some((_, other)) = &mut init.diverge {
+                self.visit_expr_mut(other);
+            }
+        }
+    }
+
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        if self.ty(self.places.of(e)).is_some() {
+            self.inner(e);
+            *e = parse_quote!(#e.0);
+            return;
+        }
+        let known = callee(e, self.symbols).and_then(|id| self.inputs.get(&id));
+        match e {
+            Expr::Call(c) if known.is_some() => {
+                for (to, arg) in known.unwrap().iter().zip(&mut c.args) {
+                    self.to(self.ty(to.clone()), arg);
+                }
+            }
+            Expr::Assign(a) => {
+                let ty = self.ty(self.places.of(&a.left));
+                match ty {
+                    Some(_) => self.inner(&mut a.left),
+                    None => self.visit_expr_mut(&mut a.left),
+                }
+                self.to(ty, &mut a.right);
+            }
+            Expr::Binary(b) if matches!(b.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) => {
+                let ty = [&b.left, &b.right].map(|e| self.ty(self.places.of(e)));
+                let ty = ty.into_iter().flatten().next();
+                self.to(ty.clone(), &mut b.left);
+                self.to(ty, &mut b.right);
+            }
+            Expr::MethodCall(m)
+                if m.args.len() == 1 && self.methods.contains_key(&m.method.to_string()) =>
+            {
+                self.visit_expr_mut(&mut m.receiver);
+                let ty = self.methods[&m.method.to_string()].clone();
+                self.want(&mut m.args[0], &ty);
+            }
+            e => visit_mut::visit_expr_mut(self, e),
+        }
+    }
+}
+
+/// Give the words that find elements of the lists in `found` a type.
+pub(super) fn settle(
+    group: &mut BTreeMap<u32, Owned>,
+    symbols: &BTreeMap<String, u32>,
+    found: &Lookups,
+    words: &BTreeSet<String>,
+    functions: &BTreeMap<u32, String>,
+    element: impl Fn(&str, &str) -> String,
+) -> Handles {
+    let named = |name: &str| syn::parse_str::<syn::Ident>(&name.to_uppercase()).is_ok();
+    let functions = functions.iter().filter(|(_, name)| named(name));
+    let functions = &functions.map(|(at, n)| (*at, n.clone())).collect();
+    let mut handles = Handles::default();
+    let mut methods = BTreeMap::new();
+    for (owner, field) in found.keys() {
+        let ty = name(&element(owner, field));
+        let one = singular(field).unwrap();
+        methods.insert(format!("{one}_mut"), ty.clone());
+        methods.insert(one, ty.clone());
+        handles.lists.insert((owner.clone(), field.clone()), ty);
+    }
+    let inputs: BTreeMap<u32, Vec<_>> = group
+        .iter()
+        .map(|(&id, f)| {
+            let places = Places::new(id, f, words);
+            let names = f.inputs.iter().map(|(n, _)| places.local(n));
+            (id, names.collect())
+        })
+        .collect();
+    let (mut classes, mut seeds) = (Classes::default(), Vec::new());
+    for (&id, f) in &*group {
+        Learn {
+            places: Places::new(id, f, words),
+            inputs: &inputs,
+            methods: &methods,
+            symbols,
+            classes: &mut classes,
+            functions,
+            seeds: &mut seeds,
+        }
+        .visit_block(&f.block);
+    }
+    // A class that reaches two lists stays a word.
+    let mut kinds = BTreeMap::<String, BTreeSet<String>>::new();
+    for (place, ty) in seeds {
+        kinds.entry(classes.find(&place)).or_default().insert(ty);
+    }
+    let fields = words.iter().map(|w| format!(".{w}"));
+    let all = group.iter().flat_map(|(&id, f)| {
+        let places = Places::new(id, f, words);
+        let names = places.names.iter().filter_map(|n| places.local(n));
+        names.collect::<Vec<_>>()
+    });
+    let types: BTreeMap<String, String> = fields
+        .chain(all)
+        .filter_map(|place| {
+            let one = kinds.get(&classes.find(&place))?;
+            (one.len() == 1).then(|| (place, one.first().unwrap().clone()))
+        })
+        .collect();
+    for (&id, f) in &mut *group {
+        let places = Places::new(id, f, words);
+        Put {
+            places,
+            inputs: &inputs,
+            methods: &methods,
+            symbols,
+            types: &types,
+            none: &mut handles.none,
+            functions,
+            callbacks: &mut handles.callbacks,
+        }
+        .visit_block_mut(&mut f.block);
+        for ((_, ty), place) in f.inputs.iter_mut().zip(&inputs[&id]) {
+            if let Some(new) = place.as_ref().and_then(|p| types.get(p)) {
+                ty.clone_from(new);
+            }
+        }
+    }
+    let field =
+        |(place, ty): (&String, &String)| Some((place.strip_prefix('.')?.into(), ty.clone()));
+    handles.fields = types.iter().filter_map(field).collect();
+    handles
+}

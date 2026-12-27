@@ -151,7 +151,7 @@ impl VisitMut for Fields<'_> {
 #[derive(Default)]
 pub(super) struct Lookup {
     /// The half has a sign somewhere.
-    signed: bool,
+    pub signed: bool,
     reads: bool,
     changes: bool,
 }
@@ -224,6 +224,7 @@ pub(super) fn lookups(
     }
     let mut found = Lookups::new();
     for f in group.values_mut() {
+        widen(f);
         let owners = f.inputs[..f.owners].iter().map(|(name, ty)| {
             let ty = ty.trim_start_matches('&').trim_start_matches("mut ");
             (name.clone(), ty.to_owned())
@@ -239,8 +240,111 @@ pub(super) fn lookups(
     found
 }
 
+/// `let i = a as u16;` that only ever becomes an index keeps the whole word,
+/// and the index takes the half: `let i = a;` and `i as u16 as usize`.
+fn widen(f: &mut Owned) {
+    struct Halves<'a> {
+        types: &'a BTreeMap<String, String>,
+        found: BTreeSet<String>,
+    }
+    fn strip(e: &mut Expr, types: &BTreeMap<String, String>, change: bool) -> bool {
+        let last = |b: &mut syn::Block| match b.stmts.last_mut() {
+            Some(Stmt::Expr(e, None)) => strip(e, types, change),
+            _ => false,
+        };
+        match e {
+            Expr::Paren(p) => strip(&mut p.expr, types, change),
+            Expr::Block(b) => last(&mut b.block),
+            Expr::If(i) => {
+                last(&mut i.then_branch)
+                    && i.else_branch
+                        .as_mut()
+                        .is_some_and(|(_, e)| strip(e, types, change))
+            }
+            Expr::Cast(c) => {
+                let word = super::surface::type_of(&c.expr, types);
+                let half = super::flow::text(&c.ty) == "u16" && word.as_deref() == Some("u32");
+                if half && change {
+                    *e = (*c.expr).clone();
+                }
+                half
+            }
+            _ => false,
+        }
+    }
+    impl VisitMut for Halves<'_> {
+        fn visit_local_mut(&mut self, l: &mut syn::Local) {
+            visit_mut::visit_local_mut(self, l);
+            let (syn::Pat::Ident(p), Some(init)) = (&l.pat, &mut l.init) else {
+                return;
+            };
+            if p.mutability.is_none() && strip(&mut init.expr, self.types, false) {
+                self.found.insert(p.ident.to_string());
+            }
+        }
+    }
+    struct Index<'a> {
+        types: &'a BTreeMap<String, String>,
+        names: &'a BTreeSet<String>,
+    }
+    impl VisitMut for Index<'_> {
+        fn visit_local_mut(&mut self, l: &mut syn::Local) {
+            visit_mut::visit_local_mut(self, l);
+            if let (syn::Pat::Ident(p), Some(init)) = (&l.pat, &mut l.init)
+                && self.names.contains(&p.ident.to_string())
+            {
+                strip(&mut init.expr, self.types, true);
+            }
+        }
+        fn visit_expr_mut(&mut self, e: &mut Expr) {
+            visit_mut::visit_expr_mut(self, e);
+            if let Expr::Cast(c) = e
+                && path_name(&c.expr).is_some_and(|n| self.names.contains(&n))
+            {
+                let x = &c.expr;
+                c.expr = parse_quote!(#x as u16);
+            }
+        }
+    }
+    let types = locals(f);
+    let mut halves = Halves {
+        types: &types,
+        found: BTreeSet::new(),
+    };
+    halves.visit_block_mut(&mut f.block);
+    // Uses of each name, less those as an index.
+    struct Uses(BTreeMap<String, i32>);
+    impl<'a> syn::visit::Visit<'a> for Uses {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            syn::visit::visit_expr(self, e);
+            if let Expr::Path(_) = e {
+                *self.0.entry(super::flow::text(e)).or_default() += 1;
+            }
+            if let Expr::Cast(c) = e
+                && let Expr::Path(_) = &*c.expr
+                && super::flow::text(&c.ty) == "usize"
+            {
+                *self.0.entry(super::flow::text(&c.expr)).or_default() -= 1;
+            }
+        }
+    }
+    let mut uses = Uses(BTreeMap::new());
+    syn::visit::Visit::visit_block(&mut uses, &f.block);
+    let body = super::flow::text(&f.block);
+    let names = halves.found.into_iter().filter(|n| {
+        // One `let`, and nothing but indices after it.
+        body.matches(&format!("let {n} =")).count() == 1 && uses.0.get(n) == Some(&0)
+    });
+    let names: BTreeSet<_> = names.collect();
+    Index {
+        types: &types,
+        names: &names,
+    }
+    .visit_block_mut(&mut f.block);
+}
+
 /// The types of places, inputs and variables.
-fn locals(f: &Owned) -> BTreeMap<String, String> {
+pub(super) fn locals(f: &Owned) -> BTreeMap<String, String> {
     use syn::visit::{self, Visit};
     struct Locals(BTreeMap<String, String>);
     impl<'a> Visit<'a> for Locals {
@@ -279,19 +383,20 @@ fn half(e: &Expr) -> Option<(&Expr, bool)> {
 }
 
 /// The methods that [lookups] calls.
-pub(super) fn methods(found: &Lookups, element: impl Fn(&str, &str) -> String) -> String {
+pub(super) fn methods(
+    found: &Lookups,
+    handles: &super::handles::Handles,
+    element: impl Fn(&str, &str) -> String,
+) -> String {
     let mut out = String::new();
     for ((owner, field), lookup) in found {
         let one = singular(field).unwrap();
         let ty = element(owner, field);
-        let index = match lookup.signed {
-            true => "usize::try_from(index as i16).map_err(|_| Outside::Index)?",
-            false => "usize::from(index as u16)",
-        };
+        let by_type = &handles.lists[&(owner.clone(), field.clone())];
         let mut method = |name: String, by: &str, at: &str| {
             _ = writeln!(
                 out,
-                "impl {owner} {{\n/// Finds an element by the low half of a word.\npub fn {name}(&{by}self, index: u32) -> Result<&{by}{ty}, Outside> {{ self.{field}.{at}({index}) }}\n}}\n"
+                "impl {owner} {{\npub fn {name}(&{by}self, index: {by_type}) -> Result<&{by}{ty}, Outside> {{ self.{field}.{at}(index.index()?) }}\n}}\n"
             );
         };
         if lookup.reads {

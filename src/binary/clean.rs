@@ -7,11 +7,13 @@ mod context;
 mod emit;
 mod flow;
 mod group;
+mod handles;
 mod kinds;
 mod names;
 mod own;
 mod read;
 mod surface;
+mod tidy;
 mod total;
 mod words;
 use super::image::Image;
@@ -748,7 +750,7 @@ pub fn clean(
             why.is_none_or(|w| w.starts_with("reads a register"))
         });
         let sources = sources.map(|(&id, f)| (id, f.source.clone())).collect();
-        let written = group::group(binding, &sources, &homes)?;
+        let written = group::group(binding, &sources, &homes, names)?;
         for f in &written.functions {
             export.refused.remove(&f.entry);
         }

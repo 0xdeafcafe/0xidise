@@ -1122,8 +1122,9 @@ impl<'a> Walk<'a> {
         // Several kinds with a plain word in each place: any of them will do,
         // as the word is read by kind in the end.
         let plain = found.iter().all(|ty| {
-            uses.iter()
-                .all(|(path, width, _)| reach(ty, path, *width).is_some_and(|f| f.pointee.is_none()))
+            uses.iter().all(|(path, width, _)| {
+                reach(ty, path, *width).is_some_and(|f| f.pointee.is_none())
+            })
         });
         if found.len() > 1
             && !plain

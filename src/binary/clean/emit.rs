@@ -24,6 +24,7 @@ pub(super) struct Emit<'a> {
     pub tables: &'a Tables<'a>,
     pub known: &'a Known,
     pub shared: Option<&'a super::context::Context>,
+    pub handles: Option<&'a super::handles::Handles>,
 }
 
 fn sized(width: u32) -> String {
@@ -67,6 +68,46 @@ impl Emit<'_> {
 
     /// The fields of a type in order, gaps included.
     fn fields(&self, ty: &str) -> Vec<Field> {
+        let mut out = self.plain_fields(ty);
+        for f in out.iter_mut().filter(|f| f.rust == "u32") {
+            if let Some(handle) = self.handles.and_then(|h| h.fields.get(&f.name)) {
+                f.rust.clone_from(handle);
+            }
+        }
+        out
+    }
+
+    /// The code of each kind of tag, and the name of its constant.
+    pub fn groups(&self) -> BTreeMap<u32, String> {
+        let variants: BTreeSet<_> = self.tables.variants.values().flatten().collect();
+        let all = self.tables.owners.originals.iter();
+        all.filter(|(_, ty)| variants.contains(ty))
+            .filter_map(|(original, ty)| {
+                let code = <[u8; 4]>::try_from(original.strip_prefix("tag_")?.as_bytes()).ok()?;
+                let name = format!("{}_GROUP", variant(ty).to_uppercase());
+                Some((u32::from_be_bytes(code), name))
+            })
+            .collect()
+    }
+
+    /// Fields that are a plain word in every type that has them.
+    pub fn words(&self) -> BTreeSet<String> {
+        let types = self.types();
+        let types = types
+            .iter()
+            .filter(|ty| !self.tables.variants.contains_key(*ty));
+        let all: Vec<_> = types.flat_map(|ty| self.fields(ty)).collect();
+        let (words, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| f.rust == "u32");
+        let others: BTreeSet<_> = others.into_iter().map(|f| f.name).collect();
+        let words = words.into_iter().map(|f| f.name);
+        words.filter(|name| !others.contains(name)).collect()
+    }
+
+    fn is_handle(&self, ty: &str) -> bool {
+        self.handles.is_some_and(|h| h.is(ty))
+    }
+
+    fn plain_fields(&self, ty: &str) -> Vec<Field> {
         let mut out = Vec::new();
         let own: Vec<_> = self
             .tables
@@ -139,10 +180,10 @@ impl Emit<'_> {
     }
 
     /// Every program type inside another.
-    fn inside(rust: &str) -> Vec<String> {
+    fn inside(&self, rust: &str) -> Vec<String> {
         rust.split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
-            .filter(|w| !["Vec", "Box"].contains(w))
+            .filter(|w| !["Vec", "Box"].contains(w) && !self.is_handle(w))
             .map(str::to_owned)
             .collect()
     }
@@ -169,7 +210,7 @@ impl Emit<'_> {
                 work.extend(m.result.clone());
             }
             for f in self.fields(&ty) {
-                work.extend(Self::inside(&f.rust));
+                work.extend(self.inside(&f.rust));
             }
         }
         seen
@@ -313,11 +354,11 @@ impl Emit<'_> {
         let shared = shared.map(|c| format!("{}: &mut {}", super::context::NAME, c.name));
         let args = f.inputs.iter().skip(own);
         let args = args.map(|(name, ty)| match &f.answer {
-                Answer::Object { root, .. } if root == name => {
-                    format!("{name}: {}", ty.replacen('&', "&'a ", 1))
-                }
-                _ => format!("{name}: {ty}"),
-            });
+            Answer::Object { root, .. } if root == name => {
+                format!("{name}: {}", ty.replacen('&', "&'a ", 1))
+            }
+            _ => format!("{name}: {ty}"),
+        });
         let args: Vec<_> = shared.into_iter().chain(args).collect();
         let skip = usize::from(answer.is_some());
         let outs = f.results.iter().skip(skip).cloned();
@@ -354,12 +395,20 @@ impl Emit<'_> {
             }
             Numbers(&mut literals).visit_block(&f.block);
         }
+        literals.extend(self.groups().into_keys());
         let literals: Vec<_> = literals.into_iter().collect();
         let ascii = |n: &u32| n.to_be_bytes().iter().all(u8::is_ascii_alphanumeric);
         let groups: Vec<_> = literals.iter().filter(|n| ascii(n)).collect();
         _ = writeln!(out, "const LITERALS: &[u32] = &{literals:?};");
         _ = writeln!(out, "const GROUPS: &[u32] = &{groups:?};");
         let out = &mut out;
+        let handles = self.handles.map(super::handles::Handles::types);
+        for ty in handles.into_iter().flatten() {
+            _ = writeln!(
+                out,
+                "impl Layout for {ty} {{ const SIZE: u32 = 4; fn random(r: &mut Rng) -> Self {{ Self(Layout::random(r)) }} fn store(&self, m: &mut Mem, at: u32) {{ self.0.store(m, at); }} }}"
+            );
+        }
         let mut objects = Vec::new();
         for ty in self.types() {
             if self.is_trait(&ty) {
@@ -471,7 +520,7 @@ impl Emit<'_> {
                 }
                 let linked = f.rust.starts_with(|c: char| c.is_ascii_uppercase())
                     && {
-                        let inner = Self::inside(&f.rust);
+                        let inner = self.inside(&f.rust);
                         !f.rust.starts_with("Vec<")
                             && !matches!(self.tables.owners.types.get(&ty).and_then(|o| o
                             .fields
@@ -588,6 +637,7 @@ impl Emit<'_> {
                 "u32" => format!("{raw_name}"),
                 "f32" => format!("f32::from_bits({raw_name})"),
                 "bool" => format!("{raw_name} as u8 != 0"),
+                ty if self.is_handle(ty) => format!("{ty}({raw_name})"),
                 ty => format!("{raw_name} as {ty}"),
             });
         }

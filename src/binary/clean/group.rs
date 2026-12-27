@@ -1,16 +1,19 @@
 //! Write a closed group on the program's own types, with a crate that replays
 //! it against the lifted code.
 
-use super::{Binding, Clean, Export, absent, context, emit, flow, kinds, own, surface, total};
+use super::{
+    Binding, Clean, Export, absent, context, emit, flow, handles, kinds, own, surface, tidy, total,
+};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// `sources` holds the lifted function of each entry, `homes` its module and
-/// name.
+/// name. `program` has the names of all functions.
 pub(super) fn group(
     binding: &Binding,
     sources: &BTreeMap<u32, String>,
     homes: &BTreeMap<u32, (String, String)>,
+    program: &BTreeMap<u32, String>,
 ) -> Result<Export, String> {
     let mut export = Export::default();
     let mut raw = BTreeMap::new();
@@ -62,6 +65,7 @@ pub(super) fn group(
         tables: &tables,
         known: &known,
         shared: None,
+        handles: None,
     };
     total::settle(&mut good, &symbols, &emit.lengths(), &emit.kinds());
     let readers = kinds::settle(&mut good, &emit.kinds(), |kind, field| {
@@ -70,14 +74,29 @@ pub(super) fn group(
     let found = context::lookups(&mut good, |types, e| {
         surface::type_of(e, types).as_deref() == Some("u32")
     });
+    let handles = handles::settle(
+        &mut good,
+        &symbols,
+        &found,
+        &emit.words(),
+        program,
+        |owner, field| emit.element(owner, field),
+    );
     let shared = context::settle(&mut good, &symbols);
     good.values_mut().for_each(context::once);
+    good.values_mut().for_each(tidy::settle);
+    let groups = tidy::groups(&mut good, &emit.groups());
     let emit = emit::Emit {
         shared: shared.as_ref(),
+        handles: Some(&handles),
         ..emit
     };
     let mut owners = emit.owners(good.values().any(|f| f.stops));
-    owners.push_str(&context::methods(&found, |owner, field| emit.element(owner, field)));
+    owners.push_str(&groups);
+    owners.push_str(&handles.declare(&found));
+    owners.push_str(&context::methods(&found, &handles, |owner, field| {
+        emit.element(owner, field)
+    }));
     let noted = owners.clone() + &kinds::methods(&readers, true);
     owners.push_str(&kinds::methods(&readers, false));
     let mut list = String::new();
