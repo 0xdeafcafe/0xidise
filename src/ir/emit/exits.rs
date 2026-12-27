@@ -4,7 +4,7 @@
 //! Guards in a row that do the same become one.
 //!
 //! As in [flat](super::flat), whole lines move and no name changes its meaning.
-use super::flat::{bound, finish, flat_text, height, left, print, size, test, uses};
+use super::flat::{bound, finish, flat_text, height, inside, left, print, size, test, uses};
 use super::nest::{Node, contained, tree};
 use Node::{If, Line, Opaque};
 
@@ -17,6 +17,8 @@ pub struct Exits {
     pub ladders: usize,
     /// Loops that the rest of the function moved out of.
     pub loops: usize,
+    /// Nested branches that got a block of their own to leave.
+    pub apart: usize,
     /// Guards joined with the one before.
     pub joined: usize,
 }
@@ -127,7 +129,13 @@ fn block(nodes: Vec<Node>, count: &mut Exits) -> Vec<Node> {
                         count.joined += 1;
                         *out.last_mut().unwrap() = both;
                     }
-                    None => out.push(node),
+                    None => match apart(&node).filter(|_| n + 1 < total) {
+                        Some(node) => {
+                            count.apart += 1;
+                            out.push(node);
+                        }
+                        None => out.push(node),
+                    },
                 }
             }
             Opaque(parts, close) => {
@@ -250,10 +258,30 @@ fn labelled(nodes: &[Node], label: &str) -> bool {
     })
 }
 
+/// Nested branches that more lines follow, as a block that each arm leaves.
+fn apart(node: &Node) -> Option<Node> {
+    let before = height(std::slice::from_ref(node));
+    if before < 3 || !contained(node, false) {
+        return None;
+    }
+    let label = unused(std::slice::from_ref(node), "arms");
+    let body = inside(vec![node.clone()], &label);
+    (height(&body) + 1 < before).then(|| Opaque(vec![(format!("{label}: {{"), body)], "}".into()))
+}
+
 /// `let x = if a { v } else { ...; if b { .. } else { .. } };`
 fn ladder(parts: &[(String, Vec<Node>)], close: &str) -> Option<Node> {
-    let (head, _) = parts.first()?;
-    if close != "};" || parts.last()?.0 != "} else {" {
+    let (head, first) = parts.first()?;
+    if close != "};" {
+        return None;
+    }
+    // `let x = { ...; if a { v } else { .. } };`
+    if let Some(names) = (head.strip_prefix("let ")).and_then(|h| h.strip_suffix(" = {")) {
+        let (whole, before) = first.split_last()?;
+        let safe = before.iter().all(|n| contained(n, false));
+        return safe.then(|| opened_value(names, before, whole))?;
+    }
+    if parts.last()?.0 != "} else {" {
         return None;
     }
     let (names, condition) = head
@@ -277,23 +305,37 @@ fn ladder(parts: &[(String, Vec<Node>)], close: &str) -> Option<Node> {
         yes: parts[0].1.clone(),
         no: rest,
     };
-    let before = height(std::slice::from_ref(&whole));
-    // An unlabelled jump may not cross a labelled block.
-    if before < 2 || condition.starts_with("let ") || !contained(&whole, false) {
-        return None;
-    }
-    let nodes = [whole];
-    // Emitted labels are never plain numbers of this one.
-    let mut label = "'value".to_owned();
+    opened_value(names, &[], &whole)
+}
+
+/// A label that nothing in these nodes uses yet.
+fn unused(nodes: &[Node], stem: &str) -> String {
+    let mut label = format!("'{stem}");
     let mut number = 2;
-    while labelled(&nodes, &label) {
-        label = format!("'value_{number}");
+    while labelled(nodes, &label) {
+        label = format!("'{stem}_{number}");
         number += 1;
     }
-    let [whole] = nodes;
-    let mut body = Vec::new();
-    steps(whole, &label, &mut body)?;
-    // The block itself costs one level.
+    label
+}
+
+/// Bind `names` to a labelled block: the lines `first`, then `whole` in steps.
+fn opened_value(names: &str, first: &[Node], whole: &Node) -> Option<Node> {
+    let If { condition, .. } = whole else {
+        return None;
+    };
+    let before = height(std::slice::from_ref(whole));
+    // An unlabelled jump may not cross a labelled block.
+    if before < 2 || condition.starts_with("let ") || !contained(whole, false) {
+        return None;
+    }
+    let mut body = first.to_vec();
+    body.push(whole.clone());
+    let label = unused(&body, "value");
+    body.pop();
+    steps(whole.clone(), &label, &mut body)?;
+    // The block itself costs one level, unless it was there already.
+    let before = before.max(height(first)) + usize::from(!first.is_empty());
     if height(&body) >= before {
         return None;
     }
@@ -626,6 +668,104 @@ Ok(b)",
     }
 
     #[test]
+    fn a_ladder_with_lines_after_it_gets_a_block_to_leave() {
+        let new = lowered(
+            "\
+let mut s = 0u32;
+if a == 0u32 {
+    s = 1u32;
+} else {
+    let b = g(a);
+    if b == 1u32 {
+        s = 2u32;
+    } else {
+        let c = h(b);
+        if c == 2u32 {
+            s = 3u32;
+        } else {
+            k(c);
+            if c == 4u32 {
+                m(c);
+            }
+        }
+    }
+}
+n(s);
+s",
+        );
+        assert_eq!(
+            new,
+            "\
+let mut s = 0u32;
+'arms: {
+    if a == 0u32 {
+        s = 1u32;
+        break 'arms;
+    }
+    let b = g(a);
+    if b == 1u32 {
+        s = 2u32;
+        break 'arms;
+    }
+    let c = h(b);
+    if c == 2u32 {
+        s = 3u32;
+        break 'arms;
+    }
+    k(c);
+    if c == 4u32 {
+        m(c);
+    }
+}
+n(s);
+s
+"
+        );
+    }
+
+    #[test]
+    fn a_value_block_with_lines_before_its_branches_is_opened() {
+        let new = lowered(
+            "\
+let b = {
+    let c = g(a);
+    if c == 0u32 {
+        h(c);
+        1u32
+    } else {
+        let d = h(c);
+        if d == 1u32 {
+            k(d);
+            2u32
+        } else {
+            d
+        }
+    }
+};
+b",
+        );
+        assert_eq!(
+            new,
+            "\
+let b = 'value: {
+    let c = g(a);
+    if c == 0u32 {
+        h(c);
+        break 'value 1u32;
+    }
+    let d = h(c);
+    if d != 1u32 {
+        break 'value d;
+    }
+    k(d);
+    2u32
+};
+b
+"
+        );
+    }
+
+    #[test]
     fn a_chain_inside_a_value_is_opened_like_nested_branches() {
         let new = lowered(
             "\
@@ -749,6 +889,42 @@ d
         ] {
             assert!(!lowered(text).contains('\''), "{}", lowered(text));
             assert!(lowered(text).contains("loop {"), "{}", lowered(text));
+        }
+    }
+}
+
+#[cfg(test)]
+mod export {
+    /// OXIDISE_EXPORT=dir OXIDISE_TO=dir cargo test exits_of_an_export -- --ignored
+    /// Take these steps in an export that is already on disk, to measure them.
+    #[test]
+    #[ignore = "needs an export"]
+    fn exits_of_an_export() {
+        let dir = std::path::PathBuf::from(std::env::var("OXIDISE_EXPORT").unwrap());
+        let to = std::path::PathBuf::from(std::env::var("OXIDISE_TO").unwrap());
+        let index = std::fs::read_to_string(dir.join("index.tsv")).unwrap();
+        let paths: std::collections::BTreeSet<_> = (index.lines().skip(1))
+            .map(|l| l.split('\t').nth(3).unwrap())
+            .collect();
+        for path in paths {
+            let text = std::fs::read_to_string(dir.join(path)).unwrap();
+            let mut out = String::with_capacity(text.len());
+            let mut function = String::new();
+            for line in text.split_inclusive('\n') {
+                if function.is_empty() && !line.starts_with("pub fn ") {
+                    out.push_str(line);
+                    continue;
+                }
+                function.push_str(line);
+                if line.trim_end() == "}" {
+                    let new = super::apply(&function).map(|(new, _)| new);
+                    out.push_str(new.as_ref().unwrap_or(&function));
+                    function.clear();
+                }
+            }
+            let path = to.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, out).unwrap();
         }
     }
 }

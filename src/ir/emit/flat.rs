@@ -576,6 +576,11 @@ pub(super) fn print(nodes: &[Node], depth: usize, out: &mut String) {
     write(nodes, depth, out, &mut Flattened::default());
 }
 
+/// The body of a block with this label, where the last branches leave it early.
+pub(super) fn inside(nodes: Vec<Node>, label: &str) -> Vec<Node> {
+    flat(nodes, End::Label(label), true, &mut Flattened::default())
+}
+
 /// The text alone, for another pass.
 pub(super) fn flat_text(source: &str) -> Option<String> {
     apply(source, true).map(|(text, _)| text)
