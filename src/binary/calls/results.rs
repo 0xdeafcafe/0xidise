@@ -2,7 +2,7 @@
 //! register that the function does not return can be left out.
 use super::{Batch, switch};
 use crate::binary::{discover::Discovery, image::Image, lift};
-use iced_x86::{Code, InstructionInfoFactory, OpAccess};
+use iced_x86::{Code, FlowControl, Instruction, InstructionInfoFactory, OpAccess};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -57,14 +57,8 @@ pub(super) fn called_from_unknown_code(
     out
 }
 
-/// One row per register of every function, in address order.
-pub(super) fn report(
-    d: &Discovery,
-    image: &Image<'_>,
-    batch: &Batch,
-    bodies: &BTreeMap<u32, Body>,
-    restored: &BTreeMap<u32, BTreeSet<&'static str>>,
-) -> String {
+/// Number of converted functions that call each one directly.
+pub(super) fn callers(batch: &Batch) -> BTreeMap<u32, u32> {
     let mut callers = BTreeMap::<u32, u32>::new();
     for f in batch.functions.values() {
         let mut callees = Vec::new();
@@ -73,6 +67,61 @@ pub(super) fn report(
             *callers.entry(callee).or_default() += 1;
         }
     }
+    callers
+}
+
+/// One row per register of every function, in address order.
+/// Code of a function, with the private arms of its jump tables. The flag says
+/// that a jump through a table has cases nobody could list.
+pub(super) fn body(d: &Discovery, image: &Image<'_>, id: u32) -> (Vec<Instruction>, bool) {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![id];
+    let mut out = Vec::new();
+    let mut unknown = false;
+    while let Some(pc) = work.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        let known = d.code.get(&pc).copied();
+        let Some(i) = known.or_else(|| switch::decode(image, pc)) else {
+            unknown = true;
+            continue;
+        };
+        out.push(i);
+        let mut budget = 65536;
+        if let Some(table) = switch::table(image, &i, &mut budget) {
+            work.extend(table.cases);
+        } else if i.is_jmp_near_indirect() && i.memory_index_scale() == 4 {
+            let base = i.memory_displacement32();
+            match switch::private_cases(image, id, base, &mut budget) {
+                Some(cases) => work.extend(cases),
+                None => unknown = true,
+            }
+        }
+        if lift::direct_branch(&i) {
+            work.push(i.near_branch32());
+        }
+        if !matches!(
+            i.flow_control(),
+            FlowControl::Return
+                | FlowControl::UnconditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::Exception
+        ) {
+            work.push(i.next_ip32());
+        }
+    }
+    (out, unknown)
+}
+
+pub(super) fn report(
+    d: &Discovery,
+    image: &Image<'_>,
+    batch: &Batch,
+    bodies: &BTreeMap<u32, Body>,
+    restored: &BTreeMap<u32, BTreeSet<&'static str>>,
+) -> String {
+    let callers = callers(batch);
     let open: BTreeSet<u32> = (batch.indirect_sites.iter())
         .filter(|&(_, &n)| n == lift::transfer::OPEN_CLEANUP)
         .map(|(&(id, _), _)| id)
@@ -127,19 +176,11 @@ fn written(
     info: &mut InstructionInfoFactory,
 ) -> BTreeSet<&'static str> {
     let mut out = BTreeSet::new();
-    let reach = crate::binary::regions::reach(image, &d.code, vec![id]);
-    for pc in reach {
-        let decoded;
-        let i = match d.code.get(&pc) {
-            Some(i) => i,
-            None => match switch::decode(image, pc) {
-                Some(i) => {
-                    decoded = i;
-                    &decoded
-                }
-                None => return ORDER.into(),
-            },
-        };
+    let (code, unknown) = body(d, image, id);
+    if unknown {
+        return ORDER.into();
+    }
+    for i in &code {
         if i.is_call_near() || i.is_call_near_indirect() {
             match bodies.get(&i.near_branch32()) {
                 Some(b) if i.code() == Code::Call_rel32_32 => out.extend(&b.changed),

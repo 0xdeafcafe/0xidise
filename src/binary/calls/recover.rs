@@ -27,6 +27,8 @@ struct Trial {
     choices: Vec<Vec<u32>>,
 }
 
+type Before = (Option<BTreeMap<u32, Site>>, Option<(u8, u8)>);
+
 fn restore<T>(map: &mut BTreeMap<u32, T>, id: u32, value: Option<T>) {
     match value {
         Some(value) => map.insert(id, value),
@@ -43,6 +45,12 @@ pub(super) struct Recovery {
     /// Lanes that a caller reads after calling each function.
     pub lanes: BTreeMap<u32, u32>,
     refused: BTreeSet<u32>,
+    /// Lanes asked for only because unknown code may call the function.
+    vouched: BTreeMap<u32, u32>,
+    /// Lanes of that kind that some return cannot supply.
+    unproven: BTreeMap<u32, u32>,
+    /// Sites and x87 contracts from before the first such lane.
+    before: BTreeMap<u32, Before>,
     /// Contracts of functions before a caller asked for other x87 results.
     asked: BTreeMap<u32, Option<(u8, u8)>>,
     /// Functions that were asked once. Their answer stands.
@@ -84,6 +92,51 @@ impl Recovery {
     pub fn original(&mut self, id: u32, reason: &'static str) -> &'static str {
         self.contracts.remove(&id);
         self.first.get(&id).copied().unwrap_or(reason)
+    }
+
+    /// Ask for lanes that no direct caller needs. A lane that cannot be
+    /// supplied is given up alone, and the function keeps its other results.
+    pub fn vouch(&mut self, id: u32, lanes: u32) -> bool {
+        let known = self.lanes.get(&id).copied().unwrap_or(0);
+        let given_up = self.unproven.get(&id).copied().unwrap_or(0);
+        let lanes = lanes & !known & !given_up;
+        if lanes == 0 || self.refused.contains(&id) {
+            return false;
+        }
+        let states = self.states.get(&id).cloned();
+        let contract = self.contracts.get(&id).copied();
+        self.before.entry(id).or_insert((states, contract));
+        self.lanes.insert(id, known | lanes);
+        *self.vouched.entry(id).or_default() |= lanes;
+        self.changed.insert(id);
+        true
+    }
+
+    fn give_up(&mut self, id: u32, lanes: u32) -> bool {
+        let Some(vouched) = self.vouched.get_mut(&id) else {
+            return false;
+        };
+        let lanes = lanes & *vouched;
+        *vouched &= !lanes;
+        if lanes != 0 {
+            *self.unproven.entry(id).or_default() |= lanes;
+            *self.lanes.entry(id).or_default() &= !lanes;
+        }
+        lanes != 0
+    }
+
+    /// The function no longer converts. Go back to its form without the lanes
+    /// that only unknown code could read.
+    pub fn withdraw(&mut self, id: u32) -> bool {
+        if !self.give_up(id, u32::MAX) {
+            return false;
+        }
+        self.restart(id);
+        if let Some((states, contract)) = self.before.remove(&id) {
+            restore(&mut self.states, id, states);
+            restore(&mut self.contracts, id, contract);
+        }
+        true
     }
 
     fn site(&mut self, id: u32, pc: u32) -> &mut Site {
@@ -132,19 +185,39 @@ impl Recovery {
         let mut pending = false;
         let mut failed = missing == 0;
         let mut host = None;
+        let flow = cx.fetch(code, cx.pc).map(|i| i.flow_control());
+        let vouched = match flow {
+            Some(FlowControl::Return) => self.vouched.get(&id).copied().unwrap_or(0),
+            _ => 0,
+        };
+        let mut gone = 0;
         for reg in 0..8 {
             let Loss { pc, reg: from } = cx.lost.xmm[reg];
             // Ask for the register that held the value at the call.
-            let lanes = (missing >> (4 * reg) & 0xf) << (4 * from);
+            let wanted = missing & 0xf << (4 * reg);
+            let lanes = (wanted >> (4 * reg)) << (4 * from);
             if lanes == 0 {
                 continue;
             }
+            // No direct caller needs any of these.
+            let optional = wanted & !vouched == 0;
             if pc == 0 || cx.is_import(code, pc) {
                 failed = true;
+                gone |= wanted;
             } else if let Some(target) = cx.linked_at(code, pc) {
                 let known = self.lanes.get(&target).copied().unwrap_or(0);
                 if lanes & !cx.returned_lanes(target) == 0 {
                     failed = true;
+                    gone |= wanted;
+                } else if optional {
+                    if self.vouch(target, lanes) {
+                        pending = true;
+                    }
+                    let known = self.lanes.get(&target).copied().unwrap_or(0);
+                    if lanes & !known != 0 {
+                        failed = true;
+                        gone |= wanted;
+                    }
                 } else if self.refused.contains(&target) || (self.frozen && lanes & !known != 0) {
                     host = Some((pc, target));
                 } else {
@@ -154,7 +227,10 @@ impl Recovery {
                 }
             } else {
                 let site = self.site(id, pc);
-                failed |= site.xmm;
+                if site.xmm {
+                    failed = true;
+                    gone |= wanted;
+                }
                 site.xmm = true;
                 progress = true;
             }
@@ -170,7 +246,9 @@ impl Recovery {
                 None => Step::Stuck,
             };
         }
-        let flow = cx.fetch(code, cx.pc).map(|i| i.flow_control());
+        if self.give_up(id, gone & vouched) {
+            return if pending { Step::Later } else { Step::Retry };
+        }
         if flow == Some(FlowControl::Return) && self.lanes.remove(&id).is_some() {
             // Some exit has no value to return. Keep the original signature.
             self.refused.insert(id);
