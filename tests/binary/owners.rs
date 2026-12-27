@@ -180,7 +180,9 @@ fn each_access_names_its_rule_and_disagreeing_types_are_listed() {
     assert!(*address);
     assert!(value.starts_with("00001020"), "{:?}", report.conflicts);
     assert!(
-        first.starts_with("Item < ") && second.starts_with("Label < "),
+        first.starts_with("Item < ")
+            && second.starts_with("Label < ")
+            && second.contains(" in Item+0"),
         "{first}\n{second}"
     );
     let text = report.accesses_tsv();

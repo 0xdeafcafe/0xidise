@@ -1077,13 +1077,16 @@ impl Solver<'_> {
     fn chain(&mut self, rules: &[Dense], nodes: &[Node], mut node: u32, mut ty: u32) -> String {
         let mut out = self.names[ty as usize].clone();
         let mut seen = BTreeSet::new();
-        while seen.insert(node) && seen.len() <= 12 {
+        while seen.insert(node) && seen.len() <= 24 {
             write!(out, " < {}", nodes[node as usize].describe()).unwrap();
             let Some((held, _)) = self.facts[node as usize] else {
                 break;
             };
             if held != ty {
                 write!(out, " in {}", self.names[held as usize]).unwrap();
+                if let Some(offset) = self.crossed(rules, node, held, ty) {
+                    write!(out, "+{offset}").unwrap();
+                }
                 ty = held;
             }
             let Some(n) = self.why[node as usize] else {
@@ -1096,6 +1099,18 @@ impl Solver<'_> {
             node = from;
         }
         out
+    }
+
+    /// Offset of the declared field that turns one type into the other.
+    fn crossed(&self, rules: &[Dense], node: u32, held: u32, ty: u32) -> Option<u32> {
+        let (record, start) = self.place(held);
+        let (record, ty) = (&self.names[record as usize], &self.names[ty as usize]);
+        let mut fields =
+            (self.dependents[node as usize].iter()).filter_map(|&n| match rules[n as usize] {
+                Dense::Field(from, offset, _) if from == node => Some(start.wrapping_add(offset)),
+                _ => None,
+            });
+        fields.find(|&at| self.table.pointee(record, at).as_ref() == Some(ty))
     }
 
     /// Keep the first two ways that disagree about a node.

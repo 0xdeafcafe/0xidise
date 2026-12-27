@@ -880,7 +880,6 @@ impl Table {
         })
     }
 
-    /// Let signatures and this table share one set of types.
     /// Let signatures and this table share one set of types. An owner of a
     /// symbol type must use the name that the signatures gave it. An extended
     /// owner takes that name, since the program never names its extensions.
