@@ -1387,3 +1387,30 @@ fn what_callers_pass_decides_which_parameter_is_in_a_register() {
         assert!(text.contains(row), "{row}{text}");
     }
 }
+
+#[test]
+fn a_row_can_type_a_parameter_that_the_symbol_leaves_open() {
+    let mut image = caller(&[], &[]);
+    // mov eax,[esp+4]; mov eax,[eax+12]; ret
+    let code = [0x8b, 0x44, 0x24, 4, 0x8b, 0x40, 12, 0xc3];
+    image[0x100..0x108].copy_from_slice(&code);
+    let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let header = "entry\targument\ttype\n";
+    let run = |row: &str| {
+        let mut owners = owners.clone();
+        owners.add_parameters(&format!("{header}{row}")).unwrap();
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        let rows = ROWS.replace("struct s_cart *", "void *");
+        let signatures = Some(signatures::Table::from_tsv(&rows).unwrap());
+        let t =
+            translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+        t.unwrap().graph.owners.unwrap().accesses_tsv()
+    };
+    assert!(run("00001000\t1\tCart\n").contains("00001000\tCart\t12\t4\tr\t"));
+    assert!(!run("00001000\t2\tCart\n").contains("\tCart\t"));
+    for wrong in ["00001000\t0\tCart\n", "00001000\teax\tNone\n"] {
+        let wrong = format!("{header}{wrong}");
+        assert!(owners.clone().add_parameters(&wrong).is_err());
+    }
+}

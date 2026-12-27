@@ -3,7 +3,7 @@
 //! leave out one that is never read. The types that reach the places tell
 //! which ways are wrong.
 use super::flow::Node;
-use crate::signatures::{Arrangement, Place, Shape};
+use crate::signatures::{Arrangement, Shape};
 
 /// What the symbol says a place holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,13 +31,7 @@ pub(super) fn ways(
             (None, _) => Content::Number,
         };
         let mut way: Way = (arrangement.iter())
-            .map(|(place, shape)| {
-                let node = match *place {
-                    Place::Register(i) => Node::Register(id, i),
-                    Place::Stack(n) => Node::Stack(id, n),
-                };
-                (node, held(shape))
-            })
+            .map(|(place, shape)| (Node::parameter(id, *place), held(shape)))
             .collect();
         way.sort_by_key(|(node, _)| *node);
         // Two parameters of one type can change places without a difference.
@@ -75,6 +69,7 @@ pub(super) fn settled(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signatures::Place;
 
     #[test]
     fn only_a_place_that_all_remaining_ways_agree_on_is_settled() {

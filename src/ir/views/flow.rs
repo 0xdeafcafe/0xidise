@@ -414,10 +414,7 @@ impl Flow {
 
     /// A symbol says the parameter is something else than a known record.
     pub fn close(&mut self, place: &crate::signatures::Place) {
-        self.closed.insert(match *place {
-            crate::signatures::Place::Register(i) => Node::Register(self.id, i),
-            crate::signatures::Place::Stack(n) => Node::Stack(self.id, n),
-        });
+        self.closed.insert(Node::parameter(self.id, *place));
     }
 
     /// The symbol's parameters can be in several places.
@@ -1493,6 +1490,13 @@ impl Origin {
 }
 
 impl Node {
+    pub(super) fn parameter(id: u32, place: crate::signatures::Place) -> Self {
+        match place {
+            crate::signatures::Place::Register(i) => Node::Register(id, i),
+            crate::signatures::Place::Stack(n) => Node::Stack(id, n),
+        }
+    }
+
     fn describe(self) -> String {
         match self {
             Node::Base(b) if b.1 < DERIVED => b.name(),
@@ -1544,6 +1548,8 @@ struct Solver<'a> {
     members: BTreeSet<&'a str>,
     /// Parameters whose place the types that reach them decided.
     settled: BTreeSet<u32>,
+    /// Parameters that a row of the table gives a type.
+    listed: BTreeSet<u32>,
 }
 
 /// Give a pointer that a loop moves on the type of an element that is some
@@ -2401,6 +2407,7 @@ impl Solver<'_> {
                 Some(Dense::Within(..)) => "offset",
                 Some(Dense::Indexed(..)) => "global",
                 Some(Dense::Same(from, _)) if self.settled.contains(from) => "chosen",
+                Some(Dense::Same(from, _)) if self.listed.contains(from) => "listed",
                 Some(Dense::Same(from, _)) => match nodes[*from as usize] {
                     Node::Register(..) | Node::Stack(..) => "argument",
                     Node::Result(..) => "result",
@@ -2651,8 +2658,12 @@ impl Flow {
                     .map(|at| (Node::Global(at), "DataArray")),
             )
             .chain(elements.iter().map(|(b, ty)| (Node::Base(*b), *ty)))
+            .chain((table.parameters()).map(|(id, place, ty)| (Node::parameter(id, place), ty)))
             .chain([(Node::Base(FRAME), FRAME_TYPE)])
             .map(|(node, ty)| (dense(node), ty, true))
+            .collect();
+        let listed = (table.parameters())
+            .map(|(id, place, _)| dense(Node::parameter(id, place)))
             .collect();
         // What the code returns can speak against a symbol.
         let declared: Vec<_> = (self.declared.iter())
@@ -2690,6 +2701,7 @@ impl Flow {
             ends,
             members: table.members(),
             settled: BTreeSet::new(),
+            listed,
         };
         for (n, rule) in rules.iter().enumerate() {
             let mut on = |node: u32| solver.dependents[node as usize].push(n as u32);

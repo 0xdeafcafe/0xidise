@@ -56,7 +56,7 @@ impl Shape {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
     /// Index in the lifter's register order: EAX, ECX, EDX and so on.
     Register(usize),

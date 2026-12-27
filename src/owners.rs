@@ -3,6 +3,7 @@
 //! on the named type. The table never guesses: an access outside a declared
 //! field, or of another width, is refused with a [Reject].
 use crate::ir::Type;
+use crate::signatures::Place as Argument;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -400,6 +401,8 @@ pub struct Table {
     references: BTreeMap<(String, u32), Option<String>>,
     /// Record that a field holds the offset of, from the start of its own.
     parts: BTreeMap<(String, u32), String>,
+    /// Records that parameters point to, where no symbol says so.
+    parameters: BTreeMap<(u32, Argument), String>,
     /// Tag group to the type at the start of such a tag.
     groups: BTreeMap<String, String>,
     /// Type, listed name and used name of each field whose name reads as one
@@ -586,6 +589,9 @@ impl Table {
         if dir.join("ref-groups.tsv").exists() && dir.join("tag-groups.tsv").exists() {
             table.add_groups(&read("ref-groups.tsv")?, &read("tag-groups.tsv")?)?;
         }
+        if dir.join("parameter-types.tsv").exists() {
+            table.add_parameters(&read("parameter-types.tsv")?)?;
+        }
         if dir.join("self-offsets.tsv").exists() {
             table.add_parts(&read("self-offsets.tsv")?)?;
         }
@@ -616,6 +622,40 @@ impl Table {
             }
         }
         Ok(())
+    }
+
+    /// Read `parameter-types.tsv`: the record that a parameter points to. A
+    /// parameter is a register, or a stack word counted from one.
+    pub fn add_parameters(&mut self, text: &str) -> Result<(), String> {
+        let header = ["entry", "argument", "type"];
+        for (n, [entry, argument, ty]) in rows("parameter-types.tsv", text, header)? {
+            let fail = |why: String| format!("parameter-types.tsv line {n}: {why}");
+            let id = u32::from_str_radix(entry, 16)
+                .map_err(|_| fail(format!("invalid entry {entry:?}")))?;
+            let register = (crate::signatures::REGISTERS.iter())
+                .position(|name| name.eq_ignore_ascii_case(argument))
+                .map(Argument::Register);
+            let word = argument
+                .parse()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(Argument::Stack);
+            let place = register
+                .or(word)
+                .ok_or_else(|| fail(format!("invalid argument {argument:?}")))?;
+            if !self.types.contains_key(ty) {
+                return Err(fail(format!("unknown type {ty:?}")));
+            }
+            if self.parameters.insert((id, place), ty.to_owned()).is_some() {
+                return Err(fail(format!("{entry} {argument} is there twice")));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parameters(&self) -> impl Iterator<Item = (u32, Argument, &str)> {
+        let rows = self.parameters.iter();
+        rows.map(|((id, place), ty)| (*id, *place, ty.as_str()))
     }
 
     /// Type of the part whose offset a field holds.
