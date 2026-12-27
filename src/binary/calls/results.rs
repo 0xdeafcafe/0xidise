@@ -70,7 +70,6 @@ pub(super) fn callers(batch: &Batch) -> BTreeMap<u32, u32> {
     callers
 }
 
-/// One row per register of every function, in address order.
 /// Code of a function, with the private arms of its jump tables. The flag says
 /// that a jump through a table has cases nobody could list.
 pub(super) fn body(d: &Discovery, image: &Image<'_>, id: u32) -> (Vec<Instruction>, bool) {
@@ -114,6 +113,7 @@ pub(super) fn body(d: &Discovery, image: &Image<'_>, id: u32) -> (Vec<Instructio
     (out, unknown)
 }
 
+/// One row per register of every function, in address order.
 pub(super) fn report(
     d: &Discovery,
     image: &Image<'_>,
