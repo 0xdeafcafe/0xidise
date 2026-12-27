@@ -549,6 +549,7 @@ impl Evidence {
         let table = search.table;
         let table = &table;
         report.conflicts = std::mem::take(&mut trace.conflicts);
+        report.inputs = std::mem::take(&mut trace.parameters);
         for (base, ty) in found {
             types.entry(base).or_insert(ty);
         }

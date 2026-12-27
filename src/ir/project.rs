@@ -523,6 +523,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             }
             if let Some(owners) = &self.owners {
                 files.add("owner_accesses.tsv", owners.accesses_tsv());
+                files.add("params.tsv", owners.inputs_tsv());
                 files.add("owner_conflicts.tsv", owners.conflicts_tsv());
             }
             files.add("placement.tsv", super::homes::report(self));

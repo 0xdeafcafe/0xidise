@@ -230,9 +230,33 @@ pub struct Report {
     pub(crate) renames: Vec<[String; 3]>,
     /// Records behind fields that no source gives a type.
     pub unnamed: Vec<Unnamed>,
+    /// Parameters that point to the start of a named record.
+    pub inputs: Vec<Input>,
+}
+
+/// A parameter and the record it points to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub function: u32,
+    /// A register, or `arg_` and a stack word counted from one.
+    pub input: String,
+    pub ty: String,
+    /// What gave it the type.
+    pub rule: &'static str,
 }
 
 impl Report {
+    /// The parameters with a type, as `clean` reads them from `params.tsv`.
+    pub fn inputs_tsv(&self) -> String {
+        let mut out = String::from("entry\tinput\ttype\trule\n");
+        let mut rows: Vec<_> = self.inputs.iter().collect();
+        rows.sort_by_key(|i| (i.function, &i.input));
+        for i in rows {
+            out += &format!("{:08x}\t{}\t{}\t{}\n", i.function, i.input, i.ty, i.rule);
+        }
+        out
+    }
+
     /// Records without a name, one row for each field that points to one.
     pub fn unnamed_tsv(&self) -> String {
         let mut out = String::from(

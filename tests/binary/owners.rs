@@ -1405,9 +1405,12 @@ fn a_row_can_type_a_parameter_that_the_symbol_leaves_open() {
         let signatures = Some(signatures::Table::from_tsv(&rows).unwrap());
         let t =
             translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
-        t.unwrap().graph.owners.unwrap().accesses_tsv()
+        let report = t.unwrap().graph.owners.unwrap();
+        report.accesses_tsv() + &report.inputs_tsv()
     };
-    assert!(run("00001000\t1\tCart\n").contains("00001000\tCart\t12\t4\tr\t"));
+    let text = run("00001000\t1\tCart\n");
+    assert!(text.contains("00001000\tCart\t12\t4\tr\t"), "{text}");
+    assert!(text.contains("00001000\targ_1\tCart\tlisted\n"), "{text}");
     assert!(!run("00001000\t2\tCart\n").contains("\tCart\t"));
     for wrong in ["00001000\t0\tCart\n", "00001000\teax\tNone\n"] {
         let wrong = format!("{header}{wrong}");

@@ -1429,6 +1429,8 @@ pub(super) struct Trace {
     pub frames: BTreeSet<Base>,
     /// Records that callees expect in the frame of a function.
     pub locals: BTreeMap<u32, Vec<Local>>,
+    /// Parameters that point to the start of a named record.
+    pub parameters: Vec<crate::owners::Input>,
     /// Words that an access gets its address from, and that nothing gives a
     /// type: the record and the offset, or no record and a fixed address.
     pub holes: BTreeSet<(String, u32)>,
@@ -2394,6 +2396,31 @@ impl Solver<'_> {
                     at: at_frame,
                     size,
                     ty: name.to_owned(),
+                });
+            }
+            if let Node::Register(function, _) | Node::Stack(function, _) = *node
+                && let Some((ty, _)) = self.facts[at]
+                && let name = &self.names[ty as usize]
+                && !(self.weak[ty as usize] || private(name) || self.interior.contains_key(&ty))
+                && !crate::owners::placeholder(name)
+            {
+                let input = match *node {
+                    Node::Register(_, i) => crate::signatures::REGISTERS[i].to_lowercase(),
+                    Node::Stack(_, n) => format!("arg_{n}"),
+                    _ => unreachable!("checked above"),
+                };
+                let rule = match self.why[at].map(|n| &rules[n as usize]) {
+                    None if self.listed.contains(&(at as u32)) => "listed",
+                    None => "chosen",
+                    // The symbol or a callee shows it.
+                    Some(Dense::Use(..)) => "use",
+                    Some(_) => "callers",
+                };
+                trace.parameters.push(crate::owners::Input {
+                    function,
+                    input,
+                    ty: name.clone(),
+                    rule,
                 });
             }
             let Node::Base(base) = node else { continue };
