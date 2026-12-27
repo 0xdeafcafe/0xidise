@@ -1226,7 +1226,10 @@ impl<'a> Walk<'a> {
                 match &values[..] {
                     [] => {}
                     [one] => b.stmts.push(Stmt::Expr(one.clone(), None)),
-                    _ => b.stmts.push(parse_quote!((#(#values),*))),
+                    _ => {
+                        let all = parse_quote!((#(#values),*));
+                        b.stmts.push(Stmt::Expr(all, None));
+                    }
                 }
             }
         }

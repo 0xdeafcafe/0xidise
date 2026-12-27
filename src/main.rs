@@ -977,7 +977,13 @@ fn clean() -> Result<(), String> {
         .functions
         .iter()
         .map(|f| out.join("src").join(&f.file))
-        .chain(extra.map(|p| out.join(p)));
+        .chain(extra.map(|p| out.join(p)))
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        // Without a file rustfmt waits for one on its input.
+        println!("0 functions, {} refused", export.refused.len());
+        return Ok(());
+    }
     let status = std::process::Command::new("rustfmt")
         .args(["--edition", "2024"])
         .args(sources)
