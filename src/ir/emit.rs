@@ -2482,7 +2482,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     // Only the calls that this step wrote once leave the list below.
     let written = merged.is_some().then(|| source.clone());
     if !plan.nested
-        && let Some((text, _)) = flat::apply(&source)
+        && let Some((text, _)) = flat::apply(&source, plan.early_exits)
     {
         source = text;
     }

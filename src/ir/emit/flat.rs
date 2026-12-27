@@ -20,17 +20,20 @@ pub struct Flattened {
 
 /// What happens after the last line of a block.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum End {
+enum End<'a> {
     /// The function returns this block's value.
     Value,
     /// The function returns.
     Unit,
     /// The innermost loop starts again.
     Loop,
+    /// The block with this label is over.
+    Label(&'a str),
     Other,
 }
 
-pub(super) fn apply(source: &str) -> Option<(String, Flattened)> {
+/// With `labels`, a branch that ends a labelled block leaves it early as well.
+pub(super) fn apply(source: &str, labels: bool) -> Option<(String, Flattened)> {
     let mut nodes = tree(&mut source.lines().peekable(), 0)?;
     let mut count = Flattened::default();
     let Some(Opaque(parts, close)) = nodes.last_mut() else {
@@ -47,7 +50,7 @@ pub(super) fn apply(source: &str) -> Option<(String, Flattened)> {
     } else {
         End::Unit
     };
-    let mut new = flat(std::mem::take(body), end, &mut count);
+    let mut new = flat(std::mem::take(body), end, labels, &mut count);
     // The last value needs no `return`.
     if let Some(Line(s)) = new.last_mut() {
         if end == End::Unit && s == "return;" {
@@ -139,7 +142,7 @@ pub(super) fn finish(nodes: &mut [Node], change: &dyn Fn(&str) -> String) -> Opt
 }
 
 /// Make a block leave where it would otherwise have ended.
-fn terminate(mut nodes: Vec<Node>, end: End) -> Option<Vec<Node>> {
+fn terminate(mut nodes: Vec<Node>, end: End<'_>) -> Option<Vec<Node>> {
     if left(&nodes) {
         return Some(nodes);
     }
@@ -147,6 +150,7 @@ fn terminate(mut nodes: Vec<Node>, end: End) -> Option<Vec<Node>> {
         End::Value => finish(&mut nodes, &|v| format!("return {v};"))?,
         End::Unit => nodes.push(Line("return;".into())),
         End::Loop => nodes.push(Line("continue;".into())),
+        End::Label(label) => nodes.push(Line(format!("break {label};"))),
         End::Other => return None,
     }
     Some(nodes)
@@ -307,7 +311,7 @@ fn chosen(node: &Node) -> Option<(&str, &str)> {
     (!condition.starts_with("let ")).then_some((names, condition))
 }
 
-fn flat(nodes: Vec<Node>, end: End, count: &mut Flattened) -> Vec<Node> {
+fn flat(nodes: Vec<Node>, end: End<'_>, labels: bool, count: &mut Flattened) -> Vec<Node> {
     let mut out = Vec::new();
     // Nodes still to do, last one first.
     let mut rest: Vec<Node> = nodes.into_iter().rev().collect();
@@ -384,7 +388,7 @@ fn flat(nodes: Vec<Node>, end: End, count: &mut Flattened) -> Vec<Node> {
                     out.push(If {
                         condition,
                         inverted: inverted != !first,
-                        yes: flat(guard, End::Other, count),
+                        yes: flat(guard, End::Other, labels, count),
                         no: Vec::new(),
                     });
                     rest.extend(other.into_iter().rev());
@@ -394,8 +398,8 @@ fn flat(nodes: Vec<Node>, end: End, count: &mut Flattened) -> Vec<Node> {
                 out.push(If {
                     condition,
                     inverted,
-                    yes: flat(yes, end, count),
-                    no: flat(no, end, count),
+                    yes: flat(yes, end, labels, count),
+                    no: flat(no, end, labels, count),
                 });
             }
             node @ Opaque(..) => {
@@ -414,7 +418,7 @@ fn flat(nodes: Vec<Node>, end: End, count: &mut Flattened) -> Vec<Node> {
                         }
                         None => {
                             for (_, body) in &mut parts {
-                                *body = flat(std::mem::take(body), End::Other, count);
+                                *body = flat(std::mem::take(body), End::Other, labels, count);
                             }
                             out.push(Opaque(parts, close));
                         }
@@ -430,8 +434,14 @@ fn flat(nodes: Vec<Node>, end: End, count: &mut Flattened) -> Vec<Node> {
                     || head.starts_with("for ")
                     || head.starts_with('\'')
                         && (head.contains(": while ") || head.contains(": for "));
+                let label = head
+                    .strip_suffix(": {")
+                    .filter(|l| labels && l.starts_with('\'') && close == "}")
+                    .map(str::to_owned);
                 let inner = if looped {
                     End::Loop
+                } else if let Some(label) = &label {
+                    End::Label(label)
                 } else if head.starts_with("match ") && rest.is_empty() && close == "}" {
                     end
                 } else {
@@ -441,13 +451,13 @@ fn flat(nodes: Vec<Node>, end: End, count: &mut Flattened) -> Vec<Node> {
                     for arm in &mut parts[0].1 {
                         if let Opaque(arms, _) = arm {
                             for (_, body) in arms {
-                                *body = flat(std::mem::take(body), inner, count);
+                                *body = flat(std::mem::take(body), inner, labels, count);
                             }
                         }
                     }
                 } else {
                     for (_, body) in &mut parts {
-                        *body = flat(std::mem::take(body), inner, count);
+                        *body = flat(std::mem::take(body), inner, labels, count);
                     }
                 }
                 out.push(Opaque(parts, close));
@@ -465,7 +475,7 @@ fn choose(
     condition: &str,
     parts: &[(String, Vec<Node>)],
     after: &[Node],
-    end: End,
+    end: End<'_>,
     count: &mut Flattened,
 ) -> Option<(Vec<Node>, bool)> {
     let (yes, no) = (&parts[0].1, &parts[1].1);
@@ -568,7 +578,7 @@ pub(super) fn print(nodes: &[Node], depth: usize, out: &mut String) {
 
 /// The text alone, for another pass.
 pub(super) fn flat_text(source: &str) -> Option<String> {
-    apply(source).map(|(text, _)| text)
+    apply(source, true).map(|(text, _)| text)
 }
 
 fn write(nodes: &[Node], depth: usize, out: &mut String, count: &mut Flattened) {
@@ -639,7 +649,7 @@ mod tests {
     fn flattened(body: &str, result: &str) -> String {
         let body: String = body.lines().map(|l| format!("    {l}\n")).collect();
         let text = format!("pub fn f(a: u32) -> {result} {{\n{body}}}");
-        let (new, _) = apply(&text).unwrap();
+        let (new, _) = apply(&text, false).unwrap();
 
         let lines: Vec<_> = new.lines().collect();
         lines[1..lines.len() - 1]
@@ -680,6 +690,61 @@ if b != 1u32 {
 }
 "
         );
+    }
+
+    #[test]
+    fn a_labelled_block_is_left_as_soon_as_an_arm_is_done() {
+        let body = "\
+let mut b = a;
+'step: {
+    if a == 0u32 {
+        b = 1u32;
+    } else {
+        g(a);
+        if a == 1u32 {
+            b = 2u32;
+        } else {
+            h(a);
+            loop {
+                if k(a) {
+                    break 'step;
+                }
+            }
+        }
+    }
+}
+b";
+        let new = "\
+let mut b = a;
+'step: {
+    if a == 0u32 {
+        b = 1u32;
+        break 'step;
+    }
+    g(a);
+    if a == 1u32 {
+        b = 2u32;
+        break 'step;
+    }
+    h(a);
+    loop {
+        if k(a) {
+            break 'step;
+        }
+    }
+}
+b
+";
+        let lines = |s: &str| s.lines().map(|l| format!("    {l}\n")).collect::<String>();
+        let text = format!("pub fn f(a: u32) -> u32 {{\n{}}}\n", lines(body));
+        let (left, _) = apply(&text, true).unwrap();
+        assert_eq!(
+            left,
+            format!("pub fn f(a: u32) -> u32 {{\n{}}}\n", lines(new))
+        );
+        // Without the option the block keeps its shape.
+        let (kept, _) = apply(&text, false).unwrap();
+        assert_eq!(kept, text);
     }
 
     #[test]
