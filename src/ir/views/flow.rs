@@ -65,8 +65,9 @@ pub(super) struct Known {
     pub site: Option<Site>,
     /// The untouched input this is, even after a spill.
     entry: Option<usize>,
-    /// The value is a multiple of this.
+    /// The value is `rest` and a multiple of this.
     step: u32,
+    rest: i32,
     /// The value is this slot, so many times over.
     times: Option<(usize, u32)>,
     /// Word that this is an index from.
@@ -83,6 +84,7 @@ impl Known {
             site,
             entry: None,
             step: 1,
+            rest: 0,
             times: None,
             index: None,
             at: None,
@@ -100,7 +102,7 @@ impl Known {
     pub fn same(&self, other: &Self) -> bool {
         self.source() == other.source()
             && self.entry == other.entry
-            && self.step == other.step
+            && (self.step, self.rest) == (other.step, other.rest)
             && self.at == other.at
             && self.number == other.number
     }
@@ -110,6 +112,80 @@ impl Known {
             step: n,
             number: Some(n),
             ..Self::new(None)
+        }
+    }
+
+    /// Step and rest. A number has no step at all.
+    fn series(&self) -> (u32, i32) {
+        self.number
+            .map_or((self.step, self.rest), |n| (0, n as i32))
+    }
+
+    fn with(self, (step, rest): (u32, i32)) -> Self {
+        match step {
+            0 => Self {
+                step: rest.unsigned_abs(),
+                rest: 0,
+                ..self
+            },
+            1 => Self {
+                step,
+                rest: 0,
+                ..self
+            },
+            _ => Self { step, rest, ..self },
+        }
+    }
+
+    /// An arithmetic result without a place of its own.
+    pub fn result(op: Op, get: impl Fn(Value) -> Self) -> Self {
+        Self::new(None).with(Self::progress(op, get))
+    }
+
+    /// Take what holds on every pass of a loop.
+    pub fn keep(&mut self, steady: &Self) {
+        (self.at, self.number) = (steady.at, steady.number);
+        (self.step, self.rest) = (steady.step, steady.rest);
+    }
+
+    /// What holds for both values.
+    fn meet(&self, other: &Self) -> Self {
+        let ((a, x), (b, y)) = (self.series(), other.series());
+        let step = gcd(gcd(a, b), x.wrapping_sub(y).unsigned_abs());
+        Self {
+            at: self.at.filter(|_| self.at == other.at),
+            number: self.number.filter(|_| self.number == other.number),
+            ..Self::new(None).with((step, x))
+        }
+    }
+
+    /// Step and rest of an arithmetic result.
+    fn progress(op: Op, get: impl Fn(Value) -> Self) -> (u32, i32) {
+        use Binary::{Add, Mul, Shl, Sub};
+        let Op::Binary(kind @ (Add | Mul | Shl | Sub), a, b) = op else {
+            return (1, 0);
+        };
+        let ((s, x), (t, y)) = (get(a).series(), get(b).series());
+        // Without a rest, the step alone divides the value.
+        let whole = |s, x: i32| gcd(s, x.unsigned_abs());
+        // What was added to an index before this only counts whole steps.
+        let times = |s: u32, x: i32, n: i32| {
+            let step = i64::from(s) * i64::from(n.unsigned_abs());
+            let rest = i64::from(x) * i64::from(n);
+            match u32::try_from(step) {
+                Ok(0) => (0, rest as i32),
+                Ok(step) => (step, rest.rem_euclid(i64::from(step)) as i32),
+                Err(_) => (1, 0),
+            }
+        };
+        match (kind, s, t) {
+            (Add, ..) => (gcd(s, t), x.wrapping_add(y)),
+            (Sub, ..) => (gcd(s, t), x.wrapping_sub(y)),
+            (Mul, _, 0) => times(s, x, y),
+            (Mul, 0, _) => times(t, y, x),
+            (Mul, ..) => (whole(s, x).saturating_mul(whole(t, y)), 0),
+            (Shl, _, 0) if (0..31).contains(&y) => times(s, x, 1 << y),
+            _ => (1, 0),
         }
     }
 
@@ -373,7 +449,7 @@ impl Flow {
         let base = fresh.base;
         if let Some(spill) = frame.and_then(|at| spills.get(&at)) {
             known.entry = spill.entry;
-            known.step = spill.step;
+            (known.step, known.rest) = (spill.step, spill.rest);
             (known.at, known.number) = (spill.at, spill.number);
             if let Source::At(b, 0) = spill.source() {
                 self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
@@ -472,16 +548,10 @@ impl Flow {
             Value::Literal(_, n) => Some(n as u32),
             Value::Slot(_) => None,
         };
-        let step = |v| literal(v).unwrap_or(get(v).step);
-        let mut known = Known::new(None);
+        let mut known = Known::result(op, &get);
         known.index = match (index(a), index(b)) {
             (Some(x), Some(y)) if x != y => None,
             (x, y) => x.or(y),
-        };
-        known.step = match kind {
-            Mul => step(a).saturating_mul(step(b)),
-            Shl => literal(b).map_or(1, |n| step(a).checked_shl(n).unwrap_or(1)),
-            _ => gcd(step(a), step(b)),
         };
         // Compilers build a stride from sums, such as (i + i * 2) * 4.
         let times = |v| match v {
@@ -491,13 +561,13 @@ impl Flow {
         known.times = match (kind, times(a), times(b)) {
             (Add, Some((x, n)), Some((y, m))) if x == y => n.checked_add(m).map(|n| (x, n)),
             (Sub, Some((x, n)), Some((y, m))) if x == y && n > m => Some((x, n - m)),
-            (Mul, Some((x, n)), None) => (step(b) > 0)
-                .then(|| n.checked_mul(step(b)))
-                .flatten()
+            (Mul, Some((x, n)), None) => literal(b)
+                .filter(|&by| by > 0)
+                .and_then(|by| n.checked_mul(by))
                 .map(|n| (x, n)),
-            (Mul, None, Some((x, n))) => (step(a) > 0)
-                .then(|| n.checked_mul(step(a)))
-                .flatten()
+            (Mul, None, Some((x, n))) => literal(a)
+                .filter(|&by| by > 0)
+                .and_then(|by| n.checked_mul(by))
                 .map(|n| (x, n)),
             (Shl, Some((x, n)), None) => literal(b)
                 .and_then(|by| 1u32.checked_shl(by))
@@ -506,8 +576,11 @@ impl Flow {
             _ => None,
         };
         if let Some((slot, n)) = known.times {
-            let whole = get(Value::Slot(slot)).step.checked_mul(n);
-            known.step = known.step.max(whole.unwrap_or(1));
+            let (step, rest) = get(Value::Slot(slot)).series();
+            if let Some(step) = step.checked_mul(n).filter(|&s| s > known.step) {
+                let rest = i64::from(rest) * i64::from(n);
+                (known.step, known.rest) = (step, rest.rem_euclid(i64::from(step)) as i32);
+            }
         }
         let fixed = match (literal(a), literal(b)) {
             (Some(at), None) => Some((at, b)),
@@ -520,7 +593,9 @@ impl Flow {
             && get(index).step >= 4
         {
             let base = self.derive();
-            self.rules.push(Rule::Indexed(at, get(index).step, base));
+            let Known { step, rest, .. } = get(index);
+            let at = at.wrapping_add(rest as u32);
+            self.rules.push(Rule::Indexed(at, step, base));
             known.site = Some(site(base, slot));
             return known;
         }
@@ -533,11 +608,12 @@ impl Flow {
                 (Some(_), Some(s)) if get(a).step > 1 => (s, a),
                 _ => return known,
             };
-            let step = get(index).step;
+            let Known { step, rest, .. } = get(index);
             if step >= 4 && literal(index).is_none() {
                 let base = self.derive();
+                let offset = pointer.offset.wrapping_add(rest as u32);
                 self.rules
-                    .push(Rule::Element(pointer.base, pointer.offset, step, base));
+                    .push(Rule::Element(pointer.base, offset, step, base));
                 if let Some(word) = get(index).word() {
                     self.rules.push(Rule::Chosen(base, word));
                 }
@@ -667,11 +743,7 @@ impl Flow {
                     .merge(vec![a.source(), b.source()], slot + n)
                     .map(|(_, site)| site),
                 entry: a.entry.filter(|_| a.entry == b.entry),
-                step: gcd(a.step, b.step),
-                times: None,
-                index: None,
-                at: a.at.filter(|_| a.at == b.at),
-                number: a.number.filter(|_| a.number == b.number),
+                ..a.meet(b)
             })
             .collect()
     }
@@ -739,7 +811,12 @@ impl Touched {
     }
 }
 
-type Offsets = Vec<Option<i32>>;
+/// Slots and frame words in a loop, without a place of their own.
+#[derive(Clone)]
+struct Scope {
+    slots: Vec<Known>,
+    words: Spills,
+}
 
 impl Flow {
     /// Input position whose value a call gives back as result `n`.
@@ -752,28 +829,66 @@ impl Flow {
         }
     }
 
-    /// Frame offsets that a loop's slots have on every pass, and what a pass
-    /// changes. `scope` has the offsets of the slots outside.
+    /// What a loop's slots are on every pass, and the frame words it keeps.
+    /// `scope` has the slots outside.
     pub fn looped(
         &self,
         body: &Block,
         plan: &Plan,
-        scope: &mut Offsets,
-        initial: Offsets,
-    ) -> (Offsets, Touched) {
-        let start = scope.len();
-        let mut held = initial;
-        // Each round clears at least one more slot, or is the last.
-        loop {
+        scope: &[Known],
+        initial: &[Known],
+        spills: &mut Spills,
+    ) -> Vec<Known> {
+        let placeless = |k: &Known| Known {
+            at: k.at,
+            number: k.number,
+            ..Known::new(None).with(k.series())
+        };
+        let mut scope = Scope {
+            slots: scope.iter().map(placeless).collect(),
+            words: Spills::new(),
+        };
+        let start = scope.slots.len();
+        let mut held = Scope {
+            slots: initial.iter().map(placeless).collect(),
+            words: spills.iter().map(|(&at, k)| (at, placeless(k))).collect(),
+        };
+        // Each round leaves less that holds for all passes, or is the last.
+        let touched = loop {
             let mut next = held.clone();
-            scope.extend(&held);
-            let (_, touched) = self.written(body, plan, scope, &mut next);
-            scope.truncate(start);
-            if next == held {
-                return (held, touched.unwrap_or_default());
+            scope.slots.extend(&held.slots);
+            scope.words.clone_from(&held.words);
+            let (_, touched) = self.written(body, plan, &mut scope, &mut next);
+            scope.slots.truncate(start);
+            let equal = |a: &Known, b: &Known| a.same(b);
+            let slots = next.slots.iter().zip(&held.slots).all(|(a, b)| equal(a, b));
+            if slots
+                && next.words.len() == held.words.len()
+                && next
+                    .words
+                    .values()
+                    .zip(held.words.values())
+                    .all(|(a, b)| equal(a, b))
+            {
+                break touched.unwrap_or_default();
             }
             held = next;
-        }
+        };
+        spills.retain(|at, known| {
+            if *at <= touched.low {
+                return false;
+            }
+            if !touched.words.contains(at) {
+                return true;
+            }
+            // A counter that the loop moves by whole elements.
+            let counter = held.words.get(at).filter(|k| k.step >= 4 && k.at.is_none());
+            counter.is_some_and(|counter| {
+                *known = *counter;
+                true
+            })
+        });
+        held.slots
     }
 
     /// Read one block of a loop. Slots of `repeat` that a pass changes are
@@ -784,38 +899,55 @@ impl Flow {
         &self,
         body: &Block,
         plan: &Plan,
-        scope: &mut Offsets,
-        repeat: &mut Offsets,
-    ) -> (Option<Offsets>, Option<Touched>) {
-        let outer = scope.len();
+        scope: &mut Scope,
+        repeat: &mut Scope,
+    ) -> (Option<Vec<Known>>, Option<Touched>) {
+        let outer = scope.slots.len();
         let mut own = Touched::default();
         let exact = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
         for &op in &body.ops {
-            if let Op::Store { address, .. } = op
-                && let Some(at) = frame_offset(&exact, scope, address)
+            let get = |v| held(&exact, &scope.slots, v);
+            if let Op::Store { address, value } = op
+                && let Some(at) = get(address).at
             {
                 own.words.extend(at - 3..at + 4);
+                let ty = match value {
+                    Value::Slot(i) => plan.types[i],
+                    Value::Literal(ty, _) => ty,
+                };
+                let (bytes, value) = (ty.bits() as i32 / 8, get(value));
+                (scope.words).retain(|&word, _| word + 4 <= at || word >= at + bytes);
+                if bytes == 4 {
+                    scope.words.insert(at, value);
+                }
             }
             if op.produces_value() {
-                let at = Known::moved(op, |v| match v {
-                    Value::Slot(i) => Known {
-                        at: scope[i],
-                        ..Known::new(None)
-                    },
-                    Value::Literal(_, n) => Known::literal(n as u32),
+                let known = match op {
+                    Op::Load {
+                        address,
+                        ty: Type::U32,
+                    } => (get(address).at).and_then(|at| scope.words.get(&at).copied()),
+                    _ => None,
+                };
+                let mut known = known.unwrap_or_else(|| Known {
+                    at: Known::moved(op, get),
+                    ..Known::result(op, get)
                 });
-                scope.push(exact(Value::Slot(scope.len())).or(at));
+                known.at = exact(Value::Slot(scope.slots.len())).or(known.at);
+                scope.slots.push(known);
             }
         }
-        let list = |scope: &Offsets, values: &[Value]| -> Offsets {
+        let list = |scope: &Scope, values: &[Value]| -> Vec<Known> {
             (values.iter())
-                .map(|&v| frame_offset(&exact, scope, v))
+                .map(|&v| held(&exact, &scope.slots, v))
                 .collect()
         };
         let mut yielded = None;
         let after = match &body.exit {
             Exit::Branch { yes, no, .. } => {
+                let words = scope.words.clone();
                 let (_, a) = self.written(yes, &plan.children[0], scope, repeat);
+                scope.words = words;
                 let (_, b) = self.written(no, &plan.children[1], scope, repeat);
                 match (a, b) {
                     (Some(mut a), Some(b)) => {
@@ -826,10 +958,13 @@ impl Flow {
                 }
             }
             Exit::Join { yes, no, next, .. } => {
+                let words = scope.words.clone();
                 let (a, left) = self.written(yes, &plan.children[0], scope, repeat);
+                let words = std::mem::replace(&mut scope.words, words);
                 let (b, right) = self.written(no, &plan.children[1], scope, repeat);
                 let (a, b) = a.zip(b).expect("join arms yield");
-                scope.extend(a.iter().zip(&b).map(|(a, b)| a.filter(|_| a == b)));
+                scope.slots.extend(a.iter().zip(&b).map(|(a, b)| a.meet(b)));
+                meet(&mut scope.words, &words);
                 let (values, rest) = self.written(next, &plan.children[2], scope, repeat);
                 yielded = values;
                 rest.map(|mut rest| {
@@ -851,22 +986,27 @@ impl Flow {
                 ..
             } => {
                 let given = list(scope, arguments);
-                let at = given.get(4).copied().flatten();
+                let at = given.get(4).and_then(|k| k.at);
                 own.low = at.unwrap_or(i32::MAX);
+                scope.words.retain(|&word, _| word > own.low);
                 let id = match target {
                     Value::Literal(_, id) => Some(*id as u32),
                     Value::Slot(_) => None,
                 };
                 let count = body.exit.child_slots();
-                scope.extend((0..count).map(|n| *given.get(self.same(id, n, count)?)?));
+                scope.slots.extend((0..count).map(|n| {
+                    let same = self.same(id, n, count).and_then(|i| given.get(i));
+                    same.copied().unwrap_or(Known::new(None))
+                }));
                 let (values, rest) = self.written(next, &plan.children[0], scope, repeat);
                 yielded = values;
                 rest
             }
             Exit::Continue(values) => {
-                for (held, at) in repeat.iter_mut().zip(list(scope, values)) {
-                    *held = held.filter(|_| *held == at);
+                for (held, new) in repeat.slots.iter_mut().zip(list(scope, values)) {
+                    *held = held.meet(&new);
                 }
+                meet(&mut repeat.words, &scope.words);
                 Some(Touched::default())
             }
             Exit::Yield(values) => {
@@ -876,7 +1016,7 @@ impl Flow {
             // A loop inside only repeats itself.
             _ => None,
         };
-        scope.truncate(outer);
+        scope.slots.truncate(outer);
         let after = after.map(|mut after| {
             after.add(own);
             after
@@ -885,15 +1025,25 @@ impl Flow {
     }
 }
 
-fn frame_offset(
-    exact: &impl Fn(Value) -> Option<i32>,
-    scope: &[Option<i32>],
-    v: Value,
-) -> Option<i32> {
-    exact(v).or_else(|| match v {
+fn meet(words: &mut Spills, others: &Spills) {
+    words.retain(|at, known| {
+        others.get(at).is_some_and(|other| {
+            *known = known.meet(other);
+            true
+        })
+    });
+}
+
+/// A slot or literal, with the frame offset that the plan proved, if any.
+fn held(exact: &impl Fn(Value) -> Option<i32>, scope: &[Known], v: Value) -> Known {
+    let known = match v {
         Value::Slot(i) => scope[i],
-        Value::Literal(..) => None,
-    })
+        Value::Literal(_, n) => Known::literal(n as u32),
+    };
+    Known {
+        at: exact(v).or(known.at),
+        ..known
+    }
 }
 
 /// A type, and whether a declaration or a use shows it directly.

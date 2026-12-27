@@ -301,7 +301,13 @@ impl Evidence {
                 Some(flow) if value.is_none() => {
                     flow.arithmetic(op, |v| known(&scope, v), scope.len())
                 }
-                _ => Known::new(value),
+                // The step is that of the value before the offset was added.
+                Some(_) => {
+                    let mut known = Known::result(op, |v| known(&scope, v));
+                    known.site = value;
+                    known
+                }
+                None => Known::new(value),
             };
             if self.flow.is_some() {
                 let slot = Value::Slot(scope.len());
@@ -395,15 +401,12 @@ impl Evidence {
             }
             Exit::Loop { initial, body } => {
                 let start = list(&scope, initial);
-                let mut held = scope.iter().map(|k| k.at).collect();
-                let first = start.iter().map(|k| k.at).collect();
                 let child = &plan.children[0];
-                let (steady, touched) = flow!().looped(body, child, &mut held, first);
+                let steady = flow!().looped(body, child, &scope, &start, &mut spills);
                 scope.extend(flow!().start(start, outer));
-                for (slot, at) in scope[outer..].iter_mut().zip(steady) {
-                    slot.at = at;
+                for (slot, steady) in scope[outer..].iter_mut().zip(steady) {
+                    slot.keep(&steady);
                 }
-                spills.retain(|at, _| *at > touched.low && !touched.words.contains(at));
                 self.scan(
                     body,
                     &mut plan.children[0],

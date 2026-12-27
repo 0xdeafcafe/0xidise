@@ -772,3 +772,52 @@ fn an_address_nobody_can_follow_names_where_it_begins() {
     let row = "\tuntyped argument\tcomputed at 00001020 argument 1\t";
     assert!(sites.contains(row), "{sites}");
 }
+
+#[test]
+fn a_counter_that_moves_by_whole_records_is_an_offset_to_one_of_them() {
+    let accesses = |code: &[u8]| {
+        let image = caller(code, &[0xc3]);
+        let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+        let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv()
+    };
+    let register = |step: u8| {
+        accesses(&[
+            0x8b, 0x4c, 0x24, 4, // mov ecx,[esp+4]
+            0x8b, 0x54, 0x24, 8,    // mov edx,[esp+8]
+            0x56, // push esi
+            0x33, 0xf6, // xor esi,esi
+            0x33, 0xc0, // xor eax,eax
+            0x03, 0x44, 0x31, 4, // add eax,[ecx+esi+4]
+            0x83, 0xc6, step, // add esi,step
+            0x4a, // dec edx
+            0x75, 0xf6, // jnz 100d
+            0x5e, // pop esi
+            0xc3, // ret
+        ])
+    };
+    let text = register(64);
+    assert!(text.contains("\tCart\t4\t4\tr\t"), "{text}");
+    let text = register(32);
+    assert!(!text.contains("\tCart\t"), "{text}");
+    let spilled = accesses(&[
+        0x8b, 0x4c, 0x24, 4, // mov ecx,[esp+4]
+        0x6a, 0, // push 0
+        0x33, 0xc0, // xor eax,eax
+        0x8b, 0x14, 0x24, // mov edx,[esp]
+        0x03, 0x44, 0x11, 4, // add eax,[ecx+edx+4]
+        0x83, 0x04, 0x24, 64, // add [esp],64
+        0xff, 0x4c, 0x24, 12, // dec [esp+12]
+        0x75, 0xef, // jnz 1008
+        0x59, // pop ecx
+        0xc3, // ret
+    ]);
+    assert!(spilled.contains("\tCart\t4\t4\tr\t"), "{spilled}");
+}
