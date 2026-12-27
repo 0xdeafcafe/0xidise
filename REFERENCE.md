@@ -89,6 +89,7 @@ An error from the rewrite matches only a division fault in the original. A case 
 | --- | --- |
 | `--entries FILE` | Hexadecimal addresses to export. Their callees come too. |
 | `--signatures FILE` | [Symbols](#c-signatures) for names, types and modules. If the optimiser moved the parameters and no single placement explains the code, only the name and result are used. |
+| `--owners DIR` | Experimental. Tables of the program's own objects: `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv`. Lowers the wanted functions and what they call as one closed group: calls go straight to the function, a virtual call listed in `methods.tsv` needs only its object and arguments, and a value written through a pointer argument is returned instead. Functions that use memory are still refused. |
 | `--names FILE` | Tab-separated address and name for the rest. |
 
 Without a symbol, a parameter is a register or stack word that the code reads, and the result is what some caller reads back. `binds` holds an adapter for each of those, for `oxidise replay --bind`. Known 64-bit helpers such as `_allmul` get their documented types. `refused.tsv` gives the reason for everything left out.

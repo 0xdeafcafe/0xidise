@@ -840,19 +840,21 @@ pub(super) fn lower(
     batch.bridges.extend(bridges);
     batch.outside = outside(d, &batch);
     if profile.analysis.recover_frames {
-        recover_frames(&mut batch, profile, &BTreeSet::new())?;
+        recover_frames(&mut batch, profile, &BTreeSet::new(), false)?;
     } else if profile.analysis.drop_results {
-        drop_results(&mut batch, profile, &BTreeSet::new())?;
+        drop_results(&mut batch, profile, &BTreeSet::new(), false)?;
     }
     Ok(batch)
 }
 
 /// Take private slots out of guest memory, then drop the registers that no
-/// caller needs back. The `pinned` ones keep every result.
+/// caller needs back. The `pinned` ones keep every result. In a `closed` batch
+/// every caller is present, so vector lanes can go too.
 pub(super) fn recover_frames(
     batch: &mut Batch,
     profile: &Profile,
     pinned: &BTreeSet<u32>,
+    closed: bool,
 ) -> Result<(), String> {
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -878,7 +880,7 @@ pub(super) fn recover_frames(
                 .collect();
         }
     }
-    drop_results(batch, profile, pinned)
+    drop_results(batch, profile, pinned, closed)
 }
 
 /// Functions that a host call or the code of a refused function leads to.
@@ -920,6 +922,7 @@ pub(super) fn drop_results(
     batch: &mut Batch,
     profile: &Profile,
     pinned: &BTreeSet<u32>,
+    closed: bool,
 ) -> Result<(), String> {
     let order = super::regions::callee_first(&batch.functions);
     // These run inside another function's frame.
@@ -933,11 +936,14 @@ pub(super) fn drop_results(
             .map_or(&[][..], Vec::as_slice);
         let wide = profile.target.result == ResultRegisters::EaxEdx;
         let plain = |name: &str| {
-            (lift::INPUTS.contains(&name) && !(wide && name == "edx")) || XMM_LANES.contains(&name)
+            (closed && !name.starts_with("out_")
+                || lift::INPUTS.contains(&name)
+                || XMM_LANES.contains(&name))
+                && !(wide && name == "edx")
         };
         let all = fixed.contains(&id)
             || pinned.contains(&id)
-            || batch.outside.contains(&id)
+            || !closed && batch.outside.contains(&id)
             || super::frames::results(&f.body) != Some(names.len() + 1);
         let mut flags = vec![true];
         flags.extend(names.iter().map(|name| all || !plain(name)));
