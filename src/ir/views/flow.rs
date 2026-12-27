@@ -1429,7 +1429,7 @@ impl Solver<'_> {
                             let known = from.iter().flatten().map(|s| s.0);
                             next.extend(known.filter(|n| name(*n).is_none()));
                             if next.is_empty() && from.contains(&None) {
-                                return "computed".into();
+                                return format!("computed at {}", place.describe());
                             }
                         }
                         Dense::Field(from, offset, _) => match name(*from) {
@@ -1454,7 +1454,7 @@ impl Solver<'_> {
                 }
                 if next.is_empty() {
                     return match place {
-                        Node::Base(_) => "no source".into(),
+                        Node::Base(_) => format!("no source at {}", place.describe()),
                         Node::Register(..) | Node::Stack(..) => {
                             format!("no caller, {}", place.describe())
                         }

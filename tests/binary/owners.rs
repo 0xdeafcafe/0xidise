@@ -741,3 +741,34 @@ fn a_step_over_whole_records_stays_at_the_same_place_in_the_record() {
     let unsized_cart = accesses(6, &OWNERS.replace("\t64\t", "\t\t"));
     assert!(!unsized_cart.contains("\tCart\t"), "{unsized_cart}");
 }
+
+#[test]
+fn an_address_nobody_can_follow_names_where_it_begins() {
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0xf7, 0xd8, // neg eax
+            0x50, // push eax
+            0xe8, 20, 0, 0, 0, // call 1020
+            0x83, 0xc4, 4,    // add esp,4
+            0xc3, // ret
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x00, // mov eax,[eax]
+            0xc3, // ret
+        ],
+    );
+    let profile = Profile::from_toml("[analysis]\naccess_sites=true").unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let owners = Some(owners::Table::from_tsv(OWNERS, FIELDS).unwrap());
+    let (external, facts) = (Externals::default(), Facts::default());
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, owners, facts);
+    let name = format!("oxidise-begins-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    t.unwrap().write_project(&dir, false).unwrap();
+    let sites = std::fs::read_to_string(dir.join("region_sites.tsv")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let row = "\tuntyped argument\tcomputed at 00001020 argument 1\t";
+    assert!(sites.contains(row), "{sites}");
+}
