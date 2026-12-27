@@ -471,7 +471,10 @@ impl Evidence {
         table: &crate::owners::Table,
         bodies: &[(u32, Function, Plan)],
     ) -> crate::owners::Report {
-        let mut report = crate::owners::Report::default();
+        let mut report = crate::owners::Report {
+            renames: table.renames.clone(),
+            ..Default::default()
+        };
         let mut types = BTreeMap::new();
         for (base, ty) in std::mem::take(&mut self.types) {
             types.entry(self.root(base)).or_insert(ty);

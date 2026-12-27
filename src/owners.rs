@@ -213,9 +213,21 @@ pub struct Report {
     /// Every access of each function, in body order.
     pub(crate) visits: BTreeMap<u32, Vec<Visit>>,
     pub(crate) extended: crate::ir::Widened,
+    /// Type, listed name and used name.
+    pub(crate) renames: Vec<[String; 3]>,
 }
 
 impl Report {
+    /// Declared fields that go by another name than the table gives them.
+    pub fn renames_tsv(&self) -> String {
+        let mut out = String::from("type\tfield\trenamed\n");
+        for row in &self.renames {
+            out += &row.join("\t");
+            out.push('\n');
+        }
+        out
+    }
+
     pub(crate) fn reject(
         &mut self,
         ty: &str,
@@ -345,6 +357,9 @@ pub struct Table {
     references: BTreeMap<(String, u32), Option<String>>,
     /// Tag group to the type at the start of such a tag.
     groups: BTreeMap<String, String>,
+    /// Type, listed name and used name of each field whose name reads as one
+    /// of the generated accessors.
+    pub(crate) renames: Vec<[String; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -684,18 +699,25 @@ impl Table {
                 }
             }
         }
-        for (n, [ty, name, offset, width, rust, pointee, source]) in
-            rows("fields.tsv", fields, FIELDS)?
-        {
+        let fields = rows("fields.tsv", fields, FIELDS)?;
+        let mut taken: BTreeSet<_> = (fields.iter())
+            .map(|(_, [ty, name, ..])| (*ty, name.to_string()))
+            .collect();
+        for (n, [ty, name, offset, width, rust, pointee, source]) in fields {
             let fail = |why: String| format!("fields.tsv line {n}: {why}");
             let number = |text: &str| {
                 text.parse::<u32>()
                     .map_err(|_| fail(format!("invalid number {text:?}")))
             };
             // `set_index` can be a noun, but would read as the setter of `index`.
-            let safe = format!("field_{name}");
-            let verb = name.starts_with("set_") || name.starts_with("read_");
-            let name = if verb { &safe } else { name };
+            let mut safe = name.to_owned();
+            if name.starts_with("set_") || name.starts_with("read_") {
+                while !taken.insert((ty, safe.clone())) {
+                    safe.insert_str(0, "field_");
+                }
+                table.renames.push([ty.into(), name.into(), safe.clone()]);
+            }
+            let name = safe.as_str();
             if !crate::ir::accessor_name(name) {
                 return Err(fail(format!("invalid field name {name:?}")));
             }
@@ -1422,6 +1444,36 @@ mod tests {
                 .contains_key("Crate")
         );
         assert!(Table::from_tsv(&owners.replace("\tpool", ""), FIELD).is_err());
+    }
+
+    #[test]
+    fn a_field_named_like_an_accessor_is_renamed_and_listed() {
+        let t = table(
+            CRATE,
+            "Crate\tset_index\t0\t2\ti16\t\tx\n\
+             Crate\tread_only\t2\t2\ti16\t\tx\n\
+             Crate\tfield_read_only\t4\t2\ti16\t\tx\n",
+        )
+        .unwrap();
+        let names: Vec<_> = t.types["Crate"].fields.iter().map(|f| &f.name).collect();
+        assert_eq!(
+            names,
+            [
+                "field_set_index",
+                "field_field_read_only",
+                "field_read_only"
+            ]
+        );
+        let report = Report {
+            renames: t.renames,
+            ..Report::default()
+        };
+        assert_eq!(
+            report.renames_tsv(),
+            "type\tfield\trenamed\n\
+             Crate\tset_index\tfield_set_index\n\
+             Crate\tread_only\tfield_field_read_only\n"
+        );
     }
 
     #[test]

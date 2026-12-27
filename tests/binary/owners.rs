@@ -604,7 +604,7 @@ fn a_register_saved_around_a_loop_that_calls_comes_back() {
         0x83, 0xe4, 0xf0, // and esp,-16
         0x56, // push esi
         0xbe, 3, 0, 0, 0, // mov esi,3
-        0xe8, 0x2f, 0, 0, 0, // call 1080
+        0xe8, 0x2f, 0, 0, 0,    // call 1080
         0x4e, // dec esi
         0x75, 0xf8, // jnz the call
         0x5e, // pop esi
