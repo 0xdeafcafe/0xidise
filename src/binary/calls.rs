@@ -1468,7 +1468,6 @@ fn follow(
 }
 
 fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<Exits> {
-    use iced_x86::{Code, FlowControl};
     let mut seen = BTreeSet::new();
     let mut work = vec![target];
     let mut budget = profile.analysis.max_expanded_instructions;
@@ -1479,73 +1478,20 @@ fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Op
             continue;
         }
         budget = budget.checked_sub(1)?;
-        let decoded;
-        let i = match d.code.get(&pc) {
-            Some(i) => i,
-            None => {
-                decoded = switch::decode(image, pc)?;
-                &decoded
+        let i = fetch(d, image, pc)?;
+        match follow(d, target, &i, profile, image, &mut budget)? {
+            Follow::To(next) => work.extend(next),
+            Follow::Return(n) => {
+                if (n != 0 && profile.target.abi == super::profile::Abi::Cdecl)
+                    || *result.get_or_insert(n) != n
+                {
+                    return None;
+                }
             }
-        };
-        if let Some(table) = switch::table(image, i, &mut budget) {
-            work.push(table.guard.near_branch32());
-            work.extend(table.cases);
-        } else if lift::direct_branch(i) {
-            work.push(i.near_branch32());
-            if !i.is_jmp_short_or_near() {
-                work.push(i.next_ip32());
-            }
-        } else if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) {
-            let n = if i.code() == Code::Retnd {
-                0
-            } else {
-                i.immediate16()
-            };
-            if (n != 0 && profile.target.abi == super::profile::Abi::Cdecl)
-                || *result.get_or_insert(n) != n
-            {
-                return None;
-            }
-        } else if i.code() == Code::Int_imm8 && i.immediate8() == 0x2d {
-            // The kernel resumes after the INT3 that follows.
-            let trap = switch::decode(image, i.next_ip32())?;
-            let skip = trap.code() == Code::Int3;
-            work.push(if skip { trap.next_ip32() } else { trap.ip32() });
-        } else if profile.analysis.partial_cleanup
-            && i.code() == Code::Int3
-            && (d.entries.contains(&i.next_ip32()) || !d.code.contains_key(&i.next_ip32()))
-        {
-            // Another function starts here, or nothing does. No path goes on.
-        } else if matches!(
-            i.flow_control(),
-            FlowControl::Next
-                | FlowControl::Call
-                | FlowControl::IndirectCall
-                | FlowControl::Interrupt
-        ) {
-            work.push(i.next_ip32());
-        } else if profile.analysis.partial_cleanup
-            && (i.flow_control() == FlowControl::Exception || i.code() == Code::Hlt)
-        {
-            // This path never returns, so it needs no cleanup.
-        } else if i.code() == Code::Jmp_ptr1632 {
-            // Code reloads CS this way. The segments of the image are flat.
-            work.push(i.far_branch32());
-        } else if profile.analysis.partial_cleanup && i.code() == Code::Jmp_rm32 {
-            // A tail jump must keep the cleanup of the other returns, so it adds
-            // no evidence.
-            let base = i.memory_displacement32();
-            if i.op0_kind() == iced_x86::OpKind::Memory
-                && i.memory_base() == iced_x86::Register::None
-                && i.memory_index_scale() == 4
-                && let Some(cases) = switch::private_cases(image, target, base, &mut budget)
-            {
-                work.extend(cases);
-            } else {
-                elsewhere = true;
-            }
-        } else {
-            return None;
+            Follow::Never => {}
+            // A tail jump must keep the cleanup of the other returns, so it
+            // adds no evidence.
+            Follow::Elsewhere => elsewhere = true,
         }
     }
     Some(match result {
