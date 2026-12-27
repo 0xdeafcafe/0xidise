@@ -2476,6 +2476,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         source = text;
     }
     if plan.early_exits
+        && !plan.nested
         && let Some((text, _)) = exits::apply(&source)
     {
         source = text;
