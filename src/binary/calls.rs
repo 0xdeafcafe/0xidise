@@ -1015,7 +1015,6 @@ pub(super) fn lower(
     let every = batch.functions.keys().copied().collect();
     let pinned = if trim { &none } else { &every };
     // A register that comes back unchanged is no result, whoever calls.
-    same.retain(|id, _| batch.outside.contains(id));
     drop_results(&mut batch, profile, pinned, false, &same)?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
