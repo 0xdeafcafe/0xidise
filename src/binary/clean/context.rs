@@ -461,7 +461,12 @@ pub(super) fn once(f: &mut Owned) {
                 let whole = all.matches(owner.split(" . ").next().unwrap()).count();
                 let shared = owner.split(" . ").next().unwrap() == NAME;
                 let others = all.matches(&owner).count() - mine;
-                if others > 0 || !shared && whole > mine || all.contains(&format!("{NAME} ,")) {
+                if others > 0
+                    || !shared && whole > mine
+                    || [" ,", ")"]
+                        .iter()
+                        .any(|end| all.contains(&format!("{NAME}{end}")))
+                {
                     break;
                 }
                 if matches!(&b.stmts[n], Stmt::Local(l)
@@ -480,7 +485,7 @@ pub(super) fn once(f: &mut Owned) {
             let rest = b.stmts[at..].iter().map(super::flow::text);
             let rest = rest.collect::<String>().replace(&key, "");
             let over = path_name(&m.args[0]).as_deref() == Some(&field)
-                && !rest.split(' ').any(|w| w == field);
+                && !super::group::words(&rest).contains(&field.as_str());
             let mut name = field.clone();
             let mut n = 2;
             while !over && !self.taken.insert(name.clone()) {

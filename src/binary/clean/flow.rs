@@ -884,6 +884,11 @@ fn text_of(s: &Stmt) -> TokenStream {
     s.to_token_stream()
 }
 
+/// Whether this name stands anywhere in it, also inside brackets.
+pub(super) fn names(t: &impl ToTokens, name: &str) -> bool {
+    count(t.to_token_stream(), name) != 0
+}
+
 fn count(t: TokenStream, name: &str) -> usize {
     t.into_iter()
         .map(|t| match t {

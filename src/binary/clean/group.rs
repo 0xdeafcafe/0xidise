@@ -2,14 +2,14 @@
 //! it against the lifted code.
 
 use super::{
-    Binding, Clean, Export, absent, context, emit, flags, floats, flow, handles, kinds, own,
-    surface, tidy, total,
+    Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, kinds,
+    own, surface, tidy, total,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// The words of a source text.
-fn words(source: &str) -> Vec<&str> {
+pub(super) fn words(source: &str) -> Vec<&str> {
     source
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|word| !word.is_empty())
@@ -27,12 +27,13 @@ fn declared(owners: &str) -> BTreeSet<&str> {
 }
 
 /// `sources` holds the lifted function of each entry, `homes` its module and
-/// name. `program` has the names of all functions.
+/// name. `program` has the names of all functions, `results` the declared integers.
 pub(super) fn group(
     binding: &Binding,
     sources: &BTreeMap<u32, String>,
     homes: &BTreeMap<u32, (String, String)>,
     program: &BTreeMap<u32, String>,
+    results: &BTreeMap<u32, String>,
 ) -> Result<Export, String> {
     let mut export = Export::default();
     let mut raw = BTreeMap::new();
@@ -106,6 +107,7 @@ pub(super) fn group(
     // These are read by kind, as a number.
     bytes.retain(|name| !readers.contains_key(name));
     let flags = flags::settle(&mut good, &symbols, &bytes);
+    declared::settle(&mut good, &symbols, results);
     let sums = floats::settle(&mut good, &symbols, &emit.floats());
     let shared = context::settle(&mut good, &symbols);
     good.values_mut().for_each(context::once);

@@ -4,6 +4,7 @@
 mod absent;
 pub mod bind;
 mod context;
+mod declared;
 mod emit;
 mod flags;
 mod floats;
@@ -752,7 +753,12 @@ pub fn clean(
             why.is_none_or(|w| w.starts_with("reads a register"))
         });
         let sources = sources.map(|(&id, f)| (id, f.source.clone())).collect();
-        let written = group::group(binding, &sources, &homes, names)?;
+        let results = (done.keys())
+            .filter_map(|id| Some((*id, declared(id)??)))
+            .filter(|(_, result)| matches!(result, Scalar::Integer { bits: ..=32, .. }))
+            .map(|(id, result)| (id, result.rust()))
+            .collect();
+        let written = group::group(binding, &sources, &homes, names, &results)?;
         for f in &written.functions {
             export.refused.remove(&f.entry);
         }

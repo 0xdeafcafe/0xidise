@@ -2,7 +2,7 @@
 //! bounded is counted without wrapping.
 
 use super::context::locals;
-use super::flow::text;
+use super::flow::{names, text};
 use super::own::Owned;
 use super::surface::{bare, number, path_name, type_of};
 use std::collections::{BTreeMap, BTreeSet};
@@ -291,12 +291,11 @@ impl Count {
     /// Forget the fields whose owner a statement mentions, and names that can
     /// change.
     fn forget(&mut self, s: &Stmt) {
-        let all = text(s);
-        let words: BTreeSet<&str> = all.split(' ').collect();
         let fixed = &self.fixed;
         self.facts.retain(|f| {
-            let root = f.place.split(' ').next().unwrap();
-            f.place == root && fixed.contains(root) || !words.contains(root)
+            let end = f.place.find(|c: char| !c.is_alphanumeric() && c != '_');
+            let root = &f.place[..end.unwrap_or(f.place.len())];
+            f.place == root && fixed.contains(root) || !names(s, root)
         });
     }
 

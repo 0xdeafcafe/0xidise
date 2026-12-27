@@ -476,7 +476,7 @@ pub(super) fn all(b: &Block) -> BTreeSet<String> {
 
 /// Whether a pattern binds a name.
 pub(super) fn binds(p: &Pat, name: &str) -> bool {
-    text(p).split(' ').any(|w| w == name)
+    super::flow::names(p, name)
 }
 
 fn tokens(e: &Expr) -> usize {
