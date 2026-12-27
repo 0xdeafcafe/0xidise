@@ -106,6 +106,9 @@ pub struct Translation {
     pub results: String,
     /// The same for each vector lane, as written to `results-xmm.tsv`.
     pub lanes: String,
+    /// The lanes that each function can read and write, as written to
+    /// `lane-access.tsv`.
+    pub lane_access: String,
     /// Input to the linker, if the profile asked to keep it.
     lifted: calls::replay::World,
 }
@@ -160,6 +163,7 @@ impl Translation {
         if !self.results.is_empty() {
             reports.push(("results.tsv", self.results.clone()));
             reports.push(("results-xmm.tsv", self.lanes.clone()));
+            reports.push(("lane-access.tsv", self.lane_access.clone()));
         }
         if !self.covered.is_empty() {
             let mut rows = String::from("entry\treason\tfunctions\n");
@@ -770,6 +774,7 @@ fn translate_impl(
         outside: _,
         results,
         lanes,
+        lane_access,
     } = calls::lower(&discovery, profile, &slots, &image)?;
     let covered = regions::covered(&image, &discovery, &functions, &skipped);
     let regions = regions::measure(
@@ -919,6 +924,7 @@ fn translate_impl(
         covered,
         results,
         lanes,
+        lane_access,
         lifted,
     })
 }

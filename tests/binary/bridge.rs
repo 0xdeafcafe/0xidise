@@ -725,3 +725,22 @@ fn a_start_inside_an_instruction_calls_nobody() {
     let row = "00001020\tecx\tdropped_all_callers_known\t1\t\n";
     assert!(t.results.contains(row), "{}", t.results);
 }
+
+#[test]
+fn lane_access_covers_every_path_and_every_callee() {
+    // 1000: test eax,eax; je over; movaps xmm1,xmm0; over: call 1020; ret
+    // 1020: addss xmm1,xmm2; movss [ecx],xmm3; ret
+    let code = [
+        0x85, 0xc0, 0x74, 3, 0x0f, 0x28, 0xc8, 0xe8, 20, 0, 0, 0, 0xc3,
+    ];
+    let helper = [0xf3, 0x0f, 0x58, 0xca, 0xf3, 0x0f, 0x11, 0x19, 0xc3];
+    let profile = Profile::from_toml(OPT_IN).unwrap();
+    let t = translate_with_profile(&caller(&code, &helper), &profile).unwrap();
+    // XMM0 is read on one path. XMM1 arrives at the helper on the other.
+    let rows = "entry\treads\twrites\n00001000\t0000111f\t000000f0\n00001020\t00001110\t00000010\n";
+    assert_eq!(t.lane_access, rows);
+    // call [esi] in the helper leads anywhere, so neither has a row.
+    let open = [0xf3, 0x0f, 0x58, 0xca, 0xff, 0x16, 0xc3];
+    let t = translate_with_profile(&caller(&code, &open), &profile).unwrap();
+    assert_eq!(t.lane_access, "entry\treads\twrites\n");
+}

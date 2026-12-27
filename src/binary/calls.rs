@@ -2,6 +2,7 @@
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
 mod depths;
 mod equations;
+pub(super) mod lanes;
 mod recover;
 pub(super) mod replay;
 mod results;
@@ -44,6 +45,7 @@ pub(super) struct Batch {
     pub results: String,
     /// The same for each vector lane.
     pub lanes: String,
+    pub lane_access: String,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -1010,6 +1012,7 @@ pub(super) fn lower(
     drop_results(&mut batch, profile, pinned, false, &same)?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
+    batch.lane_access = lanes::report(&lanes::traffic(d, profile, image));
     Ok(batch)
 }
 
@@ -1383,6 +1386,85 @@ enum Exits {
     /// Only jumps to targets nobody can follow, such as kernel imports. Each
     /// call site has to show how many bytes were removed.
     Elsewhere,
+}
+
+/// Where control goes after one instruction of a guest function.
+enum Follow {
+    To(Vec<u32>),
+    /// A return that removes this many argument bytes.
+    Return(u16),
+    /// A trap, or the end of the known code.
+    Never,
+    /// A jump that nobody can follow.
+    Elsewhere,
+}
+
+fn fetch(d: &Discovery, image: &Image<'_>, pc: u32) -> Option<iced_x86::Instruction> {
+    (d.code.get(&pc).copied()).or_else(|| switch::decode(image, pc))
+}
+
+/// The successors of `i` in the function at `entry`, with calls stepped over.
+/// `None` if they can't be told.
+fn follow(
+    d: &Discovery,
+    entry: u32,
+    i: &iced_x86::Instruction,
+    profile: &Profile,
+    image: &Image<'_>,
+    budget: &mut usize,
+) -> Option<Follow> {
+    use iced_x86::{Code, FlowControl};
+    let partial = profile.analysis.partial_cleanup;
+    let next = i.next_ip32();
+    if let Some(table) = switch::table(image, i, budget) {
+        let mut to = table.cases;
+        to.push(table.guard.near_branch32());
+        return Some(Follow::To(to));
+    }
+    if lift::direct_branch(i) {
+        let mut to = vec![i.near_branch32()];
+        if !i.is_jmp_short_or_near() {
+            to.push(next);
+        }
+        return Some(Follow::To(to));
+    }
+    Some(match i.code() {
+        Code::Retnd => Follow::Return(0),
+        Code::Retnd_imm16 => Follow::Return(i.immediate16()),
+        Code::Int_imm8 if i.immediate8() == 0x2d => {
+            // The kernel resumes after the INT3 that follows.
+            let trap = switch::decode(image, next)?;
+            let skip = trap.code() == Code::Int3;
+            Follow::To(vec![if skip { trap.next_ip32() } else { trap.ip32() }])
+        }
+        // Another function starts here, or nothing does. No path goes on.
+        Code::Int3 if partial && (d.entries.contains(&next) || !d.code.contains_key(&next)) => {
+            Follow::Never
+        }
+        // Code reloads CS this way. The segments of the image are flat.
+        Code::Jmp_ptr1632 => Follow::To(vec![i.far_branch32()]),
+        Code::Hlt if partial && i.flow_control() != FlowControl::Next => Follow::Never,
+        Code::Jmp_rm32 if partial => {
+            let base = i.memory_displacement32();
+            if i.op0_kind() == iced_x86::OpKind::Memory
+                && i.memory_base() == iced_x86::Register::None
+                && i.memory_index_scale() == 4
+                && let Some(cases) = switch::private_cases(image, entry, base, budget)
+            {
+                Follow::To(cases)
+            } else {
+                Follow::Elsewhere
+            }
+        }
+        _ => match i.flow_control() {
+            FlowControl::Next
+            | FlowControl::Call
+            | FlowControl::IndirectCall
+            | FlowControl::Interrupt => Follow::To(vec![next]),
+            FlowControl::Exception if partial => Follow::Never,
+            _ => return None,
+        },
+    })
 }
 
 fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<Exits> {

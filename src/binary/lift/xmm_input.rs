@@ -116,7 +116,7 @@ pub(in crate::binary) fn consumed(
 }
 
 /// Lanes an instruction may consume. Scalar operations use the low word.
-pub(super) fn reads(i: &Instruction, info: &mut InstructionInfoFactory) -> u32 {
+pub(in crate::binary) fn reads(i: &Instruction, info: &mut InstructionInfoFactory) -> u32 {
     let scalar = matches!(
         i.mnemonic(),
         M::Movss
