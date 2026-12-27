@@ -1222,3 +1222,77 @@ fn a_callee_that_declares_a_variable_types_it_for_the_other_callees() {
     // This one gets the address of another variable.
     assert!(!has("00001080\tCart\t"), "{text}");
 }
+
+#[test]
+fn an_index_times_the_size_in_the_array_header_leads_to_an_element() {
+    let mut image = caller(&[], &[]);
+    // A call to 1040 comes first. Only `by` is the size of an element there.
+    let lookup = |by: u8, field: u8| {
+        [
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x25, 0xff, 0xff, 0, 0, // and eax,ffff
+            0x8b, 0x0d, 0, 0x20, 0x40, 0, // mov ecx,[402000]
+            0x0f, 0xaf, 0x41, by, // imul eax,[ecx+by]
+            0x03, 0x41, 68, // add eax,[ecx+68]
+            0x8b, 0x40, field, // mov eax,[eax+field]
+            0xc3,  // ret
+        ]
+    };
+    image[0x100..0x105].copy_from_slice(&[0xe8, 0x3b, 0, 0, 0]);
+    image[0x105..0x11f].copy_from_slice(&lookup(36, 8));
+    image[0x140..0x15a].copy_from_slice(&lookup(32, 4));
+    let owners = format!("{OWNERS}DataArray\t\t76\tshop\tshared\ttest\n");
+    let fields = format!(
+        "{FIELDS}DataArray\tmaximum_count\t32\t4\ti32\t\ttest\n\
+         DataArray\telement_size\t36\t4\ti32\t\ttest\nDataArray\tdata\t68\t4\tu32\t\ttest\n"
+    );
+    let mut owners = owners::Table::from_tsv(&owners, &fields).unwrap();
+    let arrays = "address\tstride\ttype\n00402000\t16\tItem\n";
+    owners.add_arrays(arrays).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let t = t.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let text = t.graph.owners.unwrap().accesses_tsv();
+    assert!(
+        text.contains("00001000\tItem\t8\t4\tr\telement\n"),
+        "{text}"
+    );
+    assert!(!text.contains("00001040\tItem\t"), "{text}");
+}
+
+#[test]
+fn a_field_with_an_offset_leads_to_another_part_of_its_own_record() {
+    let mut image = caller(&[], &[]);
+    let code = |field: u8| {
+        [
+            0x8b, 0x4c, 0x24, 4, // mov ecx,[esp+4]
+            0x0f, 0xb7, 0x41, 22, // movzx eax,word [ecx+22]
+            0x8b, 0x44, 0x08, field, // mov eax,[eax+ecx+field]
+            0xc3,  // ret
+        ]
+    };
+    image[0x100..0x10d].copy_from_slice(&code(8));
+    let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let header = "type\tfield_offset\ttarget\tstride\n";
+    let run = |rows: &str| {
+        let mut owners = owners.clone();
+        owners.add_parts(&format!("{header}{rows}")).unwrap();
+        let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        let t =
+            translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+        t.unwrap().graph.owners.unwrap().accesses_tsv()
+    };
+    let text = run("Cart\t22\tItem\t16\n");
+    assert!(text.contains("00001000\tItem\t8\t4\tr\toffset\n"), "{text}");
+    let text = run("Cart\t24\tItem\t\n");
+    assert!(!text.contains("\tItem\t"), "{text}");
+    for wrong in ["Cart\t22\tItem\t20\n", "Cart\t22\tNone\t\n"] {
+        let wrong = format!("{header}{wrong}");
+        assert!(owners.clone().add_parts(&wrong).is_err());
+    }
+}

@@ -63,6 +63,11 @@ enum Rule {
     Chosen(Base, Base),
     /// A multiple of `step` was added to a fixed address.
     Indexed(u32, u32, Base),
+    /// The first is the word at an offset of a record. A multiple of the word
+    /// at another offset of the same record was added to it.
+    Counted(Base, u32, u32, Base),
+    /// The word at an offset of the second was added to the first, a record.
+    Within(Base, Node, u32, Base),
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +88,10 @@ pub(super) struct Known {
     number: Option<u32>,
     /// A count or a small number, which no address is.
     amount: bool,
+    /// Where the word was loaded from.
+    field: Option<(Node, u32)>,
+    /// Loaded words that this is a product of.
+    by: [Option<(Node, u32)>; 2],
 }
 
 impl Known {
@@ -97,6 +106,8 @@ impl Known {
             at: None,
             number: None,
             amount: false,
+            field: None,
+            by: [None; 2],
         }
     }
 
@@ -113,6 +124,7 @@ impl Known {
             && (self.step, self.rest) == (other.step, other.rest)
             && self.at == other.at
             && self.number == other.number
+            && self.by == other.by
     }
 
     pub fn literal(n: u32) -> Self {
@@ -365,6 +377,8 @@ pub(super) struct Flow {
     declared: BTreeMap<u32, String>,
     /// Addresses of variables that the function being read passes on.
     locals: BTreeMap<i32, Base>,
+    /// Words that this function loaded from a fixed address.
+    fixed: BTreeMap<Base, u32>,
     id: u32,
     count: usize,
 }
@@ -379,6 +393,7 @@ impl Flow {
         self.visits.insert(id, Visits::default());
         self.returns = None;
         self.locals.clear();
+        self.fixed.clear();
         self.first = self.rules.len();
         for (i, input) in inputs.iter_mut().enumerate().take(8) {
             input.entry = Some(i);
@@ -530,6 +545,7 @@ impl Flow {
             (known.step, known.rest) = (spill.step, spill.rest);
             (known.at, known.number) = (spill.at, spill.number);
             known.amount = spill.amount;
+            (known.field, known.by) = (spill.field, spill.by);
             if let Source::At(b, 0) = spill.source() {
                 self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
             }
@@ -544,7 +560,9 @@ impl Flow {
             let node = Node::Global(at as u32);
             self.rules.push(Rule::Use(Node::Base(base), node));
             self.link(node, base);
+            self.fixed.insert(base, at as u32);
         } else if let Some(s) = from {
+            known.field = Some((self.record(s.base), s.offset));
             self.rules.push(Rule::Field(s.base, s.offset, base));
         } else {
             self.lost.insert(base, frame);
@@ -598,12 +616,19 @@ impl Flow {
         visits.accesses.push((spot, bytes, store));
     }
 
+    /// The record at an address. Loads from one fixed address find the same.
+    fn record(&self, base: Base) -> Node {
+        let fixed = self.fixed.get(&base).copied();
+        fixed.map_or(Node::Base(base), Node::Global)
+    }
+
     /// The low half of a word, read on its own.
     pub fn half(&mut self, from: Site) -> Known {
         let base = self.derive();
         self.rules.push(Rule::Field(from.base, from.offset, base));
         Known {
             index: Some(base),
+            field: Some((self.record(from.base), from.offset)),
             ..Known::new(None)
         }
     }
@@ -620,6 +645,10 @@ impl Flow {
             return Known {
                 index: index(v),
                 amount: Known::counts(op, &get),
+                field: match (op, v) {
+                    (Op::Cast(..), Value::Slot(_)) => get(v).field,
+                    _ => None,
+                },
                 ..Known::new(None)
             };
         }
@@ -639,6 +668,13 @@ impl Flow {
             (Some(x), Some(y)) if x != y => None,
             (x, y) => x.or(y),
         };
+        if kind == Mul {
+            let field = |v| match v {
+                Value::Slot(_) => get(v).field,
+                Value::Literal(..) => None,
+            };
+            known.by = [field(a), field(b)];
+        }
         // Compilers build a stride from sums, such as (i + i * 2) * 4.
         let times = |v| match v {
             Value::Slot(i) => Some(get(v).times.unwrap_or((i, 1))),
@@ -685,6 +721,26 @@ impl Flow {
             known.site = Some(site(base, slot));
             return known;
         }
+        // The size of an element can stand next to the address of the first.
+        let counted = |one: Value, other: Value| {
+            let (Value::Slot(_), Value::Slot(_)) = (one, other) else {
+                return None;
+            };
+            let (first, index) = (get(one), get(other));
+            let (record, data) = first.field?;
+            let base = first.site.filter(|s| s.offset == 0)?.base;
+            let mut by = index.by.into_iter().flatten();
+            let (_, size) = by.find(|(from, _)| *from == record)?;
+            Some((base, data, size))
+        };
+        if kind == Add
+            && let Some((first, data, size)) = counted(a, b).or_else(|| counted(b, a))
+        {
+            let base = self.derive();
+            self.rules.push(Rule::Counted(first, data, size, base));
+            known.site = Some(site(base, slot));
+            return known;
+        }
         if kind == Add && known.times.is_none() {
             let (pointer, index) = match (get(a).site, get(b).site) {
                 (Some(s), None) => (s, b),
@@ -704,6 +760,10 @@ impl Flow {
                 let offset = pointer.offset.wrapping_add(rest as u32);
                 self.rules
                     .push(Rule::Element(pointer.base, offset, step, base));
+                if let Some((record, at)) = get(index).field.filter(|_| pointer.offset == 0) {
+                    let part = Rule::Within(pointer.base, record, at, base);
+                    self.rules.push(part);
+                }
                 if let Some(word) = get(index).word().filter(|_| step >= 4) {
                     self.rules.push(Rule::Chosen(base, word));
                 }
@@ -1473,6 +1533,7 @@ enum Dense {
     Field(u32, u32, u32),
     Element(u32, u32, u32, u32),
     Indexed(u32, u32, u32),
+    Within(u32, u32, u32, u32),
 }
 
 impl Solver<'_> {
@@ -1644,6 +1705,20 @@ impl Solver<'_> {
                     fact(self, from)?.1.then_some((fact(self, from)?.0, true)),
                 )
             }
+            Dense::Within(whole, holder, offset, to) => {
+                let (whole, direct) = fact(self, whole)?;
+                let holder = fact(self, holder)?.0;
+                if private(&self.names[whole as usize]) || private(&self.names[holder as usize]) {
+                    return None;
+                }
+                // The offset counts from the start of the record it is in.
+                let holders = self.starts(holder);
+                let part = (self.starts(whole).into_iter())
+                    .filter(|ty| holders.contains(ty))
+                    .find_map(|ty| self.table.part(&self.names[ty as usize], offset))?;
+                let part = part.to_owned();
+                (to, Some((self.name(&part), direct)))
+            }
             Dense::Same(from, to) => (to, Some((fact(self, from)?.0, false))),
             Dense::Field(parent, offset, to) => {
                 let (record, start, direct) = match fact(self, parent) {
@@ -1796,7 +1871,8 @@ impl Solver<'_> {
             Dense::Use(from, _)
             | Dense::Same(from, _)
             | Dense::Field(from, ..)
-            | Dense::Element(from, ..) => match self.eval(rule) {
+            | Dense::Element(from, ..)
+            | Dense::Within(from, ..) => match self.eval(rule) {
                 Some((_, Some((ty, _)))) => vec![(from, ty)],
                 _ => vec![],
             },
@@ -1930,7 +2006,7 @@ impl Solver<'_> {
                         }
                         Dense::Element(from, ..) => follow(*from),
                         Dense::Indexed(..) => drop(found.insert(Origin::Table)),
-                        Dense::Use(..) => {}
+                        Dense::Use(..) | Dense::Within(..) => {}
                     }
                 }
             }
@@ -2001,7 +2077,7 @@ impl Solver<'_> {
                         Dense::Indexed(at, step, _) => {
                             return format!("table {at:08x} stride {step}");
                         }
-                        Dense::Use(..) => {}
+                        Dense::Use(..) | Dense::Within(..) => {}
                     }
                 }
                 let via = match place {
@@ -2057,7 +2133,7 @@ impl Solver<'_> {
                 | Dense::Field(source, _, to)
                 | Dense::Element(source, .., to) => from[*to as usize].push(*source),
                 // This is evidence about the second, not a way to get there.
-                Dense::Use(..) | Dense::Indexed(..) => {}
+                Dense::Use(..) | Dense::Indexed(..) | Dense::Within(..) => {}
             }
         }
         let mut found = vec![false; count];
@@ -2081,7 +2157,8 @@ impl Solver<'_> {
             | Dense::Same(_, to)
             | Dense::Field(.., to)
             | Dense::Element(.., to)
-            | Dense::Indexed(.., to)) = *rule;
+            | Dense::Indexed(.., to)
+            | Dense::Within(.., to)) = *rule;
             for (from, ty) in self.given(rule) {
                 reaching.entry(to).or_default().entry(ty).or_insert(from);
             }
@@ -2176,6 +2253,7 @@ impl Solver<'_> {
                 }
                 Some(Dense::Field(..)) => "field",
                 Some(Dense::Element(..)) => "element",
+                Some(Dense::Within(..)) => "offset",
                 Some(Dense::Indexed(..)) => "global",
                 Some(Dense::Same(from, _)) => match nodes[*from as usize] {
                     Node::Register(..) | Node::Stack(..) => "argument",
@@ -2235,9 +2313,12 @@ fn elements(table: &Table, rules: &[Rule]) -> BTreeMap<Base, u32> {
     };
     let target = |rule: &Rule| match rule {
         Rule::All(to, _) => Some(*to),
-        Rule::Same(_, to) | Rule::Field(.., to) | Rule::Element(.., to) | Rule::Indexed(.., to) => {
-            Some(Node::Base(*to))
-        }
+        Rule::Same(_, to)
+        | Rule::Field(.., to)
+        | Rule::Element(.., to)
+        | Rule::Indexed(.., to)
+        | Rule::Counted(.., to)
+        | Rule::Within(.., to) => Some(Node::Base(*to)),
         Rule::Use(..) | Rule::Chosen(..) => None,
     };
     let known = |node: &Node| match node {
@@ -2347,6 +2428,7 @@ impl Flow {
                 nodes.len() as u32 - 1
             })
         };
+        let header = table.array_data().zip(table.array_step());
         let mut chosen = HashMap::new();
         let rules: Vec<Dense> = self
             .rules
@@ -2372,12 +2454,24 @@ impl Flow {
                         })
                         .collect(),
                 ),
+                Rule::Within(whole, holder, offset, to) => Dense::Within(
+                    dense(Node::Base(whole)),
+                    dense(holder),
+                    offset,
+                    dense(Node::Base(to)),
+                ),
                 Rule::Use(from, to) => Dense::Use(dense(from), dense(to)),
                 Rule::Same(from, to) => Dense::Same(dense(from), dense(Node::Base(to))),
                 Rule::Field(b, offset, to) => {
                     Dense::Field(dense(Node::Base(b)), offset, dense(Node::Base(to)))
                 }
                 Rule::Indexed(at, step, to) => Dense::Indexed(at, step, dense(Node::Base(to))),
+                // Only a declared header says that the two words are the
+                // elements and the size of each. Any element will do then.
+                Rule::Counted(first, data, size, to) if header == Some((data, size)) => {
+                    Dense::Element(dense(Node::Base(first)), 0, 0, dense(Node::Base(to)))
+                }
+                Rule::Counted(.., to) => Dense::All(dense(Node::Base(to)), vec![None]),
                 Rule::Element(b, offset, step, to) => {
                     Dense::Element(dense(Node::Base(b)), offset, step, dense(Node::Base(to)))
                 }
@@ -2443,6 +2537,10 @@ impl Flow {
                 | Dense::Field(from, ..)
                 | Dense::Element(from, ..) => {
                     on(*from);
+                }
+                Dense::Within(whole, holder, ..) => {
+                    on(*whole);
+                    on(*holder);
                 }
                 Dense::Indexed(..) => {}
             }

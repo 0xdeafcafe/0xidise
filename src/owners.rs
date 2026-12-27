@@ -398,6 +398,8 @@ pub struct Table {
     arrays: BTreeMap<u32, String>,
     /// Group of the tag that a word refers to. None if it varies.
     references: BTreeMap<(String, u32), Option<String>>,
+    /// Record that a field holds the offset of, from the start of its own.
+    parts: BTreeMap<(String, u32), String>,
     /// Tag group to the type at the start of such a tag.
     groups: BTreeMap<String, String>,
     /// Type, listed name and used name of each field whose name reads as one
@@ -584,7 +586,41 @@ impl Table {
         if dir.join("ref-groups.tsv").exists() && dir.join("tag-groups.tsv").exists() {
             table.add_groups(&read("ref-groups.tsv")?, &read("tag-groups.tsv")?)?;
         }
+        if dir.join("self-offsets.tsv").exists() {
+            table.add_parts(&read("self-offsets.tsv")?)?;
+        }
         Ok(table)
+    }
+
+    /// Read `self-offsets.tsv`: fields that hold the offset of another part of
+    /// the same record, with the type there and its size if it repeats.
+    pub fn add_parts(&mut self, text: &str) -> Result<(), String> {
+        let header = ["type", "field_offset", "target", "stride"];
+        for (n, [ty, offset, target, stride]) in rows("self-offsets.tsv", text, header)? {
+            let fail = |why: String| format!("self-offsets.tsv line {n}: {why}");
+            let number = |text: &str| {
+                let number = text.parse::<u32>();
+                number.map_err(|_| fail(format!("invalid number {text:?}")))
+            };
+            for ty in [ty, target] {
+                if !self.types.contains_key(ty) {
+                    return Err(fail(format!("unknown type {ty:?}")));
+                }
+            }
+            if !stride.is_empty() && self.types[target].size != Some(number(stride)?) {
+                return Err(fail(format!("{target} is not {stride} bytes")));
+            }
+            let place = (ty.to_owned(), number(offset)?);
+            if self.parts.insert(place, target.to_owned()).is_some() {
+                return Err(fail(format!("{ty}+{offset} is there twice")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Type of the part whose offset a field holds.
+    pub(crate) fn part(&self, ty: &str, offset: u32) -> Option<&str> {
+        self.parts.get(&(ty.to_owned(), offset)).map(String::as_str)
     }
 
     /// Read `arrays.tsv`: globals that point to an array header, with the size
@@ -628,8 +664,17 @@ impl Table {
 
     /// Offset of the pointer to the elements in the header of an array.
     pub fn array_data(&self) -> Option<u32> {
+        self.array_field("data")
+    }
+
+    /// Offset of the size of an element in the header of an array.
+    pub(crate) fn array_step(&self) -> Option<u32> {
+        self.array_field("element_size")
+    }
+
+    fn array_field(&self, name: &str) -> Option<u32> {
         let fields = &self.types.get("DataArray")?.fields;
-        fields.iter().find(|f| f.name == "data").map(|f| f.offset)
+        fields.iter().find(|f| f.name == name).map(|f| f.offset)
     }
 
     /// Read `ref-groups.tsv` and `tag-groups.tsv`: which tag group the data
