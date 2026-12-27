@@ -186,8 +186,12 @@ impl Recovery {
         let mut failed = missing == 0;
         let mut host = None;
         let flow = cx.fetch(code, cx.pc).map(|i| i.flow_control());
-        let vouched = match flow {
-            Some(FlowControl::Return) => self.vouched.get(&id).copied().unwrap_or(0),
+        let leaves = matches!(
+            flow,
+            Some(FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Interrupt)
+        );
+        let vouched = match self.vouched.get(&id) {
+            Some(&lanes) if leaves => lanes,
             _ => 0,
         };
         let mut gone = 0;
@@ -203,7 +207,7 @@ impl Recovery {
             }
             // No direct caller needs any of these.
             let optional = wanted & !vouched == 0;
-            if pc == 0 || cx.is_import(code, pc) {
+            if pc == 0 {
                 failed = true;
                 gone |= wanted;
             } else if let Some(target) = cx.linked_at(code, pc) {
@@ -252,7 +256,7 @@ impl Recovery {
         if self.give_up(id, gone & vouched) {
             return if pending { Step::Later } else { Step::Retry };
         }
-        if flow == Some(FlowControl::Return) && self.lanes.remove(&id).is_some() {
+        if leaves && self.lanes.remove(&id).is_some() {
             // Some exit has no value to return. Keep the original signature.
             self.refused.insert(id);
             return Step::Retry;

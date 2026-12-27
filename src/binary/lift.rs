@@ -155,12 +155,6 @@ pub(super) struct Loss {
     pub reg: u8,
 }
 
-impl Loss {
-    fn call(pc: u32) -> [Self; 8] {
-        std::array::from_fn(|reg| Self { pc, reg: reg as u8 })
-    }
-}
-
 /// Snapshot of missing floating-point state before the current instruction.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Lost {
@@ -299,7 +293,10 @@ impl<'a> Context<'a> {
             return 0;
         };
         let needed = match i.flow_control() {
-            iced_x86::FlowControl::Return => self.xmm_outputs,
+            // A tail transfer returns for this function.
+            iced_x86::FlowControl::Return
+            | iced_x86::FlowControl::IndirectBranch
+            | iced_x86::FlowControl::Interrupt => self.xmm_outputs,
             iced_x86::FlowControl::Next => {
                 xmm_input::reads(&i, &mut iced_x86::InstructionInfoFactory::new())
             }
@@ -943,10 +940,11 @@ impl State {
         }
     }
 
-    /// An opaque call leaves every lane undefined.
-    fn clobber(&mut self, pc: u32) {
+    /// An imported call leaves every lane undefined. No wider form of the call
+    /// can bring them back, so it is not named as the cause.
+    fn clobber(&mut self) {
         self.xmm = [[None; 4]; VECTORS];
-        self.lost = Loss::call(pc);
+        self.lost = [Loss::default(); 8];
     }
 
     fn check_volatile(&mut self, i: &Instruction) -> Result<()> {
@@ -1191,7 +1189,7 @@ impl State {
                         b.state.regs[4] = b.bin(B::Add, sp, sig.cleanup().into());
                     }
                     b.state.flags = None;
-                    b.state.clobber(pc);
+                    b.state.clobber();
                     b.state.fp.comparison = None;
                     b.state.volatile = 6;
                     b.state.regs[0] = Value::Slot(b.state.next);

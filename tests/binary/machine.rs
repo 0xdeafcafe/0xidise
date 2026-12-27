@@ -707,3 +707,37 @@ fn main(){
     .replace("ROOT", &t.graph.functions[&0x1000].symbol);
     common::compile_and_run("no-lanes", &(t.source_with_hooks() + RAM + &main));
 }
+
+#[test]
+fn a_narrow_call_between_two_wide_ones_becomes_wide() {
+    // movss xmm0,[ecx]; call [esi]; call [esi]; call [esi]; movss [edi],xmm0; ret
+    // The last answer for XMM0 is the old value if the target leaves it alone,
+    // so the calls before it have to carry the lane as well.
+    let code = [
+        0xf3, 0x0f, 0x10, 0x01, 0xff, 0x16, 0xff, 0x16, 0xff, 0x16, 0xf3, 0x0f, 0x11, 0x07, 0xc3,
+    ];
+    let t = profiled(BRIDGED, &code, &[]);
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let main = r#"
+fn main(){
+    let mut h=Hooks::with_log(Ram::default(),Vec::new());
+    h.memory.data.insert(0x40,2f32.to_bits());
+    h.memory.data.insert(0x60,0x4455);
+    let mut calls=0;
+    h.bind_guest_state(0x4455,0,move |_,call,state|{
+        let xmm=state.xmm.as_mut().unwrap();
+        calls+=1;
+        assert_eq!((xmm.present&1,xmm.words[0][0]),(1,(calls.min(2) as f32+1.).to_bits()));
+        if calls==1 { xmm.words[0][0]=3f32.to_bits(); }
+        Ok(call.registers)
+    });
+    ROOT(1,0x40,3,4,0x100,6,0x60,0x80,LANES,&mut h).unwrap();
+    assert_eq!(h.memory.data[&0x80],3f32.to_bits());
+}"#
+    .replace("ROOT", &t.graph.functions[&0x1000].symbol)
+    .replace("LANES", &["0"; 28].join(","));
+    common::compile_and_run(
+        "narrow-between-wide",
+        &(t.source_with_hooks() + RAM + &main),
+    );
+}
