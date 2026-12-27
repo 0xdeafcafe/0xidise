@@ -1041,7 +1041,8 @@ fn access(ty: &Type, shape: &Shape) -> Access {
 
 /// The name as the undecorator spells it.
 fn original(s: &Signature) -> String {
-    let class = s.class.as_deref().unwrap_or("");
+    let class = s.class.as_ref().or(s.namespace.as_ref());
+    let class = class.map_or("", String::as_str);
     let last = scopes(class).pop().unwrap_or("");
     let name = match &s.name {
         Name::Plain(name) => name.clone(),
@@ -1121,7 +1122,11 @@ pub(super) fn contract(s: &Signature, types: &Types, unit: &str, text: &str) -> 
         (None, _) => Shape::Unit,
     };
     Contract {
-        module: class.as_deref().map_or_else(|| snake(unit), class_module),
+        module: match (&class, &s.namespace) {
+            (Some(class), _) => class_module(class),
+            (None, Some(namespace)) => snake(&namespace.replace("::", "_")),
+            (None, None) => snake(unit),
+        },
         name: function_name(s),
         unit: unit.to_owned(),
         is_static: s.is_static,
@@ -1189,6 +1194,22 @@ mod tests {
         use Access::*;
         assert_eq!(access, [Shared, Shared, Mutable, Mutable, Value]);
         assert_eq!(c.stack_word(4).unwrap().name, "real");
+    }
+
+    #[test]
+    fn functions_in_a_namespace_have_no_receiver() {
+        let c = make("void __fastcall Gfx::Raster::set_mode(class Gfx::c_device *, int)");
+        assert_eq!(
+            (c.module.as_str(), c.name.as_str()),
+            ("gfx_raster", "set_mode")
+        );
+        assert_eq!(c.class, None);
+        assert_eq!(c.original, "Gfx::Raster::set_mode");
+        assert_eq!(c.parameters.len(), 2);
+        assert_eq!(c.register(1).unwrap().shape.rust(), "GfxDevice");
+        assert!(c.register(2).is_some());
+        let method = make("public: void __stdcall Gfx::c_device::flush(void)");
+        assert_eq!(method.parameters[0].name, "this");
     }
 
     #[test]

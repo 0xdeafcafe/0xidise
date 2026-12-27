@@ -60,8 +60,10 @@ pub struct Signature {
     pub convention: Convention,
     /// Absent for constructors, destructors and conversions.
     pub result: Option<Type>,
-    /// Enclosing class or namespace, including any outer scopes.
+    /// Enclosing class, including any outer scopes.
     pub class: Option<String>,
+    /// Enclosing namespace of a function that belongs to no class.
+    pub namespace: Option<String>,
     pub name: Name,
     pub parameters: Vec<Type>,
     pub variadic: bool,
@@ -176,11 +178,11 @@ impl Parser {
     }
 
     fn signature(&mut self) -> Result<Signature, String> {
-        for access in ["public", "protected", "private"] {
-            if self.word(access) {
-                self.expect(':')?;
-                break;
-            }
+        let member = ["public", "protected", "private"]
+            .into_iter()
+            .any(|access| self.word(access));
+        if member {
+            self.expect(':')?;
         }
         let is_static = self.word("static");
         let is_virtual = self.word("virtual");
@@ -198,7 +200,11 @@ impl Parser {
                 (Some(ty), c)
             }
         };
-        let (class, name) = self.declarator()?;
+        // The undecorator gives every member an access, and nothing else.
+        let (class, namespace, name) = match self.declarator()? {
+            (scope, name) if member || convention == Convention::Thiscall => (scope, None, name),
+            (scope, name) => (None, scope, name),
+        };
         self.expect('(')?;
         let (parameters, variadic) = self.parameters()?;
         let constant = self.word("const");
@@ -218,6 +224,7 @@ impl Parser {
             convention,
             result,
             class,
+            namespace,
             name,
             parameters,
             variadic,
