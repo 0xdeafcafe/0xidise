@@ -8,12 +8,15 @@ use super::surface::{bare, number, path_name, type_of};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
-use syn::{BinOp, Block, Expr, Stmt, UnOp, parse_quote};
+use syn::{BinOp, Block, Expr, Pat, Stmt, UnOp, parse_quote};
 
 type Types = BTreeMap<String, String>;
 
 pub(super) fn settle(f: &mut Owned) {
     Clear.visit_block_mut(&mut f.block);
+    let mut read = Read::default();
+    read.visit_block(&f.block);
+    read.visit_block_mut(&mut f.block);
     let types = locals(f);
     guards(&mut f.block, &types);
     let mut names = BTreeMap::new();
@@ -62,6 +65,37 @@ impl VisitMut for Clear {
         };
         if same && plain(&a.left) && matches!(&*a.right, Expr::Lit(_)) {
             *s = parse_quote!(#set;);
+        }
+    }
+}
+
+/// The names something reads. A value nobody reads is not bound, but what can
+/// leave the function on the way to it stays.
+#[derive(Default)]
+struct Read(BTreeSet<String>);
+
+impl<'a> Visit<'a> for Read {
+    fn visit_expr_path(&mut self, p: &'a syn::ExprPath) {
+        self.0.extend(p.path.get_ident().map(ToString::to_string));
+    }
+}
+
+impl VisitMut for Read {
+    fn visit_stmt_mut(&mut self, s: &mut Stmt) {
+        visit_mut::visit_stmt_mut(self, s);
+        let Stmt::Local(l) = &*s else { return };
+        let (Pat::Ident(name), Some(init)) = (&l.pat, &l.init) else {
+            return;
+        };
+        if init.diverge.is_some() || self.0.contains(&name.ident.to_string()) {
+            return;
+        }
+        let mut value = bare(&init.expr);
+        while let Expr::Field(f) = value {
+            value = bare(&f.base);
+        }
+        if let Expr::Try(value) = value {
+            *s = parse_quote!(#value;);
         }
     }
 }
@@ -415,6 +449,14 @@ mod tests {
         // One below it is something else.
         let out = settled("fn f(n: i32) { if n < 8 { g(n.wrapping_sub(1)); } }");
         assert!(out.contains("wrapping_sub"), "{out}");
+    }
+
+    #[test]
+    fn an_unread_value_keeps_the_way_out() {
+        let out = settled(
+            "fn f(a: u32) { let group = tags.entry(a)?.group; let b = tags.entry(a)?.group; g(b) }",
+        );
+        assert!(out.contains("{tags.entry(a)?;letb="), "{out}");
     }
 
     #[test]

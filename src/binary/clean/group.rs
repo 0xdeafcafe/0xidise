@@ -5,8 +5,26 @@ use super::{
     Binding, Clean, Export, absent, context, emit, flags, floats, flow, handles, kinds, own,
     surface, tidy, total,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+
+/// The words of a source text.
+fn words(source: &str) -> Vec<&str> {
+    source
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// What a file that imports the owners can name: their types, constants and
+/// functions.
+fn declared(owners: &str) -> BTreeSet<&str> {
+    let kinds = ["struct", "enum", "const", "trait", "type", "fn"];
+    (words(owners).windows(2))
+        .filter(|pair| kinds.contains(&pair[0]))
+        .map(|pair| pair[1])
+        .collect()
+}
 
 /// `sources` holds the lifted function of each entry, `homes` its module and
 /// name. `program` has the names of all functions.
@@ -117,6 +135,7 @@ pub(super) fn group(
         .replace("=> Ok(it)", "=> { crate::step_on(); Ok(it) }")
         + &kinds::methods(&readers, true);
     owners.push_str(&kinds::methods(&readers, false));
+    let declared = declared(&owners);
     let mut list = String::new();
     let mut names = BTreeMap::new();
     for (&id, f) in &good {
@@ -132,10 +151,12 @@ pub(super) fn group(
             })
             .collect();
         let head = emit.signature(name, f);
-        let source = format!(
-            "use crate::owners::*;\n{uses}\n{head} {}\n",
-            flow::text(&block)
-        );
+        let body = flow::text(&block);
+        let owned = words(&format!("{head} {body}"))
+            .iter()
+            .any(|word| declared.contains(word));
+        let owned = if owned { "use crate::owners::*;\n" } else { "" };
+        let source = format!("{owned}{uses}\n{head} {body}\n");
         emit::instrument(id, &mut block);
         let uses: String = to
             .iter()
