@@ -303,6 +303,17 @@ struct Retype<'a> {
 
 impl VisitMut for Retype<'_> {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
+        // A number the variable is compared with has its type.
+        if self.ty == "i32"
+            && let Expr::Binary(b) = e
+            && matches!(b.op, BinOp::Eq(_) | BinOp::Ne(_))
+            && path_name(&b.left).as_deref() == Some(self.name)
+            && let Some(n) = number(&b.right).filter(|n| *n >= 0x8000_0000)
+        {
+            let n = proc_macro2::Literal::i32_unsuffixed(n as u32 as i32);
+            *b.right = parse_quote!(#n);
+            return;
+        }
         if let Some((x, ty)) = conversion(e)
             && x == self.name
             && ty == self.ty
@@ -546,6 +557,20 @@ impl Signs<'_> {
         {
             self.signed.insert(to.clone());
         }
+        // The one result of a call has the type of what holds it.
+        let call = match bare(e) {
+            Expr::Try(t) => bare(&t.expr),
+            e => e,
+        };
+        if let Some(id) = callee(call, self.symbols)
+            && self.group.get(&id).is_some_and(|(_, results)| *results == 1)
+        {
+            let from = Node::Result(id, 0);
+            match to {
+                Some(to) => self.flows.push((from, to.clone())),
+                None => _ = self.not.insert(from),
+            }
+        }
         match bare(e) {
             Expr::If(i) => {
                 self.visit_expr(&i.cond);
@@ -581,6 +606,20 @@ impl Signs<'_> {
             }
             e if path_name(e).is_some() || number(e).is_some() => {}
             e => self.visit_expr(e),
+        }
+    }
+    /// The variables a sum is made of.
+    fn summed(&mut self, e: &Expr) {
+        if let Expr::MethodCall(m) = bare(e)
+            && ["wrapping_add", "wrapping_sub", "wrapping_mul"]
+                .contains(&m.method.to_string().as_str())
+        {
+            for part in [&*m.receiver, &m.args[0]] {
+                match path_name(part) {
+                    Some(x) => _ = self.signed.insert(self.node(x)),
+                    None => self.summed(part),
+                }
+            }
         }
     }
     fn end(&mut self, b: &Block, to: Option<&Node>) {
@@ -677,14 +716,27 @@ impl<'a> Visit<'a> for Signs<'_> {
                     _ => _ = self.not.insert(x),
                 }
             }
-            // The low bits of a sum need only those of its parts.
-            Expr::Cast(c) => self.parts(&c.expr),
+            // The low bits of a sum need only those of its parts. A sum that
+            // is read with a sign has parts with one: the bits are the same,
+            // and a part without one could not be added to the others.
+            Expr::Cast(c) => {
+                if text(&c.ty) == "i32" {
+                    self.summed(&c.expr);
+                }
+                self.parts(&c.expr);
+            }
             Expr::Binary(b) => {
-                let small = |e: &Expr| number(e).is_some_and(|n| n < 0x8000_0000);
-                if matches!(b.op, BinOp::Eq(_) | BinOp::Ne(_)) && small(&b.right) {
+                let same = matches!(b.op, BinOp::Eq(_) | BinOp::Ne(_));
+                // A number is written in whichever type the other side has.
+                if same && number(&b.right).is_some() {
                     if path_name(&b.left).is_none() {
                         self.visit_expr(&b.left);
                     }
+                    return;
+                }
+                // Two words that are compared are of one type.
+                if same && let (Some(l), Some(r)) = (path_name(&b.left), path_name(&b.right)) {
+                    self.flows.push((self.node(l), self.node(r)));
                     return;
                 }
                 syn::visit::visit_expr_binary(self, b);

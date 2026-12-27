@@ -2282,6 +2282,7 @@ fn ready(functions: &mut BTreeMap<u32, syn::ItemFn>, symbols: &BTreeMap<String, 
     super::words::trim(functions, symbols);
     for f in functions.values_mut() {
         super::prepare::matches(&mut f.block);
+        super::prepare::masks(&mut f.block);
         super::prepare::divisions(&mut f.block);
         super::runs::settle(&mut f.block);
     }
@@ -2353,12 +2354,23 @@ pub(super) fn group(
             },
         );
     }
+    let peek = |at: &str, typed: &BTreeMap<u32, super::words::Typed>| {
+        if let Some(id) = std::env::var("OXIDISE_PEEK").ok().and_then(|s| u32::from_str_radix(&s, 16).ok())
+            && let Some(f) = typed.get(&id)
+        {
+            eprintln!("PEEK {at}: {:?} {}", f.inputs, text(&f.block));
+        }
+    };
+    peek("typed", &typed);
     super::words::settle(&mut typed, symbols, super::surface::tidy);
+    peek("settle", &typed);
     for f in typed.values_mut() {
         super::read::finish(&mut f.block);
     }
     super::words::signs(&mut typed, symbols, super::surface::tidy);
+    peek("signs", &typed);
     super::words::results(&mut typed, symbols, super::surface::tidy);
+    peek("results", &typed);
     super::words::settle(&mut typed, symbols, super::surface::tidy);
     for f in typed.values_mut() {
         super::read::counted(&mut f.block, &f.types);

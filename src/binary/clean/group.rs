@@ -104,6 +104,14 @@ pub(super) fn group(
             Err(why) => _ = export.refused.insert(id, why),
         }
     }
+    let peek = |at: &str, good: &BTreeMap<u32, own::Owned>| {
+        if let Some(id) = std::env::var("OXIDISE_PEEK").ok().and_then(|s| u32::from_str_radix(&s, 16).ok())
+            && let Some(f) = good.get(&id)
+        {
+            eprintln!("PEEK {at}: {:?} {}", f.inputs, flow::text(&f.block));
+        }
+    };
+    peek("bound", &good);
     for id in absent::settle(&mut good, &symbols) {
         good.remove(&id);
         let why = "uses an object that a call may not have found";
@@ -149,7 +157,9 @@ pub(super) fn group(
     let mut bytes = emit.words("u8");
     // These are read by kind, as a number.
     bytes.retain(|name| !readers.contains_key(name));
+    peek("handles", &good);
     let flags = flags::settle(&mut good, &symbols, &bytes);
+    peek("flags", &good);
     declared::settle(&mut good, &symbols, results);
     let sums = floats::settle(&mut good, &symbols, &emit.floats());
     // A view leaves out what nothing uses.
@@ -163,8 +173,10 @@ pub(super) fn group(
         Some(_) => None,
         None => context::settle(&mut good, &symbols),
     };
+    peek("floats", &good);
     good.values_mut().for_each(context::once);
     good.values_mut().for_each(tidy::settle);
+    peek("tidy", &good);
     hoist::settle(&mut good, &symbols);
     let units: BTreeSet<u32> = (good.iter())
         .filter(|(_, f)| f.stops && f.results.is_empty() && f.answer == own::Answer::Unit)
@@ -182,6 +194,7 @@ pub(super) fn group(
             (id, used)
         })
         .collect();
+    peek("idioms", &good);
     let groups = tidy::groups(&mut good, &emit.groups());
     good.values_mut().for_each(|f| closed.name(&mut f.block));
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);

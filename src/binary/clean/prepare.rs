@@ -122,6 +122,74 @@ pub(super) fn matches(b: &mut Block) {
     Chain.visit_block_mut(b);
 }
 
+/// The high part of a register, kept while its low byte is set, is written
+/// where it is used. What reads only the low byte then sees that at once.
+pub(super) fn masks(b: &mut Block) {
+    struct Changed(std::collections::BTreeSet<String>);
+    impl<'a> Visit<'a> for Changed {
+        fn visit_pat_ident(&mut self, p: &'a syn::PatIdent) {
+            if p.mutability.is_some() {
+                self.0.insert(p.ident.to_string());
+            }
+        }
+        fn visit_expr_assign(&mut self, a: &'a syn::ExprAssign) {
+            match bare(&a.left) {
+                Expr::Tuple(t) => self.0.extend(t.elems.iter().filter_map(path_name)),
+                e => self.0.extend(path_name(e)),
+            }
+            syn::visit::visit_expr_assign(self, a);
+        }
+    }
+    struct Put<'a>(&'a str, &'a Expr);
+    impl VisitMut for Put<'_> {
+        fn visit_expr_mut(&mut self, e: &mut Expr) {
+            if path_name(e).as_deref() == Some(self.0) {
+                let value = self.1;
+                *e = parse_quote!((#value));
+                return;
+            }
+            visit_mut::visit_expr_mut(self, e);
+        }
+    }
+    struct Masks<'a>(&'a std::collections::BTreeSet<String>);
+    impl VisitMut for Masks<'_> {
+        fn visit_block_mut(&mut self, b: &mut Block) {
+            let mut at = 0;
+            while at < b.stmts.len() {
+                let high = match &b.stmts[at] {
+                    Stmt::Local(l) => match (&l.pat, &l.init) {
+                        (Pat::Ident(p), Some(init)) if p.mutability.is_none() => {
+                            Some((p.ident.to_string(), (*init.expr).clone()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let high = high.filter(|(_, e)| match bare(e) {
+                    Expr::Binary(m) if matches!(m.op, syn::BinOp::BitAnd(_)) => {
+                        path_name(&m.left).is_some_and(|x| !self.0.contains(&x))
+                            && number(&m.right).is_some_and(|n| n & 0xff == 0)
+                    }
+                    _ => false,
+                });
+                match high {
+                    Some((name, value)) => {
+                        b.stmts.remove(at);
+                        for s in &mut b.stmts[at..] {
+                            Put(&name, &value).visit_stmt_mut(s);
+                        }
+                    }
+                    None => at += 1,
+                }
+            }
+            visit_mut::visit_block_mut(self, b);
+        }
+    }
+    let mut changed = Changed(std::collections::BTreeSet::new());
+    changed.visit_block(b);
+    Masks(&changed.0).visit_block_mut(b);
+}
+
 /// The dividend and the divisor, if the division cannot fail.
 fn division(e: &Expr) -> Option<(Expr, u32, bool)> {
     let Expr::Try(t) = bare(e) else { return None };
