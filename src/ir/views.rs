@@ -561,6 +561,10 @@ impl Evidence {
                     row.device += 1;
                     false
                 }
+                Err(crate::owners::Reject::Opaque) => {
+                    row.opaque += 1;
+                    false
+                }
                 Err(why) => {
                     if table.declares(ty) {
                         row.rejected += 1;
@@ -665,6 +669,7 @@ impl Evidence {
                             }
                         }
                         Err(Reject::Device) => "device memory",
+                        Err(Reject::Opaque) => "union range",
                         Err(Reject::Width) => "other width",
                         Err(Reject::OutsideOwner) => "past base: derived or interior",
                         Err(Reject::Ambiguous | Reject::Union) => "undecided union",

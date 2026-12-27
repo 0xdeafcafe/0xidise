@@ -54,6 +54,9 @@ pub struct Field {
     /// Owner reached by following this word.
     pub pointee: Option<String>,
     union: bool,
+    /// Storage that holds something else for each state of its owner. Any part
+    /// of it can be read at any width, and none of them is a field.
+    opaque: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -88,6 +91,8 @@ pub enum Reject {
     Union,
     /// An access has an effect outside memory, so it is no field.
     Device,
+    /// Inside storage whose meaning depends on the state of its owner.
+    Opaque,
 }
 
 /// Object accesses in one function, by what the pass made of them.
@@ -109,6 +114,8 @@ pub struct Sites {
     pub used: u32,
     /// Plain reads and writes of device registers.
     pub device: u32,
+    /// Plain reads and writes inside storage that depends on a state.
+    pub opaque: u32,
 }
 
 /// A part of a record that the table does not declare but the program uses.
@@ -238,11 +245,11 @@ impl Report {
     /// One row per function, to add up over any set of entries.
     pub fn sites_tsv(&self) -> String {
         let mut out = String::from(
-            "entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\tused\tdevice\n",
+            "entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\tused\tdevice\tunion_range\n",
         );
         for (id, s) in &self.sites {
             out += &format!(
-                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 s.typed,
                 s.rejected,
                 s.undeclared,
@@ -250,7 +257,8 @@ impl Report {
                 s.unknown,
                 s.interior,
                 s.used,
-                s.device
+                s.device,
+                s.opaque
             );
         }
         out
@@ -283,6 +291,7 @@ impl fmt::Display for Reject {
             Self::OutsideOwner => "past base: derived or interior",
             Self::Undeclared => "no declared field",
             Self::Device => "device memory",
+            Self::Opaque => "union range",
             Self::Width => "width disagrees",
             Self::Ambiguous => "several union fields fit",
             Self::Union => "another union field is used here",
@@ -667,9 +676,11 @@ impl Table {
                 width: number(width)?,
                 kind: kind(rust).ok_or_else(|| fail(format!("invalid type {rust:?}")))?,
                 pointee: (!pointee.is_empty()).then(|| pointee.into()),
-                union: source
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|w| w == "union"),
+                union: !source.starts_with("union:")
+                    && source
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|w| w == "union"),
+                opaque: source.starts_with("union:"),
             };
             if source.starts_with("override:widen") {
                 field.kind = stored(field.kind, field.width);
@@ -858,6 +869,7 @@ impl Table {
                 kind: Kind::Owner(inner.clone()),
                 pointee: None,
                 union: false,
+                opaque: false,
             };
             if crate::ir::accessor_name(&field.name) && owner.takes(&field) {
                 owner.fields.push(field);
@@ -893,6 +905,7 @@ impl Table {
                     kind: learned(field),
                     pointee: pointee.cloned(),
                     union: false,
+                    opaque: false,
                 };
                 if crate::ir::accessor_name(&field.name) && owner.takes(&field) {
                     owner.fields.push(field);
@@ -1081,6 +1094,9 @@ impl Table {
             .iter()
             .filter(|f| f.offset <= offset && offset - f.offset < f.width)
         {
+            if f.opaque && offset - f.offset + width <= f.width {
+                return Err(Reject::Opaque);
+            }
             match self.leaf(&f.kind, f.width, offset - f.offset, width) {
                 Ok((suffix, inner)) => {
                     if found.is_ok() {
@@ -1170,6 +1186,21 @@ mod tests {
         // The access at 14 is declined, but it still reads this byte.
         assert_eq!(why((17, 1)), Some("conflicting widths"));
         assert_eq!(usage_name(104), "unknown_0x68");
+    }
+
+    #[test]
+    fn storage_that_depends_on_a_state_has_no_fields() {
+        let rows =
+            "Crate\thead\t8\t4\tu32\t\ta\nCrate\tpayload\t12\t16\t[u8; 16]\t\tunion:per-state, a\n";
+        let t = table(CRATE, rows).unwrap();
+        let get = |offset, ty| t.resolve("Crate", offset, ty);
+        for (offset, ty) in [(12, Type::U32), (12, Type::U16), (27, Type::U8)] {
+            assert_eq!(get(offset, ty), Err(Reject::Opaque));
+        }
+        assert!(get(8, Type::U32).is_ok());
+        // One that starts inside and ends outside is no part of it.
+        assert_eq!(get(26, Type::U32), Err(Reject::Width));
+        assert_eq!(t.vacant("Crate", 12, 2), None);
     }
 
     #[test]
