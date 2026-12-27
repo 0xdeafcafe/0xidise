@@ -6,6 +6,7 @@ mod recover;
 pub(super) mod replay;
 mod results;
 pub(super) mod switch;
+mod vectors;
 use super::image::Image;
 use super::{
     Profile, STACK,
@@ -40,6 +41,8 @@ pub(super) struct Batch {
     pub outside: BTreeSet<u32>,
     /// What each register holds after a call, as a table with its proofs.
     pub results: String,
+    /// The same for each vector lane.
+    pub lanes: String,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -167,8 +170,9 @@ pub(super) fn lower(
         // A caller can ask a finished callee for more results. Lift only that
         // callee and its callers again. Bound the number of rounds and use
         // the host for any later request.
+        let mut first = 0;
         for round in 0.. {
-            recovery.frozen = round >= 32;
+            recovery.frozen = round - first >= 32;
             let mut again = false;
             for &root in &d.entries {
                 let mut work = vec![root];
@@ -589,6 +593,7 @@ pub(super) fn lower(
                             settled.insert(id, chosen);
                             abis.insert(id, cx.abi);
                         }
+                        Err(_) if recovery.withdraw(id) => {}
                         Err(reason) => {
                             last.insert(id, reason);
                             batch.skipped.insert(id, recovery.original(id, reason));
@@ -596,9 +601,31 @@ pub(super) fn lower(
                     }
                 }
             }
-            if !again {
+            if again {
+                continue;
+            }
+            if !bridge || !profile.analysis.xmm_inputs || round > 256 {
                 break;
             }
+            // Unknown code may read any lane that a function leaves behind.
+            // One that only the host changes is already in its register file.
+            batch.outside = outside(d, &batch, Some(image));
+            let written = vectors::written(d, image, &batch);
+            let mut asked = false;
+            for id in batch.outside.iter().filter(|id| abis.contains_key(id)) {
+                asked |= recovery.vouch(*id, written[id].lanes);
+            }
+            if !asked {
+                break;
+            }
+            first = round + 1;
+            for id in recovery.stale(&callers) {
+                abis.remove(&id);
+                settled.remove(&id);
+                guarded.remove(&id);
+                batch.functions.remove(&id);
+            }
+            order.retain(|id| abis.contains_key(id));
         }
     }
 
@@ -983,6 +1010,7 @@ pub(super) fn lower(
     same.retain(|id, _| batch.outside.contains(id));
     drop_results(&mut batch, profile, pinned, false, &same)?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
+    batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
     Ok(batch)
 }
 

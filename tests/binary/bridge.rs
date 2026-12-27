@@ -655,3 +655,57 @@ fn the_result_table_gives_a_proof_for_every_register_left_out() {
     let t = profiled(OPT_IN, &[0xff, 0xe0], &[]);
     assert!(t.results.contains("00001000\tesp\tunproven\t\t\n"));
 }
+
+#[test]
+fn a_function_reached_by_address_returns_every_lane_it_changes() {
+    // 1000: call [esi]; cvttss2si eax,xmm3; ret.
+    // 1020: cvtsi2ss xmm3,edx; ret
+    let code = [0xff, 0x16, 0xf3, 0x0f, 0x2c, 0xc3, 0xc3];
+    let method = [0xf3, 0x0f, 0x2a, 0xda, 0xc3];
+    let profile = Profile::from_toml(OPT_IN).unwrap();
+    let mut image = fixture(&[0x1020, 0x1020]);
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x120..0x120 + method.len()].copy_from_slice(&method);
+    let t = translate_with_profile(&image, &profile).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.extra_registers[&0x1020], ["xmm3_0"]);
+    let of = |lane: &str| {
+        let start = format!("00001020\t{lane}\t");
+        let row = t.lanes.lines().find_map(|row| row.strip_prefix(&start));
+        row.unwrap().to_owned()
+    };
+    assert_eq!(
+        t.lanes.lines().next(),
+        Some("entry\tlane\tstatus\tcaller_count")
+    );
+    assert_eq!(t.lanes.lines().count(), 1 + 32 * t.graph.functions.len());
+    assert_eq!(of("xmm3_0"), "returned\t");
+    // The conversion leaves the upper lanes alone.
+    assert_eq!(of("xmm3_1"), "unchanged\t");
+    assert_eq!(of("xmm0_0"), "unchanged\t");
+
+    // call 1020; ret. Every caller is known, and none reads the register.
+    let direct = caller(&[0xe8, 27, 0, 0, 0, 0xc3], &method);
+    let t = translate_with_profile(&direct, &profile).unwrap();
+    assert!(!t.extra_registers.contains_key(&0x1020));
+    assert!((t.lanes).contains("00001020\txmm3_0\tdropped_all_callers_known\t1\n"));
+}
+
+#[test]
+fn a_function_reached_by_address_returns_lanes_that_its_callee_changes() {
+    // 1000: call 1020; ret.  1020: xorps xmm3,xmm3; ret. The table names 1000.
+    let mut image = fixture(&[0x1000, 0x1000]);
+    image[0x100..0x106].copy_from_slice(&[0xe8, 27, 0, 0, 0, 0xc3]);
+    image[0x120..0x124].copy_from_slice(&[0x0f, 0x57, 0xdb, 0xc3]);
+    let names = ["xmm3_0", "xmm3_1", "xmm3_2", "xmm3_3"];
+    // With the callee inside the caller, and as a call of its own.
+    for (leaf, linked) in [(32, false), (0, true)] {
+        let config = format!("{OPT_IN}\nmax_leaf_instructions={leaf}");
+        let profile = Profile::from_toml(&config).unwrap();
+        let t = translate_with_profile(&image, &profile).unwrap();
+        assert_eq!(t.extra_registers[&0x1000], names);
+        let root = &t.graph.functions[&0x1000];
+        assert_eq!(root.linked_targets.contains(&0x1020), linked);
+        assert_eq!(t.extra_registers.contains_key(&0x1020), linked);
+    }
+}
