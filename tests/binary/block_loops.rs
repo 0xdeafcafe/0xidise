@@ -325,6 +325,25 @@ fn arguments_can_belong_to_a_later_call_or_to_the_caller() {
 }
 
 #[test]
+fn code_inside_a_frame_keeps_its_recounted_cleanups() {
+    // 1000: push ebx; test eax,eax; 1003: push 1; call 1020; add esp,4
+    // call [esi]; dec edi; jnz 1003; pop ebx; ret.  1020: ret
+    // Only the count over whole paths shows that the second call has no
+    // arguments. The last lift has to count the same way.
+    let mut image = fixture(&[0x1000, 0x1003]);
+    let code = [
+        0x53, 0x85, 0xc0, 0x6a, 1, 0xe8, 0x16, 0, 0, 0, 0x83, 0xc4, 4, 0xff, 0x16, 0x4f, 0x75,
+        0xf1, 0x5b, 0xc3,
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x120] = 0xc3;
+    let config = "[analysis]\nbridge_calls=true\nblock_loops=true\nstack_results=true";
+    let t = translate_with_profile(&image, &Profile::from_toml(config).unwrap()).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.indirect_sites[&(0x1003, 0x100d)], 0);
+}
+
+#[test]
 fn nothing_follows_a_call_that_never_returns() {
     // test eax,eax; je +3; ret 8; push 1; call 1020; ret.  1020: jmp 1020
     // The last RET belongs to another function, so its frame does not matter.

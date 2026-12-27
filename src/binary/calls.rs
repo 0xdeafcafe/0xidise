@@ -816,6 +816,7 @@ pub(super) fn lower(
                 settings(host_frames.contains(id), expanded.contains(id)),
             );
             cx.stops = stops.contains(id);
+            cx.regroup = regroup.contains(id);
             cx.blocks = blocks.contains(id);
             cx.explicit_stack = explicit_outputs.contains_key(id);
             cx.host_sites = sites.get(id);
@@ -855,6 +856,7 @@ pub(super) fn lower(
             // Give the block form the same contracts, then compare the two.
             let mut other = Context::new(&abis, needed[id], profile);
             other.stops = cx.stops;
+            other.regroup = cx.regroup;
             other.host_sites = cx.host_sites;
             other.fp_contract = cx.fp_contract;
             other.xmm_outputs = cx.xmm_outputs;
