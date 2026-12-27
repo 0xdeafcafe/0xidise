@@ -780,3 +780,69 @@ fn a_saved_register_that_the_function_overwrites_is_a_result() {
         );
     }
 }
+
+/// Registers that a function at 1020 returns if only a table has its address.
+fn returned(config: &str, method: &[u8]) -> Vec<&'static str> {
+    let mut image = fixture(&[0x1020, 0x1020]);
+    image[0x100..0x101].copy_from_slice(&[0xc3]);
+    image[0x120..0x120 + method.len()].copy_from_slice(method);
+    let profile = Profile::from_toml(&format!("{OPT_IN}\n{config}")).unwrap();
+    let t = translate_with_profile(&image, &profile).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let names = t.extra_registers.get(&0x1020).cloned().unwrap_or_default();
+    names
+        .into_iter()
+        .filter(|n| !n.starts_with("xmm"))
+        .collect()
+}
+
+#[test]
+fn a_loop_over_blocks_keeps_the_registers_saved_before_it() {
+    // push esi; push edi; L: mov ecx,ebx; rep movsb; dec edx; jne L
+    // pop edi; pop esi; ret
+    let kept = [
+        0x56, 0x57, 0x89, 0xd9, 0xf3, 0xa4, 0x4a, 0x75, 0xf9, 0x5f, 0x5e, 0xc3,
+    ];
+    let config = "shared_loop_exits=false\nblock_loops=true";
+    let off = Profile::from_toml(&format!("{OPT_IN}\nshared_loop_exits=false")).unwrap();
+    let t = translate_with_profile(&caller(&kept, &[0xc3]), &off).unwrap();
+    assert_eq!(t.skipped.get(&0x1000), Some(&"cycle"));
+    assert_eq!(returned(config, &kept), ["ecx", "edx"]);
+    // The same with mov [esp+4],edx in the loop, over the word of ESI.
+    let lost = [
+        0x56, 0x57, 0x89, 0xd9, 0xf3, 0xa4, 0x89, 0x54, 0x24, 4, 0x4a, 0x75, 0xf5, 0x5f, 0x5e, 0xc3,
+    ];
+    assert_eq!(returned(config, &lost), ["ecx", "edx", "esi"]);
+}
+
+#[test]
+fn an_aligned_frame_keeps_the_registers_saved_in_it() {
+    // push ebp; mov ebp,esp; and esp,-16; sub esp,16; push esi; mov esi,1
+    // STORE; pop esi; mov esp,ebp; pop ebp; ret
+    let method = |store: &[u8]| {
+        let mut code = vec![0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf0, 0x83, 0xec, 0x10, 0x56];
+        code.extend([0xbe, 1, 0, 0, 0]);
+        code.extend(store);
+        code.extend([0x5e, 0x8b, 0xe5, 0x5d, 0xc3]);
+        code
+    };
+    // mov [esp+8],esi: a local above the saved word.
+    let none: [&str; 0] = [];
+    assert_eq!(returned("", &method(&[0x89, 0x74, 0x24, 8])), none);
+    // mov [ebp-4],eax: too close to the entry for the saved word.
+    assert_eq!(returned("", &method(&[0x89, 0x45, 0xfc])), none);
+    // mov [ebp-24],eax: the saved word can be there, depending on the caller.
+    assert_eq!(returned("", &method(&[0x89, 0x45, 0xe8])), ["esi"]);
+    // mov [esp],eax
+    assert_eq!(returned("", &method(&[0x89, 0x04, 0x24])), ["esi"]);
+}
+
+#[test]
+fn an_interrupt_given_a_frame_address_keeps_the_saved_registers() {
+    // push esi; mov esi,1; push ecx; mov ecx,esp; int 2dh; int3; pop ecx
+    // pop esi; ret
+    let code = [
+        0x56, 0xbe, 1, 0, 0, 0, 0x51, 0x8b, 0xcc, 0xcd, 0x2d, 0xcc, 0x59, 0x5e, 0xc3,
+    ];
+    assert!(!returned("", &code).contains(&"esi"));
+}
