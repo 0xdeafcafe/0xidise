@@ -25,7 +25,7 @@ fn merge(seen: &mut HashMap<u32, Fact>, work: &mut Vec<u32>, pc: u32, fact: Fact
 
 // Change in ESP, excluding calls. Reject implicit writes and partial writes
 // (including SP), even when ESP isn't the instruction's first operand.
-fn adjustment(i: &Instruction, info: &mut InstructionInfoFactory) -> Option<i32> {
+pub(super) fn adjustment(i: &Instruction, info: &mut InstructionInfoFactory) -> Option<i32> {
     use Code::*;
     use Register::ESP;
     match i.code() {

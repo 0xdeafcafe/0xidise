@@ -1,5 +1,6 @@
 //! Close the direct call graph before handing it to the IR linker.
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
+mod balance;
 mod depths;
 mod equations;
 pub(super) mod lanes;
@@ -579,6 +580,26 @@ pub(super) fn lower(
                         let row = sites.entry(id).or_default();
                         row.retain(|&pc, _| batch.cleanup_sources.remove(&(id, pc)).is_none());
                         continue;
+                    }
+                    if result.is_ok()
+                        && bridge
+                        && profile.target.abi == super::profile::Abi::Auto
+                        && cx.missing.is_none()
+                    {
+                        let row = sites.get(&id);
+                        let mut found = balance::cleanups(d, id, &cx, profile, image);
+                        found.retain(|pc, _| {
+                            cx.indirect_sites.get(pc) == Some(&0)
+                                && !row.is_some_and(|row| row.contains_key(pc))
+                        });
+                        for pc in found.keys() {
+                            batch.cleanup_sources.insert((id, *pc), "saved");
+                        }
+                        // Lift again only if some call removes anything.
+                        if found.values().any(|&bytes| bytes != 0) {
+                            sites.entry(id).or_default().extend(found);
+                            continue;
+                        }
                     }
                     match result {
                         Ok(f) => {

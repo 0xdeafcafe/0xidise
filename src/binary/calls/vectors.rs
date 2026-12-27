@@ -34,6 +34,8 @@ pub(super) fn written(
         regions::callees(&f.body, &batch.functions, &mut callees);
         let mut callees: BTreeSet<_> = callees.into_iter().collect();
         let (code, unknown) = results::body(d, image, id);
+        // A callee that was copied into this body makes no call through the host.
+        let bridged = regions::leaves(&f.body, &batch.functions);
         let mut own = Written {
             lanes: if unknown { u32::MAX } else { 0 },
             host: false,
@@ -55,11 +57,12 @@ pub(super) fn written(
                         // A small callee is part of the caller's own body.
                         callees.insert(target);
                     } else {
-                        own.host = true;
+                        own.host |= bridged;
                         let (code, unknown) = results::body(d, image, target);
                         let writes = code.iter().map(|i| xmm_input::writes(i, &mut info));
                         own.lanes |= writes.fold(0, |a, b| a | b);
-                        own.lanes |= if unknown { u32::MAX } else { 0 };
+                        let opaque = unknown || !bridged && code.iter().any(|i| i.is_call_near());
+                        own.lanes |= if opaque { u32::MAX } else { 0 };
                     }
                 }
                 FlowControl::IndirectCall | FlowControl::IndirectBranch => {

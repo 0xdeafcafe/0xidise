@@ -342,6 +342,12 @@ impl<'a> Context<'a> {
             .or_else(|| self.callees.get(&target)?.cleanup)
     }
 
+    /// Argument bytes that a declared import removes.
+    pub(super) fn import_cleanup(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<u16> {
+        let slot = import_slot(&self.fetch(code, pc)?, code)?;
+        u16::try_from(self.slots?.get(&slot)?.cleanup()).ok()
+    }
+
     // No cleanup means an exit through a target that nobody has inspected.
     fn finish(&mut self, state: State, cleanup: Option<u16>, fp: Vec<Value>) -> Result<Exit> {
         self.abi.volatile |= state.volatile;

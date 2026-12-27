@@ -535,6 +535,34 @@ pub(super) fn callees(b: &Block, functions: &BTreeMap<u32, Function>, out: &mut 
     }
 }
 
+/// Whether a body calls or jumps to code outside the batch.
+pub(super) fn leaves(b: &Block, functions: &BTreeMap<u32, Function>) -> bool {
+    let mut work = vec![b];
+    while let Some(b) = work.pop() {
+        match &b.exit {
+            Exit::Join { yes, no, next, .. } => work.extend([&**yes, &**no, &**next]),
+            Exit::Branch { yes, no, .. } => work.extend([&**yes, &**no]),
+            Exit::Loop { body, .. } => work.push(body),
+            Exit::Call { next, .. } => work.push(next),
+            Exit::CallMany {
+                target,
+                arguments,
+                next,
+                ..
+            } => {
+                let linked = matches!(target, Value::Literal(_, id)
+                    if functions.get(&(*id as u32)).is_some_and(|f| f.inputs.len() == arguments.len()));
+                if !linked {
+                    return true;
+                }
+                work.push(next);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Every function after the ones it calls. A back edge is left unresolved.
 pub(super) fn callee_first(functions: &BTreeMap<u32, Function>) -> Vec<u32> {
     let (mut seen, mut order) = (BTreeSet::new(), Vec::new());
