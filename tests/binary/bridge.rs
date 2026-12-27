@@ -711,6 +711,26 @@ fn a_function_reached_by_address_returns_lanes_that_its_callee_changes() {
 }
 
 #[test]
+fn a_host_call_that_loses_several_registers_gives_back_all_of_them() {
+    // 1000: xorps xmm0,xmm0; xorps xmm1,xmm1; test eax,eax; je over; call 1020; over: ret
+    let code = [
+        0x0f, 0x57, 0xc0, 0x0f, 0x57, 0xc9, 0x85, 0xc0, 0x74, 5, 0xe8, 17, 0, 0, 0, 0xc3,
+    ];
+    // 1020: rdpmc; xorps xmm2,xmm2; ret. The host runs it. The table names 1000.
+    let refused = [0x0f, 0x33, 0x0f, 0x57, 0xd2, 0xc3];
+    let mut image = fixture(&[0x1000, 0x1000]);
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x120..0x120 + refused.len()].copy_from_slice(&refused);
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    for reg in 0..3 {
+        for lane in 0..4 {
+            let row = format!("00001000\txmm{reg}_{lane}\treturned\t\n");
+            assert!(t.lanes.contains(&row), "{}", t.lanes);
+        }
+    }
+}
+
+#[test]
 fn a_start_inside_an_instruction_calls_nobody() {
     // 1000: mov eax,1ae8h; add bl,al; call 1020; ret. From 1001 the same bytes
     // read call 1020; ret, and a table points there. 1020: inc ecx; ret

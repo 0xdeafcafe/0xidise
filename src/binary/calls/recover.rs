@@ -191,6 +191,8 @@ impl Recovery {
             _ => 0,
         };
         let mut gone = 0;
+        // Calls that get the wide form in this step. It has not been tried yet.
+        let mut widened = BTreeSet::new();
         for reg in 0..8 {
             let Loss { pc, reg: from } = cx.lost.xmm[reg];
             // Ask for the register that held the value at the call.
@@ -227,11 +229,12 @@ impl Recovery {
                 }
             } else {
                 let site = self.site(id, pc);
-                if site.xmm {
+                if site.xmm && !widened.contains(&pc) {
                     failed = true;
                     gone |= wanted;
                 }
                 site.xmm = true;
+                widened.insert(pc);
                 progress = true;
             }
         }
