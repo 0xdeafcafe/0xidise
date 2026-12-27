@@ -20,6 +20,9 @@ const FIELDS: [&str; 7] = [
     "source",
 ];
 
+/// Observations before a tag reference counts as evidence.
+const SEEN: u32 = 10;
+
 const GLOBALS: [&str; 9] = [
     "address",
     "bytes",
@@ -98,6 +101,33 @@ pub struct Sites {
     pub unknown: u32,
     /// The address is inside an owner, at a part without a type of its own.
     pub interior: u32,
+    /// Now methods on a field that its uses declare.
+    pub used: u32,
+}
+
+/// A part of a record that the table does not declare but the program uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub reads: u32,
+    pub writes: u32,
+    pub functions: BTreeSet<u32>,
+    /// Record that every word read from here points to, if they agree.
+    pub pointee: Option<String>,
+    /// Why it cannot be a field.
+    pub declined: Option<&'static str>,
+}
+
+/// Name of a field that only its use declares.
+pub fn usage_name(offset: u32) -> String {
+    format!("unknown_{offset:#x}")
+}
+
+/// Name of the way to a record, its type, and an offset in it.
+pub(crate) type Vacant<'a> = (String, &'a str, u32);
+
+/// Types that stand for a pointer to anything have no fields of their own.
+pub(crate) fn placeholder(ty: &str) -> bool {
+    ty.starts_with("Guest") || ty == "TagPayload"
 }
 
 /// One access through a known word.
@@ -121,6 +151,8 @@ pub(crate) struct Visit {
     pub offset: u32,
     /// How it fits its type, or what an untyped address was made from.
     pub outcome: &'static str,
+    /// Nearest place whose type would give an untyped address one.
+    pub source: Option<String>,
 }
 
 /// What the pass did with each access and each row of the table.
@@ -136,6 +168,8 @@ pub struct Report {
     /// A value, then two types that reach it, each with its way back. The
     /// flag says whether an access gets its address from the value.
     pub conflicts: Vec<([String; 3], bool)>,
+    /// Undeclared parts of each type by offset and width.
+    pub usage: BTreeMap<String, BTreeMap<(u32, u32), Usage>>,
     /// Every access of each function, in body order.
     pub(crate) visits: BTreeMap<u32, Vec<Visit>>,
     pub(crate) extended: crate::ir::Widened,
@@ -198,12 +232,32 @@ impl Report {
     /// One row per function, to add up over any set of entries.
     pub fn sites_tsv(&self) -> String {
         let mut out =
-            String::from("entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\n");
+            String::from("entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\tused\n");
         for (id, s) in &self.sites {
             out += &format!(
-                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                s.typed, s.rejected, s.undeclared, s.untyped, s.unknown, s.interior
+                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                s.typed, s.rejected, s.undeclared, s.untyped, s.unknown, s.interior, s.used
             );
+        }
+        out
+    }
+
+    /// Fields declared from usage, and the parts that could not be one.
+    pub fn usage_tsv(&self) -> String {
+        let mut out =
+            String::from("type\tfield\toffset\twidth\treads\twrites\tpointee\tstatus\tfunctions\n");
+        for (ty, fields) in &self.usage {
+            for (&(offset, width), u) in fields {
+                out += &format!(
+                    "{ty}\t{}\t{offset}\t{width}\t{}\t{}\t{}\t{}\t{}\n",
+                    usage_name(offset),
+                    u.reads,
+                    u.writes,
+                    u.pointee.as_deref().unwrap_or_default(),
+                    u.declined.unwrap_or("declared from usage"),
+                    u.functions.len(),
+                );
+            }
         }
         out
     }
@@ -232,6 +286,12 @@ pub struct Table {
     pub(crate) extended: Vec<(String, crate::facts::Field)>,
     /// Records at fixed addresses, and words there that point to one.
     globals: BTreeMap<u32, Global>,
+    /// Element of the array that a global points to the header of.
+    arrays: BTreeMap<u32, String>,
+    /// Group of the tag that a word refers to. None if it varies.
+    references: BTreeMap<(String, u32), Option<String>>,
+    /// Tag group to the type at the start of such a tag.
+    groups: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,7 +428,81 @@ impl Table {
         if dir.join("globals.tsv").exists() {
             table.add_globals(&read("globals.tsv")?)?;
         }
+        if dir.join("arrays.tsv").exists() {
+            table.add_arrays(&read("arrays.tsv")?)?;
+        }
+        if dir.join("ref-groups.tsv").exists() && dir.join("tag-groups.tsv").exists() {
+            table.add_groups(&read("ref-groups.tsv")?, &read("tag-groups.tsv")?)?;
+        }
         Ok(table)
+    }
+
+    /// Read `arrays.tsv`: globals that point to an array header, with the size
+    /// and type of an element. A type that is not declared yet has no fields.
+    pub fn add_arrays(&mut self, text: &str) -> Result<(), String> {
+        for (n, [address, stride, ty]) in rows("arrays.tsv", text, ["address", "stride", "type"])? {
+            let fail = |why: String| format!("arrays.tsv line {n}: {why}");
+            let at = u32::from_str_radix(address, 16)
+                .map_err(|_| fail(format!("invalid address {address:?}")))?;
+            let stride = stride.parse::<u32>().ok().filter(|&n| n > 0);
+            let stride = stride.ok_or_else(|| fail("invalid stride".into()))?;
+            if !identifier(ty, true) {
+                return Err(fail(format!("invalid type {ty:?}")));
+            }
+            let owner = self.types.entry(ty.into()).or_default();
+            if *owner.size.get_or_insert(stride) != stride {
+                return Err(fail(format!("{ty} is not {stride} bytes")));
+            }
+            self.arrays.insert(at, ty.into());
+        }
+        self.check()
+    }
+
+    /// Globals that point to an array header, with the type of an element.
+    pub fn arrays(&self) -> &BTreeMap<u32, String> {
+        &self.arrays
+    }
+
+    /// Offset of the pointer to the elements in the header of an array.
+    pub fn array_data(&self) -> Option<u32> {
+        let fields = &self.types.get("DataArray")?.fields;
+        fields.iter().find(|f| f.name == "data").map(|f| f.offset)
+    }
+
+    /// Read `ref-groups.tsv` and `tag-groups.tsv`: which tag group the data
+    /// puts at each reference, and the type each group starts with. The first
+    /// is only an observation, so a rare or mixed one says nothing.
+    pub fn add_groups(&mut self, references: &str, groups: &str) -> Result<(), String> {
+        for (_, [group, ty]) in rows("tag-groups.tsv", groups, ["group", "type"])? {
+            self.groups.insert(group.into(), ty.into());
+        }
+        let header = ["type", "field_offset", "group", "seen"];
+        for (n, [ty, offset, group, seen]) in rows("ref-groups.tsv", references, header)? {
+            let number = |text: &str| {
+                let fail = |_| format!("ref-groups.tsv line {n}: invalid number {text:?}");
+                text.parse::<u32>().map_err(fail)
+            };
+            let (offset, seen) = (number(offset)?, number(seen)?);
+            let group = (seen >= SEEN).then(|| group.to_owned());
+            self.references
+                .entry((ty.into(), offset))
+                .and_modify(|g| *g = None)
+                .or_insert(group);
+        }
+        Ok(())
+    }
+
+    /// Tag group that the word at an offset refers to.
+    pub fn reference(&self, ty: &str, offset: u32) -> Option<&str> {
+        self.references.get(&(ty.to_owned(), offset))?.as_deref()
+    }
+
+    /// Type at the start of a tag of a group.
+    pub fn group(&self, group: &str) -> Option<&str> {
+        let name = self.groups.get(group)?;
+        let (ty, _) = (self.types.get_key_value(name))
+            .or_else(|| self.types.get_key_value(self.originals.get(name)?))?;
+        Some(ty)
     }
 
     /// Read `globals.tsv`. Only pointers to owners and arrays of them say
@@ -482,6 +616,10 @@ impl Table {
                 text.parse::<u32>()
                     .map_err(|_| fail(format!("invalid number {text:?}")))
             };
+            // `set_index` can be a noun, but would read as the setter of `index`.
+            let safe = format!("field_{name}");
+            let verb = name.starts_with("set_") || name.starts_with("read_");
+            let name = if verb { &safe } else { name };
             if !crate::ir::accessor_name(name) {
                 return Err(fail(format!("invalid field name {name:?}")));
             }
@@ -594,6 +732,7 @@ impl Table {
         let learned = self.extended.iter_mut().map(|e| &mut e.0);
         let used = used.chain(self.originals.values_mut()).chain(learned);
         let globals = self.globals.values_mut().map(|g| &mut g.ty);
+        let globals = globals.chain(self.arrays.values_mut());
         for name in used.chain(self.pointers.values_mut()).chain(globals) {
             if name == from {
                 *name = to.into();
@@ -603,6 +742,10 @@ impl Table {
         self.pointers = std::mem::take(&mut self.pointers)
             .into_iter()
             .map(moved)
+            .collect();
+        self.references = std::mem::take(&mut self.references)
+            .into_iter()
+            .map(|((ty, at), group)| ((if ty == from { to.into() } else { ty }, at), group))
             .collect();
     }
 
@@ -788,6 +931,56 @@ impl Table {
         self.resolve_bytes(ty, offset, access.bits() / 8)
     }
 
+    /// Innermost record around an undeclared part: the name of the way there,
+    /// its type and the offset in it.
+    pub(crate) fn vacant(&self, ty: &str, offset: u32, bytes: u32) -> Option<Vacant<'_>> {
+        let (ty, owner) = self.types.get_key_value(ty)?;
+        let around = |f: &&Field| f.offset <= offset && offset - f.offset < f.width;
+        let mut fields = owner.fields.iter().filter(around);
+        let Some(f) = fields.next() else {
+            return Some((String::new(), ty, offset));
+        };
+        // Union members can each hold a record here.
+        if fields.next().is_some() {
+            return None;
+        }
+        let (mut kind, mut size, mut at) = (&f.kind, f.width, offset - f.offset);
+        let mut path = f.name.clone();
+        while let Kind::Array(element, count) = kind {
+            size /= count;
+            path += &format!("_{}", at / size);
+            at %= size;
+            kind = element;
+        }
+        let Kind::Owner(name) = kind else { return None };
+        if u64::from(at) + u64::from(bytes) > size.into() {
+            return None;
+        }
+        let (inner, ty, at) = self.vacant(name, at, bytes)?;
+        Some((format!("{path}_{inner}"), ty, at))
+    }
+
+    /// Say which undeclared parts can be fields: no two may share a byte.
+    pub(crate) fn settle_usage(&self, ty: &str, parts: &mut BTreeMap<(u32, u32), Usage>) {
+        let spans: Vec<_> = parts.keys().copied().collect();
+        let meet = |a: (u32, u32), b: (u32, u32)| {
+            let end = |s: (u32, u32)| u64::from(s.0) + u64::from(s.1);
+            u64::from(a.0) < end(b) && u64::from(b.0) < end(a)
+        };
+        let fields = self.types.get(ty).map_or(&[][..], |o| &o.fields);
+        for (&span, part) in parts.iter_mut() {
+            part.declined = if span.0 > i32::MAX as u32 {
+                Some("negative offset")
+            } else if fields.iter().any(|f| meet(span, (f.offset, f.width))) {
+                Some("overlaps a declared field")
+            } else if spans.iter().any(|&s| s != span && meet(span, s)) {
+                Some("conflicting widths")
+            } else {
+                None
+            };
+        }
+    }
+
     pub(crate) fn resolve_bytes(&self, ty: &str, offset: u32, bytes: u32) -> Result<Place, Reject> {
         let Some(owner) = self.types.get(ty) else {
             return Err(Reject::Undeclared);
@@ -921,6 +1114,33 @@ mod tests {
         assert_eq!(get(6, Type::U16), Err(Reject::Width));
         assert_eq!(get(16, Type::U32), Err(Reject::Undeclared));
         assert_eq!(get(30, Type::U32), Err(Reject::OutsideOwner));
+    }
+
+    #[test]
+    fn parts_that_share_a_byte_are_no_fields_of_their_own() {
+        let t = table(CRATE, "Crate\tcorner\t4\t12\t[f32; 3]\t\ta\n").unwrap();
+        let spans = [(14, 4), (17, 1), (18, 4), (20, 2), (u32::MAX - 3, 4)];
+        let mut parts: BTreeMap<_, _> = spans.map(|s| (s, Usage::default())).into();
+        t.settle_usage("Crate", &mut parts);
+        let why = |span| parts[&span].declined;
+        assert_eq!(why((14, 4)), Some("overlaps a declared field"));
+        assert_eq!(why((18, 4)), Some("conflicting widths"));
+        assert_eq!(why((20, 2)), Some("conflicting widths"));
+        assert_eq!(why((u32::MAX - 3, 4)), Some("negative offset"));
+        // The access at 14 is declined, but it still reads this byte.
+        assert_eq!(why((17, 1)), Some("conflicting widths"));
+        assert_eq!(usage_name(104), "unknown_0x68");
+    }
+
+    #[test]
+    fn a_part_of_a_nested_record_belongs_to_that_record() {
+        let rows = "Crate\tlids\t16\t16\t[Lid; 2]\t\ta\nLid\thinge\t4\t2\ti16\t\ta\n";
+        let t = table(CRATE, rows).unwrap();
+        let at = |offset, bytes| t.vacant("Crate", offset, bytes);
+        assert_eq!(at(8, 4), Some((String::new(), "Crate", 8)));
+        assert_eq!(at(24, 4), Some(("lids_1_".into(), "Lid", 0)));
+        assert_eq!(at(28, 2), None);
+        assert_eq!(at(22, 4), None);
     }
 
     #[test]

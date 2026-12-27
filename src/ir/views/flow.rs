@@ -13,6 +13,18 @@ use std::fmt::Write;
 /// Bases numbered from here exist only for the owner pass.
 pub(super) const DERIVED: usize = 1 << 32;
 
+/// Any address in the stack frame of a function, where a call or a join would
+/// otherwise lose it. It is no record, and an access to it is a local.
+const FRAME: Base = Base(u32::MAX, DERIVED);
+const FRAME_TYPE: &str = "stack frame";
+/// Starts the type of a word that refers to a tag of the group that follows.
+const TAG: &str = "tag ";
+
+/// Types that only this pass knows. Those of records start with a capital.
+fn private(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
 /// What a value could be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
@@ -42,6 +54,8 @@ enum Rule {
     Field(Base, u32, Base),
     /// A multiple of `step` was added to the address.
     Element(Base, u32, u32, Base),
+    /// The first is an entry of a table, chosen by the second.
+    Chosen(Base, Base),
     /// A multiple of `step` was added to a fixed address.
     Indexed(u32, u32, Base),
 }
@@ -55,6 +69,8 @@ pub(super) struct Known {
     step: u32,
     /// The value is this slot, so many times over.
     times: Option<(usize, u32)>,
+    /// Word that this is an index from.
+    index: Option<Base>,
 }
 
 impl Known {
@@ -64,7 +80,14 @@ impl Known {
             entry: None,
             step: 1,
             times: None,
+            index: None,
         }
+    }
+
+    /// The word itself, or the one an index was made from.
+    fn word(&self) -> Option<Base> {
+        let whole = self.site.filter(|s| s.offset == 0 && s.base != FRAME);
+        self.index.or(whole.map(|s| s.base))
     }
 
     /// Equal on both paths into a join.
@@ -76,6 +99,24 @@ impl Known {
         Self {
             step: n,
             ..Self::new(None)
+        }
+    }
+
+    fn framed(&self) -> bool {
+        self.site.is_some_and(|s| s.base == FRAME)
+    }
+
+    /// The same value where the frame is not followed any further.
+    pub fn leaving(self, frame: Option<i32>) -> Self {
+        match (self.site, frame) {
+            (None, Some(at)) => Self {
+                site: Some(Site {
+                    offset: at as u32,
+                    ..site(FRAME, 0)
+                }),
+                ..self
+            },
+            _ => self,
         }
     }
 
@@ -153,6 +194,8 @@ pub(super) struct Flow {
     first: usize,
     loops: Vec<Loop>,
     pub visits: BTreeMap<u32, Visits>,
+    /// Parameters whose symbol says they are no known record.
+    closed: BTreeSet<Node>,
     id: u32,
     count: usize,
 }
@@ -175,6 +218,14 @@ impl Flow {
                 self.rules.push(Rule::Use(Node::Base(Base(id, i)), node));
             }
         }
+    }
+
+    /// A symbol says the parameter is something else than a known record.
+    pub fn close(&mut self, place: &crate::signatures::Place) {
+        self.closed.insert(match *place {
+            crate::signatures::Place::Register(i) => Node::Register(self.id, i),
+            crate::signatures::Place::Stack(n) => Node::Stack(self.id, n),
+        });
     }
 
     pub fn leave(&mut self) {
@@ -328,6 +379,7 @@ impl Flow {
             }
         } else if let Value::Literal(_, at) = address
             && let Source::At(b, 0) = value.source()
+            && !value.framed()
             && bytes == 4
         {
             self.rules
@@ -353,9 +405,30 @@ impl Flow {
         visits.accesses.push((spot, bytes, store));
     }
 
+    /// The low half of a word, read on its own.
+    pub fn half(&mut self, from: Site) -> Known {
+        let base = self.derive();
+        self.rules.push(Rule::Field(from.base, from.offset, base));
+        Known {
+            index: Some(base),
+            ..Known::new(None)
+        }
+    }
+
     /// An arithmetic result that recovery gives no base.
     pub fn arithmetic(&mut self, op: Op, get: impl Fn(Value) -> Known, slot: usize) -> Known {
-        use Binary::{Add, Mul, Shl, Sub};
+        use Binary::{Add, And, Mul, Shl, Sub};
+        let index = |v| match v {
+            Value::Slot(_) => get(v).word(),
+            Value::Literal(..) => None,
+        };
+        // A datum word holds an index in its low half.
+        if let Op::Cast(_, v, _) | Op::Binary(And, v, Value::Literal(_, 0xffff)) = op {
+            return Known {
+                index: index(v),
+                ..Known::new(None)
+            };
+        }
         let Op::Binary(kind @ (Add | Mul | Shl | Sub), a, b) = op else {
             return Known::new(None);
         };
@@ -365,6 +438,10 @@ impl Flow {
         };
         let step = |v| literal(v).unwrap_or(get(v).step);
         let mut known = Known::new(None);
+        known.index = match (index(a), index(b)) {
+            (Some(x), Some(y)) if x != y => None,
+            (x, y) => x.or(y),
+        };
         known.step = match kind {
             Mul => step(a).saturating_mul(step(b)),
             Shl => literal(b).map_or(1, |n| step(a).checked_shl(n).unwrap_or(1)),
@@ -425,6 +502,9 @@ impl Flow {
                 let base = self.derive();
                 self.rules
                     .push(Rule::Element(pointer.base, pointer.offset, step, base));
+                if let Some(word) = get(index).word() {
+                    self.rules.push(Rule::Chosen(base, word));
+                }
                 known.site = Some(site(base, slot));
             }
         }
@@ -470,7 +550,12 @@ impl Flow {
             Value::Slot(_) => None,
         };
         if let Some(id) = id {
-            let mut pass = |node, known: Known| {
+            let mut pass = |node, mut known: Known| {
+                // Only EBP says where a frame is. Another pointer into one is
+                // the address of a local, which has a type of its own.
+                if !matches!(node, Node::Register(_, 5)) && known.framed() {
+                    known.site = None;
+                }
                 // Callees come first. An unread argument has no node.
                 if let Some(from) = self.arriving.get_mut(&node) {
                     from.push(known.source());
@@ -554,6 +639,7 @@ impl Flow {
                 entry: a.entry.filter(|_| a.entry == b.entry),
                 step: gcd(a.step, b.step),
                 times: None,
+                index: None,
             })
             .collect()
     }
@@ -645,6 +731,10 @@ pub(super) struct Trace {
     pub interior: BTreeMap<Base, (String, u32)>,
     /// Where each base without a type came from.
     pub origins: BTreeMap<Base, Origin>,
+    /// The nearest place whose type would give the base one.
+    pub roots: BTreeMap<Base, String>,
+    /// Bases that point into the stack frame of a function.
+    pub frames: BTreeSet<Base>,
 }
 
 /// What an untyped address was made from, past any plain moves.
@@ -717,6 +807,10 @@ struct Solver<'a> {
     /// Both ways to a node, from when it was blocked. A loop can feed itself,
     /// and then the evidence goes with its type.
     clashes: BTreeMap<u32, [String; 3]>,
+    /// Nodes that take the type of the sources that have one.
+    open: Vec<bool>,
+    /// Word that chose each table entry.
+    chosen: HashMap<u32, u32>,
     dependents: Vec<Vec<u32>>,
 }
 
@@ -750,6 +844,10 @@ impl Solver<'_> {
     fn at(&mut self, ty: u32, offset: u32, step: u32) -> Option<u32> {
         if offset == 0 && step == 0 {
             return Some(ty);
+        }
+        let name = &self.names[ty as usize];
+        if private(name) {
+            return (name == FRAME_TYPE).then_some(ty);
         }
         let (record, start) = self.place(ty);
         let offset = start.wrapping_add(offset);
@@ -791,14 +889,31 @@ impl Solver<'_> {
             }
             Dense::Use(from, to) => {
                 let (ty, direct) = fact(self, from)?;
-                (to, direct.then_some((ty, true)))
+                (
+                    to,
+                    (direct || self.open[from as usize]).then_some((ty, direct)),
+                )
             }
             Dense::Same(from, to) => (to, Some((fact(self, from)?.0, false))),
             Dense::Field(parent, offset, to) => {
                 let (ty, direct) = fact(self, parent)?;
                 let (record, start) = self.place(ty);
                 let offset = start.wrapping_add(offset);
-                let pointee = self.table.pointee(&self.names[record as usize], offset)?;
+                let record = &self.names[record as usize];
+                let Some(pointee) = self.table.pointee(record, offset) else {
+                    let group = self.table.reference(record, offset)?;
+                    let ty = self.name(&format!("{TAG}{group}"));
+                    return Some((to, Some((ty, true))));
+                };
+                if pointee == "TagPayload"
+                    && let Some(&word) = self.chosen.get(&parent)
+                    && let Some((held, _)) = fact(self, word)
+                    && let Some(group) = self.names[held as usize].strip_prefix(TAG)
+                    && let Some(ty) = self.table.group(group)
+                {
+                    let ty = self.name(&ty.to_owned());
+                    return Some((to, Some((ty, true))));
+                }
                 let ty = self.name(&pointee);
                 (to, Some((ty, direct)))
             }
@@ -935,7 +1050,10 @@ impl Solver<'_> {
                 sources[*to as usize].push(rule);
             }
         }
-        let typed = |node: u32| self.facts[node as usize].is_some();
+        let typed = |node: u32| {
+            let ty = self.facts[node as usize].map(|(ty, _)| &self.names[ty as usize]);
+            ty.is_some_and(|ty| !private(ty))
+        };
         let origin = |start: u32| {
             let mut found = BTreeSet::new();
             let mut seen = BTreeSet::from([start]);
@@ -1003,6 +1121,86 @@ impl Solver<'_> {
             .collect()
     }
 
+    /// Walk back from each untyped address, through calls and untyped records
+    /// too, to the nearest place that nothing gives a type.
+    fn roots(&self, rules: &[Dense], nodes: &[Node], accessed: &[u32]) -> BTreeMap<Base, String> {
+        let mut sources = vec![Vec::new(); nodes.len()];
+        for rule in rules {
+            if let Dense::All(to, _)
+            | Dense::Same(_, to)
+            | Dense::Field(.., to)
+            | Dense::Element(.., to)
+            | Dense::Indexed(.., to) = rule
+            {
+                sources[*to as usize].push(rule);
+            }
+        }
+        let name = |node: u32| {
+            let (ty, _) = self.facts[node as usize]?;
+            let (record, start) = self.place(ty);
+            Some((self.names[record as usize].as_str(), start))
+        };
+        let root = |start: u32| {
+            let mut seen = BTreeSet::from([start]);
+            let mut work = std::collections::VecDeque::from([start]);
+            while let Some(node) = work.pop_front() {
+                let place = nodes[node as usize];
+                if self.clashes.contains_key(&node) {
+                    return format!("conflict at {}", place.describe());
+                }
+                let mut next = Vec::new();
+                for rule in &sources[node as usize] {
+                    match rule {
+                        Dense::All(_, from) if from.is_empty() => {}
+                        Dense::All(_, from) => {
+                            let known = from.iter().flatten().map(|s| s.0);
+                            next.extend(known.filter(|n| name(*n).is_none()));
+                            if next.is_empty() && from.contains(&None) {
+                                return "computed".into();
+                            }
+                        }
+                        Dense::Field(from, offset, _) => match name(*from) {
+                            Some((ty, start)) => {
+                                return format!("field {ty}+{}", start.wrapping_add(*offset));
+                            }
+                            None => next.push(*from),
+                        },
+                        Dense::Element(from, offset, step, _) => match name(*from) {
+                            Some((ty, start)) => {
+                                let at = start.wrapping_add(*offset);
+                                return format!("stride {step} in {ty}+{at}");
+                            }
+                            None => next.push(*from),
+                        },
+                        Dense::Same(from, _) => next.push(*from),
+                        Dense::Indexed(at, step, _) => {
+                            return format!("table {at:08x} stride {step}");
+                        }
+                        Dense::Use(..) => {}
+                    }
+                }
+                if next.is_empty() {
+                    return match place {
+                        Node::Base(_) => "no source".into(),
+                        Node::Register(..) | Node::Stack(..) => {
+                            format!("no caller, {}", place.describe())
+                        }
+                        _ => place.describe(),
+                    };
+                }
+                work.extend(next.into_iter().filter(|n| seen.insert(*n)));
+            }
+            "cycle".into()
+        };
+        (accessed.iter())
+            .filter(|n| self.facts[**n as usize].is_none())
+            .filter_map(|&n| match nodes[n as usize] {
+                Node::Base(base) => Some((base, root(n))),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Nodes that an access gets its address from.
     fn addressed(rules: &[Dense], mut work: Vec<u32>, count: usize) -> Vec<bool> {
         let mut from = vec![Vec::new(); count];
@@ -1028,7 +1226,7 @@ impl Solver<'_> {
     }
 
     fn trace(&mut self, rules: &[Dense], nodes: &[Node], accessed: Vec<u32>) -> Trace {
-        let addressed = Self::addressed(rules, accessed, nodes.len());
+        let addressed = Self::addressed(rules, accessed.clone(), nodes.len());
         let mut trace = Trace::default();
         let mut reaching = BTreeMap::<u32, BTreeMap<u32, u32>>::new();
         for rule in rules {
@@ -1059,6 +1257,7 @@ impl Solver<'_> {
             }
         }
         trace.origins = self.origins(rules, nodes);
+        trace.roots = self.roots(rules, nodes, &accessed);
         for (to, row) in std::mem::take(&mut self.clashes) {
             if let (Node::Base(base), None) = (nodes[to as usize], self.facts[to as usize]) {
                 trace.clashes.insert(base);
@@ -1074,6 +1273,12 @@ impl Solver<'_> {
                 None => "declared",
                 Some(Dense::All(..)) => "join",
                 Some(Dense::Use(..)) => "use",
+                Some(Dense::Field(from, ..))
+                    if self.chosen.contains_key(from)
+                        && self.names[self.facts[at].unwrap().0 as usize] != "TagPayload" =>
+                {
+                    "ref-group"
+                }
                 Some(Dense::Field(..)) => "field",
                 Some(Dense::Element(..)) => "element",
                 Some(Dense::Indexed(..)) => "global",
@@ -1086,6 +1291,13 @@ impl Solver<'_> {
             };
             trace.rules.insert(*base, rule);
             let (ty, _) = self.facts[at].expect("checked above");
+            if private(&self.names[ty as usize]) {
+                if self.names[ty as usize] == FRAME_TYPE {
+                    trace.frames.insert(*base);
+                }
+                trace.rules.remove(base);
+                continue;
+            }
             if let Some(&(record, offset)) = self.interior.get(&ty) {
                 let record = self.names[record as usize].clone();
                 trace.interior.insert(*base, (record, offset));
@@ -1093,6 +1305,57 @@ impl Solver<'_> {
         }
         trace
     }
+}
+
+/// Words that point to the elements of an array in a known global, with the
+/// global. Only a value that can be nothing else counts.
+fn elements(table: &Table, rules: &[Dense], nodes: &[Node]) -> BTreeMap<u32, u32> {
+    let Some(data) = table.array_data() else {
+        return BTreeMap::new();
+    };
+    // The array a node holds the header of, or the elements of.
+    let mut held: Vec<Option<(u32, bool)>> = (nodes.iter())
+        .map(|node| match node {
+            Node::Global(at) if table.arrays().contains_key(at) => Some((*at, false)),
+            _ => None,
+        })
+        .collect();
+    let mut mixed = vec![false; nodes.len()];
+    loop {
+        let mut changed = false;
+        for rule in rules {
+            let (to, found) = match rule {
+                Dense::Same(from, to) => (*to, held[*from as usize]),
+                Dense::All(to, from) => {
+                    let first = from.first().copied().flatten();
+                    let first =
+                        first.and_then(|(n, offset)| held[n as usize].filter(|_| offset == 0));
+                    let same = |s: &Option<(u32, u32)>| {
+                        s.is_some_and(|(n, offset)| offset == 0 && held[n as usize] == first)
+                    };
+                    (*to, first.filter(|_| from.iter().all(same)))
+                }
+                Dense::Field(from, offset, to) if *offset == data => {
+                    let header = held[*from as usize].filter(|h| !h.1);
+                    (*to, header.map(|(at, _)| (at, true)))
+                }
+                _ => continue,
+            };
+            let at = to as usize;
+            if found.is_none() || held[at] == found || mixed[at] {
+                continue;
+            }
+            mixed[at] = held[at].is_some();
+            held[at] = found.filter(|_| !mixed[at]);
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    (held.into_iter().enumerate())
+        .filter_map(|(n, h)| h.filter(|h| h.1).map(|(at, _)| (n as u32, at)))
+        .collect()
 }
 
 impl Flow {
@@ -1122,10 +1385,21 @@ impl Flow {
                 nodes.len() as u32 - 1
             })
         };
+        let mut chosen = HashMap::new();
         let rules: Vec<Dense> = self
             .rules
             .into_iter()
+            .filter_map(|rule| match rule {
+                Rule::Chosen(entry, word) => {
+                    chosen.insert(dense(Node::Base(entry)), dense(Node::Base(word)));
+                    None
+                }
+                rule => Some(rule),
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
             .map(|rule| match rule {
+                Rule::Chosen(..) => unreachable!(),
                 Rule::All(to, from) => Dense::All(
                     dense(to),
                     from.into_iter()
@@ -1157,9 +1431,16 @@ impl Flow {
                     .global_pointers()
                     .map(|(at, ty)| (Node::Global(at), ty)),
             )
+            .chain([(Node::Base(FRAME), FRAME_TYPE)])
             .map(|(node, ty)| (dense(node), ty))
             .collect();
         let accessed = accessed.iter().map(|b| dense(Node::Base(*b))).collect();
+        let mut seeds = seeds;
+        let elements = elements(table, &rules, &nodes);
+        let found = elements
+            .iter()
+            .map(|(node, at)| (*node, table.arrays()[at].as_str()));
+        seeds.extend(found);
         let count = nodes.len();
         let mut solver = Solver {
             table,
@@ -1171,6 +1452,15 @@ impl Flow {
             blocked: vec![false; count],
             why: vec![None; count],
             clashes: BTreeMap::new(),
+            open: nodes
+                .iter()
+                .map(|n| match n {
+                    Node::Register(..) | Node::Stack(..) => !self.closed.contains(n),
+                    Node::Result(..) => true,
+                    _ => false,
+                })
+                .collect(),
+            chosen,
             dependents: vec![Vec::new(); count],
         };
         for (n, rule) in rules.iter().enumerate() {
@@ -1184,6 +1474,13 @@ impl Flow {
                     on(*from);
                 }
                 Dense::Indexed(..) => {}
+            }
+        }
+        for (n, rule) in rules.iter().enumerate() {
+            if let Dense::Field(from, ..) = rule
+                && let Some(&word) = solver.chosen.get(from)
+            {
+                solver.dependents[word as usize].push(n as u32);
             }
         }
         let mut start = vec![None; count];
@@ -1209,10 +1506,15 @@ impl Flow {
                     continue;
                 }
                 let agrees = from.iter().all(|s| {
-                    s.and_then(|(node, offset)| {
-                        let (ty, _) = solver.facts[node as usize]?;
-                        solver.at(ty, offset, 0)
-                    }) == Some(ty)
+                    let fact = s.and_then(|(node, _)| solver.facts[node as usize]);
+                    match s.zip(fact) {
+                        Some(((_, offset), (held, _))) => solver.at(held, offset, 0) == Some(ty),
+                        // Callers without a type do not speak against one.
+                        None => {
+                            solver.open[at]
+                                && s.is_none_or(|(n, _)| !solver.clashes.contains_key(&n))
+                        }
+                    }
                 });
                 if !agrees {
                     let given = solver.given(rule);
@@ -1228,13 +1530,19 @@ impl Flow {
                 break;
             }
         }
-        let trace = solver.trace(&rules, &nodes, accessed);
+        let mut trace = solver.trace(&rules, &nodes, accessed);
+        for node in elements.keys() {
+            if let Node::Base(base) = nodes[*node as usize] {
+                trace.rules.insert(base, "array");
+            }
+        }
         let types = nodes
             .iter()
             .zip(&solver.facts)
             .filter_map(|(node, fact)| match (node, fact) {
                 (Node::Base(b), Some((ty, _))) if !solver.interior.contains_key(ty) => {
-                    Some((*b, solver.names[*ty as usize].clone()))
+                    let name = &solver.names[*ty as usize];
+                    (!private(name)).then(|| (*b, name.clone()))
                 }
                 _ => None,
             })

@@ -138,25 +138,26 @@ fn types_follow_calls_loops_saved_registers_and_elements() {
 }
 
 #[test]
-fn undeclared_accesses_stay_plain_and_are_listed() {
+fn undeclared_accesses_go_by_offset_and_are_listed() {
     let narrow = FIELDS.replace("Cart\ttotal\t12\t4\tu32", "Cart\ttotal\t12\t2\tu16");
     let owners = format!("{OWNERS}Shelf\tView00001000Base99\t\t\t\ttest\n");
     let t = translate_with(&owners, &narrow);
-    let rejects = t.graph.owners.as_ref().unwrap().rejects_tsv();
+    let report = t.graph.owners.as_ref().unwrap();
+    let (rejects, usage) = (report.rejects_tsv(), report.usage_tsv());
     let row = |text: &str| rejects.lines().any(|l| l == text);
     assert!(
         row("Cart\t\t12\t4\t0\t1\twidth disagrees\t00001000"),
         "{rejects}"
     );
-    assert!(
-        row("Cart\t\t16\t4\t1\t0\tno declared field\t00001000"),
-        "{rejects}"
-    );
+    let field = "Cart\tunknown_0x10\t16\t4\t1\t0\t\tdeclared from usage\t1";
+    assert!(usage.lines().any(|l| l == field), "{usage}");
     assert!(
         row("Shelf\tView00001000Base99\t\t\t\t\tno such view in this export\t"),
         "{rejects}"
     );
     assert!(!t.source().contains("set_total("));
+    let root = &t.graph.functions[&0x1000].source;
+    assert!(root.contains(".unknown_0x10("), "{root}");
     assert_eq!(run(&translate_with(OWNERS, FIELDS), "a"), run(&t, "b"));
 }
 
@@ -260,13 +261,22 @@ fn each_access_site_says_how_it_fits_or_why_it_has_no_type() {
         let row = row.unwrap_or_else(|| panic!("{at}\n{text}"));
         row.splitn(9, '\t').last().unwrap().to_owned()
     };
-    assert_eq!(outcome("00001000"), "\t\tstack");
-    assert_eq!(outcome("00001004"), "Cart\t4\tfield");
-    assert_eq!(outcome("00001007"), "Item\t8\tfield");
-    assert_eq!(outcome("0000100a"), "Cart\t16\tundeclared field");
-    assert_eq!(outcome("0000100d"), "\t\tfield without a type");
-    assert_eq!(outcome("00001013"), "\t\targument without callers");
-    assert_eq!(outcome("00001016"), "\t\tunknown stride");
+    assert_eq!(outcome("00001000"), "\t\tstack\t");
+    assert_eq!(outcome("00001004"), "Cart\t4\tfield\t");
+    assert_eq!(outcome("00001007"), "Item\t8\tfield\t");
+    assert_eq!(outcome("0000100a"), "Cart\t16\tdeclared from usage\t");
+    assert_eq!(
+        outcome("0000100d"),
+        "\t\tfield without a type\tfield Cart+16"
+    );
+    assert_eq!(
+        outcome("00001013"),
+        "\t\targument without callers\tno caller, 00001000 argument 2"
+    );
+    assert_eq!(
+        outcome("00001016"),
+        "\t\tunknown stride\tstride 8 in Cart+0"
+    );
 }
 
 #[test]
@@ -320,4 +330,119 @@ fn an_input_that_comes_back_keeps_the_type_its_own_caller_gave_it() {
         "{:?}",
         report.conflicts
     );
+}
+
+#[test]
+fn a_frame_pointer_that_a_call_hands_back_is_no_object() {
+    let image = caller(
+        &[
+            0x55, // push ebp
+            0x89, 0xe5, // mov ebp,esp
+            0x51, // push ecx
+            0xff, 0x15, 0, 0x20, 0x40, 0, // call [402000]
+            0x8b, 0x45, 0xfc, // mov eax,[ebp-4]
+            0x89, 0xec, // mov esp,ebp
+            0x5d, // pop ebp
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let profile = Profile::from_toml("[analysis]\naccess_sites=true\nbridge_calls=true").unwrap();
+    let t = translate_with_knowledge(
+        &image,
+        &profile,
+        &Externals::default(),
+        Some(signatures::Table::from_tsv(ROWS).unwrap()),
+        Some(owners::Table::from_tsv(OWNERS, FIELDS).unwrap()),
+        Facts::default(),
+    )
+    .unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let dir = std::env::temp_dir().join(format!("oxidise-frames-{}", std::process::id()));
+    t.write_project(&dir, false).unwrap();
+    let text = std::fs::read_to_string(dir.join("region_sites.tsv")).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let row = text.lines().find(|l| l.contains("\t0000100a\t")).unwrap();
+    assert!(row.ends_with("\t\t\tstack\t"), "{text}");
+}
+
+#[test]
+fn a_tag_reference_gives_its_group_to_what_the_lookup_returns() {
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x48, 20, // mov ecx,[eax+20]
+            0x81, 0xe1, 0xff, 0xff, 0, 0, // and ecx,ffff
+            0xc1, 0xe1, 4, // shl ecx,4
+            0x03, 0x0d, 0, 0x20, 0x40, 0, // add ecx,[402000]
+            0x8b, 0x49, 8, // mov ecx,[ecx+8]
+            0x8b, 0x41, 8,    // mov eax,[ecx+8]
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let owners =
+        format!("{OWNERS}TagEntry\t\t16\tshop\tshared\ttest\nTagPayload\t\t\tshop\tshared\ttest\n");
+    let fields = format!(
+        "{FIELDS}Cart\tlabel\t20\t4\tu32\t\ttest\n\
+         TagEntry\tpayload\t8\t4\tu32\tTagPayload\ttest\n"
+    );
+    let accesses = |references: &str| {
+        let mut owners = owners::Table::from_tsv(&owners, &fields).unwrap();
+        let header = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n";
+        let row = "00402000\t4\tShop\ttags\tpointer\t\t\tTagEntry\ttest\n";
+        owners.add_globals(&format!("{header}{row}")).unwrap();
+        let references = format!("type\tfield_offset\tgroup\tseen\n{references}");
+        let groups = "group\ttype\nabc \tItem\nxyz!\tCart\n";
+        owners.add_groups(&references, groups).unwrap();
+        let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv()
+    };
+    let text = accesses("Cart\t20\tabc \t40\n");
+    assert!(text.contains("\tItem\t8\t4\tr\tref-group\n"), "{text}");
+    // Too few observations, or more than one group, prove nothing.
+    for rows in [
+        "Cart\t20\tabc \t2\n",
+        "Cart\t20\tabc \t40\nCart\t20\txyz!\t40\n",
+    ] {
+        let text = accesses(rows);
+        assert!(text.contains("\tTagPayload\t8\t4\tr\tfield\n"), "{text}");
+    }
+}
+
+#[test]
+fn an_array_in_a_global_gives_its_element_to_what_an_index_reaches() {
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 8, // mov eax,[esp+8]
+            0x25, 0xff, 0xff, 0, 0, // and eax,ffff
+            0xc1, 0xe0, 4, // shl eax,4
+            0x8b, 0x0d, 0, 0x20, 0x40, 0, // mov ecx,[402000]
+            0x03, 0x41, 68, // add eax,[ecx+68]
+            0x8b, 0x40, 8,    // mov eax,[eax+8]
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let owners = format!("{OWNERS}DataArray\t\t76\tshop\tshared\ttest\n");
+    let fields = format!("{FIELDS}DataArray\tdata\t68\t4\tu32\t\ttest\n");
+    let mut owners = owners::Table::from_tsv(&owners, &fields).unwrap();
+    let wrong = "address\tstride\ttype\n00402000\t20\tItem\n";
+    assert!(owners.clone().add_arrays(wrong).is_err());
+    let arrays = "address\tstride\ttype\n00402000\t16\tItem\n00402004\t24\tCrate\n";
+    owners.add_arrays(arrays).unwrap();
+    assert_eq!(owners.types["Crate"].size, Some(24));
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let text = t.unwrap().graph.owners.unwrap().accesses_tsv();
+    assert!(text.contains("\tItem\t8\t4\tr\telement\n"), "{text}");
 }

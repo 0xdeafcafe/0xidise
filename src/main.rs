@@ -335,6 +335,7 @@ fn binary() -> Result<(), String> {
         for (name, text) in [
             ("rejects.tsv", report.rejects_tsv()),
             ("owner_sites.tsv", report.sites_tsv()),
+            ("usage-fields.tsv", report.usage_tsv()),
         ] {
             let path = dir.join(name);
             std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;

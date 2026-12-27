@@ -224,7 +224,7 @@ impl Evidence {
                         Value::Slot(i) => plan.types[i],
                         Value::Literal(ty, _) => ty,
                     };
-                    let value = known(&scope, value);
+                    let value = known(&scope, value).leaving(offset(value));
                     let bytes = ty.bits() / 8;
                     flow.store(address, offset(address), bytes, value, &mut spills);
                 }
@@ -271,6 +271,16 @@ impl Evidence {
                         continue;
                     }
                     Some(s)
+                }
+                Op::Load {
+                    ty: Type::U16,
+                    address,
+                } if let Some(flow) = &mut self.flow
+                    && let Some(s) = site
+                    && offset(address).is_none() =>
+                {
+                    scope.push(flow.half(s));
+                    continue;
                 }
                 Op::Binary(Binary::Add, v, Value::Literal(Type::U32, n))
                 | Op::Binary(Binary::Add, Value::Literal(Type::U32, n), v) => {
@@ -328,6 +338,11 @@ impl Evidence {
             });
             return None;
         }
+        let frame = plan.frame.clone();
+        let known = |scope: &[Known], v| {
+            let at = frame.as_ref().and_then(|f| f.offset(v));
+            known(scope, v).leaving(at)
+        };
         let list = |scope: &[Known], values: &[Value]| -> Vec<Known> {
             values.iter().map(|&v| known(scope, v)).collect()
         };
@@ -472,9 +487,11 @@ impl Evidence {
             types.entry(base).or_insert(ty);
         }
         self.types = types;
+        report.usage = self.usage(table);
         for (&id, visits) in &visits {
             let visits = visits.accesses.iter();
-            let visits = visits.map(|v| self.visit(table, &trace, v)).collect();
+            let visits = visits.map(|v| self.visit(table, &trace, &report.usage, v));
+            let visits = visits.collect();
             report.visits.insert(id, visits);
         }
         if !table.extended.is_empty() {
@@ -510,17 +527,27 @@ impl Evidence {
                 } += 1;
                 return site.base.1 < DERIVED;
             };
-            if !table.declares(ty) {
-                row.undeclared += 1;
-                return true;
-            }
+            let part = (site.offset, access.bits() / 8);
             match table.resolve(ty, site.offset, access) {
                 Ok(_) => {
                     row.typed += 1;
                     true
                 }
+                Err(crate::owners::Reject::Undeclared)
+                    if table
+                        .vacant(ty, part.0, part.1)
+                        .and_then(|(_, ty, at)| report.usage.get(ty)?.get(&(at, part.1)))
+                        .is_some_and(|used| used.declined.is_none()) =>
+                {
+                    row.used += 1;
+                    true
+                }
                 Err(why) => {
-                    row.rejected += 1;
+                    if table.declares(ty) {
+                        row.rejected += 1;
+                    } else {
+                        row.undeclared += 1;
+                    }
                     report.reject(ty, site.offset, access, why, store, site.base.0);
                     false
                 }
@@ -530,15 +557,73 @@ impl Evidence {
         report
     }
 
+    /// Parts of each type that the program uses and the table leaves out.
+    fn usage(&mut self, table: &crate::owners::Table) -> Parts {
+        let mut out = Parts::new();
+        let accesses = std::mem::take(&mut self.accesses);
+        for &(site, access, store, _) in &accesses {
+            let root = self.root(site.base);
+            let Some(ty) = self.types.get(&root) else {
+                continue;
+            };
+            let open = table.resolve(ty, site.offset, access);
+            if crate::owners::placeholder(ty) || open != Err(crate::owners::Reject::Undeclared) {
+                continue;
+            }
+            let width = access.bits() / 8;
+            let Some((_, ty, at)) = table.vacant(ty, site.offset, width) else {
+                continue;
+            };
+            let parts = out.entry(ty.to_owned()).or_default();
+            let part = parts.entry((at, width)).or_default();
+            *if store {
+                &mut part.writes
+            } else {
+                &mut part.reads
+            } += 1;
+            part.functions.insert(site.base.0);
+        }
+        self.accesses = accesses;
+        // A word read here points to a record if every reader agrees on it.
+        let mut targets = BTreeMap::<(String, u32), Option<String>>::new();
+        for (site, loaded) in self.pointers.clone() {
+            let (parent, Some(loaded)) = (self.root(site.base), loaded) else {
+                continue;
+            };
+            let Some(ty) = self.types.get(&parent).cloned() else {
+                continue;
+            };
+            let loaded = self.root(loaded);
+            let held = self.types.get(&loaded).cloned();
+            let Some((_, ty, at)) = table.vacant(&ty, site.offset, 4) else {
+                continue;
+            };
+            targets
+                .entry((ty.to_owned(), at))
+                .and_modify(|t| *t = t.take().filter(|t| Some(t) == held.as_ref()))
+                .or_insert(held);
+        }
+        for (ty, parts) in &mut out {
+            table.settle_usage(ty, parts);
+            for (&(offset, width), part) in parts {
+                if width == 4 {
+                    part.pointee = targets.remove(&(ty.clone(), offset)).flatten();
+                }
+            }
+        }
+        out
+    }
+
     /// What the pass makes of one access.
     fn visit(
         &mut self,
         table: &crate::owners::Table,
         trace: &flow::Trace,
+        usage: &Parts,
         &(spot, width, store): &(flow::Spot, u32, bool),
     ) -> crate::owners::Visit {
         use crate::owners::Reject;
-        let (mut ty, mut at) = (None, 0);
+        let (mut ty, mut at, mut source) = (None, 0, None);
         let outcome = match spot {
             flow::Spot::Local(_) => "stack",
             flow::Spot::Global(_) => "global",
@@ -550,9 +635,16 @@ impl Evidence {
                 if let Some(name) = self.types.get(&root) {
                     ty = Some(name.clone());
                     match table.resolve_bytes(name, offset, width) {
-                        _ if !table.declares(name) => "no declared fields",
                         Ok(_) => "field",
-                        Err(Reject::Undeclared) => "undeclared field",
+                        Err(Reject::Undeclared) => {
+                            let place = table.vacant(name, offset, width);
+                            let part =
+                                place.and_then(|(_, ty, at)| usage.get(ty)?.get(&(at, width)));
+                            match part {
+                                Some(part) => part.declined.unwrap_or("declared from usage"),
+                                None => "undeclared field",
+                            }
+                        }
                         Err(Reject::Width) => "other width",
                         Err(Reject::OutsideOwner) => "past base: derived or interior",
                         Err(Reject::Ambiguous | Reject::Union) => "undecided union",
@@ -561,8 +653,11 @@ impl Evidence {
                     ty = Some(name.clone());
                     at = start.wrapping_add(offset);
                     "inside a record"
+                } else if trace.frames.contains(&root) {
+                    "stack"
                 } else {
                     let origin = trace.origins.get(&root);
+                    source = trace.roots.get(&root).cloned();
                     origin.map_or("no source", |o| o.describe())
                 }
             }
@@ -573,6 +668,7 @@ impl Evidence {
             ty,
             offset: at,
             outcome,
+            source,
         }
     }
 
@@ -664,6 +760,8 @@ impl Evidence {
     }
 }
 
+type Parts = BTreeMap<String, BTreeMap<(u32, u32), crate::owners::Usage>>;
+
 /// Offset and width chosen for each field of a named type.
 #[derive(Default)]
 struct Kept(BTreeMap<Base, BTreeMap<u32, Type>>);
@@ -680,7 +778,11 @@ impl Evidence {
     /// Gather every base of one named type into a single layout. Bodies can
     /// disagree about a union or an array. The most used width wins, and the
     /// other accesses stay as plain guest reads and writes.
-    fn join_types(&mut self, layouts: &mut BTreeMap<Base, Layout>) -> Kept {
+    fn join_types(
+        &mut self,
+        layouts: &mut BTreeMap<Base, Layout>,
+        owners: Option<&crate::owners::Table>,
+    ) -> Kept {
         let mut kept = Kept::default();
         let mut first = BTreeMap::<String, Base>::new();
         let bases: Vec<_> = self.parents.keys().copied().collect();
@@ -708,7 +810,13 @@ impl Evidence {
             }
         }
         for (base, mut rows) in counts {
-            rows.sort_by_key(|&(offset, ty, n)| (std::cmp::Reverse(n), offset, ty.bits()));
+            let named = owners.zip(layouts[&base].nominal.as_deref());
+            let declared =
+                |offset, ty| named.is_some_and(|(t, n)| t.resolve(n, offset, ty).is_ok());
+            rows.sort_by_key(|&(offset, ty, n)| {
+                let rank = (!declared(offset, ty), std::cmp::Reverse(n));
+                (rank, offset, ty.bits())
+            });
             let fields = kept.0.entry(base).or_default();
             for (offset, ty, _) in rows {
                 let end = |offset: u32, ty: Type| u64::from(offset) + u64::from(ty.bits() / 8);
@@ -980,6 +1088,13 @@ pub(super) fn recover(
                     evidence.types.insert(Base(*id, slot), ty.to_owned());
                 }
             }
+            if let Some(flow) = &mut evidence.flow {
+                for p in &contract.parameters {
+                    if contracts::record_handle(&p.shape, symbols).is_none() {
+                        flow.close(&p.place);
+                    }
+                }
+            }
         }
         let reader = !plan.writes && !plan.calls && !plan.wide;
         evidence.scan(
@@ -999,12 +1114,12 @@ pub(super) fn recover(
         *report = Some(evidence.apply_owners(table, bodies));
     }
     let mut layouts = BTreeMap::<Base, Layout>::new();
-    let kept = evidence.join_types(&mut layouts);
+    let kept = evidence.join_types(&mut layouts, owners);
     for (s, ty, store, reader) in std::mem::take(&mut evidence.accesses) {
         let root = evidence.root(s.base);
         if !kept.accepts(root, s.offset, ty) {
             if let (Some(report), Some(name)) = (&mut *report, evidence.types.get(&root))
-                && owners.is_some_and(|t| t.declares(name))
+                && owners.is_some_and(|t| t.resolve(name, s.offset, ty).is_ok())
             {
                 let row = report.sites.entry(s.base.0).or_default();
                 (row.typed, row.rejected) = (row.typed - 1, row.rejected + 1);
@@ -1023,14 +1138,16 @@ pub(super) fn recover(
         let Some((table, name)) = owners.zip(layout.nominal.as_deref()) else {
             continue;
         };
-        if !table.declares(name) {
-            continue;
-        }
         layout.declared = true;
         let mut taken = BTreeSet::new();
         for f in layout.fields.values_mut() {
-            let place = table.resolve(name, f.offset, f.ty).expect("accepted");
-            f.name = place.name;
+            f.name = match table.resolve(name, f.offset, f.ty) {
+                Ok(place) => place.name,
+                Err(_) => match table.vacant(name, f.offset, f.ty.bits() / 8) {
+                    Some((path, _, at)) => path + &crate::owners::usage_name(at),
+                    None => crate::owners::usage_name(f.offset),
+                },
+            };
             // `a_1` can be a field and also the second element of `a`.
             if !taken.insert(f.name.clone()) {
                 write!(f.name, "_at_{:x}", f.offset).unwrap();

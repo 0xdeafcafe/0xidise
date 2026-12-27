@@ -309,7 +309,9 @@ fn generic(name: &str) -> bool {
     let stem = stem(name);
     GENERIC.contains(&stem) || REGISTERS.contains(&stem) || stem.starts_with("xmm") || {
         let hex = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit());
-        name.strip_prefix("field_").is_some_and(hex) || name.strip_prefix("sub_").is_some_and(hex)
+        ["field_", "unknown_0x", "sub_"]
+            .iter()
+            .any(|p| name.strip_prefix(p).is_some_and(hex))
     }
 }
 

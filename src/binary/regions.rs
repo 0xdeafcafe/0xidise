@@ -777,7 +777,7 @@ impl Regions {
         let mut out =
             String::from("entry\tinstruction\tregion\tview\toffset\twidth\taccess\ttarget");
         if graph.owners.is_some() {
-            out += "\ttype\ttype_offset\toutcome";
+            out += "\ttype\ttype_offset\toutcome\tsource";
         }
         out.push('\n');
         for (id, sites) in &self.sites {
@@ -811,12 +811,15 @@ impl Regions {
                 match owned.as_ref().map(|o| o[n]) {
                     None => {}
                     // Simplification removed it, or it could be one of several.
-                    Some(None) => out += "\t\t\tunmatched",
+                    Some(None) => out += "\t\t\tunmatched\t",
                     Some(Some(v)) => match &v.ty {
                         Some(ty) => {
-                            write!(out, "\t{ty}\t{}\t{}", v.offset, v.outcome).unwrap();
+                            write!(out, "\t{ty}\t{}\t{}\t", v.offset, v.outcome).unwrap();
                         }
-                        None => write!(out, "\t\t\t{}", v.outcome).unwrap(),
+                        None => {
+                            let source = v.source.as_deref().unwrap_or_default();
+                            write!(out, "\t\t\t{}\t{source}", v.outcome).unwrap();
+                        }
                     },
                 }
                 out.push('\n');
