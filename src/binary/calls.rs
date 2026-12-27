@@ -100,9 +100,7 @@ pub(super) fn lower(
             if source.call_site.is_none()
                 && source.boundary.kind == super::BoundaryKind::InstructionInterior
             {
-                batch
-                    .skipped
-                    .insert(entry, "data pointer inside a reachable instruction");
+                batch.skipped.insert(entry, INTERIOR);
             }
         }
     }
@@ -1095,7 +1093,9 @@ pub(super) fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -
         out.extend(results::called_from_unknown_code(d, image, batch));
         out.extend(image.mentioned(batch.functions.keys().copied()));
     }
-    let mut work: Vec<u32> = batch.skipped.keys().copied().collect();
+    // No code starts inside an instruction, so nothing is called from there.
+    let refused = batch.skipped.iter().filter(|&(_, &why)| why != INTERIOR);
+    let mut work: Vec<u32> = refused.map(|(&id, _)| id).collect();
     let mut seen = BTreeSet::new();
     while let Some(at) = work.pop() {
         if !seen.insert(at) {
@@ -1200,6 +1200,9 @@ fn image_byte(image: &Image<'_>, at: u32) -> Option<u8> {
     let s = image.section(at)?;
     s.bytes.get((at - s.base) as usize).copied()
 }
+
+// Refusal of a start that `exclude_instruction_interiors` leaves out.
+const INTERIOR: &str = "data pointer inside a reachable instruction";
 
 // Structured functions with more operations than this also try block form.
 const LARGE: usize = 4096;
