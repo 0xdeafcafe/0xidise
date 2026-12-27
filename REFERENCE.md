@@ -752,9 +752,24 @@ With `--block-loops`, a function that has no structured form becomes `loop { mat
 
 The replay below compares lifted forms, so it says nothing about what emission, loop nesting or renaming do afterwards. Add `--replay-text` to check those too. Once the export is on disk, an [interpreter](src/binary/spoken.rs) reads every file back and runs each function from its text. Accessors and table lookups run from their text as well. The lifted function runs on the same registers and memory, with the same arithmetic. Every read, write, call, processor effect, failed check and result must match in order.
 
-Each body is checked alone: both sides get the same made-up answer from every call. A function gets between 12 and 256 inputs, and stops early once more inputs reach no new block. `text_replay.tsv` has one row per function with its verdict, its blocks and how many of them ran. `equal` needs an input that ran to a return or a failed check. `unfinished` agreed as far as it went, but only ever ran out of steps. `not-runnable` met code that the interpreter does not know, and it never guesses. A block that no input entered is unchecked, whatever the verdict.
+Each body is checked alone: both sides get the same made-up answer from every call. A function starts with 12 made-up inputs. The lifted run then notes [where each word came from](src/binary/calls/trail.rs): a register, memory or an earlier call. For every test that only went one way, the search works back from the wanted outcome to those words and changes them. It goes on until each test went both ways or it runs out of ideas. Memory can also change across a call, as if the callee had written it. If no input reached an end, memory can also change between any two reads, as a device register does. The last attempt gives every run 25 times the steps.
 
-This compares the text with the lifted function, not with the machine code. Types are not checked either, so run `cargo check` too.
+`text_replay.tsv` has one row per function:
+
+| Column | Meaning |
+| --- | --- |
+| `verdict` | `equal` needs an input that ran to a return or a failed check. `unfinished` agreed as far as it went, but only ever ran out of steps. `endless` agreed too, and its machine code has no path to a return. `not-runnable` met code that the interpreter does not know, and it never guesses. |
+| `blocks`, `entered` | Blocks in the text and how many ran. A block that no input entered is unchecked, whatever the verdict. |
+| `dead` | Blocks that [cannot run](src/binary/spoken/dead.rs), because a test around them settles the one in front of them. |
+| `linked`, `ended` | With `--callees`, inputs run again with the real bodies of exported callees, up to six calls deep, and how many of those came to an end. |
+
+`--existing DIR` replays an export that is already on disk and writes only the table to `--out`. The other options have to be those of that export. `--only FILE` limits the replay to the listed addresses.
+
+That compares the text with the lifted function. Add `--machine-code` for the other half. It [runs the original bytes](src/binary/original.rs) on the processor of the Linux runner, which shares no code with the lifter except 80-bit arithmetic. Both sides enter their real callees. The result registers, the x87 results and every byte outside the dead stack have to match, and `machine_replay.tsv` says so per function. Its `lost` column lists registers that the code changed and the lifted function does not return. That is harmless only if no caller reads them.
+
+Both sides get the same clock, control words, reciprocal estimates and x87 functions, so this checks when they are used and with what, not their numbers. Calls to code without a lifted form get the same made-up answer on both sides. A run is undecided if it needs anything else from the processor, meets an instruction the runner lacks, runs out of steps or ends in a failed check. Undecided says nothing about that input.
+
+Types are not checked either, so run `cargo check` too.
 
 ### Replaying lifted forms
 

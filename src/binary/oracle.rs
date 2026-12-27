@@ -695,7 +695,7 @@ fn stopped(m: &Machine<'_>) -> &'static str {
         Some(Event::Divide) => "divide fault",
         Some(Event::Frame) => "stack check",
         Some(Event::Target(_)) => "jump check",
-        Some(Event::Unmodelled) => "processor state",
+        Some(Event::Unmodelled(_)) => "processor state",
         _ => "limit",
     }
 }

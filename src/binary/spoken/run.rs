@@ -1,5 +1,5 @@
 //! Evaluate resolved export code against the replay machine.
-use super::super::calls::replay::{Event, Machine, Word};
+use super::super::calls::replay::{Event, LINKS, Machine, Word};
 use super::code::{Body, Closure, Code, Kind, Math, Node, Num, Pattern, Place, Program, To};
 use crate::ir::{
     AtomicKind, DivideError, Extended, Float32, Intrinsic, LinkedGraph, Type, X87Function,
@@ -87,6 +87,8 @@ pub struct Run<'r, 'm> {
     depth: usize,
     entered: BTreeSet<usize>,
     linked: Vec<(usize, u32)>,
+    /// Linked calls running now.
+    links: usize,
 }
 
 fn word(n: u32) -> Value {
@@ -98,15 +100,21 @@ fn list(values: Vec<Value>) -> Value {
 }
 
 impl<'r, 'm> Run<'r, 'm> {
-    pub fn new(program: &'r Program, graph: &'r LinkedGraph, machine: &'r mut Machine<'m>) -> Self {
+    pub fn new(
+        program: &'r Program,
+        graph: &'r LinkedGraph,
+        machine: &'r mut Machine<'m>,
+        room: usize,
+    ) -> Self {
         Self {
             program,
             graph,
             machine,
-            fuel: FUEL,
+            fuel: FUEL * room,
             depth: 0,
             entered: BTreeSet::new(),
             linked: Vec::new(),
+            links: 0,
         }
     }
 
@@ -225,6 +233,7 @@ impl<'r, 'm> Run<'r, 'm> {
             return Err(Flow::Stop(Stop::Endless));
         }
         self.fuel -= 1;
+        self.machine.steps += 1;
         Ok(())
     }
 
@@ -542,6 +551,16 @@ impl<'r, 'm> Run<'r, 'm> {
     }
 
     fn linked(&mut self, target: u32, arguments: &[Value]) -> Eval {
+        if self.machine.links.is_some() && self.links < LINKS {
+            let code = match self.program.entry(target) {
+                Ok(code) => code,
+                Err(why) => return unknown(why),
+            };
+            self.links += 1;
+            let result = self.enter(code, arguments.to_vec());
+            self.links -= 1;
+            return result;
+        }
         let f = &self.graph.functions[&target];
         let mut words = Vec::new();
         for v in arguments {
@@ -1255,6 +1274,9 @@ fn method(receiver: Value, name: &str, arguments: &[Value]) -> Eval {
                 }
                 _ => return unknown_method(&receiver),
             }
+        }
+        (Value::Range(a, b, _), [Value::Int(_, n)]) if name == "contains" => {
+            Value::Bool((*a..*b).contains(n))
         }
         (Value::Int(num, a), [Value::Int(_, low), Value::Int(_, high)]) if name == "clamp" => {
             if low > high {

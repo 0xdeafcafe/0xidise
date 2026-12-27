@@ -13,6 +13,7 @@ mod image;
 mod lift;
 pub mod methods;
 pub mod oracle;
+mod original;
 pub mod profile;
 mod proposals;
 mod regions;
@@ -106,7 +107,7 @@ pub struct Translation {
     /// The same for each vector lane, as written to `results-xmm.tsv`.
     pub lanes: String,
     /// Input to the linker, if the profile asked to keep it.
-    lifted: BTreeMap<u32, crate::ir::Function>,
+    lifted: calls::replay::World,
 }
 
 impl Translation {
@@ -121,8 +122,9 @@ impl Translation {
         &self,
         bytes: &[u8],
         dir: &std::path::Path,
+        choice: &spoken::Choice,
     ) -> Result<spoken::Report, String> {
-        spoken::replay(bytes, dir, &self.graph, &self.lifted)
+        spoken::replay(bytes, dir, &self.graph, &self.lifted, choice)
     }
 
     /// Write editable Rust crates, a source index and translation diagnostics.
@@ -824,9 +826,12 @@ fn translate_impl(
     }
     let roots = functions.keys().copied().collect::<Vec<_>>();
     let lifted = if profile.analysis.replay_text {
-        functions.clone()
+        calls::replay::World {
+            functions: functions.clone(),
+            extra: extra_registers.clone(),
+        }
     } else {
-        BTreeMap::new()
+        calls::replay::World::default()
     };
     let mut linker = calls::linker(profile, &host_reasons, &stack_results);
     if profile.analysis.access_sites {

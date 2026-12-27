@@ -82,7 +82,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--replay-text] [--recover-frames] [--drop-results] [--early-exits] [--name-by-rule] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--bind FILE.rs] [--root DIR] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--profile FILE]\n       oxidise facts FILE --source NAME\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--replay-text [--existing DIR] [--only FILE] [--callees] [--machine-code]] [--recover-frames] [--drop-results] [--early-exits] [--name-by-rule] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--bind FILE.rs] [--root DIR] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--profile FILE]\n       oxidise facts FILE --source NAME\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -92,12 +92,14 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--replay-text] [--recover-frames] [--drop-results] [--early-exits] [--name-by-rule] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--replay-text [--existing DIR] [--only FILE] [--callees] [--machine-code]] [--recover-frames] [--drop-results] [--early-exits] [--name-by-rule] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
     let mut reference = None;
     let mut entries = None;
+    let (mut existing, mut only) = (None, None);
+    let (mut callees, mut machine_code) = (false, false);
     let mut stubs = false;
     let mut frames = false;
     let (mut block_loops, mut stack_results, mut partial) = (false, false, false);
@@ -128,6 +130,16 @@ fn binary() -> Result<(), String> {
             &mut reference
         } else if flag == "--entries" {
             &mut entries
+        } else if flag == "--callees" && !callees {
+            callees = true;
+            continue;
+        } else if flag == "--machine-code" && !machine_code {
+            machine_code = true;
+            continue;
+        } else if flag == "--existing" {
+            &mut existing
+        } else if flag == "--only" {
+            &mut only
         } else if flag == "--out" {
             &mut output
         } else if flag == "--learned-reconstruction" && !learned {
@@ -218,6 +230,21 @@ fn binary() -> Result<(), String> {
     if stdout && output.is_some() {
         return Err("choose --out DIR or --stdout".into());
     }
+    if !replay && (callees || machine_code || existing.is_some() || only.is_some()) {
+        return Err(
+            "--existing, --only, --callees and --machine-code require --replay-text".into(),
+        );
+    }
+    let only = match only {
+        Some(file) => {
+            let error = |e: String| format!("{}: {e}", std::path::Path::new(&file).display());
+            let text = std::fs::read_to_string(&file).map_err(|e| error(e.to_string()))?;
+            let ids = text.split_whitespace().map(|w| u32::from_str_radix(w, 16));
+            let ids = ids.collect::<Result<std::collections::BTreeSet<_>, _>>();
+            Some(ids.map_err(|e| error(e.to_string()))?)
+        }
+        None => None,
+    };
     // Normal workspace exports use the readability passes. An explicit
     // profile remains authoritative, as does the raw stdout workflow.
     if !stdout && config.is_none() {
@@ -473,27 +500,51 @@ fn binary() -> Result<(), String> {
             stem.push("-rust");
             stem.into()
         });
-        let project = result
-            .write_project_with_matches(&dir, hooks, matches.as_ref())
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-        eprintln!(
-            "{} implementation crates, {} cross-crate calls. Open {}",
-            project.crates,
-            project.cross_crate_calls,
-            dir.join("README.md").display()
-        );
-        let names = project.names;
-        eprintln!(
-            "{} locals, {} named from evidence, {} still have a generated name, {} functions kept as written",
-            names.locals, names.named, names.numbered, names.declined
-        );
+
+        if let Some(from) = &existing {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            eprintln!(
+                "Reading the export in {}",
+                std::path::Path::new(from).display()
+            );
+        } else {
+            let project = result
+                .write_project_with_matches(&dir, hooks, matches.as_ref())
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            eprintln!(
+                "{} implementation crates, {} cross-crate calls. Open {}",
+                project.crates,
+                project.cross_crate_calls,
+                dir.join("README.md").display()
+            );
+            let names = project.names;
+            eprintln!(
+                "{} locals, {} named from evidence, {} still have a generated name, {} functions kept as written",
+                names.locals, names.named, names.numbered, names.declined
+            );
+            if result.profile.analysis.name_by_rule {
+                let rules = oxidise::ir::RULES.iter().zip(names.by_rule);
+                let rules: Vec<_> = rules.map(|(rule, n)| format!("{rule} {n}")).collect();
+                eprintln!("Names by rule: {}", rules.join(", "));
+            }
+        }
         if result.profile.analysis.replay_text {
-            let report = result.replay_text(&bytes, &dir)?;
+            let from = existing.as_ref().map_or(&*dir, std::path::Path::new);
+            let choice = oxidise::binary::spoken::Choice {
+                only: only.clone(),
+                callees,
+                machine_code,
+            };
+            let report = result.replay_text(&bytes, from, &choice)?;
+            if machine_code {
+                std::fs::write(dir.join("machine_replay.tsv"), report.machine_tsv())
+                    .map_err(|e| e.to_string())?;
+            }
             std::fs::write(dir.join("text_replay.tsv"), report.tsv()).map_err(|e| e.to_string())?;
             let show = |what: &str, only: Option<&std::collections::BTreeSet<u32>>| {
-                let [checked, equal, different, unfinished, unknown] = report.counts(only);
+                let [checked, equal, different, unfinished, unknown, endless] = report.counts(only);
                 eprintln!(
-                    "{what}: {checked} checked, {equal} equal, {different} different, {unfinished} never reached an end, {unknown} not runnable"
+                    "{what}: {checked} checked, {equal} equal, {different} different, {endless} endless, {unfinished} never reached an end, {unknown} not runnable"
                 );
             };
             show("Text replay", None);
@@ -508,11 +559,6 @@ fn binary() -> Result<(), String> {
                 "{entered} of {blocks} blocks entered in {} runs, {} events compared",
                 report.runs, report.events
             );
-        }
-        if result.profile.analysis.name_by_rule {
-            let rules = oxidise::ir::RULES.iter().zip(names.by_rule);
-            let rules: Vec<_> = rules.map(|(rule, n)| format!("{rule} {n}")).collect();
-            eprintln!("Names by rule: {}", rules.join(", "));
         }
         if hooks && !result.graph.boundaries.is_empty() {
             eprintln!(
