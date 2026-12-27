@@ -1490,6 +1490,15 @@ pub(super) fn rebuild(
         print(&nodes, depth + 1, &names, &mut out);
         writeln!(out, "{indent}{close}").unwrap();
     }
+    // Cases that run into each other need a labelled block each. A tall stack
+    // of those reads worse than the state did.
+    let deepest = |text: &str| {
+        let depth = |line: &str| (line.len() - line.trim_start().len()) / 4;
+        text.lines().map(depth).max()
+    };
+    if graph.arms.values().any(|body| tables(body)) && deepest(&out) > Some(DEEPEST) {
+        return None;
+    }
     let mut lines = out.lines().peekable();
     let mut nodes = tree(&mut lines, depth)?;
     let mut text = Text::default();
@@ -1510,6 +1519,17 @@ pub(super) fn rebuild(
         *body = arms.read(std::mem::take(body))?;
     }
     check(&graph, start, &nodes).then_some((out, name))
+}
+
+/// How deep a loop with jumps in a table may end up.
+const DEEPEST: usize = 8;
+
+fn tables(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Switch(..) => true,
+        If { yes, no, .. } => tables(yes) || tables(no),
+        _ => false,
+    })
 }
 
 fn headers(nodes: &[Node], out: &mut BTreeSet<Label>) {
@@ -1595,6 +1615,32 @@ mod tests {
 };
 "
         );
+    }
+
+    #[test]
+    fn a_tall_stack_of_steps_keeps_its_state() {
+        // Each case also runs into the next one.
+        let chain = |count: u32| {
+            let mut text = "let result = loop {\n    match state {\n        0u32 => {\n            match kind {\n".to_owned();
+            for n in 1..count {
+                let line = format!(
+                    "                {n}u32 => {{\n                    state = {n}u32;\n                }}\n"
+                );
+                text.push_str(&line);
+            }
+            text.push_str(&format!("                _ => {{\n                    state = {count}u32;\n                }}\n            }}\n        }}\n"));
+            for n in 1..count {
+                let next = n + 1;
+                let line = format!(
+                    "        {n}u32 => {{\n            x = step(x, {n}u32)?;\n            state = {next}u32;\n        }}\n"
+                );
+                text.push_str(&line);
+            }
+            text.push_str("        _ => {\n            break x;\n        }\n    }\n};\n");
+            text
+        };
+        assert!(nest(&chain(3)).is_some());
+        assert!(nest(&chain(12)).is_none());
     }
 
     #[test]
