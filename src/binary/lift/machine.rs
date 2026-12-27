@@ -96,7 +96,10 @@ struct Layout {
 }
 
 pub(super) struct Machine {
+    entry: u32,
     heads: BTreeSet<Head>,
+    /// Destinations of switches without a range check.
+    cases: BTreeSet<u32>,
     /// The block being lowered. Cleared once its first instruction is reached.
     entering: Option<Head>,
     level: usize,
@@ -148,14 +151,24 @@ fn fetch(cx: &Context<'_>, code: &BTreeMap<u32, Instruction>, pc: u32) -> Option
         .or_else(|| switch::decode(cx.image?, pc))
 }
 
-/// Merge points visible before lowering. A switch without a range check adds
-/// its cases when the lowering reaches it.
-fn heads(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Context<'_>) -> BTreeSet<Head> {
+/// Merge points that the entry and the cases found so far lead to. The
+/// lowering finds the cases of a switch without a range check when it reaches
+/// it, and scans again for the merge points behind them.
+fn heads(
+    entry: u32,
+    cases: &BTreeSet<u32>,
+    code: &BTreeMap<u32, Instruction>,
+    cx: &Context<'_>,
+) -> BTreeSet<Head> {
     let mut fuel = cx.profile.analysis.max_expanded_instructions;
     let mut incoming = BTreeMap::from([(entry, 1usize)]);
     let mut work = vec![entry];
+    work.extend(cases);
     let mut seen = BTreeSet::new();
-    let mut forced = BTreeSet::new();
+    let mut forced = cases.clone();
+    for &case in cases {
+        *incoming.entry(case).or_default() += 1;
+    }
     while let Some(pc) = work.pop() {
         if !seen.insert(pc) || seen.len() > cx.profile.analysis.max_expanded_instructions {
             continue;
@@ -260,6 +273,26 @@ impl Machine {
 }
 
 impl Context<'_> {
+    /// Make each switch case its own block, and the code that several of them
+    /// lead to.
+    pub(super) fn require_cases(&mut self, cases: &[u32], code: &BTreeMap<u32, Instruction>) {
+        for &case in cases {
+            self.require_block(case);
+        }
+        let Some(m) = &mut self.machine else {
+            return;
+        };
+        let count = m.cases.len();
+        m.cases.extend(cases);
+        if m.layout.is_some() || m.cases.len() == count {
+            return;
+        }
+        let (entry, all) = (m.entry, m.cases.clone());
+        for (pc, _) in heads(entry, &all, code, self) {
+            self.require_block(pc);
+        }
+    }
+
     /// Make a switch case, or the code after a deep nest, its own block.
     pub(super) fn require_block(&mut self, pc: u32) {
         if let Some(m) = &mut self.machine
@@ -1027,9 +1060,11 @@ pub(super) fn lower(
     };
     let start = (entry, false);
     let first = analysis.summary(&pre.state, &analysis.scope);
-    let known = heads(entry, code, cx);
+    let known = heads(entry, &BTreeSet::new(), code, cx);
     cx.machine = Some(Machine {
+        entry,
         heads: known,
+        cases: BTreeSet::new(),
         entering: None,
         level: 0,
         edges: Vec::new(),

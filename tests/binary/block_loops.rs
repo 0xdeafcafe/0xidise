@@ -379,3 +379,53 @@ fn blocks_learn_a_cleanup_that_the_repeated_form_never_needed() {
     assert_eq!(blocks.indirect_sites.get(&(0x1000, 0x100e)), Some(&12));
     assert!(blocks.source().len() * 4 < repeated.source().len());
 }
+
+#[test]
+fn cases_of_an_unguarded_table_share_the_code_behind_them() {
+    let mut code = vec![
+        0x83, 0xe0, 3, // and eax,3
+        0xff, 0x24, 0x85, 0x54, 0x10, 0, 0, // jmp [eax*4+1054]
+        0x41, 0xeb, 7, // 100a: inc ecx; jmp 1014
+        0x41, 0x41, 0xeb, 3, // 100d: inc ecx; inc ecx; jmp 1014
+        0x41, 0x41, 0x41, // 1011: three times inc ecx
+    ];
+    // 1014, twelve times: shr edx,1; jnc skip; inc ecx; skip:
+    code.extend([0xd1, 0xea, 0x73, 0x01, 0x41].repeat(12));
+    code.extend([0x89, 0xc8, 0xc3, 0xcc]); // mov eax,ecx; ret
+    for case in [0x100au32, 0x100d, 0x1011, 0x1014] {
+        code.extend(case.to_le_bytes());
+    }
+    let t = profiled(
+        "[analysis]\nbranch_joins=false\nmax_expanded_instructions=65536\nblock_loops=true",
+        &code,
+        &[],
+    );
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let source = t.source();
+    // One copy of each test, whichever case leads to it.
+    let tests = source.matches("& 1u32) == 0u32").count();
+    assert_eq!(tests, 12, "{source}");
+    let test = "
+struct Table;
+impl Memory for Table {
+    type Error = TargetError;
+    fn read(&mut self, a: u32, _: u8) -> Result<u32, TargetError> {
+        Ok([0x100a, 0x100d, 0x1011, 0x1014][((a - 0x1054) / 4) as usize])
+    }
+    fn write(&mut self, _: u32, _: u8, _: u32) -> Result<(), TargetError> { unreachable!() }
+}
+fn main() {
+    for n in 0..1u32 << 14 {
+        let case = n >> 12;
+        let added = (case + 1) % 4;
+        let answer = 7 + added + (n & 0xfff).count_ones();
+        assert_eq!(ROOT(case, 7, n & 0xfff, &mut Table), Ok(answer));
+    }
+}
+";
+    let symbol = &t.graph.functions[&0x1000].symbol;
+    common::compile_and_run(
+        "cases-share-code",
+        &(source + &test.replace("ROOT", symbol)),
+    );
+}
