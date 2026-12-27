@@ -59,6 +59,15 @@ pub struct Field {
     opaque: bool,
 }
 
+/// Elements at the end of a record, as many as something else says. Nothing
+/// follows them, so a step over them needs no bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tail {
+    offset: u32,
+    stride: u32,
+    element: Kind,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Owner {
     pub size: Option<u32>,
@@ -69,6 +78,7 @@ pub struct Owner {
     pub device: bool,
     /// A package outside the program gives some fields larger types.
     pub extended: bool,
+    tail: Option<Tail>,
 }
 
 /// One accepted access.
@@ -411,6 +421,11 @@ fn rows<'a, const N: usize>(
         .collect()
 }
 
+/// Where an optional column is.
+fn header_column(text: &str, name: &str) -> Option<usize> {
+    text.lines().next()?.split('\t').position(|c| c == name)
+}
+
 fn scalar(name: &str) -> Option<u32> {
     Some(match name {
         "bool" | "u8" | "i8" => 1,
@@ -483,6 +498,9 @@ impl Owner {
         let Some(end) = new.offset.checked_add(new.width) else {
             return false;
         };
+        if self.tail.as_ref().is_some_and(|t| end > t.offset) {
+            return false;
+        }
         let apart = |f: &Field| f.offset >= end || f.offset + f.width <= new.offset;
         end <= self.size.unwrap_or(i32::MAX as u32)
             && self.fields.iter().all(|f| f.name != new.name && apart(f))
@@ -706,7 +724,14 @@ impl Table {
                 }
             }
         }
-        let fields = rows("fields.tsv", fields, FIELDS)?;
+        let text = fields;
+        let fields = rows("fields.tsv", text, FIELDS)?;
+        // Another says how many elements an array without a count has.
+        let counts = header_column(text, "count");
+        let lines: Vec<_> = text.lines().collect();
+        let listed: BTreeSet<_> = (fields.iter())
+            .map(|(_, [ty, name, ..])| (*ty, *name))
+            .collect();
         let mut taken: BTreeSet<_> = (fields.iter())
             .map(|(_, [ty, name, ..])| (*ty, name.to_string()))
             .collect();
@@ -716,6 +741,32 @@ impl Table {
                 text.parse::<u32>()
                     .map_err(|_| fail(format!("invalid number {text:?}")))
             };
+            let count = counts.and_then(|at| lines[n - 1].split('\t').nth(at));
+            let count = count.unwrap_or_default();
+            if let Some(element) = rust.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
+                && !element.contains(';')
+            {
+                let element = kind(element).filter(|k| *k != Kind::Unknown);
+                let element = element.ok_or_else(|| fail(format!("invalid type {rust:?}")))?;
+                let place = count.split_once('.').unwrap_or((ty, count));
+                if count != "external" && !listed.contains(&place) {
+                    return Err(fail(format!("no field {count:?} counts the elements")));
+                }
+                let tail = Tail {
+                    offset: number(offset)?,
+                    stride: number(width)?,
+                    element,
+                };
+                let owner = (table.types.get_mut(ty))
+                    .ok_or_else(|| fail(format!("{ty:?} is not in owners.tsv")))?;
+                if owner.tail.replace(tail).is_some() {
+                    return Err(fail(format!("{ty} has two arrays without a count")));
+                }
+                continue;
+            }
+            if !count.is_empty() {
+                return Err(fail(format!("{rust:?} has a count of its own")));
+            }
             // `set_index` can be a noun, but would read as the setter of `index`.
             let mut safe = name.to_owned();
             if name.starts_with("set_") || name.starts_with("read_") {
@@ -783,6 +834,21 @@ impl Table {
             owner.fields.sort_by_key(|f| (f.offset, f.width));
         }
         for (name, owner) in &self.types {
+            if let Some(tail) = &owner.tail {
+                let fail = |why: String| format!("fields.tsv: {name}+{}: {why}", tail.offset);
+                let width = self.width(&tail.element, 0).map_err(&fail)?;
+                if tail.stride == 0 || width.is_some_and(|w| w != tail.stride) {
+                    return Err(fail(format!("an element is not {} bytes", tail.stride)));
+                }
+                let last = owner
+                    .fields
+                    .iter()
+                    .map(|f| f.offset.saturating_add(f.width));
+                let last = last.max().unwrap_or(0);
+                if last > tail.offset || owner.size.is_some_and(|size| size != tail.offset) {
+                    return Err(fail("something follows an array without a count".into()));
+                }
+            }
             let mut names = BTreeSet::new();
             for (i, f) in owner.fields.iter().enumerate() {
                 let fail = |why: String| format!("fields.tsv: {name}.{}: {why}", f.name);
@@ -833,6 +899,10 @@ impl Table {
         }
         if let Some(owner) = self.types.remove(from) {
             self.types.insert(to.into(), owner);
+        }
+        let tails = (self.types.values_mut()).filter_map(|o| inner(&mut o.tail.as_mut()?.element));
+        for name in tails.filter(|name| *name == from) {
+            *name = to.into();
         }
         let fields = self.types.values_mut().flat_map(|o| &mut o.fields);
         let used = fields.flat_map(|f| f.pointee.as_mut().into_iter().chain(inner(&mut f.kind)));
@@ -1078,6 +1148,7 @@ impl Table {
             u64::from(a.0) < end(b) && u64::from(b.0) < end(a)
         };
         let fields = self.types.get(ty).map_or(&[][..], |o| &o.fields);
+        let tail = self.types.get(ty).and_then(|o| o.tail.as_ref());
         // Copying a word byte by byte does not make it four fields, so the
         // narrow accesses have to be the usual ones.
         let packed = |span: (u32, u32), uses: u32| {
@@ -1095,6 +1166,8 @@ impl Table {
         for (&span, part) in parts.iter_mut() {
             part.declined = if span.0 > i32::MAX as u32 {
                 Some("negative offset")
+            } else if tail.is_some_and(|t| span.0 + span.1 > t.offset) {
+                Some("in an array without a count")
             } else if !spans.contains(&span) {
                 Some(PACKED)
             } else if fields.iter().any(|f| meet(span, (f.offset, f.width))) {
@@ -1128,6 +1201,7 @@ impl Table {
     pub fn inside(&self, ty: &str, offset: u32, step: u32) -> Option<&str> {
         let (ty, owner) = self.types.get_key_value(ty)?;
         if let Some(size) = owner.size
+            && owner.tail.is_none()
             && (offset as i32).unsigned_abs().is_multiple_of(size)
             && step.is_multiple_of(size)
         {
@@ -1167,6 +1241,9 @@ impl Table {
     /// by `step`. Gives the element's record, if it is one, and the offset in
     /// the element. Two arrays that share the bytes decide nothing.
     pub(crate) fn stepped(&self, ty: &str, offset: u32, step: u32) -> Option<(Option<&str>, u32)> {
+        if let Some(found) = self.beyond(ty, offset, step) {
+            return Some(found);
+        }
         let mut found = None;
         for f in &self.types.get(ty)?.fields {
             let Kind::Array(element, count) = &f.kind else {
@@ -1186,6 +1263,27 @@ impl Table {
             found = Some((element, (offset - f.offset) % stride));
         }
         found
+    }
+
+    /// The same for the elements at the end of a record. A step of zero is a
+    /// constant offset.
+    pub(crate) fn beyond(&self, ty: &str, offset: u32, step: u32) -> Option<(Option<&str>, u32)> {
+        let tail = self.types.get(ty)?.tail.as_ref()?;
+        let at = (offset as i32).checked_sub(tail.offset as i32)?;
+        if at < 0 || !step.is_multiple_of(tail.stride) {
+            return None;
+        }
+        let element = match &tail.element {
+            Kind::Owner(name) => Some(name.as_str()),
+            _ => None,
+        };
+        Some((element, at as u32 % tail.stride))
+    }
+
+    /// Bytes from one record of this type to the next, if they can be in a row.
+    pub(crate) fn apart(&self, ty: &str) -> Option<u32> {
+        let owner = self.types.get(ty)?;
+        owner.size.filter(|_| owner.tail.is_none())
     }
 
     fn within(&self, owner: &Owner, offset: u32, width: u32) -> Result<Place, Reject> {
@@ -1261,6 +1359,53 @@ mod tests {
 
     const CRATE: &str = "Crate\tc_crate\t32\tstore\tshared\tsymbol\nCrate\tView00001000Base2\t\t\t\tview\n\
          Lid\ts_lid\t8\tstore\tshared\tsymbol\n";
+
+    #[test]
+    fn an_array_without_a_count_ends_its_record_and_names_what_counts_it() {
+        let read = |rows: &str| {
+            let owners = "Shelf\t\t\tstore\tshared\ttest\nLid\t\t8\tstore\tshared\ttest\n";
+            let head = FIELD.trim_end();
+            Table::from_tsv(
+                &format!("{OWNER}{owners}"),
+                &format!("{head}\tcount\n{rows}"),
+            )
+        };
+        let many = "Shelf\tmany\t0\t2\tu16\t\ttest\t\n";
+        let t = read(&format!("{many}Shelf\tlids\t4\t8\t[Lid]\t\ttest\tmany\n")).unwrap();
+        assert_eq!(t.stepped("Shelf", 4, 8), Some((Some("Lid"), 0)));
+        assert_eq!(t.stepped("Shelf", 1006, 16), Some((Some("Lid"), 2)));
+        assert_eq!(t.stepped("Shelf", 4, 4), None);
+        assert_eq!(t.stepped("Shelf", 0, 8), None);
+        for count in ["external", "Shelf.many"] {
+            let row = format!("{many}Shelf\tlids\t4\t8\t[Lid]\t\ttest\t{count}\n");
+            assert!(read(&row).is_ok(), "{count}");
+        }
+        for (rows, why) in [
+            (
+                "Shelf\tlids\t4\t8\t[Lid]\t\ttest\t\n",
+                "counts the elements",
+            ),
+            (
+                "Shelf\tlids\t4\t8\t[Lid]\t\ttest\tmany\n",
+                "counts the elements",
+            ),
+            (
+                "Shelf\tlids\t4\t4\t[Lid]\t\ttest\texternal\n",
+                "not 4 bytes",
+            ),
+            (
+                "Shelf\tlids\t4\t8\t[Lid; 1]\t\ttest\texternal\n",
+                "of its own",
+            ),
+            (
+                "Shelf\tlast\t12\t4\tu32\t\ttest\t\nShelf\tlids\t4\t8\t[Lid]\t\ttest\texternal\n",
+                "something follows",
+            ),
+        ] {
+            let error = read(rows).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+    }
 
     #[test]
     fn resolves_scalars_elements_nested_owners_and_pointers() {

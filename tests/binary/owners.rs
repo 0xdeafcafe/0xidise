@@ -821,3 +821,35 @@ fn a_counter_that_moves_by_whole_records_is_an_offset_to_one_of_them() {
     ]);
     assert!(spilled.contains("\tCart\t4\t4\tr\t"), "{spilled}");
 }
+
+#[test]
+fn an_array_without_a_count_types_every_element_a_step_reaches() {
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x4c, 0x24, 8, // mov ecx,[esp+8]
+            0xc1, 0xe1, 4, // shl ecx,4
+            0x8b, 0x44, 0x08, 72,   // mov eax,[eax+ecx+72]
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let accesses = |fields: &str| {
+        let fields = fields.replace("\tsource\n", "\tsource\tcount\n");
+        let fields = fields.replace("\ttest\n", "\ttest\t\n");
+        let fields = fields + "Cart\titems\t64\t16\t[Item]\t\ttest\ttotal\n";
+        let owners = owners::Table::from_tsv(OWNERS, &fields).unwrap();
+        let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv()
+    };
+    let text = accesses(FIELDS);
+    // Past the end of the listed bytes, whatever the index is.
+    assert!(text.contains("\tCart\t72\t4\tr\telement\n"), "{text}");
+}

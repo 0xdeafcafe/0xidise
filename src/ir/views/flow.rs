@@ -1206,7 +1206,7 @@ impl Solver<'_> {
         let name = &self.names[record as usize];
         // Whole records on, there is the same place in another one. A pointer
         // to one of many is enough for that, without an array to hold them.
-        if let Some(size) = self.table.types.get(name).and_then(|t| t.size)
+        if let Some(size) = self.table.apart(name)
             && step != 0
             && step.is_multiple_of(size)
         {
@@ -1215,6 +1215,11 @@ impl Solver<'_> {
         }
         if offset == 0 && step == 0 {
             return Some(record);
+        }
+        if let Some((element, rest)) = self.table.beyond(name, offset, step) {
+            let element = element?.to_owned();
+            let element = self.name(&element);
+            return self.at(element, rest, 0);
         }
         if let Some(inner) = self.table.inside(name, offset, step) {
             let inner = inner.to_owned();
