@@ -93,6 +93,8 @@ pub enum Reject {
     Device,
     /// Inside storage whose meaning depends on the state of its owner.
     Opaque,
+    /// Reads or writes several whole fields at once.
+    Packed,
 }
 
 /// Object accesses in one function, by what the pass made of them.
@@ -116,6 +118,8 @@ pub struct Sites {
     pub device: u32,
     /// Plain reads and writes inside storage that depends on a state.
     pub opaque: u32,
+    /// Plain reads and writes of several whole fields at once.
+    pub packed: u32,
 }
 
 /// A part of a record that the table does not declare but the program uses.
@@ -128,6 +132,27 @@ pub struct Usage {
     pub pointee: Option<String>,
     /// Why it cannot be a field.
     pub declined: Option<&'static str>,
+}
+
+/// Why an access of several whole fields is no field of its own.
+pub(crate) const PACKED: &str = "packed access";
+
+/// Whether whole parts cover a range exactly, two or more of them.
+fn tiled(parts: impl Iterator<Item = (u32, u32)> + Clone, (start, width): (u32, u32)) -> bool {
+    let end = u64::from(start) + u64::from(width);
+    let mut reached = BTreeSet::from([u64::from(start)]);
+    while let Some(at) = reached.pop_first() {
+        if at == end {
+            return true;
+        }
+        for (offset, bytes) in parts.clone() {
+            let next = u64::from(offset) + u64::from(bytes);
+            if u64::from(offset) == at && bytes < width && next > at && next <= end {
+                reached.insert(next);
+            }
+        }
+    }
+    false
 }
 
 /// Name of a field that only its use declares.
@@ -245,11 +270,11 @@ impl Report {
     /// One row per function, to add up over any set of entries.
     pub fn sites_tsv(&self) -> String {
         let mut out = String::from(
-            "entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\tused\tdevice\tunion_range\n",
+            "entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\tused\tdevice\tunion_range\tpacked\n",
         );
         for (id, s) in &self.sites {
             out += &format!(
-                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 s.typed,
                 s.rejected,
                 s.undeclared,
@@ -258,7 +283,8 @@ impl Report {
                 s.interior,
                 s.used,
                 s.device,
-                s.opaque
+                s.opaque,
+                s.packed
             );
         }
         out
@@ -292,6 +318,7 @@ impl fmt::Display for Reject {
             Self::Undeclared => "no declared field",
             Self::Device => "device memory",
             Self::Opaque => "union range",
+            Self::Packed => PACKED,
             Self::Width => "width disagrees",
             Self::Ambiguous => "several union fields fit",
             Self::Union => "another union field is used here",
@@ -1012,15 +1039,33 @@ impl Table {
 
     /// Say which undeclared parts can be fields: no two may share a byte.
     pub(crate) fn settle_usage(&self, ty: &str, parts: &mut BTreeMap<(u32, u32), Usage>) {
-        let spans: Vec<_> = parts.keys().copied().collect();
+        let used: Vec<_> = (parts.iter())
+            .map(|(&span, part)| (span, part.reads + part.writes))
+            .collect();
         let meet = |a: (u32, u32), b: (u32, u32)| {
             let end = |s: (u32, u32)| u64::from(s.0) + u64::from(s.1);
             u64::from(a.0) < end(b) && u64::from(b.0) < end(a)
         };
         let fields = self.types.get(ty).map_or(&[][..], |o| &o.fields);
+        // Copying a word byte by byte does not make it four fields, so the
+        // narrow accesses have to be the usual ones.
+        let packed = |span: (u32, u32), uses: u32| {
+            let end = |s: (u32, u32)| u64::from(s.0) + u64::from(s.1);
+            let within = |s: (u32, u32)| s.0 >= span.0 && end(s) <= end(span);
+            let narrow = used.iter().filter(|(s, _)| s.1 < span.1 && within(*s));
+            let narrow_uses: u32 = narrow.clone().map(|(_, n)| n).sum();
+            let known = fields.iter().map(|f| (f.offset, f.width));
+            narrow_uses >= uses && tiled(narrow.map(|(s, _)| *s).chain(known), span)
+        };
+        let spans: Vec<_> = (used.iter())
+            .filter(|&&(span, uses)| span.0 > i32::MAX as u32 || !packed(span, uses))
+            .map(|(span, _)| *span)
+            .collect();
         for (&span, part) in parts.iter_mut() {
             part.declined = if span.0 > i32::MAX as u32 {
                 Some("negative offset")
+            } else if !spans.contains(&span) {
+                Some(PACKED)
             } else if fields.iter().any(|f| meet(span, (f.offset, f.width))) {
                 Some("overlaps a declared field")
             } else if spans.iter().any(|&s| s != span && meet(span, s)) {
@@ -1111,6 +1156,11 @@ impl Table {
                 Err(_) => {}
             }
         }
+        let plain = owner.fields.iter().filter(|f| !f.union && !f.opaque);
+        let plain = plain.map(|f| (f.offset, f.width));
+        if found == Err(Reject::Width) && tiled(plain, (offset, width)) {
+            return Err(Reject::Packed);
+        }
         found
     }
 
@@ -1127,6 +1177,10 @@ impl Table {
                 .ok_or(Reject::Width),
             Kind::Array(element, count) => {
                 let stride = size / count;
+                let whole = offset.is_multiple_of(stride) && width.is_multiple_of(stride);
+                if whole && width > stride && offset + width <= size {
+                    return Err(Reject::Packed);
+                }
                 let (suffix, pointee) = self.leaf(element, stride, offset % stride, width)?;
                 Ok((format!("_{}{suffix}", offset / stride), pointee))
             }
@@ -1186,6 +1240,31 @@ mod tests {
         // The access at 14 is declined, but it still reads this byte.
         assert_eq!(why((17, 1)), Some("conflicting widths"));
         assert_eq!(usage_name(104), "unknown_0x68");
+    }
+
+    #[test]
+    fn a_wide_access_of_whole_fields_leaves_them_alone() {
+        let rows = "Crate\tcount\t4\t2\tu16\t\ta\nCrate\tspare\t6\t2\tu16\t\ta\n\
+             Crate\tpairs\t8\t8\t[u16; 4]\t\ta\n";
+        let t = table(CRATE, rows).unwrap();
+        let get = |offset, ty| t.resolve("Crate", offset, ty);
+        assert_eq!(get(4, Type::U32), Err(Reject::Packed));
+        assert_eq!(get(8, Type::U32), Err(Reject::Packed));
+        assert_eq!(get(6, Type::U32), Err(Reject::Width));
+        assert!(get(6, Type::U16).is_ok());
+        // The same between parts that only their use declares.
+        let part = |reads| Usage {
+            reads,
+            ..Usage::default()
+        };
+        let settle = |wide, narrow| {
+            let spans = [((16, 4), wide), ((16, 2), narrow), ((18, 2), narrow)];
+            let mut parts = spans.map(|(s, n)| (s, part(n))).into();
+            t.settle_usage("Crate", &mut parts);
+            [(16, 4), (16, 2), (18, 2)].map(|s| parts[&s].declined)
+        };
+        assert_eq!(settle(1, 9), [Some(PACKED), None, None]);
+        assert_eq!(settle(90, 1), [Some("conflicting widths"); 3]);
     }
 
     #[test]

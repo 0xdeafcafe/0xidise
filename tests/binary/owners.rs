@@ -541,3 +541,43 @@ fn a_register_saved_in_a_frame_of_a_stored_size_comes_back() {
     let row = "00001000\tCart\t4\t4\tr\t";
     assert!(text.lines().any(|l| l.starts_with(row)), "{text}");
 }
+
+#[test]
+fn a_type_from_one_caller_does_not_reach_another() {
+    let mut image = caller(
+        &[
+            0x56, // push esi
+            0x8b, 0x74, 0x24, 8, // mov esi,[esp+8]
+            0x8b, 0xc6, // mov eax,esi
+            0xe8, 0x74, 0, 0, 0, // call 1080
+            0x8b, 0x46, 4,    // mov eax,[esi+4]
+            0x5e, // pop esi
+            0xe8, 0x2b, 0, 0, 0,    // call 1040
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let other = [
+        0x56, // push esi
+        0x8b, 0x35, 0, 0x20, 0x40, 0, // mov esi,[402000]
+        0x8b, 0xc6, // mov eax,esi
+        0xe8, 0x32, 0, 0, 0, // call 1080
+        0x8b, 0x46, 4,    // mov eax,[esi+4]
+        0x5e, // pop esi
+        0xc3, // ret
+    ];
+    image[0x140..0x140 + other.len()].copy_from_slice(&other);
+    // mov [402010],eax; ret
+    image[0x180..0x186].copy_from_slice(&[0xa3, 0x10, 0x20, 0x40, 0, 0xc3]);
+    let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let t = t.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let text = t.graph.owners.unwrap().accesses_tsv();
+    let has = |row: &str| text.lines().any(|l| l.starts_with(row));
+    assert!(has("00001000\tCart\t4\t4\tr\t"), "{text}");
+    assert!(has("00001040\t") && !has("00001040\tCart"), "{text}");
+}

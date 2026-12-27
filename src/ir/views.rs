@@ -565,6 +565,19 @@ impl Evidence {
                     row.opaque += 1;
                     false
                 }
+                Err(crate::owners::Reject::Packed) => {
+                    row.packed += 1;
+                    false
+                }
+                Err(_)
+                    if table
+                        .vacant(ty, part.0, part.1)
+                        .and_then(|(_, ty, at)| report.usage.get(ty)?.get(&(at, part.1)))
+                        .is_some_and(|used| used.declined == Some(crate::owners::PACKED)) =>
+                {
+                    row.packed += 1;
+                    false
+                }
                 Err(why) => {
                     if table.declares(ty) {
                         row.rejected += 1;
@@ -670,6 +683,7 @@ impl Evidence {
                         }
                         Err(Reject::Device) => "device memory",
                         Err(Reject::Opaque) => "union range",
+                        Err(Reject::Packed) => crate::owners::PACKED,
                         Err(Reject::Width) => "other width",
                         Err(Reject::OutsideOwner) => "past base: derived or interior",
                         Err(Reject::Ambiguous | Reject::Union) => "undecided union",
