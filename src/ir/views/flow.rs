@@ -46,6 +46,8 @@ pub(super) enum Node {
     /// A variable in a function's frame, by distance from the entry stack
     /// pointer.
     Local(u32, i32),
+    /// Where a pointer that a loop moves on starts.
+    Start(Base),
 }
 
 #[derive(Clone)]
@@ -1488,6 +1490,7 @@ impl Node {
             Node::Result(id, n) => format!("{id:08x} result {n}"),
             Node::Global(at) => format!("global {at:08x}"),
             Node::Local(id, at) => format!("{id:08x} local {at}"),
+            Node::Start(b) => format!("start of {}", Node::Base(b).describe()),
         }
     }
 }
@@ -1523,6 +1526,59 @@ struct Solver<'a> {
     /// Word that chose each table entry.
     chosen: HashMap<u32, u32>,
     dependents: Vec<Vec<u32>>,
+    /// How far the accesses through each node go.
+    ends: Vec<u32>,
+    /// Records that others hold somewhere inside.
+    members: BTreeSet<&'a str>,
+}
+
+/// Give a pointer that a loop moves on the type of an element that is some
+/// number of steps after its first value.
+fn follow_walks(rules: &mut Vec<Dense>, nodes: &mut Vec<Node>) {
+    let mut moves = Vec::new();
+    for rule in &*rules {
+        if let Dense::All(to, from) = rule
+            && matches!(nodes[*to as usize], Node::Base(_))
+        {
+            let from = from.iter().flatten();
+            moves.extend(from.map(|&(from, by)| (from, *to, by)));
+        }
+    }
+    let walks = walks::walks(nodes.len(), &moves);
+    let mut place = HashMap::new();
+    for (n, walk) in walks.iter().enumerate() {
+        place.extend(walk.nodes.iter().map(|&(node, at)| (node, (n, at))));
+    }
+    let mut starts = vec![Vec::new(); walks.len()];
+    rules.retain_mut(|rule| {
+        let Dense::All(to, from) = rule else {
+            return true;
+        };
+        let Some(&(walk, at)) = place.get(to) else {
+            return true;
+        };
+        for source in from {
+            match source {
+                Some((from, _)) if place.get(from).is_some_and(|p| p.0 == walk) => {}
+                Some((from, by)) => {
+                    starts[walk].push(Some((*from, by.wrapping_sub(at))));
+                }
+                None => starts[walk].push(None),
+            }
+        }
+        false
+    });
+    for (walk, from) in walks.iter().zip(starts) {
+        let Node::Base(first) = nodes[walk.nodes[0].0 as usize] else {
+            unreachable!("only the moves of values are read");
+        };
+        let start = nodes.len() as u32;
+        nodes.push(Node::Start(first));
+        rules.push(Dense::All(start, from));
+        for &(node, at) in &walk.nodes {
+            rules.push(Dense::Element(start, at, walk.step, node));
+        }
+    }
 }
 
 /// Rules over dense indices.
@@ -1536,6 +1592,31 @@ enum Dense {
     Within(u32, u32, u32, u32),
 }
 
+/// How far the function that has a value reads or writes from it. A copy that
+/// has only one source is the same value.
+fn ends(rules: &[Dense], accessed: &BTreeMap<u32, u32>, count: usize) -> Vec<u32> {
+    let mut ends = vec![0; count];
+    let mut copies = vec![Vec::new(); count];
+    for rule in rules {
+        if let Dense::All(to, from) = rule
+            && let [Some((from, by))] = from[..]
+        {
+            copies[*to as usize].push((from, by));
+        }
+    }
+    let mut work: Vec<_> = accessed.iter().map(|(&node, &end)| (node, end)).collect();
+    while let Some((node, end)) = work.pop() {
+        if end > ends[node as usize] {
+            ends[node as usize] = end;
+            let back = copies[node as usize].iter();
+            let back =
+                back.filter_map(|&(from, by)| Some((from, end.checked_add_signed(by as i32)?)));
+            work.extend(back);
+        }
+    }
+    ends
+}
+
 impl Solver<'_> {
     fn name(&mut self, name: &str) -> u32 {
         if let Some(&id) = self.ids.get(name) {
@@ -1547,6 +1628,18 @@ impl Solver<'_> {
         self.names.push(name.into());
         self.ids.insert(name.into(), id);
         id
+    }
+
+    /// Whether the accesses through a node leave a record that others hold.
+    /// A record starts where its first member does, so a callee that takes the
+    /// member says nothing about the whole.
+    fn passes(&self, node: u32, ty: u32) -> bool {
+        let name = self.names[ty as usize].as_str();
+        let size = self
+            .table
+            .apart(name)
+            .filter(|_| self.members.contains(name));
+        size.is_some_and(|size| self.ends[node as usize] > size)
     }
 
     /// Record a type belongs to, and how far into it the type starts.
@@ -1700,10 +1793,8 @@ impl Solver<'_> {
             Dense::Use(from, to) => {
                 // What one caller passes says nothing about the others, so only
                 // a type that the callee shows goes back to them.
-                (
-                    to,
-                    fact(self, from)?.1.then_some((fact(self, from)?.0, true)),
-                )
+                let (ty, direct) = fact(self, from)?;
+                (to, (direct && !self.passes(to, ty)).then_some((ty, true)))
             }
             Dense::Within(whole, holder, offset, to) => {
                 let (whole, direct) = fact(self, whole)?;
@@ -1988,7 +2079,7 @@ impl Solver<'_> {
                                 Node::Result(..) => Origin::Result,
                                 Node::Global(_) => Origin::Global,
                                 Node::Local(..) => Origin::Computed,
-                                Node::Base(_) => {
+                                Node::Base(_) | Node::Start(_) => {
                                     follow(*from);
                                     continue;
                                 }
@@ -2260,7 +2351,7 @@ impl Solver<'_> {
                     Node::Result(..) => "result",
                     Node::Global(_) => "global",
                     Node::Local(..) => "local",
-                    Node::Base(_) => "join",
+                    Node::Base(_) | Node::Start(_) => "join",
                 },
             };
             trace.rules.insert(*base, rule);
@@ -2390,7 +2481,7 @@ impl Flow {
         mut self,
         table: &Table,
         types: &BTreeMap<Base, String>,
-        accessed: &BTreeSet<Base>,
+        accessed: &BTreeMap<Base, u32>,
         mut root: impl FnMut(Base) -> Base,
     ) -> (Vec<(Base, String)>, Trace) {
         for (node, from) in std::mem::take(&mut self.arriving) {
@@ -2430,7 +2521,7 @@ impl Flow {
         };
         let header = table.array_data().zip(table.array_step());
         let mut chosen = HashMap::new();
-        let rules: Vec<Dense> = self
+        let mut rules: Vec<Dense> = self
             .rules
             .into_iter()
             .filter_map(|rule| match rule {
@@ -2477,6 +2568,14 @@ impl Flow {
                 }
             })
             .collect();
+        let accessed: BTreeMap<_, _> = {
+            let mut ends = BTreeMap::new();
+            for (&base, &end) in accessed {
+                let held = ends.entry(dense(Node::Base(base))).or_insert(0);
+                *held = end.max(*held);
+            }
+            ends
+        };
         // A pointer to anything says nothing about what it points to.
         let seeds: Vec<_> = types
             .iter()
@@ -2500,8 +2599,10 @@ impl Flow {
         let declared: Vec<_> = (self.declared.iter())
             .map(|(&id, ty)| (dense(Node::Result(id, 0)), ty.as_str(), false))
             .collect();
-        let accessed = accessed.iter().map(|b| dense(Node::Base(*b))).collect();
+        follow_walks(&mut rules, &mut nodes);
         let count = nodes.len();
+        let ends = ends(&rules, &accessed, count);
+        let accessed = accessed.into_keys().collect();
         let mut solver = Solver {
             table,
             lost,
@@ -2527,6 +2628,8 @@ impl Flow {
                 .collect(),
             chosen,
             dependents: vec![Vec::new(); count],
+            ends,
+            members: table.members(),
         };
         for (n, rule) in rules.iter().enumerate() {
             let mut on = |node: u32| solver.dependents[node as usize].push(n as u32);

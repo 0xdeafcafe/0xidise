@@ -1296,3 +1296,59 @@ fn a_field_with_an_offset_leads_to_another_part_of_its_own_record() {
         assert!(owners.clone().add_parts(&wrong).is_err());
     }
 }
+
+#[test]
+fn a_pointer_that_a_loop_moves_on_still_points_into_its_record() {
+    let mut image = caller(&[], &[]);
+    let code = [
+        0x57, // push edi
+        0x8b, 0x7c, 0x24, 8, // mov edi,[esp+8]
+        0x8d, 0x47, 16, // lea eax,[edi+16]
+        0xb9, 2, 0, 0, 0, // mov ecx,2
+        0x8b, 0x50, 8, // L: mov edx,[eax+8]
+        0x83, 0xc0, 16,   // add eax,16
+        0x49, // dec ecx
+        0x75, 0xf7, // jne L
+        0x5f, // pop edi
+        0xc3, // ret
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    let fields = format!("{FIELDS}Cart\titems\t16\t32\t[Item; 2]\t\ttest\n");
+    let text = owned(&image, &fields).accesses_tsv();
+    assert!(text.contains("00001000\tItem\t8\t4\tr\t"), "{text}");
+}
+
+#[test]
+fn a_callee_that_takes_the_first_member_does_not_type_the_whole_record() {
+    let owners = OWNERS.replace("Item\t\t", "Item\ts_item\t");
+    let fields = format!("{FIELDS}Cart\titems\t16\t32\t[Item; 2]\t\ttest\n");
+    let owners = owners::Table::from_tsv(&owners, &fields).unwrap();
+    let rows = ROWS
+        .replace("00001000", "00001040")
+        .replace("s_cart", "s_item");
+    for (field, whole) in [(4, false), (40, true)] {
+        let mut image = caller(&[], &[]);
+        let code = [
+            0x56, // push esi
+            0x8b, 0x74, 0x24, 8,    // mov esi,[esp+8]
+            0x56, // push esi
+            0xe8, 0x35, 0, 0, 0, // call 1040
+            0x83, 0xc4, 4, // add esp,4
+            0x8b, 0x46, field, // mov eax,[esi+field]
+            0x8b, 0x56, 8,    // mov edx,[esi+8]
+            0x5e, // pop esi
+            0xc3, // ret
+        ];
+        image[0x100..0x100 + code.len()].copy_from_slice(&code);
+        // mov eax,[esp+4]; mov eax,[eax+8]; ret
+        let callee = [0x8b, 0x44, 0x24, 4, 0x8b, 0x40, 8, 0xc3];
+        image[0x140..0x148].copy_from_slice(&callee);
+        let signatures = Some(signatures::Table::from_tsv(&rows).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let (owners, known) = (Some(owners.clone()), Facts::default());
+        let t = translate_with_knowledge(&image, &profile, &external, signatures, owners, known);
+        let text = t.unwrap().graph.owners.unwrap().accesses_tsv();
+        assert!(text.contains("00001040\tItem\t8\t4\tr\t"), "{text}");
+        assert_eq!(text.contains("00001000\tItem\t"), !whole, "{text}");
+    }
+}

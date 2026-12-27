@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 mod flow;
 mod unnamed;
+mod walks;
 use flow::{DERIVED, Flow, Known};
 
 /// A proposed grouping of accesses, without assumptions about alignment,
@@ -512,12 +513,16 @@ impl Evidence {
         }
         let mut flow = self.flow.take().unwrap();
         let visits = std::mem::take(&mut flow.visits);
-        let accessed = (visits.values().flat_map(|v| &v.accesses))
-            .filter_map(|(spot, ..)| match spot {
-                flow::Spot::At(base, _) => Some(*base),
-                _ => None,
-            })
-            .collect();
+        // How far the accesses through each base go.
+        let mut accessed = BTreeMap::new();
+        for &(spot, width, _) in visits.values().flat_map(|v| &v.accesses) {
+            if let flow::Spot::At(base, offset) = spot {
+                let end = accessed.entry(base).or_insert(0);
+                if offset <= i32::MAX as u32 {
+                    *end = (offset + width).max(*end);
+                }
+            }
+        }
         let mut search = unnamed::Search::new(table);
         let (found, mut trace) = loop {
             let (found, trace) =
@@ -756,6 +761,14 @@ impl Evidence {
                         rule = "element";
                     }
                     "inside a record"
+                } else if let Some((name, start, step)) = trace.strides.get(&root)
+                    && *step == width
+                    && offset == 0
+                    && !table.unnamed(name)
+                {
+                    // Every word of a part, one after another.
+                    (ty, at, rule) = (Some(name.clone()), *start, "run");
+                    "run of words"
                 } else if trace.frames.contains(&root) {
                     "stack"
                 } else {

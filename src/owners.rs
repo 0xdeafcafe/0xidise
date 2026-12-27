@@ -1478,6 +1478,23 @@ impl Table {
         owner.size.filter(|_| owner.tail.is_none())
     }
 
+    /// Records that another one holds after its start.
+    pub(crate) fn members(&self) -> BTreeSet<&str> {
+        let fields = self.types.values().flat_map(|owner| &owner.fields);
+        let inner = fields.filter_map(|f| match &f.kind {
+            Kind::Owner(name) => Some((f, name)),
+            Kind::Array(element, _) => match &**element {
+                Kind::Owner(name) => Some((f, name)),
+                _ => None,
+            },
+            _ => None,
+        });
+        inner
+            .filter(|(f, _)| f.offset != 0)
+            .map(|(_, name)| name.as_str())
+            .collect()
+    }
+
     fn within(&self, owner: &Owner, offset: u32, width: u32) -> Result<Place, Reject> {
         let mut found = Err(Reject::Undeclared);
         for f in owner
