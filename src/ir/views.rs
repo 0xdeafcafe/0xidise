@@ -554,6 +554,10 @@ impl Evidence {
                     row.used += 1;
                     true
                 }
+                Err(crate::owners::Reject::Device) => {
+                    row.device += 1;
+                    false
+                }
                 Err(why) => {
                     if table.declares(ty) {
                         row.rejected += 1;
@@ -657,6 +661,7 @@ impl Evidence {
                                 None => "undeclared field",
                             }
                         }
+                        Err(Reject::Device) => "device memory",
                         Err(Reject::Width) => "other width",
                         Err(Reject::OutsideOwner) => "past base: derived or interior",
                         Err(Reject::Ambiguous | Reject::Union) => "undecided union",

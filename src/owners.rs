@@ -62,6 +62,8 @@ pub struct Owner {
     pub krate: String,
     pub side: String,
     pub fields: Vec<Field>,
+    /// Registers of a device, where a read or a write does something.
+    pub device: bool,
     /// A package outside the program gives some fields larger types.
     pub extended: bool,
 }
@@ -84,6 +86,8 @@ pub enum Reject {
     Ambiguous,
     /// Another union member at this place is used more.
     Union,
+    /// An access has an effect outside memory, so it is no field.
+    Device,
 }
 
 /// Object accesses in one function, by what the pass made of them.
@@ -103,6 +107,8 @@ pub struct Sites {
     pub interior: u32,
     /// Now methods on a field that its uses declare.
     pub used: u32,
+    /// Plain reads and writes of device registers.
+    pub device: u32,
 }
 
 /// A part of a record that the table does not declare but the program uses.
@@ -231,12 +237,20 @@ impl Report {
 
     /// One row per function, to add up over any set of entries.
     pub fn sites_tsv(&self) -> String {
-        let mut out =
-            String::from("entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\tused\n");
+        let mut out = String::from(
+            "entry\ttyped\trejected\tundeclared\tuntyped\tunknown\tinterior\tused\tdevice\n",
+        );
         for (id, s) in &self.sites {
             out += &format!(
-                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                s.typed, s.rejected, s.undeclared, s.untyped, s.unknown, s.interior, s.used
+                "{id:08x}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                s.typed,
+                s.rejected,
+                s.undeclared,
+                s.untyped,
+                s.unknown,
+                s.interior,
+                s.used,
+                s.device
             );
         }
         out
@@ -268,6 +282,7 @@ impl fmt::Display for Reject {
         f.write_str(match self {
             Self::OutsideOwner => "past base: derived or interior",
             Self::Undeclared => "no declared field",
+            Self::Device => "device memory",
             Self::Width => "width disagrees",
             Self::Ambiguous => "several union fields fit",
             Self::Union => "another union field is used here",
@@ -613,6 +628,16 @@ impl Table {
                 && prior != name
             {
                 return Err(fail(format!("{original} is both {prior} and {name}")));
+            }
+        }
+        // An optional column says where the objects of a type live.
+        let cells = |line: &str, at| line.split('\t').nth(at).unwrap_or_default().to_owned();
+        let header = owners.lines().next().unwrap_or_default();
+        if let Some(at) = header.split('\t').position(|c| c == "storage") {
+            for line in owners.lines().skip(1).filter(|l| cells(l, at) == "device") {
+                if let Some(owner) = table.types.get_mut(&cells(line, 0)) {
+                    owner.device = true;
+                }
             }
         }
         for (n, [ty, name, offset, width, rust, pointee, source]) in
@@ -991,6 +1016,9 @@ impl Table {
         let Some(owner) = self.types.get(ty) else {
             return Err(Reject::Undeclared);
         };
+        if owner.device {
+            return Err(Reject::Device);
+        }
         if owner
             .size
             .is_some_and(|size| u64::from(offset) + u64::from(bytes) > size.into())
@@ -1136,6 +1164,17 @@ mod tests {
         // The access at 14 is declined, but it still reads this byte.
         assert_eq!(why((17, 1)), Some("conflicting widths"));
         assert_eq!(usage_name(104), "unknown_0x68");
+    }
+
+    #[test]
+    fn device_registers_are_no_fields() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource\tstorage\n\
+             Port\t\t8\tstore\tshared\ta\tdevice\nLid\t\t8\tstore\tshared\ta\tpool\n";
+        let fields = format!("{FIELD}Port\tput\t0\t4\tu32\t\ta\nLid\tput\t0\t4\tu32\t\ta\n");
+        let t = Table::from_tsv(owners, &fields).unwrap();
+        assert_eq!(t.resolve("Port", 0, Type::U32), Err(Reject::Device));
+        assert_eq!(t.resolve("Port", 4, Type::U32), Err(Reject::Device));
+        assert!(t.resolve("Lid", 0, Type::U32).is_ok());
     }
 
     #[test]
