@@ -171,8 +171,11 @@ pub(super) fn arrange<'a>(
     // The runtime holds a layout that several crates read. One that leads to
     // a crate's own type is copied into each user instead.
     let names = homes.iter().map(|(&name, at)| (name, at.0.to_owned()));
-    let shared = super::domains::hoist(&views, graph, &names.collect(), |ids| {
-        let ids = ids.iter().filter(|id| graph.functions.contains_key(id));
+    let shared = super::domains::hoist(&views, graph, &names.collect(), |view| {
+        let ids = view
+            .functions
+            .iter()
+            .filter(|id| graph.functions.contains_key(id));
         ids.map(|&id| home(id).0).collect::<BTreeSet<_>>().len() > 1
     });
     let by_name: BTreeMap<&str, &RecoveredStruct> =

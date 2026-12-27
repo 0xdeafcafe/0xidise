@@ -391,12 +391,12 @@ pub(super) fn hoist<'a>(
     views: &[&'a RecoveredStruct],
     graph: &LinkedGraph,
     homes: &BTreeMap<&str, String>,
-    several: impl Fn(&[u32]) -> bool,
+    several: impl Fn(&RecoveredStruct) -> bool,
 ) -> BTreeSet<&'a str> {
     let by_name: BTreeMap<&str, &RecoveredStruct> =
         views.iter().map(|v| (v.name.as_str(), *v)).collect();
     let mut result = BTreeSet::new();
-    for view in views.iter().filter(|v| several(&v.functions)) {
+    for view in views.iter().filter(|v| several(v)) {
         let mut family = BTreeSet::new();
         let mut work = vec![*view];
         let mut free = true;
@@ -431,11 +431,46 @@ struct Links<'a> {
     placed: Vec<(String, &'a RecoveredStruct)>,
 }
 
+/// Layouts that join the nodes of a component too long for one crate. In the
+/// runtime crate they leave only calls to hold it together.
+fn joints<'a>(
+    links: &Links<'a>,
+    graph: &LinkedGraph,
+    owner: &BTreeMap<u32, String>,
+    views: &[&'a RecoveredStruct],
+    lines: impl Fn(&str) -> usize,
+    budget: usize,
+) -> BTreeSet<&'a str> {
+    let mut large = BTreeSet::new();
+    for group in components(&links.edges) {
+        if group.len() > 1 && group.iter().map(|&node| lines(node)).sum::<usize>() > budget {
+            large.extend(group);
+        }
+    }
+    if large.is_empty() {
+        return BTreeSet::new();
+    }
+    let homes: BTreeMap<_, _> = links
+        .placed
+        .iter()
+        .map(|(node, view)| (view.name.as_str(), node))
+        .collect();
+    hoist(views, graph, &links.type_homes, |view| {
+        let Some(&home) = homes.get(view.name.as_str()) else {
+            return false;
+        };
+        let users = view.functions.iter().filter_map(|id| owner.get(id));
+        let children = pointees(view).filter_map(|child| homes.get(child).copied());
+        large.contains(home.as_str()) && users.chain(children).any(|node| node != home)
+    })
+}
+
 /// Find what each node needs from the others.
 fn connect<'a, 'n>(
     graph: &'a LinkedGraph,
     owner: &BTreeMap<u32, String>,
     views: &[&'a RecoveredStruct],
+    apart: &BTreeSet<&str>,
     nodes: impl Iterator<Item = &'n String>,
 ) -> Links<'a> {
     let mut edges: Edges = nodes.map(|k| (k.clone(), BTreeSet::new())).collect();
@@ -531,10 +566,10 @@ fn connect<'a, 'n>(
         .flat_map(|v| v.fields.iter().filter_map(|f| f.pointee.as_deref()))
         .collect();
     let hoisted = if graph.homes.is_empty() {
-        BTreeSet::new()
+        apart.clone()
     } else {
-        hoist(views, graph, &type_homes, |ids| {
-            let mut owners = ids.iter().filter_map(|id| owner.get(id));
+        hoist(views, graph, &type_homes, |view| {
+            let mut owners = view.functions.iter().filter_map(|id| owner.get(id));
             let first = owners.next();
             owners.any(|other| Some(other) != first)
         })
@@ -705,17 +740,26 @@ pub(super) fn arrange<'a>(
         }
     }
 
+    let mut apart = BTreeSet::new();
     let links = loop {
-        let links = connect(graph, &owner, &views, proposed.keys());
-        if !graph.homes.is_empty()
-            || !dissolve(
-                &links.edges,
-                &mut proposed,
-                &mut owner,
-                &mut loose,
-                CRATE_LINES,
-            )
-        {
+        let links = connect(graph, &owner, &views, &apart, proposed.keys());
+        if !graph.homes.is_empty() {
+            break links;
+        }
+        if dissolve(
+            &links.edges,
+            &mut proposed,
+            &mut owner,
+            &mut loose,
+            CRATE_LINES,
+        ) {
+            continue;
+        }
+        let size = |n: &str| lines(&proposed[n]);
+        let more = joints(&links, graph, &owner, &views, size, CRATE_LINES);
+        let before = apart.len();
+        apart.extend(more);
+        if apart.len() == before {
             break links;
         }
     };
@@ -827,11 +871,24 @@ pub(super) fn arrange<'a>(
         .collect();
     let mut crossing = BTreeSet::new();
     let mut work = Vec::new();
-    let users = |view: &RecoveredStruct| -> BTreeSet<&String> {
-        view.functions.iter().map(|id| &final_owners[id]).collect()
-    };
+    let mut users = BTreeMap::<&str, BTreeSet<&String>>::new();
+    // A crate that holds a layout also uses every layout it points to.
+    let mut reach: Vec<_> = views
+        .iter()
+        .flat_map(|v| {
+            v.functions
+                .iter()
+                .filter_map(|id| Some((*v, final_owners.get(id)?)))
+        })
+        .collect();
+    let by_name: BTreeMap<_, _> = views.iter().map(|v| (v.name.as_str(), *v)).collect();
+    while let Some((view, name)) = reach.pop() {
+        if users.entry(&view.name).or_default().insert(name) {
+            reach.extend(pointees(view).filter_map(|v| Some((*by_name.get(v)?, name))));
+        }
+    }
     for &view in &shared_records {
-        if users(view).len() > 1 {
+        if users[view.name.as_str()].len() > 1 {
             work.push(view);
         }
     }
@@ -847,7 +904,7 @@ pub(super) fn arrange<'a>(
         }
     }
     for &view in &shared_records {
-        for name in users(view) {
+        for &name in &users[view.name.as_str()] {
             let unit = result.get_mut(name).unwrap();
             if crossing.contains(view.name.as_str()) {
                 unit.shared_views.insert(&view.name, view);
@@ -1015,4 +1072,49 @@ fn packaging_every_four_node_call_graph_leaves_a_dag() {
             );
         }
     }
+}
+
+#[test]
+fn shared_layouts_leave_a_component_that_is_too_long() {
+    use crate::ir::{Block, Function, Type, views::RecoveredField};
+    let mut graph = LinkedGraph::default();
+    for id in 0..3 {
+        let body = Block::returning(0u32.into());
+        let inputs = vec![];
+        let f = Function { inputs, body }.compile().unwrap();
+        graph.functions.insert(id, f);
+    }
+    // 0 and 1 share a layout, which points to one that only 2 reads.
+    let layout = |name: &str, functions: &[u32], pointee: Option<&str>| RecoveredStruct {
+        name: name.into(),
+        inference: None,
+        functions: functions.into(),
+        fields: vec![RecoveredField {
+            name: "word".into(),
+            offset: 0,
+            ty: Type::U32,
+            pointee: pointee.map(str::to_owned),
+            reads: 1,
+            writes: 0,
+            readers: functions.iter().copied().collect(),
+            writers: BTreeSet::new(),
+        }],
+        source: String::new(),
+    };
+    let node = layout("Node", &[0, 1], Some("Next"));
+    let next = layout("Next", &[2], None);
+    let views = [&node, &next];
+    let owner: BTreeMap<_, _> = (0..3).map(|id| (id, format!("loose_{id}"))).collect();
+
+    let links = connect(&graph, &owner, &views, &BTreeSet::new(), owner.values());
+    assert_eq!(components(&links.edges).len(), 1);
+    let within = joints(&links, &graph, &owner, &views, |_| 40, 120);
+    assert!(within.is_empty());
+
+    let apart = joints(&links, &graph, &owner, &views, |_| 40, 119);
+    assert_eq!(apart, BTreeSet::from(["Node", "Next"]));
+    let links = connect(&graph, &owner, &views, &apart, owner.values());
+    assert_eq!(components(&links.edges).len(), 3);
+    assert_eq!(links.shared_records.len(), 2);
+    assert!(links.placed.is_empty());
 }
