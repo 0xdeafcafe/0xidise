@@ -961,10 +961,11 @@ impl Solver<'_> {
                 (to, Some((found?, false)))
             }
             Dense::Use(from, to) => {
-                let (ty, direct) = fact(self, from)?;
+                // What one caller passes says nothing about the others, so only
+                // a type that the callee shows goes back to them.
                 (
                     to,
-                    (direct || self.open[from as usize]).then_some((ty, direct)),
+                    fact(self, from)?.1.then_some((fact(self, from)?.0, true)),
                 )
             }
             Dense::Same(from, to) => (to, Some((fact(self, from)?.0, false))),
