@@ -13,6 +13,12 @@ thread_local! {
 pub fn hit(id: u32, n: usize) {
     HITS.with(|h| h.borrow_mut().insert((id, n)));
 }
+/// One part of a joined test. These only guide which cases are kept.
+const PARTS: usize = 1 << 20;
+pub fn part(id: u32, n: usize, holds: bool) -> bool {
+    hit(id, PARTS + 2 * n + holds as usize);
+    holds
+}
 
 pub trait Memory {
     type Error;
@@ -41,6 +47,9 @@ pub struct Mem {
     heap: Vec<u8>,
     next: u32,
     touched: Vec<(u32, u32)>,
+    /// Where each drawn value was put, and what the original read.
+    leaves: Vec<u32>,
+    reads: std::collections::BTreeSet<u32>,
     /// Each virtual object: address, its answers, the current one.
     objects: Vec<(u32, u32, u32)>,
     calls: Vec<(u32, u32)>,
@@ -49,7 +58,7 @@ pub struct Mem {
 
 impl Mem {
     fn new() -> Self {
-        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), objects: Vec::new(), calls: Vec::new(), armed: false }
+        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), reads: Default::default(), objects: Vec::new(), calls: Vec::new(), armed: false }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -58,6 +67,8 @@ impl Mem {
         self.next = HEAP;
         self.objects.clear();
         self.calls.clear();
+        self.leaves.clear();
+        self.reads.clear();
         self.armed = false;
     }
     fn span(&mut self, at: u32, width: u32) -> Option<&mut [u8]> {
@@ -72,6 +83,8 @@ impl Mem {
         at
     }
     fn put(&mut self, at: u32, width: u32, value: u32) {
+        // Memory starts as zeros, and only what is not zero is put there.
+        if value == 0 { return; }
         self.span(at, width).unwrap().copy_from_slice(&value.to_le_bytes()[..width as usize]);
         self.touched.push((at, width));
     }
@@ -108,6 +121,7 @@ impl Memory for Mem {
             }
             return Err(());
         }
+        self.reads.insert(at);
         let mut bytes = [0; 4];
         bytes[..width as usize].copy_from_slice(self.span(at, width).ok_or(())?);
         Ok(u32::from_le_bytes(bytes))
@@ -133,7 +147,7 @@ impl Memory for Mem {
 /// Draws the values of a case. Each value takes one entry of `tape`, so a kept
 /// tape gives the same case again, and changing an entry changes one value.
 /// Small words come mostly from `pool`, so that indices agree.
-pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, quiet: bool, pool: [u32; 2] }
+pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2] }
 
 fn step(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -145,10 +159,21 @@ fn pick(state: &mut u64, n: usize) -> usize { (step(state) >> 32) as usize % n }
 
 impl Rng {
     fn new(tape: Vec<u64>, fresh: u64) -> Self {
-        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, quiet: false, pool: [0; 2] };
+        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2] };
         r.value();
         r.pool = [r.next() % 8, r.next() % 8];
         r
+    }
+    /// The next value goes to memory. Values are stored in the order drawn.
+    fn leaf(&mut self) { self.leaves.push((!self.quiet).then_some(self.at)); }
+    /// The tape entries that can matter: values the original read, and those
+    /// that are not in memory, such as arguments.
+    fn hot(&self, m: &Mem) -> Vec<usize> {
+        let mut cold: std::collections::BTreeSet<_> = self.leaves.iter().flatten().copied().collect();
+        for (entry, at) in self.leaves.iter().zip(&m.leaves) {
+            if let Some(entry) = entry && m.reads.contains(at) { cold.remove(entry); }
+        }
+        (0..self.at).filter(|n| !cold.contains(n)).collect()
     }
     /// Go on to the next entry of the tape.
     fn value(&mut self) {
@@ -170,18 +195,24 @@ impl Rng {
     }
     fn small(&mut self) -> u32 {
         match self.next() % 20 {
-            0..=9 => self.pool[self.next() as usize % 2],
-            10..=12 => self.next() % 8,
-            13..=14 => LITERALS[self.next() as usize % LITERALS.len()],
-            15 => u32::MAX,
-            16 => (self.next() % 8) << 9 | (self.next() % 8) << 18 | self.next() % 512,
-            17 => 1 << (self.next() % 32),
+            0..=2 => 0,
+            3..=8 => self.pool[self.next() as usize % 2],
+            9..=10 => self.next() % 8,
+            // On a limit, or next to it.
+            11..=12 => LITERALS[self.next() as usize % LITERALS.len()].wrapping_add(self.next() % 3).wrapping_sub(1),
+            // The bits that a mask leaves out.
+            13 => !LITERALS[self.next() as usize % LITERALS.len()],
+            14 => u32::MAX,
+            15 => (self.next() % 8) << 9 | (self.next() % 8) << 18 | self.next() % 512,
+            16..=17 => 1 << (self.next() % 32),
             18 => self.next() & self.next() & self.next(),
             _ => self.next(),
         }
     }
     fn group(&mut self) -> u32 {
-        if self.quiet || GROUPS.is_empty() { return 0; }
+        self.leaf();
+        if self.quiet { return 0; }
+        if GROUPS.is_empty() { return self.word(); }
         self.value();
         match self.next() % 3 { 0 => self.small(), _ => GROUPS[self.next() as usize % GROUPS.len()] }
     }
@@ -206,15 +237,15 @@ pub trait Layout: Sized {
 macro_rules! words {
     ($($t:ty)*) => { $(impl Layout for $t {
         const SIZE: u32 = size_of::<$t>() as u32;
-        fn random(r: &mut Rng) -> Self { r.word() as $t }
-        fn store(&self, m: &mut Mem, at: u32) { m.put(at, Self::SIZE, *self as u32) }
+        fn random(r: &mut Rng) -> Self { r.leaf(); r.word() as $t }
+        fn store(&self, m: &mut Mem, at: u32) { m.leaves.push(at); m.put(at, Self::SIZE, *self as u32) }
     })* };
 }
 words!(u8 i8 u16 i16 u32 i32);
 impl Layout for f32 {
     const SIZE: u32 = 4;
-    fn random(r: &mut Rng) -> Self { r.float() }
-    fn store(&self, m: &mut Mem, at: u32) { m.put(at, 4, self.to_bits()) }
+    fn random(r: &mut Rng) -> Self { r.leaf(); r.float() }
+    fn store(&self, m: &mut Mem, at: u32) { m.leaves.push(at); m.put(at, 4, self.to_bits()) }
 }
 impl<T: Layout, const N: usize> Layout for [T; N] {
     const SIZE: u32 = T::SIZE * N as u32;
@@ -241,14 +272,14 @@ impl<T: Layout> Layout for Vec<T> {
 #[derive(Debug)]
 pub enum Verdict { Same, Skip, Refused(&'static str), Panic, Result, Calls, Memory(u32) }
 
-/// Why typed code stopped. The first three are accesses that the original
-/// makes outside the object, or to an object of another type.
+/// Why typed code stopped. The first two are accesses that the original makes
+/// outside the object, or to an object of another type. Anything else counts
+/// as a difference, because the original came to an end.
 fn stopped(p: Box<dyn std::any::Any + Send>) -> Verdict {
     let text = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
     let text = text.unwrap_or_default();
     if text.contains("index out of bounds") || text.contains("but the index is") { Verdict::Refused("index") }
     else if text.starts_with("the tag is no") { Verdict::Refused("tag") }
-    else if text.contains("the caller tested") { Verdict::Refused("none") }
     else { Verdict::Panic }
 }
 
@@ -260,21 +291,34 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
     let mut refused = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut shown = 0;
-    // Most made-up cases read outside the objects. Those that do not are kept
-    // and changed a little, half of the time one that reached a new block.
-    let (mut good, mut new) = (Vec::<Vec<u64>>::new(), Vec::<Vec<u64>>::new());
+    // Most made-up cases read outside the objects. Of those that do not, one
+    // for each set of blocks is kept, and changed a little where it matters.
+    let mut good = Vec::<(Vec<u64>, Vec<usize>)>::new();
+    let mut paths = std::collections::BTreeSet::new();
+    // The kept cases that reached a block or an outcome first.
+    let (mut new, mut known) = (Vec::new(), std::collections::BTreeSet::new());
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let start = std::time::Instant::now();
     for seed in 1u64.. {
-        if total >= 20_000 || start.elapsed().as_secs() >= 20 { break; }
+        let seconds = if seen.len() < blocks { 60 } else { 20 };
+        if total >= 20_000 || start.elapsed().as_secs() >= seconds { break; }
         a.reset();
         b.reset();
         let mut tape = Vec::new();
         if !good.is_empty() && pick(&mut state, 4) != 0 {
-            let from = if pick(&mut state, 2) == 0 { &new } else { &good };
-            tape = from[pick(&mut state, from.len())].clone();
-            for _ in 0..1 << pick(&mut state, 6) {
-                let at = pick(&mut state, tape.len());
+            // Mostly go on from what last showed something new.
+            let one = match pick(&mut state, 4) {
+                0 => pick(&mut state, good.len()),
+                1 => new[pick(&mut state, new.len())],
+                _ => new[new.len() - 1 - pick(&mut state, new.len().min(6))],
+            };
+            let (from, hot) = &good[one];
+            tape = from.clone();
+            for _ in 0..1 << pick(&mut state, 5) {
+                let at = match pick(&mut state, 8) {
+                    0 => pick(&mut state, tape.len()),
+                    _ => hot[pick(&mut state, hot.len())],
+                };
                 // Sometimes the value of another place, so that the two agree.
                 tape[at] = match pick(&mut state, 4) {
                     0 => tape[pick(&mut state, tape.len())],
@@ -288,14 +332,18 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
             Verdict::Refused(why) => { *refused.entry(why).or_insert(0) += 1; continue; }
             Verdict::Same => {
                 same += 1;
-                let fresh = HITS.with(|h| h.borrow().iter().any(|h| h.0 == id && !seen.contains(&h.1)));
-                if fresh { new.push(r.tape.clone()); }
-                if good.len() < 64 { good.push(r.tape); }
+                let path: Vec<_> = HITS.with(|h| h.borrow().iter().filter(|h| h.0 == id).map(|h| h.1).collect());
+                if paths.insert(path.clone()) {
+                    let before = known.len();
+                    known.extend(path);
+                    if known.len() > before { new.push(good.len()); }
+                    good.push((r.tape.clone(), r.hot(&a)));
+                }
             }
             other => { if shown < 5 { println!("  {name} seed {seed}: {other:x?}"); shown += 1; } }
         }
         total += 1;
-        HITS.with(|h| seen.extend(h.borrow().iter().filter(|h| h.0 == id).map(|h| h.1)));
+        HITS.with(|h| seen.extend(h.borrow().iter().filter(|h| h.0 == id && h.1 < PARTS).map(|h| h.1)));
     }
     let missed: Vec<_> = (0..blocks).filter(|n| !seen.contains(n)).collect();
     println!("{name}\t{same}/{total}\t{}/{blocks}\toutside memory {skipped}, typed code stopped {refused:?}\tmissed {missed:?}", seen.len());

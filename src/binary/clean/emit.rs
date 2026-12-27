@@ -633,9 +633,10 @@ pub(super) fn camel(name: &str) -> String {
         .collect()
 }
 
-/// Count each side of every branch, and mark it when it runs.
+/// Count each side of every branch, and mark it when it runs. The parts of a
+/// joined test are marked too, so that the replay can see it come closer.
 pub(super) fn instrument(id: u32, b: &mut syn::Block) {
-    struct Mark(u32, usize);
+    struct Mark(u32, usize, usize);
     impl VisitMut for Mark {
         fn visit_block_mut(&mut self, b: &mut syn::Block) {
             let (id, n) = (self.0, self.1);
@@ -650,8 +651,24 @@ pub(super) fn instrument(id: u32, b: &mut syn::Block) {
             visit_mut::visit_block_mut(self, b);
             b.stmts.insert(0, parse_quote!(crate::hit(#id, #n);));
         }
+
+        fn visit_expr_binary_mut(&mut self, b: &mut syn::ExprBinary) {
+            visit_mut::visit_expr_binary_mut(self, b);
+            if !matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
+                return;
+            }
+            for e in [&mut b.left, &mut b.right] {
+                let joined = matches!(&**e, Expr::Binary(b)
+                    if matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)));
+                if !joined {
+                    let (id, n) = (self.0, self.2);
+                    self.2 += 1;
+                    **e = parse_quote!(crate::part(#id, #n, #e));
+                }
+            }
+        }
     }
-    Mark(id, 0).visit_block_mut(b);
+    Mark(id, 0, 0).visit_block_mut(b);
 }
 
 fn blocks(b: &syn::Block) -> usize {
