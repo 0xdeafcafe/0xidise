@@ -25,6 +25,8 @@ pub(super) enum Node {
     },
     /// Any other braces. Jumps inside a nested loop stay inside it.
     Opaque(Vec<(String, Vec<Node>)>, String),
+    /// A `match` with jumps in its cases, by the text before each body.
+    Switch(String, Vec<(String, Vec<Node>)>),
     /// Leave the arm for another state.
     Jump(State),
     /// Leave the whole loop with a value.
@@ -98,6 +100,35 @@ fn branch(mut parts: Vec<(String, Vec<Node>)>, close: String) -> Node {
     }
 }
 
+/// The cases of a `match` that stands as a statement of its own.
+fn switch(node: Node) -> Result<Node, Node> {
+    let cases = |parts: &[(String, Vec<Node>)], close: &str| {
+        let [(head, body)] = parts else { return None };
+        if !head.starts_with("match ") || close != "}" {
+            return None;
+        }
+        body.iter()
+            .map(|case| match case {
+                Line(s) => Some((s.strip_suffix(" => {}")?.to_owned(), Vec::new())),
+                Opaque(parts, close) if close == "}" => {
+                    let [(head, body)] = parts.as_slice() else {
+                        return None;
+                    };
+                    Some((head.strip_suffix(" => {")?.to_owned(), body.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    match node {
+        Opaque(mut parts, close) => match cases(&parts, &close) {
+            Some(cases) => Ok(Switch(parts.remove(0).0, cases)),
+            None => Err(Opaque(parts, close)),
+        },
+        node => Err(node),
+    }
+}
+
 /// Whether control never reaches the node after these.
 pub(super) fn leaves(nodes: &[Node]) -> bool {
     match nodes.last() {
@@ -105,6 +136,7 @@ pub(super) fn leaves(nodes: &[Node]) -> bool {
             s == "continue;" || s.starts_with("break") || s.starts_with("return") || s == "loop {}"
         }
         Some(If { yes, no, .. }) => leaves(yes) && leaves(no),
+        Some(Switch(_, cases)) => cases.iter().all(|(_, body)| leaves(body)),
         Some(Jump(_) | Exit(_) | Continue(_) | Break(_)) => true,
         _ => false,
     }
@@ -199,7 +231,15 @@ impl Reader<'_> {
                             Some((a, b)) => {
                                 self.dispatch(body, number(a)?, Some(number(b)? + 1))?;
                             }
-                            None => self.arm(number(test)?, body)?,
+                            None => {
+                                // States that share an arm all go to the first.
+                                let mut states = test.split(" | ").map(number);
+                                let first = states.next()??;
+                                self.arm(first, body)?;
+                                for state in states {
+                                    self.arm(state?, vec![Jump(first)])?;
+                                }
+                            }
                         },
                     }
                 }
@@ -279,10 +319,24 @@ impl Reader<'_> {
                     let mut text = String::new();
                     let node = Opaque(parts, close);
                     print(std::slice::from_ref(&node), 0, &Names::default(), &mut text);
-                    if mentions(&text, self.name) || !contained(&node, false) {
+                    if !mentions(&text, self.name) && contained(&node, false) {
+                        out.push(node);
+                        continue;
+                    }
+                    let Ok(Switch(head, cases)) = switch(node) else {
+                        return None;
+                    };
+                    if mentions(&head, self.name) {
                         return None;
                     }
-                    out.push(node);
+                    let cases = cases
+                        .into_iter()
+                        .map(|(test, body)| Some((test, self.jumps(body, own, last)?)))
+                        .collect::<Option<_>>()?;
+                    out.push(Switch(head, cases));
+                    if last {
+                        return Some(out);
+                    }
                 }
                 node => out.push(node),
             }
@@ -327,6 +381,7 @@ fn exits(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| match node {
         Exit(_) => true,
         If { yes, no, .. } => exits(yes) || exits(no),
+        Switch(_, cases) => cases.iter().any(|(_, body)| exits(body)),
         Loop(_, body) | Block(_, body) => exits(body),
         _ => false,
     })
@@ -361,6 +416,7 @@ fn links(nodes: &[Node]) -> bool {
         Opaque(parts, close) => {
             text(close) || parts.iter().any(|(head, body)| text(head) || links(body))
         }
+        Switch(head, cases) => text(head) || cases.iter().any(|(_, body)| links(body)),
         Loop(_, body) | Block(_, body) => links(body),
         Jump(_) | Continue(_) | Break(_) => false,
     })
@@ -374,6 +430,7 @@ fn targets(nodes: &[Node], out: &mut Vec<State>) {
                 targets(yes, out);
                 targets(no, out);
             }
+            Switch(_, cases) => cases.iter().for_each(|(_, body)| targets(body, out)),
             _ => {}
         }
     }
@@ -615,6 +672,13 @@ fn unread(
                 live.extend(other);
                 reads(condition, &mut live);
             }
+            Switch(head, cases) => {
+                let after = std::mem::take(&mut live);
+                for (_, body) in cases {
+                    live.extend(unread(body, vars, known, after.clone()));
+                }
+                reads(head, &mut live);
+            }
             node => {
                 let mut text = String::new();
                 print(std::slice::from_ref(node), 0, &Names::default(), &mut text);
@@ -646,6 +710,7 @@ fn prune(arms: &mut BTreeMap<State, Vec<Node>>) {
                     collect(yes, vars);
                     collect(no, vars);
                 }
+                Switch(_, cases) => cases.iter().for_each(|(_, body)| collect(body, vars)),
                 _ => {}
             }
         }
@@ -742,6 +807,16 @@ impl Builder {
                     yes: self.resolve(graph, yes, depth + 1)?,
                     no: self.resolve(graph, no, depth + 1)?,
                 }),
+                Switch(head, cases) => {
+                    let cases = cases
+                        .iter()
+                        .map(|(test, body)| {
+                            // A case is two levels in.
+                            Some((test.clone(), self.resolve(graph, body, depth + 2)?))
+                        })
+                        .collect::<Option<_>>()?;
+                    out.push(Switch(head.clone(), cases));
+                }
                 node => out.push(node.clone()),
             }
         }
@@ -754,6 +829,7 @@ fn uses(nodes: &[Node], jump: &Node) -> usize {
         .iter()
         .map(|node| match node {
             If { yes, no, .. } => uses(yes, jump) + uses(no, jump),
+            Switch(_, cases) => cases.iter().map(|(_, body)| uses(body, jump)).sum(),
             Loop(_, body) | Block(_, body) => uses(body, jump),
             node => usize::from(node == jump),
         })
@@ -767,6 +843,9 @@ fn relabel(nodes: &mut [Node], from: Label, to: Label) {
             If { yes, no, .. } => {
                 relabel(yes, from, to);
                 relabel(no, from, to);
+            }
+            Switch(_, cases) => {
+                (cases.iter_mut()).for_each(|(_, body)| relabel(body, from, to));
             }
             Loop(_, body) | Block(_, body) => relabel(body, from, to),
             _ => {}
@@ -833,6 +912,14 @@ fn tidy(mut nodes: Vec<Node>, falls: &[Node]) -> Vec<Node> {
                     no,
                 });
             }
+            Switch(head, cases) => {
+                let falls = if last { falls } else { &[] };
+                let cases = cases
+                    .into_iter()
+                    .map(|(test, body)| (test, tidy(body, falls)))
+                    .collect();
+                out.push(Switch(head, cases));
+            }
             Loop(label, body) => {
                 let mut body = tidy(body, &[Continue(label)]);
                 // The end of a loop reads best as its exit test.
@@ -894,6 +981,7 @@ fn label(nodes: &[Node], inner: Option<Label>, need: &mut Vec<Label>) {
                 label(yes, inner, need);
                 label(no, inner, need);
             }
+            Switch(_, cases) => cases.iter().for_each(|(_, body)| label(body, inner, need)),
             Loop(l, body) => label(body, Some(*l), need),
             Block(l, body) => {
                 if !need.contains(l) {
@@ -1001,6 +1089,19 @@ fn print(nodes: &[Node], depth: usize, names: &Names, out: &mut String) {
                 }
                 writeln!(out, "{indent}{close}").unwrap();
             }
+            Switch(head, cases) => {
+                writeln!(out, "{indent}{head}").unwrap();
+                for (test, body) in cases {
+                    if body.is_empty() {
+                        writeln!(out, "{indent}    {test} => {{}}").unwrap();
+                        continue;
+                    }
+                    writeln!(out, "{indent}    {test} => {{").unwrap();
+                    print(body, depth + 2, names, out);
+                    writeln!(out, "{indent}    }}").unwrap();
+                }
+                writeln!(out, "{indent}}}").unwrap();
+            }
             Exit(value) => {
                 let exit = names.exit.as_ref().expect("a label for every exit");
                 let gap = if value.is_empty() { "" } else { " " };
@@ -1050,6 +1151,7 @@ fn print(nodes: &[Node], depth: usize, names: &Names, out: &mut String) {
 enum Step {
     Do(String, usize),
     Test(String, usize, usize),
+    Pick(String, Vec<(String, usize)>),
     Go(usize),
     End(String),
 }
@@ -1089,6 +1191,13 @@ impl Steps {
                     let mut text = String::new();
                     print(std::slice::from_ref(node), 0, &Names::default(), &mut text);
                     self.add(Step::Do(text, next))
+                }
+                Switch(head, cases) => {
+                    let cases = cases
+                        .iter()
+                        .map(|(test, body)| (test.clone(), self.lower(body, next)))
+                        .collect();
+                    self.add(Step::Pick(head.clone(), cases))
                 }
                 Exit(value) => self.add(Step::End(format!("break {value}"))),
                 Jump(to) => self.states[to],
@@ -1142,6 +1251,11 @@ impl Steps {
                 {
                     work.extend([(*a, *d), (*c, *b)]);
                 }
+                (Step::Pick(s, a), Step::Pick(t, b))
+                    if s == t && a.iter().map(|c| &c.0).eq(b.iter().map(|c| &c.0)) =>
+                {
+                    work.extend(a.iter().zip(b).map(|(a, b)| (a.1, b.1)));
+                }
                 (Step::End(s), Step::End(t)) if s == t => {}
                 _ => return false,
             }
@@ -1168,7 +1282,14 @@ impl Text {
     }
 
     fn node(&mut self, node: Node) -> Option<Node> {
-        Some(match node {
+        Some(match switch(node).unwrap_or_else(|node| node) {
+            Switch(head, cases) => Switch(
+                head,
+                cases
+                    .into_iter()
+                    .map(|(test, body)| Some((test, self.read(body)?)))
+                    .collect::<Option<_>>()?,
+            ),
             Line(s) if s.starts_with("break") || s.starts_with("continue") => self.jump(&s)?,
             If {
                 condition,
@@ -1403,6 +1524,7 @@ fn headers(nodes: &[Node], out: &mut BTreeSet<Label>) {
                 headers(yes, out);
                 headers(no, out);
             }
+            Switch(_, cases) => cases.iter().for_each(|(_, body)| headers(body, out)),
             _ => {}
         }
     }
@@ -1414,6 +1536,84 @@ mod tests {
 
     fn nest(body: &str) -> Option<String> {
         rebuild(body, 0, |_| Some("0u32".into())).map(|(text, _)| text)
+    }
+
+    #[test]
+    fn a_table_in_an_arm_keeps_its_jumps() {
+        let text = nest(
+            "let result = loop {
+    match state {
+        0u32 => {
+            match kind {
+                1u32 => {
+                    x = 5u32;
+                    state = 1u32;
+                }
+                2u32 => {
+                    break 7u32;
+                }
+                _ => {
+                    state = 2u32;
+                }
+            }
+        }
+        1u32 | 3u32 => {
+            x = next(x)?;
+            if x == 0u32 {
+                break x;
+            }
+            state = 3u32;
+        }
+        _ => {
+            break 9u32;
+        }
+    }
+};
+",
+        )
+        .unwrap();
+        assert_eq!(
+            text,
+            "let result = 'done: {
+    match kind {
+        1u32 => {
+            x = 5u32;
+            loop {
+                x = next(x)?;
+                if x == 0u32 {
+                    break 'done x;
+                }
+            }
+        }
+        2u32 => {
+            break 'done 7u32;
+        }
+        _ => {
+            break 'done 9u32;
+        }
+    }
+};
+"
+        );
+    }
+
+    #[test]
+    fn swapped_cases_are_told_apart() {
+        let steps = |one: &str, two: &str| {
+            let text = format!(
+                "match kind {{\n    1u32 => {{\n        {one}\n    }}\n    _ => {{\n        {two}\n    }}\n}}\n"
+            );
+            let nodes = tree(&mut text.lines().peekable(), 0).unwrap();
+            let nodes = Text::default().read(nodes).unwrap();
+            let mut steps = Steps::default();
+            let end = steps.add(Step::End("end".into()));
+            let entry = steps.lower(&nodes, end);
+            (steps, entry)
+        };
+        let (a, at) = steps("x = 1u32;", "x = 2u32;");
+        let (b, bt) = steps("x = 2u32;", "x = 1u32;");
+        assert!(a.same(at, &a, at));
+        assert!(!a.same(at, &b, bt));
     }
 
     #[test]
