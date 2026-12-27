@@ -1634,12 +1634,18 @@ mod tests {
             extra: b.extra_registers.clone(),
         };
         let before = world(batch);
-        calls::recover_frames(batch, profile, &BTreeSet::new()).unwrap();
+        let none = BTreeSet::new();
+        if std::env::var_os("OXIDISE_RESULTS").is_some() {
+            calls::drop_results(batch, profile, &none).unwrap();
+        } else {
+            calls::recover_frames(batch, profile, &none).unwrap();
+        }
         [before, world(batch)]
     }
 
     /// OXIDISE_IMAGE=game.xbe OXIDISE_PROFILE=p.toml cargo test --release
     /// private_frames -- --ignored --nocapture
+    /// With OXIDISE_RESULTS=1 only unread results are dropped.
     #[test]
     #[ignore = "needs an image"]
     fn private_frames_keep_the_behaviour_of_every_function() {
@@ -1652,10 +1658,14 @@ mod tests {
             profile = super::super::Profile::from_toml(&text).unwrap();
             profile.analysis.bridge_calls = true;
         }
-        let image = super::super::image::Image::parse(&bytes).unwrap();
-        let slots = super::super::Externals::default()
-            .resolve(&image, &profile)
-            .unwrap();
+        let mut image = super::super::image::Image::parse(&bytes).unwrap();
+        let mut externals = super::super::Externals::default();
+        if let Some(path) = var("OXIDISE_ENTRIES") {
+            let listed = std::fs::read_to_string(path).unwrap();
+            externals.add_entries(&listed).unwrap();
+            externals.seed(&mut image).unwrap();
+        }
+        let slots = externals.resolve(&image, &profile).unwrap();
         let found = image.discover(&profile.analysis).unwrap();
         let mut batch = calls::lower(&found, &profile, &slots, &image).unwrap();
         let time = std::time::Instant::now();

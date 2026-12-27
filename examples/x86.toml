@@ -32,6 +32,7 @@ partial_cleanup = false
 access_sites = false
 replay_text = false
 recover_frames = false
+drop_results = false
 learned_islands = true
 jump_tables = true
 stack_helpers = true

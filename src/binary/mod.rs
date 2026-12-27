@@ -715,6 +715,7 @@ fn translate_impl(
         skipped,
         extra_registers,
         stack_results,
+        outside: _,
     } = calls::lower(&discovery, profile, &slots, &image)?;
     let regions = regions::measure(
         &image,

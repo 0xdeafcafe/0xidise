@@ -373,6 +373,39 @@ fn later_callee_can_be_the_only_consumer_of_a_changed_register() {
 }
 
 #[test]
+fn unread_results_disappear_unless_other_code_can_see_them() {
+    use oxidise::binary::{Externals, Profile, translate_with_externals};
+    let extra = |code: &[u8], drop: bool, refused: bool| {
+        // 1020: call 1040; ret. 1040: test ecx,ecx; je +3; xorps xmm0,xmm0; ret
+        let mut image = caller(code, &[0xe8, 27, 0, 0, 0, 0xc3]);
+        image[0x140..0x148].copy_from_slice(&[0x85, 0xc9, 0x74, 3, 0x0f, 0x57, 0xc0, 0xc3]);
+        if refused {
+            // 1080: call 1020; hlt
+            image[0x180..0x186].copy_from_slice(&[0xe8, 0x9b, 0xff, 0xff, 0xff, 0xf4]);
+        }
+        let text = format!("[analysis]\ndrop_results={drop}");
+        let profile = Profile::from_toml(&text).unwrap();
+        let mut known = Externals::default();
+        if refused {
+            known.add_entries("1080\n").unwrap();
+        }
+        let t = translate_with_externals(&image, &profile, &known).unwrap();
+        assert!(t.graph.functions.contains_key(&0x1000), "{:?}", t.skipped);
+        t.extra_registers.clone()
+    };
+    // call 1020; cvttss2si eax,xmm0; ret
+    let reads = [0xe8, 27, 0, 0, 0, 0xf3, 0x0f, 0x2c, 0xc0, 0xc3];
+    // call 1020; movss xmm1,xmm0; xor eax,eax; ret
+    let ignores = [0xe8, 27, 0, 0, 0, 0xf3, 0x0f, 0x10, 0xc8, 0x31, 0xc0, 0xc3];
+    let both = [(0x1020, vec!["xmm0_0"]), (0x1040, vec!["xmm0_0"])];
+    assert_eq!(extra(&reads, true, false), both.clone().into());
+    assert_eq!(extra(&ignores, false, false), both.into());
+    assert!(extra(&ignores, true, false).is_empty());
+    // Nothing says what the refused caller does with the lane.
+    assert_eq!(extra(&ignores, true, true)[&0x1020], ["xmm0_0"]);
+}
+
+#[test]
 fn unproven_transfers_cannot_leave_a_dangling_rust_call() {
     for (code, callee, reason) in [
         (

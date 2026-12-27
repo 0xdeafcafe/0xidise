@@ -34,6 +34,9 @@ pub(super) struct Batch {
     pub blocked_at: BTreeMap<u32, (u32, String)>,
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
     pub stack_results: BTreeSet<u32>,
+    /// Functions reached from code that is not converted. It may read any
+    /// register they leave behind.
+    pub outside: BTreeSet<u32>,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -835,8 +838,11 @@ pub(super) fn lower(
         image_byte(image, at)
     });
     batch.bridges.extend(bridges);
+    batch.outside = outside(d, &batch);
     if profile.analysis.recover_frames {
         recover_frames(&mut batch, profile, &BTreeSet::new())?;
+    } else if profile.analysis.drop_results {
+        drop_results(&mut batch, profile, &BTreeSet::new())?;
     }
     Ok(batch)
 }
@@ -848,7 +854,6 @@ pub(super) fn recover_frames(
     profile: &Profile,
     pinned: &BTreeSet<u32>,
 ) -> Result<(), String> {
-    let order = super::regions::callee_first(&batch.functions);
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
     fixed.extend(batch.frame_blocks.keys());
@@ -873,6 +878,53 @@ pub(super) fn recover_frames(
                 .collect();
         }
     }
+    drop_results(batch, profile, pinned)
+}
+
+/// Functions that a host call or the code of a refused function leads to.
+fn outside(d: &Discovery, batch: &Batch) -> BTreeSet<u32> {
+    use iced_x86::FlowControl;
+    let mut out: BTreeSet<u32> = batch
+        .host_reasons
+        .keys()
+        .map(|&(_, target)| target)
+        .collect();
+    let mut work: Vec<u32> = batch.skipped.keys().copied().collect();
+    let mut seen = BTreeSet::new();
+    while let Some(at) = work.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        // A converted function reached by a jump goes on for the refused one.
+        if batch.functions.contains_key(&at) {
+            out.insert(at);
+            continue;
+        }
+        let Some(i) = d.code.get(&at) else { continue };
+        if lift::direct_branch(i) || i.is_call_near() {
+            work.push(i.near_branch32());
+        }
+        if !matches!(
+            i.flow_control(),
+            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
+        ) {
+            work.push(i.next_ip32());
+        }
+    }
+    out
+}
+
+/// Drop the integer registers and vector lanes that no caller needs back. The
+/// `pinned` functions and those reached from outside keep every result.
+pub(super) fn drop_results(
+    batch: &mut Batch,
+    profile: &Profile,
+    pinned: &BTreeSet<u32>,
+) -> Result<(), String> {
+    let order = super::regions::callee_first(&batch.functions);
+    // These run inside another function's frame.
+    let mut fixed = batch.stack_results.clone();
+    fixed.extend(batch.frame_blocks.keys());
     let mut keep = BTreeMap::new();
     for (&id, f) in &batch.functions {
         let names = batch
@@ -880,9 +932,12 @@ pub(super) fn recover_frames(
             .get(&id)
             .map_or(&[][..], Vec::as_slice);
         let wide = profile.target.result == ResultRegisters::EaxEdx;
-        let plain = |name: &str| lift::INPUTS.contains(&name) && !(wide && name == "edx");
+        let plain = |name: &str| {
+            (lift::INPUTS.contains(&name) && !(wide && name == "edx")) || XMM_LANES.contains(&name)
+        };
         let all = fixed.contains(&id)
             || pinned.contains(&id)
+            || batch.outside.contains(&id)
             || super::frames::results(&f.body) != Some(names.len() + 1);
         let mut flags = vec![true];
         flags.extend(names.iter().map(|name| all || !plain(name)));

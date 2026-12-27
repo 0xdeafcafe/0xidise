@@ -76,6 +76,8 @@ pub struct Analysis {
     pub replay_text: bool,
     /// Turn private stack slots, saved registers and stack arguments into values.
     pub recover_frames: bool,
+    /// Drop registers and vector lanes that a function returns but no caller reads.
+    pub drop_results: bool,
     /// Group related functions using the bundled island classifier.
     pub learned_islands: bool,
     /// Recover bounded indirect branches with a runtime destination check.
@@ -117,6 +119,7 @@ impl Default for Analysis {
             access_sites: false,
             replay_text: false,
             recover_frames: false,
+            drop_results: false,
             learned_islands: true,
             jump_tables: true,
             stack_helpers: true,

@@ -54,8 +54,8 @@ fn translate_with(rows: &str) -> Translation {
     .unwrap()
 }
 
-const PLAIN: u64 = 0x4c9e_bcdb_fb2c_c415;
-const LEARNED: u64 = 0x7fce_b3ee_f8d0_7f40;
+const PLAIN: u64 = 0x2e83_050e_b7c7_abc2;
+const LEARNED: u64 = 0x9a8f_1e49_e8f8_6f61;
 
 const BUS: &str = r#"
 #[derive(Default, Clone, PartialEq, Debug)]
@@ -250,8 +250,7 @@ fn digest(dir: &std::path::Path, root: &std::path::Path, hash: &mut u64) {
 fn without_signatures_an_export_is_unchanged() {
     // Digests of the exports written without signatures. Update
     // them only with a deliberate change to the tool's own recovery.
-    // Last updated for the region reports, and for Memory::atomic and the wide
-    // host form in the runtime.
+    // Last updated for flattened branches and two settings in profile.txt.
     for (config, expected) in [
         ("", PLAIN),
         ("[analysis]\nstructural_recovery=true", LEARNED),
