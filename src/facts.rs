@@ -4,7 +4,7 @@
 //! here reaches a bundled network.
 mod layouts;
 pub(crate) use layouts::program_name;
-use layouts::{EXTENDED, FIELDS, TYPES};
+use layouts::{COUNTED, EXTENDED, FIELDS, TYPES};
 pub use layouts::{Field, Layouts, Record};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -146,7 +146,7 @@ impl Facts {
                     added.map_err(|e| format!("line {n}: {e}"))?;
                 }
             }
-            header @ (FIELDS | EXTENDED) => {
+            header @ (FIELDS | EXTENDED | COUNTED) => {
                 for row in rows(text, header) {
                     let (n, row) = row?;
                     let added = self.layouts.add_field(&row);
@@ -342,6 +342,16 @@ mod tests {
         assert!(source.ends_with(text), "{source}");
         let bad = format!("{EXTENDED}\nBigTile\tindex\t0\t2\t{wide}\ttiles\tIndex\n");
         assert!(facts.add(&bad).is_err());
+    }
+
+    #[test]
+    fn an_array_that_the_program_counts_has_no_field_of_a_known_size() {
+        let mut facts = Facts::default();
+        let rows = "tile\tglaze\t0\t4\tu32\t\tfile\t\t\t\n\
+                    tile\tchips\t4\t0\t[u16]\t\tfile\t\t\tglaze\n";
+        facts.add(&format!("{COUNTED}\n{rows}")).unwrap();
+        let records = facts.layouts.records();
+        assert_eq!(records["tile"].fields.keys().collect::<Vec<_>>(), [&0]);
     }
 
     #[test]

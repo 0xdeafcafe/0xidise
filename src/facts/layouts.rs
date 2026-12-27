@@ -8,6 +8,9 @@ pub(super) const FIELDS: &str = "type\tfield\toffset\twidth\trust_type\tpointee\
 /// The same, for fields that a package outside the program extends.
 pub(super) const EXTENDED: &str =
     "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam";
+/// The same, with what counts the elements of an array at the end of a record.
+pub(super) const COUNTED: &str =
+    "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam\tcount";
 
 /// Part of a record, in bytes of the original program.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +127,10 @@ impl Layouts {
         let [ty, name, offset, width, rust_type, pointee, source] = row[..] else {
             return Err("expected seven columns");
         };
+        // The owner table reads those. They have no size of their own here.
+        if parameter.get(2).is_some_and(|count| !count.is_empty()) {
+            return Ok(());
+        }
         let parameter = parameter.get(1).filter(|p| !p.is_empty());
         if parameter.is_some_and(|p| {
             let mut parts = p.split("::");

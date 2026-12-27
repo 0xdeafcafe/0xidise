@@ -544,7 +544,7 @@ The [converter](src/facts.rs) accepts commas or tabs and needs a header with `ad
 `--facts` also reads tables that describe records. The header tells them apart:
 
 - `type original size source` gives a record its size and joins the names two sources use for it.
-- `type field offset width rust_type pointee source` gives its fields, with offsets and widths in bytes of the original. `extension` and `param` may follow `source`.
+- `type field offset width rust_type pointee source` gives its fields, with offsets and widths in bytes of the original. `extension` and `param` may follow `source`, and then `count`. A row with a `count` only matters to an [owner table](#owner-types).
 - `entry reason evidence` lists functions that hand-written Rust already calls.
 
 With `--signatures`, the records also name accesses, as an [owner table](#owner-types) would. If you pass both, your owner table wins wherever they overlap. A pointer from one record to another is followed even when neither has a hand-written type. A record whose fields appear one by one inside another, all under one prefix, is taken as a part of it.
