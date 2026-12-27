@@ -186,22 +186,31 @@ impl Recovery {
         let mut failed = missing == 0;
         let mut host = None;
         let flow = cx.fetch(code, cx.pc).map(|i| i.flow_control());
-        let vouched = match flow {
-            Some(FlowControl::Return) => self.vouched.get(&id).copied().unwrap_or(0),
+        let leaves = matches!(
+            flow,
+            Some(FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Interrupt)
+        );
+        let vouched = match self.vouched.get(&id) {
+            Some(&lanes) if leaves => lanes,
             _ => 0,
         };
         let mut gone = 0;
+        // Calls that get the wide form in this step. It has not been tried yet.
+        let mut widened = BTreeSet::new();
         for reg in 0..8 {
-            let Loss { pc, reg: from } = cx.lost.xmm[reg];
+            let Loss { pc, reg: from, doubt } = cx.lost.xmm[reg];
             // Ask for the register that held the value at the call.
             let wanted = missing & 0xf << (4 * reg);
             let lanes = (wanted >> (4 * reg)) << (4 * from);
             if lanes == 0 {
                 continue;
             }
+            if doubt {
+                eprintln!("RISK\t{id:08x}\t{pc:08x}\t{lanes:08x}\t{:08x}\t{wanted:08x}\t{flow:?}", cx.pc);
+            }
             // No direct caller needs any of these.
             let optional = wanted & !vouched == 0;
-            if pc == 0 || cx.is_import(code, pc) {
+            if pc == 0 {
                 failed = true;
                 gone |= wanted;
             } else if let Some(target) = cx.linked_at(code, pc) {
@@ -227,11 +236,12 @@ impl Recovery {
                 }
             } else {
                 let site = self.site(id, pc);
-                if site.xmm {
+                if site.xmm && !widened.contains(&pc) {
                     failed = true;
                     gone |= wanted;
                 }
                 site.xmm = true;
+                widened.insert(pc);
                 progress = true;
             }
         }
@@ -249,7 +259,7 @@ impl Recovery {
         if self.give_up(id, gone & vouched) {
             return if pending { Step::Later } else { Step::Retry };
         }
-        if flow == Some(FlowControl::Return) && self.lanes.remove(&id).is_some() {
+        if leaves && self.lanes.remove(&id).is_some() {
             // Some exit has no value to return. Keep the original signature.
             self.refused.insert(id);
             return Step::Retry;

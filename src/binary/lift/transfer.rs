@@ -114,11 +114,23 @@ impl Builder {
             })
             .collect();
         if site.xmm {
-            for lane in self.state.xmm.iter_mut().flatten().take(32) {
-                *lane = Some(Value::Slot(self.state.next));
+            for (n, lane) in self.state.xmm.iter_mut().flatten().take(32).enumerate() {
+                // The answer is the old value if the target left the lane alone.
+                // Without one the lane stays lost, so the earlier call gets
+                // the wide form.
+                let known = lane.is_some() || self.state.lost[n / 4].pc == 0;
+                if known {
+                    *lane = Some(Value::Slot(self.state.next));
+                } else {
+                    self.state.lost[n / 4].doubt = true;
+                }
                 self.state.next += 1;
             }
-            self.state.lost = [Loss::default(); 8];
+            for (lanes, lost) in self.state.xmm.iter().zip(&mut self.state.lost) {
+                if lanes.iter().all(Option::is_some) {
+                    *lost = Loss::default();
+                }
+            }
         } else {
             self.state.xmm = [[None; 4]; VECTORS];
         }

@@ -14,6 +14,7 @@ pub(super) fn retain(state: &mut State, preserved: u32, sites: [u32; 8]) {
             state.lost[n / 4] = Loss {
                 pc: sites[n / 4],
                 reg: (n / 4) as u8,
+                doubt: false,
             };
         }
     }
