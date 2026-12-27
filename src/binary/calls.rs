@@ -481,39 +481,75 @@ pub(super) fn lower(
                     {
                         // Paths split at every branch repeat their shared tails.
                         // Keep this form unless blocks say the same in half the code.
-                        let mut other = Context::new(
-                            &abis,
-                            [true; 7],
-                            settings(host_frames.contains(&id), true),
-                        );
-                        other.stops = cx.stops;
-                        other.regroup = cx.regroup;
-                        other.image = cx.image;
-                        other.states = cx.states;
-                        other.vectors = cx.vectors;
-                        other.fp_contract = cx.fp_contract;
-                        other.xmm_outputs = cx.xmm_outputs;
-                        other.host_sites = cx.host_sites;
-                        other.indirect = cx.indirect;
-                        other.slots = cx.slots;
-                        other.bridges = cx.bridges;
-                        other.open = cx.open;
-                        other.headers = cx.headers;
-                        other.blocks = true;
-                        if let Ok(mut g) = lift::lift(id, &d.code, &mut other)
-                            && g.body.size() <= f.body.size() / 2
-                            && let Ok((uses, guard)) = check_stack(&mut g, &abis, profile)
+                        // Blocks merge paths that this form keeps apart, so they
+                        // can need cleanups that it never had to know.
+                        let mut given = cx.host_sites.cloned().unwrap_or_default();
+                        let mut found = BTreeMap::new();
+                        let mut stop = cx.stops;
+                        let attempt = |given: &BTreeMap<u32, u16>, stop, blocks| {
+                            let mut other = Context::new(
+                                &abis,
+                                [true; 7],
+                                settings(
+                                    host_frames.contains(&id),
+                                    blocks || expanded.contains(&id),
+                                ),
+                            );
+                            other.stops = stop;
+                            other.regroup = cx.regroup;
+                            other.image = cx.image;
+                            other.states = cx.states;
+                            other.vectors = cx.vectors;
+                            other.fp_contract = cx.fp_contract;
+                            other.xmm_outputs = cx.xmm_outputs;
+                            other.host_sites = Some(given);
+                            other.indirect = cx.indirect;
+                            other.slots = cx.slots;
+                            other.bridges = cx.bridges;
+                            other.open = cx.open;
+                            other.headers = cx.headers;
+                            other.blocks = blocks;
+                            let lifted = lift::lift(id, &d.code, &mut other).ok();
+                            let size = lifted.and_then(|mut f| {
+                                let size = f.body.size();
+                                check_stack(&mut f, &abis, profile).is_ok().then_some(size)
+                            });
+                            (size, other.site_cleanups, other.passed_stop)
+                        };
+                        let mut size = None;
+                        for _ in 0..16 {
+                            let (lifted, more, passed) = attempt(&given, stop, true);
+                            size = lifted;
+                            if size.is_some() {
+                                break;
+                            }
+                            if passed && !stop {
+                                stop = true;
+                            } else if more.is_empty() {
+                                break;
+                            } else {
+                                given.extend(&more);
+                                found.extend(more);
+                            }
+                        }
+                        // Both forms share these facts, so this one has to lift
+                        // with them as well.
+                        let changed = !found.is_empty() || stop != cx.stops;
+                        if size.is_some_and(|size| size <= f.body.size() / 2)
+                            && (!changed || attempt(&given, stop, false).0.is_some())
                         {
-                            other.abi.record_inputs(&uses);
+                            for (pc, n) in found {
+                                batch.cleanup_sources.insert((id, pc), "paths");
+                                sites.entry(id).or_default().insert(pc, n);
+                            }
+                            if stop {
+                                stops.insert(id);
+                            }
                             blocks.insert(id);
                             split.insert(id);
                             expanded.insert(id);
                             guarded.remove(&id);
-                            if guard {
-                                guarded.insert(id);
-                            }
-                            cx = other;
-                            result = Ok(g);
+                            continue;
                         }
                     }
                     if result.as_ref().is_err_and(|reason| unbalanced(reason))

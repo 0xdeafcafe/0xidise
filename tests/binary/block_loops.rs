@@ -353,3 +353,29 @@ fn nothing_follows_a_call_that_never_returns() {
     let t = profiled("[analysis]\nblock_loops=true", &code, &[0xeb, 0xfe]);
     assert!(!t.skipped.contains_key(&0x1000), "{:?}", t.skipped);
 }
+
+#[test]
+fn blocks_learn_a_cleanup_that_the_repeated_form_never_needed() {
+    // push ebp; mov ebp,esp; test cl,1; jz skip;
+    // push 3; push 2; push 1; call [eax]; skip:
+    // then tests times: shr eax,1; jnc next; inc ecx; next:
+    // mov eax,ecx; leave; ret
+    let translate = |blocks: bool| {
+        let mut code = vec![0x55, 0x8b, 0xec, 0xf6, 0xc1, 1, 0x74, 8];
+        code.extend([0x6a, 3, 0x6a, 2, 0x6a, 1, 0xff, 0x10]);
+        code.extend([0xd1, 0xe8, 0x73, 0x01, 0x41].repeat(12));
+        code.extend([0x89, 0xc8, 0xc9, 0xc3]);
+        let config = format!(
+            "[analysis]\nbridge_calls=true\nbranch_joins=false\nmax_expanded_instructions=65536\nblock_loops={blocks}"
+        );
+        let t = profiled(&config, &code, &[]);
+        assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+        t
+    };
+    // Paths that never meet can end with any stack depth before LEAVE.
+    let repeated = translate(false);
+    // They meet after the call here, so the callee must have removed 12 bytes.
+    let blocks = translate(true);
+    assert_eq!(blocks.indirect_sites.get(&(0x1000, 0x100e)), Some(&12));
+    assert!(blocks.source().len() * 4 < repeated.source().len());
+}
