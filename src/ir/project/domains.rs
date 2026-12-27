@@ -9,7 +9,7 @@ type Edges = BTreeMap<String, BTreeSet<String>>;
 /// Lines of functions in one crate, as far as calls allow. The compiler's
 /// memory grows with the crate, since it keeps the body of every generic
 /// function until the end.
-const CRATE_LINES: usize = 100_000;
+pub(super) const CRATE_LINES: usize = 100_000;
 
 // Kosaraju with explicit stacks so a long chain of wrappers is harmless.
 // Run on the proposed packages, not functions. Grouping a DAG can create cycles.
@@ -242,7 +242,7 @@ fn parts<'a>(
     result
 }
 
-fn lines(unit: &Unit) -> usize {
+pub(super) fn lines(unit: &Unit) -> usize {
     let functions = unit.functions.values();
     functions.map(|f| f.source.lines().count()).sum()
 }

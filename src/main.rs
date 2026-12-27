@@ -22,6 +22,7 @@ fn main() -> Result<(), String> {
                     .map_err(|e| format!("{}: {e}", std::path::Path::new(p).display()))
             };
             let result = check(dir)?;
+            oxidise::ir::check_lengths(std::path::Path::new(dir)).map_err(|e| e.to_string())?;
             if let Some(base) = baseline {
                 result.compare(&check(base)?).map_err(|e| e.to_string())?;
                 println!("Same definitions and direct call targets by guest address");

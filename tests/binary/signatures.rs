@@ -54,8 +54,8 @@ fn translate_with(rows: &str) -> Translation {
     .unwrap()
 }
 
-const PLAIN: u64 = 0xbd60_13b5_9ec7_d0e5;
-const LEARNED: u64 = 0xebc8_0dc5_e185_026c;
+const PLAIN: u64 = 0xa11a_8aee_1ff6_6164;
+const LEARNED: u64 = 0x8fa6_399c_c7ea_0f3e;
 
 const BUS: &str = r#"
 #[derive(Default, Clone, PartialEq, Debug)]
@@ -250,7 +250,7 @@ fn digest(dir: &std::path::Path, root: &std::path::Path, hash: &mut u64) {
 fn without_signatures_an_export_is_unchanged() {
     // Digests of the exports written without signatures. Update
     // them only with a deliberate change to the tool's own recovery.
-    // Last updated for the early_exits setting in profile.txt.
+    // Last updated for lengths.tsv, its line in README.md and max_function_lines.
     for (config, expected) in [
         ("", PLAIN),
         ("[analysis]\nstructural_recovery=true", LEARNED),
@@ -477,4 +477,53 @@ fn a_stride_made_of_sums_still_moves_by_whole_records() {
     assert!(accesses(12).contains(row), "{}", accesses(12));
     // It would land inside a larger record.
     assert!(!accesses(24).contains("ShelfTile"), "{}", accesses(24));
+}
+
+#[test]
+fn a_check_refuses_an_export_with_a_function_over_the_limit() {
+    use std::process::Command;
+    let limited = |lines: usize| {
+        let text = format!("[analysis]\nmax_function_lines={lines}");
+        let profile = Profile::from_toml(&text).unwrap();
+        let t = oxidise::binary::translate_with_profile(&image(), &profile).unwrap();
+        let dir = std::env::temp_dir().join(format!("oxidise-long-{lines}-{}", std::process::id()));
+        t.write_project(&dir, false).unwrap();
+        let check = Command::new(env!("CARGO_BIN_EXE_oxidise"))
+            .arg("check")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let rows = fs::read_to_string(dir.join("lengths.tsv")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let message = String::from_utf8(check.stderr).unwrap();
+        let lines = |f: &oxidise::ir::RustFunction| f.source.trim_end().lines().count();
+        let lengths: Vec<_> = (t.graph.functions.values())
+            .map(|f| (lines(f), f.symbol.clone()))
+            .collect();
+        (check.status.success(), message, rows, lengths)
+    };
+
+    let (passed, message, rows, mut lengths) = limited(30_000);
+    assert!(passed, "{message}");
+    assert_eq!(rows.lines().count(), 2, "{rows}");
+    let last = rows.lines().last().unwrap();
+    assert!(last.starts_with("crate\tox_"), "{rows}");
+    assert!(last.ends_with("\t100000"), "{rows}");
+
+    // A function as long as the limit still passes. One line more does not.
+    lengths.sort();
+    let (longest, name) = lengths.pop().unwrap();
+    assert!(limited(longest).0);
+    let (passed, message, rows, _) = limited(longest - 1);
+    assert!(!passed);
+    let limit = longest - 1;
+    let line = format!("{name} has {longest} lines, over the limit of {limit} (crates/");
+    assert!(message.contains(&line), "{message}");
+    assert!(message.contains("analysis.max_function_lines"), "{message}");
+    assert!(
+        rows.contains(&format!("function\t{name}\tcrates/")),
+        "{rows}"
+    );
+
+    assert!(Profile::from_toml("[analysis]\nmax_function_lines=0").is_err());
 }

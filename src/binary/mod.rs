@@ -880,7 +880,10 @@ fn translate_impl(
         format: image.format,
         entry: image.entry,
         instructions: discovery.code.len(),
-        graph,
+        graph: LinkedGraph {
+            function_lines: Some(profile.analysis.max_function_lines),
+            ..graph
+        },
         frame_blocks,
         proposals,
         blocked_at,

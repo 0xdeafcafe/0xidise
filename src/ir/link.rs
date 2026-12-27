@@ -91,6 +91,8 @@ pub struct LinkedGraph {
     pub(crate) sides: BTreeMap<String, String>,
     /// Lines of functions that fit in one crate, if not 100,000.
     pub crate_lines: Option<usize>,
+    /// Lines above which a function is reported as too long, if not 30,000.
+    pub function_lines: Option<usize>,
     /// Module of each function and what settled it. Empty without signatures.
     pub placements: BTreeMap<u32, (String, homes::Placement)>,
     /// Rows for code that no chosen crate can claim.

@@ -4,12 +4,14 @@ mod clusters;
 mod domains;
 mod families;
 mod layout;
+mod lengths;
 mod locals;
 mod ownership;
 mod typed;
 mod view_files;
 mod wiring;
 use super::{HOST_SOURCE, LinkedGraph, MEMORY_SOURCE, RecoveredStruct, RustFunction, symbols};
+pub use lengths::check_lengths;
 pub(crate) use locals::World;
 pub use locals::{Names, RULES};
 use std::collections::{BTreeMap, BTreeSet};
@@ -670,6 +672,8 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             readme.push_str("\n[Crate parts](crate-parts.tsv) lists the crates cut from one that was too long to compile. The first part keeps the name, and later ones add `_part_2`, `_part_3` and so on.\n");
             files.add("crate-parts.tsv", rows);
         }
+        readme.push_str("\n[Lengths](lengths.tsv) lists the functions that are too long to compile safely, then the longest crate by lines of functions. `oxidise check` fails if there is such a function.\n");
+        files.add("lengths.tsv", lengths::report(self, &units, &files));
         if !self.relations.is_empty() {
             readme.push_str("\n[Shared views](relations.tsv) lists layout and callback evidence. A view is a guest address and grants no exclusive access.\n");
             files.add("relations.tsv", super::relations::report(&self.relations));

@@ -199,7 +199,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.callback_immediates` | Follow possible callback addresses passed at decoded calls. Off by default. |
 | `analysis.isolated_pointers` | Consider isolated aligned data pointers with additional boundary evidence. Off by default. |
 | `analysis.exclude_instruction_interiors` | Skip data-only starts inside instructions reached from image seeds or direct call targets. Off by default. |
-| `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). |
+| `analysis` | `max_call_depth` counts direct call edges. `max_branch_depth` limits nested blocks (0–32). `max_expanded_instructions` counts instructions including duplicated tails (1–65,536). `max_function_lines` (30,000) is the length at which `oxidise check` refuses an exported function. |
 
 These are entry assumptions. Non-default floating-point modes skip arithmetic that would require emulation. Independent integer code and supported exact moves can still translate. The optional `--controls` report lists decoded mode writes by address, even past an earlier blocker. A control word read from memory can change at runtime. `fldcw` and `ldmxcsr` pass the value to the [Machine](src/ir/machine.rs), which must return an error if it selects another mode. The lifter stops at other unsupported state changes instead of assuming the entry mode still holds.
 
@@ -666,6 +666,8 @@ A learned group inherits an existing topic when available. Otherwise four or mor
 With an index, [packaging](src/ir/project/domains.rs) can split a mixed group into domain crates. A function can borrow a placement from its direct neighbours if their known topics agree and it has at most eight neighbours. The hint stops after one hop. Another [signal](src/ir/project/families.rs) is a callback at the same relative slot after three or more distinct labels that share a phrase. The callbacks must also share a low-fanout callee.
 
 The compiler's memory grows with the crate, at about 9 KB a line. A crate therefore holds at most 100,000 lines of functions, unless one function or a call cycle is longer. The first part keeps the name. Later ones add `_part_2`, `_part_3` and so on, filled from callees to callers. `crate-parts.tsv` lists each with its parent. Named domains that together pass the limit because they call each other are taken apart first. If shared layouts alone still hold code past the limit in one crate, those layouts move to `crates/runtime/src/shared_views.rs`. A topic can then span crates. Each of them, and the root library, joins its parts in one module of that name.
+
+One long function takes just as much memory, and no crate can be cut below it. `lengths.tsv` lists every function over `analysis.max_function_lines` and the longest crate by lines of functions. `oxidise check` fails on such a function and names it.
 
 A recovered record used by independent crates lives in `crates/runtime/src/shared_views.rs` if it has no typed pointers to or from other views. A call adds a directed dependency. Sharing a private view or referring to another private view ties both sides together. The exporter merges strongly connected components of the proposed crates, then pools unnamed helpers without introducing cycles. `dependencies.tsv` maps each proposal to its final crate and lists outgoing calls and private type constraints. A one-way call can cross a crate boundary.
 

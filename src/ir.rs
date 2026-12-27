@@ -44,7 +44,7 @@ mod memory;
 mod naming;
 mod project;
 pub(crate) use project::World;
-pub use project::{Names, Project, RULES, Wiring, check_project};
+pub use project::{Names, Project, RULES, Wiring, check_lengths, check_project};
 mod simplify;
 mod stack;
 mod suffix;

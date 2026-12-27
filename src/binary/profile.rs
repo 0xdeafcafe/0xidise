@@ -30,6 +30,9 @@ impl Profile {
         if !(1..=65536).contains(&limits.max_expanded_instructions) {
             return Err("max_expanded_instructions must be between 1 and 65536".into());
         }
+        if limits.max_function_lines == 0 {
+            return Err("max_function_lines must be at least 1".into());
+        }
         Ok(())
     }
 }
@@ -99,6 +102,8 @@ pub struct Analysis {
     pub max_call_depth: usize,
     pub max_branch_depth: usize,
     pub max_expanded_instructions: usize,
+    /// Lines above which `oxidise check` refuses an exported function.
+    pub max_function_lines: usize,
 }
 
 impl Default for Analysis {
@@ -136,6 +141,7 @@ impl Default for Analysis {
             max_call_depth: 24,
             max_branch_depth: 32,
             max_expanded_instructions: 8192,
+            max_function_lines: 30_000,
         }
     }
 }
