@@ -819,7 +819,9 @@ impl Regions {
                         }
                         None => {
                             let source = v.source.as_deref().unwrap_or_default();
-                            write!(out, "\t\t\t{}\t{source}\t", v.outcome).unwrap();
+                            // Where a step reaches in a record whose arrays do not have it.
+                            let at = v.stepped.map(|at| at.to_string()).unwrap_or_default();
+                            write!(out, "\t\t{at}\t{}\t{source}\t", v.outcome).unwrap();
                         }
                     },
                 }

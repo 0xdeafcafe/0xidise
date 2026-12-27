@@ -280,7 +280,7 @@ fn each_access_site_says_how_it_fits_or_why_it_has_no_type() {
     );
     assert_eq!(
         outcome("00001016"),
-        "\t\tunknown stride\tstride 8 in Cart+0\t"
+        "\t32\tunknown stride\tstride 8 in Cart+0\t"
     );
 }
 

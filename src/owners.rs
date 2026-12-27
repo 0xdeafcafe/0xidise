@@ -193,6 +193,8 @@ pub(crate) struct Visit {
     pub source: Option<String>,
     /// What gave a typed address its type.
     pub rule: &'static str,
+    /// Offset in the record that an address without a type moves through.
+    pub stepped: Option<u32>,
 }
 
 /// What the pass did with each access and each row of the table.

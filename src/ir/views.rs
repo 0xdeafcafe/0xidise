@@ -670,6 +670,7 @@ impl Evidence {
         use crate::owners::Reject;
         let (mut ty, mut at, mut source) = (None, 0, None);
         let mut rule = "";
+        let mut stepped = None;
         let outcome = match spot {
             flow::Spot::Local(_) => "stack",
             flow::Spot::Global(_) => "global",
@@ -710,6 +711,8 @@ impl Evidence {
                     "stack"
                 } else {
                     let origin = trace.origins.get(&root);
+                    let start = trace.strides.get(&root).map(|s| s.1);
+                    stepped = start.map(|start| start.wrapping_add(offset));
                     source = trace.roots.get(&root).cloned();
                     origin.map_or("no source", |o| o.describe())
                 }
@@ -723,6 +726,7 @@ impl Evidence {
             outcome,
             source,
             rule,
+            stepped,
         }
     }
 
