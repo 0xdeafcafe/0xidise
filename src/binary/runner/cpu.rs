@@ -20,7 +20,7 @@ type Result<T> = std::result::Result<T, Fault>;
 pub struct Cpu {
     // Slot eight is the constant zero used in effective addresses.
     pub r: [u32; 9],
-    xmm: [u128; 8],
+    pub xmm: [u128; 8],
     pub segments: Vec<Segment>,
     pub gs: u32,
     pub tls: u32,
@@ -31,11 +31,11 @@ pub struct Cpu {
     pub checking: bool,
     pub checked: std::collections::BTreeMap<u32, u64>,
     replay: Option<(u32, Call)>,
-    cf: bool,
-    zf: bool,
-    sf: bool,
-    of: bool,
-    pf: bool,
+    pub cf: bool,
+    pub zf: bool,
+    pub sf: bool,
+    pub of: bool,
+    pub pf: bool,
     backwards: bool,
 }
 pub struct Segment {

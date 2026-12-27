@@ -6,6 +6,7 @@ mod recover;
 pub(super) mod replay;
 mod results;
 pub(super) mod switch;
+pub(super) mod trail;
 use super::image::Image;
 use super::{
     Profile, STACK,
