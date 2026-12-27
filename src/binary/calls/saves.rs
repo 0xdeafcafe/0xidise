@@ -8,7 +8,7 @@
 //! call by address also keeps EBX, EBP, ESI and EDI.
 use crate::binary::lift::{INPUTS, RESULTS};
 use crate::binary::regions;
-use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
+use crate::ir::{self, Binary, Block, Exit, Function, Intrinsic, Op, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The entry register that each result always equals.
@@ -20,6 +20,8 @@ enum Known {
     Entry(usize),
     /// Distance from the entry stack pointer.
     At(i32),
+    /// Distance from the stack pointer after it was aligned.
+    Aligned(i32),
     /// Somewhere in the frame.
     Near,
     Number(u32),
@@ -31,14 +33,89 @@ impl Known {
     fn merge(self, other: Self) -> Self {
         match (self, other) {
             (a, b) if a == b => a,
-            (At(_) | Near, _) | (_, At(_) | Near) => Near,
+            (a, b) if a.frame() || b.frame() => Near,
             _ => Other,
+        }
+    }
+
+    fn frame(self) -> bool {
+        matches!(self, At(_) | Aligned(_) | Near)
+    }
+
+    fn add(self, by: u32) -> Self {
+        match self {
+            At(at) => At(at.wrapping_add(by as i32)),
+            Aligned(at) => Aligned(at.wrapping_add(by as i32)),
+            v => v,
         }
     }
 }
 
-/// Stack words with a known value, by offset. They never overlap.
-type Words = BTreeMap<i32, Known>;
+/// Where aligning the stack pointer put it: at most `mask` bytes below `from`.
+/// The distance is fixed for one call, but not known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Anchor {
+    from: i32,
+    mask: u32,
+}
+
+/// Stack words with a known value, by offset. They never overlap. The second
+/// map counts from the aligned stack pointer.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Words {
+    entry: BTreeMap<i32, Known>,
+    aligned: BTreeMap<i32, Known>,
+}
+
+impl Words {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn get(&self, at: Known) -> Option<Known> {
+        match at {
+            At(at) => self.entry.get(&at).copied(),
+            Aligned(at) => self.aligned.get(&at).copied(),
+            _ => None,
+        }
+    }
+
+    /// Forget every word that a write of this size at this place can touch.
+    fn overwrite(&mut self, at: Known, bytes: i32, anchor: Option<Anchor>) {
+        let (from, mask) = anchor.map_or((0, 0), |a| (a.from, a.mask as i32));
+        match at {
+            At(at) => {
+                clear(&mut self.entry, at, bytes);
+                let low = at.saturating_sub(from);
+                clear(&mut self.aligned, low, bytes.saturating_add(mask));
+            }
+            Aligned(at) => {
+                clear(&mut self.aligned, at, bytes);
+                let low = at.saturating_add(from).saturating_sub(mask);
+                clear(&mut self.entry, low, bytes.saturating_add(mask));
+            }
+            // An array in the frame, at an index nobody knows.
+            Near => self.clear(),
+            _ => {}
+        }
+    }
+
+    /// Keep the saved registers above the return address of a call.
+    fn keep(&mut self, stack: Known, anchor: Option<Anchor>) {
+        let (from, mask) = anchor.map_or((0, 0), |a| (a.from, a.mask as i32));
+        let (entry, aligned) = match stack {
+            At(at) => (at, at.saturating_sub(from).saturating_add(mask)),
+            Aligned(at) => (at.saturating_add(from), at),
+            _ => return self.clear(),
+        };
+        let save = |v: &Known| matches!(*v, Entry(register) if saved(register));
+        self.entry.retain(|&at, v| at > entry && save(v));
+        self.aligned.retain(|&at, v| at > aligned && save(v));
+    }
+}
+
+/// What a loop starts a pass with.
+type Pass = (Vec<Known>, Words);
 
 /// Loops inside each other that are followed exactly.
 const NESTED: usize = 4;
@@ -55,20 +132,27 @@ struct Walk<'a> {
     known: Vec<Known>,
     returns: Option<Vec<Option<usize>>>,
     /// State at each way back to the start of the innermost loop.
-    back: Option<(Vec<Known>, Words)>,
+    back: Vec<Pass>,
     depth: usize,
+    anchor: Option<Anchor>,
 }
 
 fn join(a: &Words, b: &Words) -> Words {
-    let same = |(at, v): (&i32, &Known)| (b.get(at) == Some(v)).then_some((*at, *v));
-    a.iter().filter_map(same).collect()
+    let both = |a: &BTreeMap<i32, Known>, b: &BTreeMap<i32, Known>| {
+        let same = |(at, v): (&i32, &Known)| (b.get(at) == Some(v)).then_some((*at, *v));
+        a.iter().filter_map(same).collect()
+    };
+    Words {
+        entry: both(&a.entry, &b.entry),
+        aligned: both(&a.aligned, &b.aligned),
+    }
 }
 
 fn list(a: &[Known], b: &[Known]) -> Vec<Known> {
     a.iter().zip(b).map(|(a, b)| a.merge(*b)).collect()
 }
 
-fn clear(words: &mut Words, at: i32, bytes: i32) {
+fn clear(words: &mut BTreeMap<i32, Known>, at: i32, bytes: i32) {
     let hit: Vec<_> = (words.range(at.saturating_sub(3)..at.saturating_add(bytes)))
         .map(|(&at, _)| at)
         .collect();
@@ -81,7 +165,8 @@ impl Walk<'_> {
     fn get(&self, v: Value) -> Known {
         match v {
             Value::Slot(n) => self.known[n],
-            Value::Literal(_, n) => Number(n as u32),
+            Value::Literal(Type::U32 | Type::Bool, n) => Number(n as u32),
+            Value::Literal(..) => Other,
         }
     }
 
@@ -106,56 +191,60 @@ impl Walk<'_> {
         self.known.truncate(len);
     }
 
-    fn write(&mut self, address: Value, bytes: i32, words: &mut Words) {
-        match self.get(address) {
-            At(at) => clear(words, at, bytes),
-            // An array in the frame, at an index nobody knows.
-            Near => words.clear(),
-            _ => {}
-        }
-    }
-
     fn op(&mut self, op: Op, words: &mut Words) {
         let known = match op {
             Op::Store { address, value } => {
                 let bytes = self.bytes(value);
-                self.write(address, bytes, words);
-                if let At(at) = self.get(address)
-                    && bytes == 4
-                {
-                    words.insert(at, self.get(value));
+                let at = self.get(address);
+                words.overwrite(at, bytes, self.anchor);
+                match at {
+                    At(at) if bytes == 4 => {
+                        words.entry.insert(at, self.get(value));
+                    }
+                    Aligned(at) if bytes == 4 => {
+                        words.aligned.insert(at, self.get(value));
+                    }
+                    _ => {}
                 }
                 Other
             }
-            Op::Load { address, ty } => match self.get(address) {
-                At(at) if ty == Type::U32 => words.get(&at).copied().unwrap_or(Other),
-                _ => Other,
-            },
+            Op::Load { address, ty } => (words.get(self.get(address)))
+                .filter(|_| ty == Type::U32)
+                .unwrap_or(Other),
             Op::Wide {
                 address,
                 width,
                 store: Some(_),
                 ..
             } => {
-                self.write(address, 4 * width.words() as i32, words);
+                let bytes = 4 * width.words() as i32;
+                words.overwrite(self.get(address), bytes, self.anchor);
                 Other
             }
             Op::Wide { .. } => Other,
             Op::Binary(op @ (Binary::Add | Binary::Sub), a, b) => {
                 let sub = op == Binary::Sub;
                 match (self.get(a), self.get(b)) {
-                    (At(at), Number(n)) => {
-                        let n = if sub { n.wrapping_neg() } else { n };
-                        At(at.wrapping_add(n as i32))
-                    }
-                    (Number(n), At(at)) if !sub => At(at.wrapping_add(n as i32)),
                     (Number(a), Number(b)) if sub => Number(a.wrapping_sub(b)),
                     (Number(a), Number(b)) => Number(a.wrapping_add(b)),
+                    (at, Number(n)) if at.frame() => at.add(if sub { n.wrapping_neg() } else { n }),
+                    (Number(n), at) if !sub && at.frame() => at.add(n),
                     // A distance between two places in the frame.
-                    (At(_) | Near, At(_) | Near) if sub => Other,
-                    (At(_) | Near, _) | (_, At(_) | Near) => Near,
+                    (a, b) if sub && a.frame() && b.frame() => Other,
+                    (a, b) if a.frame() || b.frame() => Near,
                     _ => Other,
                 }
+            }
+            Op::Binary(Binary::And, a, b)
+                if let (at, Number(keep)) | (Number(keep), at) = (self.get(a), self.get(b))
+                    && at.frame() =>
+            {
+                self.align(at, !keep)
+            }
+            Op::Binary(op @ (Binary::Eq | Binary::Ult), a, b)
+                if let (Number(a), Number(b)) = (self.get(a), self.get(b)) =>
+            {
+                Number(u32::from(if op == Binary::Eq { a == b } else { a < b }))
             }
             Op::Binary(
                 Binary::Eq | Binary::Ne | Binary::Ult | Binary::Ule | Binary::Slt | Binary::Sle,
@@ -165,10 +254,15 @@ impl Walk<'_> {
             mut op => {
                 let mut near = false;
                 op.map_values(&mut |v| {
-                    near |= matches!(self.get(v), At(_) | Near);
+                    near |= self.get(v).frame();
                     v
                 });
-                if near && matches!(op, Op::Intrinsic(..)) {
+                if let Op::Intrinsic(Intrinsic::Interrupt(_), _) = op {
+                    // The kernel is a callee like any other.
+                    let save = |v: &Known| matches!(*v, Entry(n) if saved(n));
+                    words.entry.retain(|_, v| save(v));
+                    words.aligned.retain(|_, v| save(v));
+                } else if near && matches!(op, Op::Intrinsic(..)) {
                     // It may write there, and more than a word.
                     words.clear();
                 }
@@ -181,6 +275,28 @@ impl Walk<'_> {
         }
     }
 
+    /// Clear the low bits of a frame address. One function aligns its stack
+    /// once. Another start or alignment has no place of its own.
+    fn align(&mut self, at: Known, mask: u32) -> Known {
+        if !mask.wrapping_add(1).is_power_of_two() || mask > 0xfff {
+            return Near;
+        }
+        match at {
+            At(from) => {
+                let anchor = Anchor { from, mask };
+                if *self.anchor.get_or_insert(anchor) == anchor {
+                    Aligned(0)
+                } else {
+                    Near
+                }
+            }
+            Aligned(at) if self.anchor.is_some_and(|a| mask <= a.mask) => {
+                Aligned(at & !(mask as i32))
+            }
+            _ => Near,
+        }
+    }
+
     fn call(&mut self, target: Value, arguments: &[Value], results: &[Type], words: &mut Words) {
         let given = self.all(arguments);
         let id = match target {
@@ -190,14 +306,9 @@ impl Walk<'_> {
         let linked = id.filter(|id| {
             (self.functions.get(id)).is_some_and(|f| f.inputs.len() == arguments.len())
         });
-        match given.get(STACK) {
-            // The callee owns everything up to its return address. Above it,
-            // it can change its arguments and whatever it has a pointer to.
-            Some(&At(sp)) => {
-                words.retain(|&at, v| at > sp && matches!(*v, Entry(register) if saved(register)))
-            }
-            _ => words.clear(),
-        }
+        // The callee owns everything up to its return address. Above it, it can
+        // change its arguments and whatever it has a pointer to.
+        words.keep(given.get(STACK).copied().unwrap_or(Other), self.anchor);
         for (n, &ty) in results.iter().enumerate() {
             let from = match linked {
                 Some(id) => (self.done.get(&id)).and_then(|same| *same.get(n)?),
@@ -242,10 +353,14 @@ impl Walk<'_> {
                     words = join(&left, &right);
                     b = next;
                 }
-                Exit::Branch { yes, no, .. } => {
-                    self.block(yes, words.clone());
-                    b = no;
-                }
+                Exit::Branch { condition, yes, no } => match self.get(*condition) {
+                    Number(0) => b = no,
+                    Number(_) => b = yes,
+                    _ => {
+                        self.block(yes, words.clone());
+                        b = no;
+                    }
+                },
                 Exit::Loop { initial, body } => {
                     self.repeat(initial, body, words);
                     break None;
@@ -277,11 +392,7 @@ impl Walk<'_> {
                     break Some((types, self.all(values), words));
                 }
                 Exit::Continue(values) => {
-                    let values = self.all(values);
-                    self.back = Some(match self.back.take() {
-                        None => (values, words),
-                        Some((old, kept)) => (list(&old, &values), join(&kept, &words)),
-                    });
+                    self.back.push((self.all(values), words));
                     break None;
                 }
                 Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
@@ -303,43 +414,92 @@ impl Walk<'_> {
     }
 
     /// The code after a loop is inside its body, so only the ways back count
-    /// for the state that the next pass starts with.
-    fn repeat(&mut self, initial: &[Value], body: &Block, mut words: Words) {
+    /// for the state that the next pass starts with. A loop over basic blocks
+    /// keeps one state for each block.
+    fn repeat(&mut self, initial: &[Value], body: &Block, words: Words) {
         let types: Vec<_> = (initial.iter())
             .map(|v| match v {
                 Value::Slot(n) => self.types[*n],
                 Value::Literal(ty, _) => *ty,
             })
             .collect();
-        let mut held = self.all(initial);
-        if self.depth >= NESTED {
-            held.fill(Near);
-            words.clear();
+        let mut start = (self.all(initial), words);
+        let limit = self.depth >= NESTED;
+        if limit {
+            start.0.fill(Near);
+            start.1.clear();
         }
         let outer = self.known.len();
-        let around = self.back.take();
-        let before = self.returns.clone();
+        let selector =
+            (initial.len().checked_sub(1)).filter(|n| !limit && selects(body, outer + n));
+        let block = |held: &[Known]| match selector.map(|n| held[n]) {
+            Some(Number(n)) => Some(n),
+            _ => None,
+        };
+        let around = std::mem::take(&mut self.back);
         self.depth += 1;
-        loop {
-            self.returns.clone_from(&before);
+        let mut states = BTreeMap::from([(block(&start.0), start.clone())]);
+        let mut work: BTreeSet<_> = states.keys().copied().collect();
+        while let Some(key) = work.pop_first() {
+            let (held, words) = states[&key].clone();
             for (&ty, &known) in types.iter().zip(&held) {
                 self.push(ty, known);
             }
-            self.block(body, words.clone());
+            self.block(body, words);
             self.truncate(outer);
-            let Some((values, left)) = self.back.take() else {
-                break;
-            };
-            // Each round loses at least one value, or is the last.
-            let next = (list(&held, &values), join(&words, &left));
-            if (&next.0, &next.1) == (&held, &words) {
-                break;
+            for (values, words) in std::mem::take(&mut self.back) {
+                let key = block(&values);
+                // Each round loses at least one value, or is the last.
+                let next = match states.get(&key) {
+                    None => (values, words),
+                    Some(old) => {
+                        let next = (list(&old.0, &values), join(&old.1, &words));
+                        if next == *old {
+                            continue;
+                        }
+                        next
+                    }
+                };
+                states.insert(key, next);
+                work.insert(key);
             }
-            (held, words) = next;
         }
         self.depth -= 1;
         self.back = around;
     }
+}
+
+/// Whether a loop starts by choosing its code from this slot.
+fn selects(body: &Block, slot: usize) -> bool {
+    matches!(body.exit, Exit::Branch { .. })
+        && matches!(
+            body.ops[..],
+            [Op::Binary(Binary::Eq | Binary::Ult, Value::Slot(n), Value::Literal(..))]
+                if n == slot
+        )
+        && numbered(body)
+}
+
+/// Whether every way back names the next block with a literal. A counter does
+/// not, and would give a state to each value it takes.
+fn numbered(body: &Block) -> bool {
+    let mut work = vec![body];
+    while let Some(b) = work.pop() {
+        match &b.exit {
+            Exit::Continue(values) => {
+                if !matches!(values.last(), Some(Value::Literal(..))) {
+                    return false;
+                }
+            }
+            Exit::Branch { yes, no, .. } => work.extend([&**yes, &**no]),
+            Exit::Join { next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
+                work.push(next);
+            }
+            // The ways back in there belong to that loop.
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Find the results of every function that always equal an entry register.
@@ -361,10 +521,11 @@ pub(super) fn find(functions: &BTreeMap<u32, Function>, fixed: &BTreeSet<u32>) -
             types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
             known,
             returns: None,
-            back: None,
+            back: Vec::new(),
             depth: 0,
+            anchor: None,
         };
-        walk.block(&f.body, Words::new());
+        walk.block(&f.body, Words::default());
         let same = walk.returns.unwrap_or_default();
         if same.iter().any(Option::is_some) {
             done.insert(id, same);
