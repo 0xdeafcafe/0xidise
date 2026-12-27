@@ -441,6 +441,10 @@ fn an_array_in_a_global_gives_its_element_to_what_an_index_reaches() {
     let arrays = "address\tstride\ttype\n00402000\t16\tItem\n00402004\t24\tCrate\n";
     owners.add_arrays(arrays).unwrap();
     assert_eq!(owners.types["Crate"].size, Some(24));
+    // An original name stands for the type it became.
+    let renamed = "address\tstride\ttype\n00402008\t64\ts_cart\n";
+    owners.add_arrays(renamed).unwrap();
+    assert_eq!(owners.arrays()[&0x402008], "Cart");
     let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
     let (profile, external) = (Profile::default(), Externals::default());
     let known = Facts::default();

@@ -461,14 +461,20 @@ impl Table {
                 .map_err(|_| fail(format!("invalid address {address:?}")))?;
             let stride = stride.parse::<u32>().ok().filter(|&n| n > 0);
             let stride = stride.ok_or_else(|| fail("invalid stride".into()))?;
-            if !identifier(ty, true) {
+            // The table can know the element under another name.
+            let original = self
+                .originals
+                .get(ty)
+                .filter(|_| !self.types.contains_key(ty));
+            let ty = original.cloned().unwrap_or_else(|| ty.to_owned());
+            if !identifier(&ty, true) {
                 return Err(fail(format!("invalid type {ty:?}")));
             }
-            let owner = self.types.entry(ty.into()).or_default();
+            let owner = self.types.entry(ty.clone()).or_default();
             if *owner.size.get_or_insert(stride) != stride {
                 return Err(fail(format!("{ty} is not {stride} bytes")));
             }
-            self.arrays.insert(at, ty.into());
+            self.arrays.insert(at, ty);
         }
         self.check()
     }
