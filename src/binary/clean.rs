@@ -461,6 +461,9 @@ pub fn clean(
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
     let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
+    // These are written for direct callers in Rust. A register that only a call
+    // by address could read is no result here.
+    batch.outside = calls::outside(&discovery, &batch, None);
     let mut export = Export::default();
     // Everything the wanted functions call.
     let mut tree = BTreeSet::new();

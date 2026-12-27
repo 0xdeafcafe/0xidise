@@ -99,6 +99,8 @@ pub struct Translation {
     pub native: crate::native::Native,
     /// Refused addresses inside exported functions, and which ones.
     pub covered: BTreeMap<u32, Vec<u32>>,
+    /// Table of what each register holds after a call. Only with host calls.
+    pub results: String,
     /// Input to the linker, if the profile asked to keep it.
     lifted: BTreeMap<u32, crate::ir::Function>,
 }
@@ -149,6 +151,9 @@ impl Translation {
             ("globals.tsv", self.regions.global_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
         ];
+        if !self.results.is_empty() {
+            reports.push(("results.tsv", self.results.clone()));
+        }
         if !self.covered.is_empty() {
             let mut rows = String::from("entry\treason\tfunctions\n");
             for (id, functions) in &self.covered {
@@ -728,6 +733,7 @@ fn translate_impl(
         extra_registers,
         stack_results,
         outside: _,
+        results,
     } = calls::lower(&discovery, profile, &slots, &image)?;
     let covered = regions::covered(&image, &discovery, &functions, &skipped);
     let regions = regions::measure(
@@ -865,6 +871,7 @@ fn translate_impl(
         facts,
         native: Default::default(),
         covered,
+        results,
         lifted,
     })
 }

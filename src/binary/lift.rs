@@ -1571,7 +1571,7 @@ fn width(bytes: usize) -> Result<Type> {
     }
 }
 
-fn index(r: Register) -> Result<usize> {
+pub(super) fn index(r: Register) -> Result<usize> {
     match r.full_register32() {
         Register::EAX => Ok(0),
         Register::ECX => Ok(1),

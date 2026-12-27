@@ -1122,6 +1122,38 @@ pub(super) fn results(b: &Block) -> Option<usize> {
     None
 }
 
+/// The input that each result equals at every return, if there is one.
+pub(super) fn unchanged_results(b: &Block) -> Vec<Option<usize>> {
+    let mut out: Option<Vec<Option<usize>>> = None;
+    // The same slot number means the entry value only below the input count.
+    let mut work = vec![b];
+    while let Some(b) = work.pop() {
+        match &b.exit {
+            Exit::Join { next, .. }
+            | Exit::Call { next, .. }
+            | Exit::CallMany { next, .. }
+            | Exit::Loop { body: next, .. } => work.push(next),
+            Exit::Branch { yes, no, .. } => work.extend([&**yes, &**no]),
+            Exit::ReturnMany { values, .. } => {
+                let input = |v: &Value| match *v {
+                    Value::Slot(n) if n < INPUTS.len() => Some(n),
+                    _ => None,
+                };
+                let found = values.iter().map(input);
+                out = Some(match out {
+                    None => found.collect(),
+                    Some(old) => (old.into_iter().zip(found))
+                        .map(|(a, b)| a.filter(|_| a == b))
+                        .collect(),
+                });
+            }
+            Exit::Return(_) | Exit::ReturnWithStack { .. } => return Vec::new(),
+            Exit::TailCall { .. } | Exit::Yield(_) | Exit::Continue(_) => {}
+        }
+    }
+    out.unwrap_or_default()
+}
+
 /// Remove results that no caller reads. `keep` has one flag per result.
 pub(super) fn drop_results(f: &mut Function, id: u32, keep: &BTreeMap<u32, Vec<bool>>) {
     if let Some(keep) = keep.get(&id) {
@@ -1636,7 +1668,7 @@ mod tests {
         let before = world(batch);
         let none = BTreeSet::new();
         if std::env::var_os("OXIDISE_RESULTS").is_some() {
-            calls::drop_results(batch, profile, &none, false).unwrap();
+            calls::drop_results(batch, profile, &none, false, &BTreeMap::new()).unwrap();
         } else {
             calls::recover_frames(batch, profile, &none, false).unwrap();
         }

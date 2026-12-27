@@ -14,6 +14,7 @@ The [workspace](#splitting-the-output) defaults to `<image-stem>-rust/` in the c
 | `candidates.tsv` | Why discovery picked each address and which instructions overlap it. |
 | `boundaries.tsv` | [Classify each start](#candidates) and show the instructions that support each interpretation. |
 | `entries.tsv` | Each candidate and its first failure. Follow `blocked_by` one callee at a time or jump to `root_blocker`. `checks_frame` and `checks_target` include checks in linked callees. |
+| `results.tsv` | What eax, ecx, edx, ebx, esi, edi, ebp and esp hold after each function: `returned` by the function, `unchanged`, `restored`, or `dropped_all_callers_known` with the number of direct callers. A proof of `restored` uses the two assumptions of `--recover-frames`. A register without a proof counts as `returned`. For esp, `restored` comes with the distance from the entry ESP to the ESP after `ret`, and `unproven` means that no single distance is known, as for a function that never returns or leaves by a jump to an unknown address. Written with `bridge_calls`. |
 | `covered.tsv` | Skipped addresses that no direct call reaches, with up to four exported functions that contain their code. Such an address is part of those functions, usually a branch target inside their frame. Written only if there are any. |
 | `view_fields.tsv` | Each recovered field, storage type, possible pointee, reader and writer entries, crates and static site counts. Crate memory maps link to the code. |
 | `matches.tsv` | [Reference suggestions](#matching-two-builds), including abstentions. |
@@ -189,7 +190,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.partial_cleanup` | `--partial-cleanup` bridges a callee using its known returns when it also has [an unknown exit](#guest-calls). If it has no return at all, each call shows its own cleanup. Off by default. |
 | `analysis.access_sites` | `--sites` writes `region_sites.tsv`, one row per guest memory access. It lifts each function a second time. Off by default. |
 | `analysis.replay_text` | `--replay-text` [runs the written Rust](#replaying-the-written-text) against the lifted functions and writes `text_replay.tsv`. Off by default. |
-| `analysis.drop_results` | `--drop-results` removes returned registers and XMM lanes that no caller reads. A function reached through a host call or from skipped code keeps all of them. An indirect caller must follow a calling convention and read only EAX, or EDX too with `EaxEdx`. Off by default. |
+| `analysis.drop_results` | `--drop-results` removes returned registers and XMM lanes that no caller reads. A function reached through a host call or from skipped code keeps all of them, and so does one whose address occurs anywhere in the image, since a call by address can read any register. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |

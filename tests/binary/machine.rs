@@ -1,6 +1,6 @@
 use super::*;
 
-const RAM: &str = r#"
+pub(super) const RAM: &str = r#"
 #[derive(Default)]
 struct Ram { data:std::collections::BTreeMap<u32,u32>, log:Vec<String>, fail:usize }
 impl Ram {

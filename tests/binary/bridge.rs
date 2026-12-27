@@ -548,3 +548,110 @@ fn empty_argument_group_needs_adjacent_receiver_evidence() {
     code.insert(2, 0x90);
     assert!(profiled(OPT_IN, &code, &[]).skipped.contains_key(&0x1000));
 }
+
+#[test]
+fn a_function_reached_by_address_returns_every_register_it_changes() {
+    // 1000: call [esi]; mov eax,edx; ret.  1020: mov edx,5; ret
+    let code = [0xff, 0x16, 0x8b, 0xc2, 0xc3];
+    let method = [0xba, 5, 0, 0, 0, 0xc3];
+    for drop in [false, true] {
+        let config = format!("{OPT_IN}\ndrop_results={drop}");
+        let profile = Profile::from_toml(&config).unwrap();
+        // A table in the data holds the address of the method.
+        let mut image = fixture(&[0x1020, 0x1020]);
+        image[0x100..0x105].copy_from_slice(&code);
+        image[0x120..0x126].copy_from_slice(&method);
+        let t = translate_with_profile(&image, &profile).unwrap();
+        assert_eq!(t.extra_registers[&0x1020], ["edx"]);
+        let method = &t.graph.functions[&0x1020];
+        assert_eq!(method.used_inputs, [0]);
+        let test = r#"
+fn main(){
+    let mut h=Hooks::with_log(Ram::default(),Vec::new());
+    h.memory.data.insert(0x80,0x1020);
+    h.bind_guest(0x1020,0,|_,call|{
+        let (eax,edx)=METHOD(call.registers.eax);
+        Ok(GuestRegisters{eax,edx,..call.registers})
+    });
+    assert_eq!(ROOT(1,2,3,4,0x100,6,0x80,8,&mut h),Ok(5));
+}"#
+        .replace("ROOT", &t.graph.functions[&0x1000].symbol)
+        .replace("METHOD", &method.symbol);
+        common::compile_and_run(
+            "by-address",
+            &(t.source_with_hooks() + machine::RAM + &test),
+        );
+
+        // call 1020; ret. Every caller is known, and none reads EDX.
+        let direct = caller(&[0xe8, 27, 0, 0, 0, 0xc3], &[0xba, 5, 0, 0, 0, 0xc3]);
+        let t = translate_with_profile(&direct, &profile).unwrap();
+        assert!(!t.extra_registers.contains_key(&0x1020));
+        // push 1020; pop ecx in front of the call: now the code passes it on.
+        let taken = caller(
+            &[0x68, 0x20, 0x10, 0, 0, 0x59, 0xe8, 21, 0, 0, 0, 0xc3],
+            &[0xba, 5, 0, 0, 0, 0xc3],
+        );
+        let t = translate_with_profile(&taken, &profile).unwrap();
+        assert_eq!(t.extra_registers[&0x1020], ["edx"]);
+    }
+}
+
+#[test]
+fn the_result_table_gives_a_proof_for_every_register_left_out() {
+    // 1000: call 1020; call [esi]; ret 8
+    // 1020: push esi; mov esi,1; mov edx,5; pop esi; ret
+    // 1040: push edi; mov edi,1; mov ecx,2; pop edi; ret 4
+    let mut image = fixture(&[0x1000, 0x1040]);
+    image[0x100..0x10a].copy_from_slice(&[0xe8, 27, 0, 0, 0, 0xff, 0x16, 0xc2, 8, 0]);
+    let direct = [0x56, 0xbe, 1, 0, 0, 0, 0xba, 5, 0, 0, 0, 0x5e, 0xc3];
+    image[0x120..0x120 + direct.len()].copy_from_slice(&direct);
+    let method = [0x57, 0xbf, 1, 0, 0, 0, 0xb9, 2, 0, 0, 0, 0x5f, 0xc2, 4, 0];
+    image[0x140..0x140 + method.len()].copy_from_slice(&method);
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let mut rows = t.results.lines();
+    assert_eq!(
+        rows.next().unwrap(),
+        "entry\tregister\tstatus\tcaller_count\tesp_delta_bytes"
+    );
+    let of = |entry: &str| -> Vec<String> {
+        (t.results.lines().filter_map(|row| row.strip_prefix(entry)))
+            .map(|row| row.trim_start_matches('\t').to_owned())
+            .collect()
+    };
+    // The address is in a table, so EDI needs its proof and ECX is returned.
+    assert_eq!(t.extra_registers[&0x1040], ["ecx"]);
+    assert_eq!(
+        of("00001040"),
+        [
+            "eax\treturned\t\t",
+            "ecx\treturned\t\t",
+            "edx\tunchanged\t\t",
+            "ebx\tunchanged\t\t",
+            "esi\tunchanged\t\t",
+            "edi\trestored\t\t",
+            "ebp\tunchanged\t\t",
+            "esp\trestored\t\t8",
+        ]
+    );
+    // One caller, which hands EDX and ESI to the host. A host call takes the
+    // whole register file, so both are read.
+    assert_eq!(of("00001020")[2], "edx\treturned\t\t");
+    assert_eq!(of("00001000")[7], "esp\trestored\t\t12");
+
+    // call 1020; ret. Nothing reads EDX here.
+    let t = profiled(
+        OPT_IN,
+        &[0xe8, 27, 0, 0, 0, 0xc3],
+        &[0xba, 5, 0, 0, 0, 0xc3],
+    );
+    assert!(
+        t.results
+            .contains("00001020\tedx\tdropped_all_callers_known\t1\t\n")
+    );
+    assert_eq!(t.results.lines().count(), 1 + 8 * t.graph.functions.len());
+    assert!(profiled("", &[0xc3], &[]).results.is_empty());
+    // jmp eax. The target decides what it removes.
+    let t = profiled(OPT_IN, &[0xff, 0xe0], &[]);
+    assert!(t.results.contains("00001000\tesp\tunproven\t\t\n"));
+}

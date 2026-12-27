@@ -126,6 +126,18 @@ impl<'a> Image<'a> {
             .filter(|s| addr - s.base < s.bytes.len() as u32)
     }
 
+    /// The given addresses that occur as a word anywhere in the file, at any
+    /// alignment. This finds pointers in data and constants in code. Some hits
+    /// are chance.
+    pub(super) fn mentioned(&self, addresses: impl Iterator<Item = u32>) -> BTreeSet<u32> {
+        let wanted: std::collections::HashSet<_> = addresses.collect();
+        (self.sections.iter())
+            .flat_map(|s| s.bytes.windows(4))
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .filter(|word| wanted.contains(word))
+            .collect()
+    }
+
     pub(super) fn seed(&mut self, addr: u32) -> bool {
         if self.section(addr).is_some_and(|s| s.code) {
             self.seeds.insert(addr);
