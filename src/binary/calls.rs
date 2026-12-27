@@ -60,6 +60,9 @@ pub(super) fn linker(
     if profile.analysis.early_exits {
         links = links.with_early_exits();
     }
+    if profile.analysis.plain_expressions {
+        links = links.with_plain_expressions();
+    }
     if profile.analysis.bridge_calls {
         links = links.with_word_calls();
         links.reserve_host_arity(12);

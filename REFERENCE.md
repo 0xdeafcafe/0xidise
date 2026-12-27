@@ -193,6 +193,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.replay_text` | `--replay-text` [runs the written Rust](#replaying-the-written-text) against the lifted functions and writes `text_replay.tsv`. Off by default. |
 | `analysis.drop_results` | `--drop-results` removes returned registers and XMM lanes that no caller reads. A function reached through a host call or from skipped code keeps all of them, and so does one whose address occurs anywhere in the image, since a call by address can read any register. Off by default. |
 | `analysis.early_exits` | `--early-exits` [breaks out of nested values and loops](#control-flow) early. Off by default. |
+| `analysis.plain_expressions` | `--plain-expressions` [leaves out](src/ir/emit/plain.rs) the mask and range check of a shift that cannot pass its width, double negations, and comparisons of two constants. Off by default. |
 | `analysis.name_by_rule` | `--name-by-rule` [names more locals](#project-layout) after globals, offsets, saved registers and counters. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |

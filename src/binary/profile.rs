@@ -83,6 +83,8 @@ pub struct Analysis {
     pub drop_results: bool,
     /// Break out of nested values and loops early.
     pub early_exits: bool,
+    /// Leave out masks, checks and negations that change nothing.
+    pub plain_expressions: bool,
     /// Name locals after fields, globals, saved registers and counters as well.
     pub name_by_rule: bool,
     /// Group related functions using the bundled island classifier.
@@ -130,6 +132,7 @@ impl Default for Analysis {
             recover_frames: false,
             drop_results: false,
             early_exits: false,
+            plain_expressions: false,
             name_by_rule: false,
             learned_islands: true,
             jump_tables: true,

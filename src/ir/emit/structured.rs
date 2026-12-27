@@ -126,7 +126,7 @@ pub(super) fn test(
                     view: None,
                 }
             } else {
-                expression(op, ty, access, |v| resolve(v, &local))
+                written(plan, op, ty, access, |v| resolve(v, &local))
             }
         } else {
             if op.has_effect() || matches!(op, Op::Select { .. }) {
@@ -147,7 +147,7 @@ pub(super) fn test(
                     return None;
                 }
             }
-            expression(op, plan.types[slot], access, |v| resolve(v, &local))
+            written(plan, op, plan.types[slot], access, |v| resolve(v, &local))
         };
         if matches!(op, Op::Load { .. }) && last_load.is_some_and(|last| index < last) {
             let prefix = if matches!(body.ops.get(index + 1),

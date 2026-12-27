@@ -874,3 +874,43 @@ fn a_call_that_two_arms_end_in_is_listed_once() {
     assert_eq!(oxidise::ir::check_project(&dir).unwrap().functions, 2);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_masked_shift_needs_no_range_check() {
+    use oxidise::ir::{
+        Binary::{And, Ne, Shl},
+        Cast, Type, Unary,
+        Value::Literal,
+    };
+    let shift = |width: Type, linker: Linker| {
+        let ops = vec![
+            Op::Binary(And, Slot(0), 31u32.into()),
+            Op::Cast(Cast::Truncate, Slot(1), Type::U8),
+            Op::Binary(And, Slot(2), Literal(Type::U8, 31)),
+            Op::Binary(Shl, Literal(width, 1), Slot(3)),
+            Op::Binary(Ne, Slot(4), Literal(width, 0)),
+            Op::Unary(Unary::Not, Slot(5)),
+            Op::Unary(Unary::Not, Slot(6)),
+            Op::Cast(Cast::ZeroExtend, Slot(7), Type::U32),
+        ];
+        let mut linker = linker;
+        let f = node(ops, Exit::Return(Slot(8)));
+        let graph = linker
+            .link_from([1], |_| Ok(Some((f.clone(), None))))
+            .unwrap();
+        graph.functions[&1].source.clone()
+    };
+    let usual = shift(Type::U32, Linker::default());
+    assert!(usual.contains(".unwrap_or(0)"), "{usual}");
+    let plain = || Linker::default().with_plain_expressions();
+    let short = shift(Type::U32, plain());
+    assert!(short.contains("1u32 << ("), "{short}");
+    assert!(short.contains(" & 31)"), "{short}");
+    assert!(
+        !short.contains("checked_shl") && !short.contains("!("),
+        "{short}"
+    );
+    // A count up to 31 can still pass the width of a word this narrow.
+    let narrow = shift(Type::U16, plain());
+    assert!(narrow.contains("checked_shl"), "{narrow}");
+}

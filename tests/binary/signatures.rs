@@ -54,8 +54,8 @@ fn translate_with(rows: &str) -> Translation {
     .unwrap()
 }
 
-const PLAIN: u64 = 0xa11a_8aee_1ff6_6164;
-const LEARNED: u64 = 0x8fa6_399c_c7ea_0f3e;
+const PLAIN: u64 = 0xf8b3_08cb_bcc7_979f;
+const LEARNED: u64 = 0xb137_0198_0dc4_eae1;
 
 const BUS: &str = r#"
 #[derive(Default, Clone, PartialEq, Debug)]
@@ -250,7 +250,7 @@ fn digest(dir: &std::path::Path, root: &std::path::Path, hash: &mut u64) {
 fn without_signatures_an_export_is_unchanged() {
     // Digests of the exports written without signatures. Update
     // them only with a deliberate change to the tool's own recovery.
-    // Last updated for lengths.tsv, its line in README.md and max_function_lines.
+    // Last updated for the plain_expressions line in profile.txt.
     for (config, expected) in [
         ("", PLAIN),
         ("[analysis]\nstructural_recovery=true", LEARNED),

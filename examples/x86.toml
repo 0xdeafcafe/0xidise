@@ -34,6 +34,7 @@ replay_text = false
 recover_frames = false
 drop_results = false
 early_exits = false
+plain_expressions = false
 name_by_rule = false
 learned_islands = true
 jump_tables = true

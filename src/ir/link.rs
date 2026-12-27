@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Linker {
     pub(super) learned_cleanup: bool,
     pub(super) early_exits: bool,
+    pub(super) plain: bool,
     pub(super) nested: bool,
     trace_views: bool,
     pub(super) structure: Option<std::sync::Arc<StringIndex>>,
@@ -236,6 +237,12 @@ impl Linker {
     /// Break out of blocks and loops as soon as the text allows it.
     pub fn with_early_exits(mut self) -> Self {
         self.early_exits = true;
+        self
+    }
+
+    /// Leave out masks, checks and negations that change nothing.
+    pub fn with_plain_expressions(mut self) -> Self {
+        self.plain = true;
         self
     }
 

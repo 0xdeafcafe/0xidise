@@ -3,6 +3,7 @@ mod epilogue;
 mod exits;
 mod flat;
 mod nest;
+mod plain;
 mod structured;
 use super::{validate::Plan, *};
 use std::collections::BTreeMap;
@@ -232,6 +233,13 @@ fn intrinsic(
             word(1)
         ),
     }
+}
+
+fn written(plan: &Plan, op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
+    plan.plain
+        .then(|| plain::simpler(op, ty, &get))
+        .flatten()
+        .unwrap_or_else(|| expression(op, ty, access, get))
 }
 
 fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) -> Expr {
@@ -680,7 +688,7 @@ fn inline_condition(
             scope.push(None);
             continue;
         }
-        let expr = expression(op, plan.types[i], access, |v| resolve(v, scope));
+        let expr = written(plan, op, plan.types[i], access, |v| resolve(v, scope));
         scope.push(Some(expr));
     }
     let test = resolve(condition, scope);
@@ -1551,7 +1559,7 @@ fn block(
                 view: None,
             }
         } else {
-            expression(op, ty, access, |v| resolve(v, &scope))
+            written(plan, op, ty, access, |v| resolve(v, &scope))
         };
         if load
             && let Some(transfer) = &plan.transfer

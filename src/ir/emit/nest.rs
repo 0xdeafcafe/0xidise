@@ -1042,6 +1042,9 @@ pub(super) fn negate(condition: &str) -> String {
     }
     match condition.strip_prefix('!') {
         Some(rest) if rest.chars().all(|c| c.is_alphanumeric() || c == '_') => rest.to_owned(),
+        Some(rest) if super::plain::enclosed(rest).is_some() => {
+            super::plain::enclosed(rest).unwrap().to_owned()
+        }
         _ => format!("!({condition})"),
     }
 }

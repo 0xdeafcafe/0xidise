@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 pub(super) struct Plan {
     pub learned_cleanup: bool,
     pub early_exits: bool,
+    pub plain: bool,
     pub nested: bool,
     pub structure: bool,
     pub lookups: std::collections::BTreeMap<usize, tables::Lookup>,
@@ -717,6 +718,7 @@ fn block(
     let mut plan = Plan {
         learned_cleanup: links.linker.learned_cleanup,
         early_exits: links.linker.early_exits,
+        plain: links.linker.plain,
         nested: links.linker.nested,
         structure: links.linker.structure.is_some(),
         lookups: Default::default(),
