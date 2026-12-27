@@ -5,7 +5,10 @@
 //!
 //! A type only names an address. It never changes which bytes are accessed.
 //! A value that might be something else stays untyped all the same.
-use super::*;
+use super::{
+    choices::{self, Content, Way},
+    *,
+};
 use crate::ir::blocks;
 use crate::owners::Table;
 use std::collections::HashMap;
@@ -377,6 +380,8 @@ pub(super) struct Flow {
     pub placed: BTreeSet<Base>,
     /// Record that the first result points to, by the function's symbol.
     declared: BTreeMap<u32, String>,
+    /// Ways that a function can take the parameters of its symbol.
+    ways: Vec<Vec<Way>>,
     /// Addresses of variables that the function being read passes on.
     locals: BTreeMap<i32, Base>,
     /// Words that this function loaded from a fixed address.
@@ -413,6 +418,13 @@ impl Flow {
             crate::signatures::Place::Register(i) => Node::Register(self.id, i),
             crate::signatures::Place::Stack(n) => Node::Stack(self.id, n),
         });
+    }
+
+    /// The symbol's parameters can be in several places.
+    pub fn choose(&mut self, ways: Vec<Way>) {
+        if !ways.is_empty() {
+            self.ways.push(ways);
+        }
     }
 
     /// Take the type of the first result from the function's symbol.
@@ -1530,6 +1542,8 @@ struct Solver<'a> {
     ends: Vec<u32>,
     /// Records that others hold somewhere inside.
     members: BTreeSet<&'a str>,
+    /// Parameters whose place the types that reach them decided.
+    settled: BTreeSet<u32>,
 }
 
 /// Give a pointer that a loop moves on the type of an element that is some
@@ -1628,6 +1642,46 @@ impl Solver<'_> {
         self.names.push(name.into());
         self.ids.insert(name.into(), id);
         id
+    }
+
+    /// Leave out the ways to take parameters that the types so far speak
+    /// against. Tells whether that gives another place a type.
+    fn arrange(
+        &mut self,
+        ways: &[Vec<Way>],
+        places: &HashMap<Node, u32>,
+        settled: &mut BTreeSet<u32>,
+        start: &mut [Fact],
+    ) -> bool {
+        let before = settled.len();
+        for ways in ways {
+            let found = choices::settled(ways, |node, held| {
+                let node = places[&node];
+                let fact = self.facts[node as usize].map(|f| f.0);
+                let fact = fact
+                    .filter(|ty| !self.weak[*ty as usize] && !private(&self.names[*ty as usize]));
+                match held {
+                    Content::Record(ty) => {
+                        let ty = self.name(ty);
+                        self.passes(node, ty)
+                            || fact.is_some_and(|fact| self.shared(fact, ty).is_none())
+                    }
+                    Content::Pointer => false,
+                    Content::Number => fact.is_some(),
+                }
+            });
+            for (node, ty) in found {
+                let (node, ty) = (places[&node], self.name(&ty));
+                if !self.blocked[node as usize]
+                    && start[node as usize].is_none()
+                    && settled.insert(node)
+                {
+                    start[node as usize] = Some((ty, true));
+                    self.fixed[node as usize] = !self.weak[ty as usize];
+                }
+            }
+        }
+        settled.len() != before
     }
 
     /// Whether the accesses through a node leave a record that others hold.
@@ -2346,6 +2400,7 @@ impl Solver<'_> {
                 Some(Dense::Element(..)) => "element",
                 Some(Dense::Within(..)) => "offset",
                 Some(Dense::Indexed(..)) => "global",
+                Some(Dense::Same(from, _)) if self.settled.contains(from) => "chosen",
                 Some(Dense::Same(from, _)) => match nodes[*from as usize] {
                     Node::Register(..) | Node::Stack(..) => "argument",
                     Node::Result(..) => "result",
@@ -2519,6 +2574,10 @@ impl Flow {
                 nodes.len() as u32 - 1
             })
         };
+        let ways = std::mem::take(&mut self.ways);
+        let places: HashMap<Node, u32> = (ways.iter().flatten().flatten())
+            .map(|(node, _)| (*node, dense(*node)))
+            .collect();
         let header = table.array_data().zip(table.array_step());
         let mut chosen = HashMap::new();
         let mut rules: Vec<Dense> = self
@@ -2630,6 +2689,7 @@ impl Flow {
             dependents: vec![Vec::new(); count],
             ends,
             members: table.members(),
+            settled: BTreeSet::new(),
         };
         for (n, rule) in rules.iter().enumerate() {
             let mut on = |node: u32| solver.dependents[node as usize].push(n as u32);
@@ -2661,6 +2721,7 @@ impl Flow {
             start[node as usize] = Some((ty, true));
             solver.fixed[node as usize] = sure && !solver.weak[ty as usize];
         }
+        let mut settled = BTreeSet::new();
         loop {
             // Blocking a node leaves facts that came from it, so start again
             // until a round blocks nothing.
@@ -2714,10 +2775,13 @@ impl Flow {
                     solver.blocked[at] = true;
                 }
             }
-            if stopped(&solver) == before {
+            if stopped(&solver) == before
+                && !solver.arrange(&ways, &places, &mut settled, &mut start)
+            {
                 break;
             }
         }
+        solver.settled = settled;
         let mut trace = solver.trace(&rules, &nodes, accessed);
         for base in elements.keys() {
             trace.rules.insert(*base, "array");

@@ -260,6 +260,40 @@ impl Contract {
         Some(notes.join(", "))
     }
 
+    /// Every way to take the parameters that the code allows, for the ones it
+    /// reads. A parameter without a place is one that the compiler left out.
+    /// Nothing if there are too many ways to list.
+    pub fn arrangements(&self, seen: &Evidence) -> Vec<Arrangement> {
+        let float = matches!(self.result, Shape::Float | Shape::Double);
+        let known = |p: &Parameter| p.shape.words().is_some();
+        if self.variadic
+            || self.aggregate
+            || float != seen.float_result
+            || !self.parameters.iter().all(known)
+        {
+            return Vec::new();
+        }
+        let Some(bytes) = seen.cleanup.filter(|n| n % 4 == 0) else {
+            return Vec::new();
+        };
+        let mut search = Arranger {
+            parameters: &self.parameters,
+            seen,
+            popped: (self.convention != Convention::Cdecl).then_some(u32::from(bytes) / 4),
+            free: seen.used_registers.iter().copied().collect(),
+            way: Vec::new(),
+            found: Vec::new(),
+        };
+        if search.popped.is_none() && bytes != 0 {
+            return Vec::new();
+        }
+        search.step(0, 1);
+        if search.found.len() > WAYS {
+            return Vec::new();
+        }
+        search.found
+    }
+
     fn compare(&mut self, seen: &Evidence) -> Result<(), (String, String)> {
         let callee_cleans = !self.variadic
             && matches!(
@@ -464,6 +498,64 @@ impl Contract {
 }
 
 /// Visit every ordering of a few registers.
+/// Ways to list before a function counts as undecided.
+const WAYS: usize = 4096;
+
+/// The parameters with a place, in declared order.
+pub type Arrangement = Vec<(Place, Shape)>;
+
+struct Arranger<'a> {
+    parameters: &'a [Parameter],
+    seen: &'a Evidence,
+    /// Stack words that every return pops, if the function pops its own.
+    popped: Option<u32>,
+    /// Registers that still need a parameter.
+    free: Vec<usize>,
+    way: Arrangement,
+    found: Vec<Arrangement>,
+}
+
+impl Arranger<'_> {
+    /// Place the parameters from the `n`th on. `word` is the next stack word.
+    fn step(&mut self, n: usize, word: u32) {
+        if self.free.len() > self.parameters.len() - n || self.found.len() > WAYS {
+            return;
+        }
+        let Some(p) = self.parameters.get(n) else {
+            let words = word - 1;
+            if self
+                .popped
+                .map_or(words >= self.seen.stack_words, |n| n == words)
+            {
+                self.found.push(self.way.clone());
+            }
+            return;
+        };
+        let address = matches!(p.shape, Shape::Handle(_));
+        let words = p.shape.words().unwrap_or(1);
+        if words == 1 && p.shape != Shape::Float {
+            for i in 0..self.free.len() {
+                if !address && self.seen.registers.contains(&self.free[i]) {
+                    continue;
+                }
+                let register = self.free.remove(i);
+                self.way.push((Place::Register(register), p.shape.clone()));
+                self.step(n + 1, word);
+                self.way.pop();
+                self.free.insert(i, register);
+            }
+        }
+        let mut taken = word..word + words;
+        let fits = self.popped.is_none_or(|popped| taken.end - 1 <= popped);
+        if fits && (address || !taken.any(|n| self.seen.addresses.contains(&n))) {
+            self.way.push((Place::Stack(word), p.shape.clone()));
+            self.step(n + 1, word + words);
+            self.way.pop();
+        }
+        self.step(n + 1, word);
+    }
+}
+
 fn permute(items: &[usize], visit: &mut impl FnMut(&[usize])) {
     fn step(items: &mut Vec<usize>, at: usize, visit: &mut impl FnMut(&[usize])) {
         if at == items.len() {
@@ -1371,6 +1463,27 @@ mod tests {
             ..seen
         };
         assert_eq!(c.relocate(&seen).unwrap(), "value in EAX, point in ESI");
+    }
+
+    #[test]
+    fn a_parameter_that_nobody_reads_can_be_missing() {
+        let method = "public: void __thiscall c_paint_set::tint(struct s_paint_place *, long)";
+        let seen = Evidence {
+            registers: [0].into(),
+            used_registers: [0].into(),
+            ..cleanup(4)
+        };
+        let ways = make(method).arrangements(&seen);
+        // `this` or the place in EAX, and one of the others on the stack.
+        assert_eq!(ways.len(), 4);
+        // A word that is used as an address is not the number.
+        let address = Evidence {
+            stack_words: 1,
+            addresses: [1].into(),
+            ..seen
+        };
+        assert_eq!(make(method).arrangements(&address).len(), 2);
+        assert!(make(method).arrangements(&cleanup(16)).is_empty());
     }
 
     #[test]

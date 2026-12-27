@@ -3,6 +3,7 @@
 use super::{validate::Plan, *};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+mod choices;
 mod flow;
 mod unnamed;
 mod walks;
@@ -1195,6 +1196,12 @@ pub(super) fn recover(
             .collect();
         if let Some(flow) = &mut evidence.flow {
             flow.enter(*id, &mut inputs);
+        }
+        if let (Some(symbols), Some(flow)) = (symbols, &mut evidence.flow) {
+            let ways = choices::ways(*id, &plan.arrangements, |shape| {
+                contracts::record_handle(shape, symbols).map(str::to_owned)
+            });
+            flow.choose(ways);
         }
         if let Some(symbols) = symbols
             && let Some(contract) = &plan.contract

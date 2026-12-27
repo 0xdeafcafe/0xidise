@@ -5,7 +5,7 @@ mod contract;
 mod parse;
 pub(crate) use contract::reserved_type;
 pub use contract::{
-    Access, Contract, Evidence, PRIMITIVES, Parameter, Place, REGISTERS, Shape, snake,
+    Access, Arrangement, Contract, Evidence, PRIMITIVES, Parameter, Place, REGISTERS, Shape, snake,
 };
 pub use parse::{Convention, Kind, Name, Signature, Type, parse};
 use std::collections::{BTreeMap, BTreeSet};

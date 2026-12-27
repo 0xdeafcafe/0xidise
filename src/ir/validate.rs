@@ -22,6 +22,8 @@ pub(super) struct Plan {
     /// Stack parameters of a signature that the code otherwise contradicts.
     /// They give types to addresses and change nothing in the emitted code.
     pub stack_words: Option<std::sync::Arc<crate::signatures::Contract>>,
+    /// Ways to take the declared parameters, if the code allows several.
+    pub arrangements: Vec<crate::signatures::Arrangement>,
     /// Inputs emitted with a shared handle type. Set on the root plan only.
     pub nominal: std::collections::BTreeMap<usize, String>,
     pub frame: Option<Frame>,
@@ -731,6 +733,7 @@ fn block(
         labels: Default::default(),
         contract: None,
         stack_words: None,
+        arrangements: Vec::new(),
         nominal: Default::default(),
         frame,
         uses: vec![0; types.len()],

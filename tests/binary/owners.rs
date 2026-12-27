@@ -1352,3 +1352,38 @@ fn a_callee_that_takes_the_first_member_does_not_type_the_whole_record() {
         assert_eq!(text.contains("00001000\tItem\t"), !whole, "{text}");
     }
 }
+
+#[test]
+fn what_callers_pass_decides_which_parameter_is_in_a_register() {
+    let mut image = caller(&[], &[]);
+    let code = [
+        0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+        0xff, 0x70, 4, // push [eax+4]
+        0xe8, 0x34, 0, 0, 0,    // call 1040
+        0xc3, // ret
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    let callee = [
+        0x8b, 0x48, 12, // mov ecx,[eax+12]
+        0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+        0x8b, 0x40, 8, // mov eax,[eax+8]
+        0xc2, 4, 0, // ret 4
+    ];
+    image[0x140..0x140 + callee.len()].copy_from_slice(&callee);
+    let owners = OWNERS.replace("Item\t\t", "Item\ts_item\t");
+    let owners = Some(owners::Table::from_tsv(&owners, FIELDS).unwrap());
+    // The item comes first, so the cart would be on the stack.
+    let text = "int __stdcall weigh(struct s_item *, struct s_cart *)";
+    let rows = format!("{ROWS}00001040\tshop\t?weigh\t{text}\n");
+    let signatures = Some(signatures::Table::from_tsv(&rows).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, owners, known);
+    let text = t.unwrap().graph.owners.unwrap().accesses_tsv();
+    for row in [
+        "00001040\tCart\t12\t4\tr\tchosen\n",
+        "00001040\tItem\t8\t4\tr\t",
+    ] {
+        assert!(text.contains(row), "{row}{text}");
+    }
+}
