@@ -709,3 +709,19 @@ fn a_function_reached_by_address_returns_lanes_that_its_callee_changes() {
         assert_eq!(t.extra_registers.contains_key(&0x1020), linked);
     }
 }
+
+#[test]
+fn a_start_inside_an_instruction_calls_nobody() {
+    // 1000: mov eax,1ae8h; add bl,al; call 1020; ret. From 1001 the same bytes
+    // read call 1020; ret, and a table points there. 1020: inc ecx; ret
+    let code = [0xb8, 0xe8, 0x1a, 0, 0, 0, 0xc3, 0xe8, 0x14, 0, 0, 0, 0xc3];
+    let mut image = fixture(&[0x1001, 0x1001]);
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x120..0x122].copy_from_slice(&[0x41, 0xc3]);
+    let key = "exclude_instruction_interiors=true";
+    let profile = Profile::from_toml(&format!("{OPT_IN}\n{key}")).unwrap();
+    let t = translate_with_profile(&image, &profile).unwrap();
+    assert!(t.skipped.contains_key(&0x1001));
+    let row = "00001020\tecx\tdropped_all_callers_known\t1\t\n";
+    assert!(t.results.contains(row), "{}", t.results);
+}
