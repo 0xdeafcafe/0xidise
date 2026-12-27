@@ -387,7 +387,7 @@ fn bound(s: &[Stmt]) -> BTreeSet<String> {
 }
 
 fn size(s: &[Stmt]) -> usize {
-    fn count(t: TokenStream) -> usize {
+    pub(super) fn count(t: TokenStream) -> usize {
         t.into_iter()
             .map(|t| match t {
                 TokenTree::Group(g) => 1 + count(g.stream()),
@@ -889,7 +889,7 @@ pub(super) fn names(t: &impl ToTokens, name: &str) -> bool {
     count(t.to_token_stream(), name) != 0
 }
 
-fn count(t: TokenStream, name: &str) -> usize {
+pub(super) fn count(t: TokenStream, name: &str) -> usize {
     t.into_iter()
         .map(|t| match t {
             TokenTree::Group(g) => count(g.stream(), name),

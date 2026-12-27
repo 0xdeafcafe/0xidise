@@ -4,7 +4,7 @@ mod depths;
 mod equations;
 mod recover;
 pub(super) mod replay;
-mod results;
+pub(super) mod results;
 pub(super) mod switch;
 pub(super) mod trail;
 mod vectors;
@@ -44,6 +44,9 @@ pub(super) struct Batch {
     pub results: String,
     /// The same for each vector lane.
     pub lanes: String,
+    /// With `tolerant`, functions whose results cannot be followed, and why.
+    pub failed: BTreeMap<u32, String>,
+    pub tolerant: bool,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -1121,6 +1124,23 @@ pub(super) fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -
     out
 }
 
+/// Give a function that is reported as failed a body that says nothing, but
+/// returns as many words, so that its callers still link.
+fn blank(batch: &mut Batch, id: u32) {
+    use crate::ir::{Block, Exit, Value};
+    let Some(f) = batch.functions.get_mut(&id) else {
+        return;
+    };
+    let more = batch.extra_registers.get(&id).map_or(0, Vec::len);
+    f.body = Block::returning(0u32.into());
+    if more != 0 {
+        f.body.exit = Exit::ReturnMany {
+            values: vec![Value::from(0u32); 1 + more],
+            pointer: None,
+        };
+    }
+}
+
 /// Drop the integer registers and vector lanes that no caller needs back. The
 /// `pinned` functions and those reached from outside keep every result, except
 /// the ones listed as `restored`.
@@ -1131,6 +1151,8 @@ pub(super) fn drop_results(
     closed: bool,
     restored: &Restored,
 ) -> Result<(), String> {
+    let failed: Vec<_> = batch.failed.keys().copied().collect();
+    failed.into_iter().for_each(|id| blank(batch, id));
     let order = super::regions::callee_first(&batch.functions);
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -1161,7 +1183,7 @@ pub(super) fn drop_results(
         let mut changed = false;
         for id in &order {
             let outputs = keep[id].clone();
-            links
+            let tracked = links
                 .track_results(
                     *id,
                     &batch.functions[id],
@@ -1174,7 +1196,18 @@ pub(super) fn drop_results(
                         }
                     },
                 )
-                .map_err(|e| format!("result analysis at {id:#x}: {e}"))?;
+                .map_err(|e| format!("result analysis at {id:#x}: {e}"));
+            match tracked {
+                Err(why) if batch.tolerant => {
+                    // The first reason is the one to know.
+                    if !batch.failed.contains_key(id) {
+                        batch.failed.insert(*id, why);
+                        blank(batch, *id);
+                        changed = true;
+                    }
+                }
+                tracked => _ = tracked?,
+            }
         }
         if !changed {
             break;

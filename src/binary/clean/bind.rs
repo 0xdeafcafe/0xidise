@@ -1,5 +1,8 @@
 //! Accesses to the guest's own objects become fields of owned types.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
 /// One field of a storage global, at its address in the image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Global {
@@ -51,6 +54,151 @@ pub fn globals(text: &str) -> Result<Vec<Global>, String> {
     Ok(out)
 }
 
+/// What owns the object that a field leads back from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parent {
+    pub owner: String,
+    /// The field of the owner that holds the object.
+    pub through: String,
+}
+
+/// Columns `type field owner through source`.
+pub fn parents(text: &str) -> Result<BTreeMap<(String, String), Parent>, String> {
+    let line = |(n, line): (usize, &str)| {
+        let f: Vec<_> = line.split('\t').collect();
+        let [ty, field, owner, through, ..] = f[..] else {
+            return Err(format!("parents.tsv line {}: too few columns", n + 2));
+        };
+        let parent = Parent {
+            owner: owner.into(),
+            through: through.into(),
+        };
+        Ok(((ty.into(), field.into()), parent))
+    };
+    text.lines().skip(1).enumerate().map(line).collect()
+}
+
+/// What a pointer field owns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Buffer {
+    /// The number or type it is a row of.
+    pub element: String,
+    /// How many there are, as an expression on the fields beside it.
+    pub length: String,
+}
+
+/// Columns `type field element length source`.
+pub fn buffers(text: &str) -> Result<BTreeMap<(String, String), Buffer>, String> {
+    let mut out = BTreeMap::new();
+    for (n, line) in text.lines().enumerate().skip(1) {
+        let bad = |why: &str| format!("buffers.tsv line {}: {why}", n + 1);
+        let f: Vec<_> = line.split('\t').collect();
+        let [ty, field, element, length, ..] = f[..] else {
+            return Err(bad("too few columns"));
+        };
+        if [ty, field, element, length].contains(&"") {
+            return Err(bad("empty column"));
+        }
+        let buffer = Buffer {
+            element: element.into(),
+            length: length.into(),
+        };
+        if out.insert((ty.into(), field.into()), buffer).is_some() {
+            return Err(bad("repeated field"));
+        }
+    }
+    Ok(out)
+}
+
+/// The rows that `arrays.tsv` stands for: `owners.tsv`, `fields.tsv` and
+/// `globals.tsv` without a header.
+///
+/// Each global there points to the header of an array. That header is one type
+/// for all of them in the original, with an untyped pointer to the elements.
+/// Here every array gets a header of its own that knows its element.
+#[derive(Default, Debug)]
+struct Arrays {
+    owners: String,
+    fields: String,
+    globals: String,
+    /// The size of an element, which each header has too.
+    constants: BTreeMap<(String, String), u32>,
+}
+
+/// The type in the original that every array header has.
+const HEADER: &str = "DataArray";
+
+impl Arrays {
+    fn new(arrays: &str, owners: &str, fields: &str, globals: &str) -> Result<Self, String> {
+        let (types, globals) = (columns(owners), columns(globals));
+        let header: Vec<_> = columns(fields)
+            .into_iter()
+            .filter(|f| f[0] == HEADER && f.len() >= 7)
+            .collect();
+        let size = types.iter().find(|t| t[0] == HEADER);
+        let size = size.and_then(|t| t.get(2)).map_or("", String::as_str);
+        let mut out = Self::default();
+        let mut named: BTreeSet<_> = types.iter().map(|t| t[0].clone()).collect();
+        if header.is_empty() {
+            return Ok(out);
+        }
+        for (n, row) in columns(arrays).iter().enumerate() {
+            let [address, stride, element, ..] = &row[..] else {
+                return Err(format!("arrays.tsv line {}: too few columns", n + 2));
+            };
+            // A row of its own says more.
+            if globals.iter().any(|g| g[0] == *address) {
+                continue;
+            }
+            // The table can know the element under another name.
+            let own = types.iter().find(|t| t[0] == *element);
+            let own = own.or_else(|| types.iter().find(|t| t.get(1) == Some(element)));
+            let element = own.map_or(element, |t| &t[0]);
+            if named.insert(element.clone()) {
+                _ = writeln!(out.owners, "{element}\t{element}\t{stride}\t\t\tarrays.tsv");
+            }
+            let short = element.strip_suffix("Datum").unwrap_or(element);
+            let mut array = format!("{short}Array");
+            // Two arrays can hold the same type.
+            if !named.insert(array.clone()) {
+                array = format!("{array}{address}");
+                named.insert(array.clone());
+            }
+            _ = writeln!(out.owners, "{array}\t{array}\t{size}\t\t\tarrays.tsv");
+            _ = writeln!(out.owners, "{array}Root\t{array}Root\t4\t\t\tarrays.tsv");
+            let size_of_one = stride
+                .parse()
+                .map_err(|_| format!("arrays.tsv line {}: invalid stride", n + 2))?;
+            out.constants
+                .insert((array.clone(), "element_size".into()), size_of_one);
+            for f in &header {
+                let to = if f[1] == "data" { element } else { &f[5] };
+                _ = writeln!(
+                    out.fields,
+                    "{array}\t{}\t{}\t{}\t{}\t{to}\tarrays.tsv",
+                    f[1], f[2], f[3], f[4]
+                );
+            }
+            _ = writeln!(
+                out.fields,
+                "{array}Root\tvalue\t0\t4\tu32\t{array}\tarrays.tsv"
+            );
+            _ = writeln!(
+                out.globals,
+                "{address}\t4\t{array}Root\tvalue\tpointer\t\t\t{array}\tarrays.tsv"
+            );
+        }
+        Ok(out)
+    }
+}
+
+impl Global {
+    /// Whether an address lies in it.
+    pub fn holds(&self, address: u32) -> bool {
+        address.wrapping_sub(self.address) < self.bytes
+    }
+}
+
 impl super::Binding {
     /// `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv` in `dir`.
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
@@ -62,14 +210,48 @@ impl super::Binding {
             true => read(name),
             false => Ok(String::new()),
         };
+        let text = ends(read("globals.tsv")?);
+        let arrays = Arrays::new(
+            &optional("arrays.tsv")?,
+            &read("owners.tsv")?,
+            &read("fields.tsv")?,
+            &text,
+        )?;
+        let table = crate::owners::Table::load_with(
+            dir,
+            [&arrays.owners, &arrays.fields, &arrays.globals],
+        )?;
+        let globals = globals(&(text + &arrays.globals))?;
+        let mut methods = super::methods::from_tsv(&read("methods.tsv")?)?;
+        let mut closed = super::closed::Closed::from_tsv(
+            &optional("implementations.tsv")?,
+            &optional("loans.tsv")?,
+            &optional("payloads.tsv")?,
+            &mut methods,
+        )?;
+        closed.hold(&table, &globals);
         Ok(Self {
-            owners: crate::owners::Table::load(dir)?,
-            globals: globals(&read("globals.tsv")?)?,
-            methods: super::methods::from_tsv(&read("methods.tsv")?)?,
+            owners: table,
+            globals,
+            constants: arrays.constants,
+            methods,
+            closed,
             inputs: inputs("params.tsv", &optional("params.tsv")?)?,
             names: inputs("names.tsv", &optional("names.tsv")?)?,
+            results: results(&optional("door-returns.tsv")?)?,
+            buffers: buffers(&optional("buffers.tsv")?)?,
+            parents: parents(&optional("parents.tsv")?)?,
+            positions: rows(&optional("positions.tsv")?)
+                .map(|(ty, field, buffer)| ((ty.into(), field.into()), buffer.into()))
+                .collect(),
+            tree: super::tree::Tree::from_tsv(
+                &optional("places.tsv")?,
+                &optional("views.tsv")?,
+                &optional("types.tsv")?,
+                &optional("bundles.tsv")?,
+            )?,
             variants: {
-                let mut out = std::collections::BTreeMap::<String, Vec<String>>::new();
+                let mut out = BTreeMap::<String, Vec<String>>::new();
                 for (union, variant, _) in rows(&optional("variants.tsv")?) {
                     out.entry(union.into()).or_default().push(variant.into());
                 }
@@ -77,6 +259,31 @@ impl super::Binding {
             },
         })
     }
+}
+
+/// Columns `entry result source`, with the register that holds the result.
+fn results(text: &str) -> Result<BTreeMap<u32, u8>, String> {
+    rows(text)
+        .map(|(entry, register, _)| {
+            let bits = match register {
+                "eax" => 32,
+                "ax" => 16,
+                "al" => 8,
+                _ => return Err(format!("door-returns.tsv: {entry} returns {register:?}")),
+            };
+            let entry = u32::from_str_radix(entry, 16)
+                .map_err(|_| format!("door-returns.tsv: {entry} is not an entry"))?;
+            Ok((entry, bits))
+        })
+        .collect()
+}
+
+/// More lines can follow.
+fn ends(mut text: String) -> String {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
 }
 
 /// Columns `entry input`, then a type or name.
@@ -93,6 +300,14 @@ fn inputs(
     Ok(out)
 }
 
+/// All columns of each line below the header.
+pub(super) fn columns(text: &str) -> Vec<Vec<String>> {
+    let lines = text.lines().skip(1);
+    lines
+        .map(|line| line.split('\t').map(str::to_owned).collect())
+        .collect()
+}
+
 /// The first three columns below the header.
 fn rows(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
     text.lines().skip(1).map(|line| {
@@ -100,4 +315,58 @@ fn rows(text: &str) -> impl Iterator<Item = (&str, &str, &str)> {
         let mut next = || f.next().unwrap_or_default();
         (next(), next(), next())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWNERS: &str = "type\toriginal\tsize\tcrate\tside\tsource\nDataArray\ts_data_array\t76\t\t\t\nUnit\tUnitDatum\t12\t\t\t\n";
+    const FIELDS: &str = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\nDataArray\tcount\t56\t4\ti32\t\t\nDataArray\tdata\t68\t4\tu32\t\t\n";
+    const GLOBALS: &str = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00000300\t4\tOther\tvalue\tpointer\t\t\tUnit\t\n";
+
+    #[test]
+    fn each_array_gets_a_header_that_knows_its_element() {
+        let rows = "address\tstride\ttype\n00000100\t12\tUnitDatum\n00000200\t8\tDoorDatum\n00000300\t12\tUnitDatum\n00000400\t12\tUnitDatum\n";
+        let out = Arrays::new(rows, OWNERS, FIELDS, GLOBALS).unwrap();
+        // The element goes by the name that the table has for it.
+        assert!(out.fields.contains("UnitArray\tdata\t68\t4\tu32\tUnit\t"));
+        assert!(out.fields.contains("UnitArray\tcount\t56\t4\ti32\t\t"));
+        assert!(out.owners.contains("UnitArray\tUnitArray\t76\t"));
+        // One that the table lacks is declared with its size only.
+        assert!(out.owners.contains("DoorDatum\tDoorDatum\t8\t"));
+        assert!(
+            out.fields
+                .contains("DoorArray\tdata\t68\t4\tu32\tDoorDatum\t")
+        );
+        // A global with a row of its own keeps it. A second array has its own name.
+        assert!(!out.globals.contains("00000300"));
+        assert!(out.globals.contains("00000400\t4\tUnitArray00000400Root\t"));
+        let table = crate::owners::Table::from_tsv(
+            &(OWNERS.to_owned() + &out.owners),
+            &(FIELDS.to_owned() + &out.fields),
+        )
+        .unwrap();
+        assert!(table.types.contains_key("DoorArray"));
+        assert_eq!(
+            globals(&(GLOBALS.to_owned() + &out.globals)).unwrap().len(),
+            4
+        );
+    }
+
+    #[test]
+    fn a_result_names_a_register() {
+        let text = "entry\tresult\tsource\n00000100\teax\ta\n00000200\tal\tb\n";
+        assert_eq!(results(text).unwrap(), [(0x100, 32), (0x200, 8)].into());
+        // An unknown result is no result.
+        assert!(results("entry\tresult\tsource\n00000100\t\ta\n").is_err());
+    }
+
+    #[test]
+    fn without_a_header_type_nothing_is_added() {
+        let rows = "address\tstride\ttype\n00000100\t12\tUnitDatum\n";
+        let none = FIELDS.replace("DataArray", "Other");
+        let out = Arrays::new(rows, OWNERS, &none, GLOBALS).unwrap();
+        assert!(out.globals.is_empty() && out.owners.is_empty());
+    }
 }

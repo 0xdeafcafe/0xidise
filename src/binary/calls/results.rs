@@ -18,7 +18,7 @@ pub(super) struct Body {
 }
 
 /// Functions that code nobody decoded may call directly.
-pub(super) fn called_from_unknown_code(
+pub(in crate::binary) fn called_from_unknown_code(
     d: &Discovery,
     image: &Image<'_>,
     batch: &Batch,

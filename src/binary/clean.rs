@@ -3,30 +3,45 @@
 //! refused with a reason.
 mod absent;
 pub mod bind;
+pub mod closed;
 mod context;
 mod declared;
 mod emit;
+mod fixed;
 mod flags;
 mod floats;
 mod flow;
 mod group;
 mod handles;
+mod hoist;
 mod idioms;
 mod kinds;
+pub mod layout;
 mod names;
+mod options;
 mod own;
+pub mod pass;
+mod prepare;
 mod read;
+mod runs;
 mod surface;
+pub mod survey;
 mod tidy;
 mod total;
+pub mod tree;
 mod words;
 use super::image::Image;
 use super::lift::INPUTS;
+use super::methods::passed::{self, Passed};
 use super::{Externals, Profile, STACK, calls, frames, methods, regions, shape};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Symbols, Type, Value};
 use crate::signatures::{Contract, Place, Shape, Table};
+use iced_x86::FlowControl;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// How far up a chain of calls an argument is followed.
+const ROUNDS: usize = 4;
 
 pub struct Clean {
     pub entry: u32,
@@ -41,19 +56,36 @@ pub struct Clean {
     /// Bit patterns that became a call or test. Both forms were compared on
     /// every word.
     pub idioms: Vec<&'static str>,
+    /// It is a method in a file that [Export::extra] has whole.
+    pub placed: bool,
 }
 
 /// What the guest's own objects are, so accesses to them become fields.
+#[derive(Default)]
 pub struct Binding {
     pub owners: crate::owners::Table,
     pub globals: Vec<bind::Global>,
     pub methods: methods::Methods,
     /// Type a pointer input leads to, by entry and lifted name.
     pub inputs: BTreeMap<(u32, String), String>,
+    /// Bits of the one integer that a function without a signature returns.
+    pub results: BTreeMap<u32, u8>,
     /// Names for inputs that nothing in the code explains.
     pub names: BTreeMap<(u32, String), String>,
     /// What a pointer to one of several types may lead to.
     pub variants: BTreeMap<String, Vec<String>>,
+    /// Pointer fields that own a run-time buffer.
+    pub buffers: BTreeMap<(String, String), bind::Buffer>,
+    /// Pointer fields that lead into the buffer of a field beside them.
+    pub positions: BTreeMap<(String, String), String>,
+    /// Number fields that hold the same in every object.
+    pub constants: BTreeMap<(String, String), u32>,
+    /// Pointer fields that lead back to what owns the object.
+    pub parents: BTreeMap<(String, String), bind::Parent>,
+    /// Objects whose tables of functions are all known.
+    pub closed: closed::Closed,
+    /// Types, files and names for the finished functions.
+    pub tree: tree::Tree,
 }
 
 #[derive(Default)]
@@ -321,6 +353,126 @@ fn narrow_inputs(f: &mut Function, kinds: &[(usize, Scalar)]) {
     f.body.ops = ops;
 }
 
+/// What a function still needs its frame for, in the order of how much it
+/// takes to do without.
+fn frame_use(f: &Function) -> String {
+    // The input that holds ESP.
+    const POINTER: usize = 4;
+    // The distance from the entry stack pointer, or none if it is computed.
+    type Slots = Vec<Option<Option<i32>>>;
+    fn walk(b: &Block, slots: &mut Slots, note: &mut dyn FnMut(usize, String)) {
+        let at = |slots: &Slots, v: Value| match v {
+            Value::Slot(i) => slots[i],
+            Value::Literal(..) => None,
+        };
+        for op in &b.ops {
+            let kind = match *op {
+                Op::Binary(which @ (Binary::Add | Binary::Sub), x, y) => {
+                    match (at(slots, x), at(slots, y), y) {
+                        (Some(Some(from)), _, Value::Literal(_, by)) => Some(Some(match which {
+                            Binary::Add => from.wrapping_add(by as i32),
+                            _ => from.wrapping_sub(by as i32),
+                        })),
+                        (None, None, _) => None,
+                        _ => {
+                            note(1, "indexes its frame".into());
+                            Some(None)
+                        }
+                    }
+                }
+                Op::Load { address, .. } => {
+                    if at(slots, address).is_some() {
+                        note(5, "keeps a slot of its frame in memory".into());
+                    }
+                    None
+                }
+                Op::Store { address, value } => {
+                    if at(slots, value).is_some() {
+                        note(2, "stores the address of a local".into());
+                    }
+                    if at(slots, address).is_some() {
+                        note(5, "keeps a slot of its frame in memory".into());
+                    }
+                    None
+                }
+                mut op => {
+                    let mut any = false;
+                    op.map_values(&mut |v| {
+                        any |= at(slots, v).is_some();
+                        v
+                    });
+                    if any {
+                        note(3, "computes with the address of a local".into());
+                    }
+                    any.then_some(None)
+                }
+            };
+            if op.produces_value() {
+                slots.push(kind);
+            }
+        }
+        let inner = slots.len();
+        let go =
+            |b: &Block, extra: usize, slots: &mut Slots, note: &mut dyn FnMut(usize, String)| {
+                slots.resize(inner + extra, None);
+                walk(b, slots, note);
+                slots.truncate(inner);
+            };
+        match &b.exit {
+            Exit::Join { yes, no, next, .. } => {
+                go(yes, 0, slots, note);
+                go(no, 0, slots, note);
+                go(next, b.exit.child_slots(), slots, note);
+            }
+            Exit::Branch { yes, no, .. } => {
+                go(yes, 0, slots, note);
+                go(no, 0, slots, note);
+            }
+            Exit::Loop { initial, body } => {
+                slots.extend(initial.iter().map(|&v| at(slots, v)).collect::<Vec<_>>());
+                walk(body, slots, note);
+                slots.truncate(inner);
+            }
+            Exit::Call {
+                target, arguments, ..
+            }
+            | Exit::CallMany {
+                target, arguments, ..
+            } => {
+                let id = match *target {
+                    Value::Literal(_, id) => id as u32,
+                    Value::Slot(_) => 0,
+                };
+                for (n, &v) in arguments.iter().enumerate() {
+                    if at(slots, v).is_none() {
+                        continue;
+                    }
+                    if n == POINTER {
+                        note(4, format!("shares its frame with {id:08x}"));
+                    } else {
+                        note(0, format!("passes the address of a local to {id:08x}"));
+                    }
+                }
+                let (Exit::Call { next, .. } | Exit::CallMany { next, .. }) = &b.exit else {
+                    unreachable!()
+                };
+                go(next, b.exit.child_slots(), slots, note);
+            }
+            _ => {}
+        }
+    }
+    let mut best: Option<(usize, String)> = None;
+    let mut slots = vec![None; f.inputs.len()];
+    slots[POINTER] = Some(Some(0));
+    walk(&f.body, &mut slots, &mut |rank, why| {
+        if best.as_ref().is_none_or(|b| rank < b.0) {
+            best = Some((rank, why));
+        }
+    });
+    let why = best.map_or("moves it".to_owned(), |b| b.1);
+    format!("uses the stack pointer: {why}")
+}
+
 fn interface(
     f: &Function,
     names: &[&'static str],
@@ -445,25 +597,46 @@ fn plain_name(name: &str, entry: u32) -> String {
         .to_owned()
 }
 
-/// The wanted entries and every entry their code names, directly or not. An
-/// entry's code runs up to the next entry, and may jump to a later one.
+/// The entries that the code of a function calls or jumps to. Another entry can
+/// lie inside its body, so its code does not end at the next one.
+fn near(d: &super::discover::Discovery, id: u32) -> BTreeSet<u32> {
+    let end = d.entries.range(id + 1..).next().copied();
+    // Cases of a switch are not followed, but mostly lie before the next entry.
+    let listed = d.code.range(id..end.unwrap_or(u32::MAX));
+    let mut work: Vec<u32> = listed.map(|(&at, _)| at).collect();
+    let (mut seen, mut out) = (BTreeSet::new(), BTreeSet::new());
+    while let Some(at) = work.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        let Some(i) = d.code.get(&at) else { continue };
+        let to = i.near_branch_target() as u32;
+        let flow = i.flow_control();
+        if d.entries.contains(&to) {
+            out.insert(to);
+        } else if to != 0 && flow != FlowControl::Call {
+            work.push(to);
+        }
+        let ends = [
+            FlowControl::UnconditionalBranch,
+            FlowControl::IndirectBranch,
+            FlowControl::Return,
+            FlowControl::Exception,
+        ];
+        if !ends.contains(&flow) {
+            work.push(i.next_ip() as u32);
+        }
+    }
+    out
+}
+
+/// The wanted entries and every entry their code names, directly or not.
 fn reached(d: &super::discover::Discovery, wanted: &BTreeSet<u32>) -> BTreeSet<u32> {
     let mut seen = BTreeSet::new();
     let mut work: Vec<_> = wanted.iter().copied().collect();
     while let Some(id) = work.pop() {
-        if !d.entries.contains(&id) || !seen.insert(id) {
-            continue;
-        }
-        let end = d
-            .entries
-            .range(id + 1..)
-            .next()
-            .copied()
-            .unwrap_or(u32::MAX);
-        for i in d.code.range(id..end).map(|(_, i)| i) {
-            if i.near_branch_target() != 0 {
-                work.push(i.near_branch_target() as u32);
-            }
+        if d.entries.contains(&id) && seen.insert(id) {
+            work.extend(near(d, id));
         }
     }
     seen
@@ -477,14 +650,104 @@ pub fn clean(
     names: &BTreeMap<u32, String>,
     binding: Option<&Binding>,
 ) -> Result<Export, String> {
+    run(bytes, entries, profile, signatures, names, binding, None)
+}
+
+/// Direct calls and jumps between the known functions.
+fn direct(d: &super::discover::Discovery) -> BTreeMap<u32, BTreeSet<u32>> {
+    let calls = |&id: &u32| {
+        let mut to = near(d, id);
+        to.remove(&id);
+        (id, to)
+    };
+    d.entries.iter().map(calls).collect()
+}
+
+/// A body with the inputs of a function whose result says nothing.
+fn stand_in(f: &Function) -> Function {
+    let address = Value::Literal(Type::U32, 4);
+    Function {
+        inputs: f.inputs.clone(),
+        body: Block {
+            ops: vec![Op::Load {
+                address,
+                ty: Type::U32,
+            }],
+            exit: Exit::Return(Value::Slot(f.inputs.len())),
+        },
+    }
+}
+
+/// Like [clean], but only find out what keeps each function from it. Nothing
+/// that goes wrong with one function ends it. `survey` has the functions to
+/// report on, and comes back filled.
+pub fn survey(
+    bytes: &[u8],
+    profile: &Profile,
+    signatures: Option<Table>,
+    names: &BTreeMap<u32, String>,
+    binding: &Binding,
+    survey: &mut survey::Survey,
+) -> Result<(), String> {
+    let entries = survey.wanted.clone();
+    let all = Some(survey);
+    run(
+        bytes,
+        &entries,
+        profile,
+        signatures,
+        names,
+        Some(binding),
+        all,
+    )
+    .map(|_| ())
+}
+
+/// Give `run` the bytes of the image that nothing in the program can change.
+pub fn constants<T>(
+    bytes: &[u8],
+    profile: &Profile,
+    run: impl FnOnce(&pass::Word) -> T,
+) -> Result<T, String> {
+    let image = Image::parse(bytes)?;
+    let discovery = image.discover(&profile.analysis)?;
+    let fixed = fixed::Fixed::new(&image, &discovery);
+    Ok(run(&|at, size| {
+        let ty = match size {
+            1 => Type::U8,
+            2 => Type::U16,
+            4 => Type::U32,
+            _ => return None,
+        };
+        fixed.number(at, ty)
+    }))
+}
+
+fn run(
+    bytes: &[u8],
+    entries: &BTreeSet<u32>,
+    profile: &Profile,
+    signatures: Option<Table>,
+    names: &BTreeMap<u32, String>,
+    binding: Option<&Binding>,
+    mut survey: Option<&mut survey::Survey>,
+) -> Result<Export, String> {
     let mut image = Image::parse(bytes)?;
-    for &id in entries {
+    let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
+    let entries_and_tables: BTreeSet<u32> = entries.iter().copied().chain(closed.entries()).collect();
+    for &id in &entries_and_tables {
         image.seed(id);
     }
     let slots = Externals::default().resolve(&image, profile)?;
     let mut discovery = image.discover(&profile.analysis)?;
+    if let Some(survey) = &mut survey {
+        survey.calls = direct(&discovery);
+        for &id in entries {
+            survey.calls.entry(id).or_default();
+        }
+    }
     if binding.is_some() {
-        discovery.entries = reached(&discovery, entries);
+        discovery.entries = reached(&discovery, &entries_and_tables);
     }
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
@@ -492,6 +755,26 @@ pub fn clean(
     // These are written for direct callers in Rust. A register that only a call
     // by address could read is no result here.
     batch.outside = calls::outside(&discovery, &batch, None);
+    if let Some(binding) = binding
+        && !closed.is_empty()
+    {
+        closed.check(&image, &discovery, &binding.globals)?;
+        let results = batch.extra_registers.iter();
+        let results = results.map(|(&id, names)| (id, 1 + names.len())).collect();
+        for id in closed.settle(&mut batch.functions, &results)? {
+            batch.extra_registers.insert(id, Vec::new());
+        }
+    }
+    if let Some(survey) = &mut survey {
+        batch.tolerant = true;
+        let named = image.mentioned(entries.iter().copied());
+        let unknown = calls::results::called_from_unknown_code(&discovery, &image, &batch);
+        survey.roots = (unknown.into_iter())
+            .map(|id| (id, "called from code that is not decoded"))
+            .chain(named.into_iter().map(|id| (id, "address in the image")))
+            .filter(|(id, _)| entries.contains(id))
+            .collect();
+    }
     let mut export = Export::default();
     // Everything the wanted functions call.
     let mut tree = BTreeSet::new();
@@ -501,6 +784,17 @@ pub fn clean(
             && tree.insert(id)
         {
             regions::callees(&f.body, &batch.functions, &mut work);
+            // The rules below can turn a call in host form into a plain one.
+            if binding.is_some() {
+                work.extend(regions::targets(&f.body));
+            }
+        }
+    }
+    if let Some(survey) = &mut survey {
+        for (&id, f) in &batch.functions {
+            let mut to = regions::targets(&f.body);
+            to.remove(&id);
+            survey.calls.entry(id).or_default().extend(to);
         }
     }
     // Check the symbols against the original frame accesses.
@@ -521,17 +815,30 @@ pub fn clean(
             signatures: Some(Arc::new(table.clone())),
             ..Symbols::default()
         };
-        let mut functions: BTreeMap<_, _> = tree
-            .iter()
-            .map(|id| (*id, batch.functions[id].clone()))
-            .collect();
-        let graph = calls::linker(&lowering, &batch.host_reasons, &batch.stack_results)
-            .with_symbols(symbols)
-            .link_named(tree.iter().copied(), |id| {
-                let layout = (!batch.stack_results.contains(&id)).then_some(STACK);
-                Ok(functions.remove(&id).map(|f| (f, layout)))
-            })
-            .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
+        let mut left = tree.clone();
+        let graph = loop {
+            let mut functions: BTreeMap<_, _> = left
+                .iter()
+                .map(|id| (*id, batch.functions[id].clone()))
+                .collect();
+            let linked = calls::linker(&lowering, &batch.host_reasons, &batch.stack_results)
+                .with_symbols(symbols.clone())
+                .link_named(left.iter().copied(), |id| {
+                    let layout = (!batch.stack_results.contains(&id)).then_some(STACK);
+                    Ok(functions.remove(&id).map(|f| (f, layout)))
+                });
+            match linked {
+                Ok(graph) => break graph,
+                Err((id, e)) => {
+                    let why = format!("link at {id:#x}: {e}");
+                    if survey.is_none() || !left.remove(&id) {
+                        return Err(why);
+                    }
+                    // Its symbol stays unchecked.
+                    batch.failed.insert(id, why);
+                }
+            }
+        };
         contracts = graph.contracts;
     }
     let shared: BTreeSet<u32> = batch.stack_results.clone();
@@ -542,8 +849,14 @@ pub fn clean(
         .filter_map(|id| Some((*id, helper(names.get(id)?)?)))
         .collect();
     let declared = |id: &u32| {
-        let c = signatures.as_ref()?.contracts.get(id)?;
-        Some(Scalar::new(&c.result))
+        let table = signatures.as_ref();
+        if let Some(c) = table.and_then(|t| t.contracts.get(id)) {
+            return Some(Scalar::new(&c.result));
+        }
+        // A caller that reads another register after all is refused below.
+        let bits = *binding?.results.get(id)?;
+        let signed = false;
+        Some(Some(Scalar::Integer { bits, signed }))
     };
     let mut pinned: BTreeSet<_> = helpers.keys().copied().collect();
     pinned.extend(tree.iter().filter(|id| {
@@ -551,10 +864,14 @@ pub fn clean(
             .flatten()
             .is_some_and(|result| result.words() == 2)
     }));
-    let mut outs = methods::Outs::new();
+    let mut passed = Passed::new();
     if let Some(binding) = binding {
         // Callers outside the tree would still expect today's interface.
         batch.functions.retain(|id, _| tree.contains(id));
+        let constants = fixed::Fixed::new(&image, &discovery);
+        for f in batch.functions.values_mut() {
+            constants.fold(f);
+        }
         let directs: methods::Directs = batch
             .functions
             .iter()
@@ -579,10 +896,10 @@ pub fn clean(
             .map(|((from, _), _)| *from)
             .collect();
         let none = methods::Directs::new();
-        let rewrite = |batch: &mut calls::Batch, outs: &methods::Outs| {
+        let rewrite = |batch: &mut calls::Batch, passed: &Passed| {
             for (id, f) in &mut batch.functions {
                 let known = if cyclic.contains(id) { &none } else { &directs };
-                methods::rewrite(f, &binding.methods, outs, known);
+                methods::rewrite(f, &binding.methods, passed, known);
                 shape::unroll(f);
             }
         };
@@ -591,23 +908,49 @@ pub fn clean(
             .functions
             .values_mut()
             .for_each(|f| methods::clear(&mut f.body));
-        // What a function only writes through shows once the frames are gone.
-        // Start again from the original bodies with that knowledge.
+        // What lies behind an argument shows once the frames are gone. Start
+        // again from the original bodies with that knowledge. A function that
+        // hands its argument on can follow when its callee takes values.
         let original = (batch.functions.clone(), batch.extra_registers.clone());
-        rewrite(&mut batch, &outs);
-        calls::recover_frames(&mut batch, profile, &pinned, true)?;
-        for (&id, f) in &batch.functions {
-            let found = methods::outputs(f);
-            if !found.is_empty() && !cyclic.contains(&id) {
-                outs.insert(id, found);
+        let mixed: BTreeSet<u32> = (cyclic.iter())
+            .filter_map(|id| batch.functions.get(id))
+            .flat_map(|f| {
+                let mut all = Vec::new();
+                regions::callees(&f.body, &batch.functions, &mut all);
+                all
+            })
+            .collect();
+        for _ in 0..ROUNDS {
+            rewrite(&mut batch, &passed);
+            calls::recover_frames(&mut batch, profile, &pinned, true)?;
+            let typed = |id: u32, name: &str| binding.inputs.contains_key(&(id, name.to_owned()));
+            let mut found = passed::find(&batch.functions, typed);
+            // Calls in a cycle keep the form of the host.
+            for (id, regions) in &mut found {
+                regions.retain(|r| !cyclic.contains(id) && (r.result() || !mixed.contains(id)));
+            }
+            (batch.functions, batch.extra_registers) = original.clone();
+            let mut more = false;
+            for (id, regions) in found.into_iter().filter(|(_, r)| !r.is_empty()) {
+                let known: &mut Vec<_> = passed.entry(id).or_default();
+                for region in regions {
+                    if known.iter().all(|r| r.argument != region.argument)
+                        && passed::fit(known, &region)
+                    {
+                        known.push(region);
+                        more = true;
+                    }
+                }
+            }
+            for (id, regions) in &passed {
+                let names = batch.extra_registers.entry(*id).or_default();
+                methods::pass_values(batch.functions.get_mut(id).unwrap(), names, regions);
+            }
+            if !more {
+                break;
             }
         }
-        (batch.functions, batch.extra_registers) = original;
-        for (id, found) in &outs {
-            let names = batch.extra_registers.entry(*id).or_default();
-            methods::return_outputs(batch.functions.get_mut(id).unwrap(), names, found);
-        }
-        rewrite(&mut batch, &outs);
+        rewrite(&mut batch, &passed);
         // Shows which registers come back unchanged. The one below uses it.
         calls::recover_frames(&mut batch, profile, &pinned, true)?;
     }
@@ -629,6 +972,9 @@ pub fn clean(
         let known = helpers.remove(&id).filter(|_| extra.contains(&"edx"));
         let returns = declared(&id);
         let made = (|| {
+            if let Some(why) = batch.failed.get(&id) {
+                return Err(why.clone());
+            }
             if shared.contains(&id) || blocks.contains(&id) {
                 return Err("runs in its caller's frame".to_owned());
             }
@@ -685,7 +1031,12 @@ pub fn clean(
                     .copied()
                     .filter(|n| !n.starts_with("out_"))
                     .collect();
-                interface(&f, &own, contract, known, returns.flatten())?
+                interface(&f, &own, contract, known, returns.flatten()).map_err(|why| match why
+                    .as_str()
+                {
+                    "uses the stack pointer" => frame_use(&f),
+                    _ => why,
+                })?
             };
             if face.result.words() < 2 {
                 narrow_result(&mut f.body, f.inputs.len(), face.result);
@@ -711,27 +1062,67 @@ pub fn clean(
                 done.insert(id, f);
             }
             Err(why) => {
+                if survey.is_some() {
+                    // Its callers can still show reasons of their own.
+                    let mut flags = vec![false; 1 + extra.len()];
+                    flags[0] = true;
+                    keep.insert(id, flags);
+                    done.insert(id, stand_in(&batch.functions[&id]));
+                }
                 export.refused.insert(id, why);
             }
         }
     }
 
     // Nothing here needs a frame, so the bodies link as plain functions.
-    let mut functions = done.clone();
-    let mut resolve = |id| Ok(functions.remove(&id).map(|f| (f, None)));
-    let mut linker = ir::Linker::default();
-    let graph = if binding.is_some() {
-        linker.keep_nesting();
-        linker.link_from(done.keys().copied(), &mut resolve)
-    } else {
-        linker.link_named(done.keys().copied(), &mut resolve)
-    }
-    .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
+    let graph = loop {
+        let mut functions = done.clone();
+        let mut resolve = |id| Ok(functions.remove(&id).map(|f| (f, None)));
+        let mut linker = ir::Linker::default();
+        let linked = if binding.is_some() {
+            linker.keep_nesting();
+            linker.link_from(done.keys().copied(), &mut resolve)
+        } else {
+            linker.link_named(done.keys().copied(), &mut resolve)
+        };
+        match linked {
+            Ok(graph) => break graph,
+            Err((id, e)) => {
+                let why = format!("link at {id:#x}: {e}");
+                if survey.is_none() || export.refused.insert(id, why.clone()).is_some() {
+                    return Err(why);
+                }
+                done.insert(id, stand_in(&batch.functions[&id]));
+            }
+        }
+    };
     for (&id, f) in &graph.functions {
         if f.source.contains(&format!("{:#x}", methods::CLOBBERED)) {
             let why = "reads a register that a call left undefined";
             export.refused.insert(id, why.into());
         }
+    }
+    if let (Some(survey), Some(binding)) = (survey, binding) {
+        let sources = graph.functions.iter();
+        let sources = sources.map(|(&id, f)| (id, f.source.clone())).collect();
+        let stubs = export.refused.keys().copied().collect();
+        survey.own = group::reasons(binding, &closed, &sources, stubs)?;
+        survey.own.extend(std::mem::take(&mut export.refused));
+        // Arguments stay in memory for a callee that is refused itself.
+        let shares = |why: &str| {
+            let id = why.split("shares its frame with ").nth(1)?;
+            u32::from_str_radix(id, 16).ok()
+        };
+        let refused: BTreeSet<_> = survey.own.keys().copied().collect();
+        (survey.own).retain(|_, why| shares(why).is_none_or(|id| !refused.contains(&id)));
+        for id in survey.calls.keys() {
+            if let Some(why) = batch.skipped.get(id) {
+                survey
+                    .own
+                    .insert(*id, format!("calls {id:08x} through the host: {why}"));
+            }
+        }
+        return Ok(export);
     }
     let mut taken = BTreeSet::new();
     let mut homes = BTreeMap::new();
@@ -741,13 +1132,16 @@ pub fn clean(
             .and_then(|t| t.contracts.get(&id))
             .map(|c| c.name.clone())
             .or_else(|| names.get(&id).map(|n| plain_name(n, id)))
+            .or_else(|| closed.called(id).map(str::to_owned))
             .filter(|n| syn::parse_str::<syn::Ident>(n).is_ok())
             .unwrap_or_else(|| format!("sub_{id:08x}"));
         let module = module(id, signatures.as_ref());
         let mut name = named.clone();
-        if !taken.insert((module.clone(), name.clone())) {
+        // The program that replays a bound group has them all side by side.
+        let within = if binding.is_some() { "" } else { &module };
+        if !taken.insert((within.to_owned(), name.clone())) {
             name = format!("{named}_{id:08x}");
-            taken.insert((module.clone(), name.clone()));
+            taken.insert((within.to_owned(), name.clone()));
         }
         homes.insert(id, (module, name));
     }
@@ -762,7 +1156,7 @@ pub fn clean(
             .filter(|(_, result)| matches!(result, Scalar::Integer { bits: ..=32, .. }))
             .map(|(id, result)| (id, result.rust()))
             .collect();
-        let written = group::group(binding, &sources, &homes, names, &results)?;
+        let written = group::group(binding, &closed, &sources, &homes, names, &results)?;
         for f in &written.functions {
             export.refused.remove(&f.entry);
         }
@@ -847,6 +1241,7 @@ pub fn clean(
                     source,
                     adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
                     idioms,
+                    placed: false,
                 });
             }
             Err(why) => {

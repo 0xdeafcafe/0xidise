@@ -81,7 +81,7 @@ impl<'a> Image<'a> {
         }
     }
 
-    fn new(format: &'static str, mut sections: Vec<Section<'a>>) -> Parse<Self> {
+    pub(super) fn new(format: &'static str, mut sections: Vec<Section<'a>>) -> Parse<Self> {
         let mut spans: Vec<_> = sections
             .iter()
             .map(|s| Span {

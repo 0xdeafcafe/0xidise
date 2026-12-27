@@ -192,14 +192,7 @@ fn exported_functions_replay_equal_with_and_without_symbols() {
 fn a_pointer_only_written_through_becomes_a_result() {
     let (image, plain) = export(false);
     assert!(plain.refused.contains_key(&0x1060));
-    let binding = Binding {
-        owners: Default::default(),
-        globals: Vec::new(),
-        methods: Default::default(),
-        inputs: BTreeMap::new(),
-        names: BTreeMap::new(),
-        variants: BTreeMap::new(),
-    };
+    let binding = Binding::default();
     let export = clean(
         &image,
         &[0x1060].into(),
@@ -214,6 +207,38 @@ fn a_pointer_only_written_through_becomes_a_result() {
     let caller = export.functions.iter().find(|f| f.entry == 0x1060).unwrap();
     let body = caller.source.replace(char::is_whitespace, "");
     assert!(!body.contains("memory"), "{body}");
+}
+
+/// Build the program that comes with an export and run it.
+fn compared(export: &Export, name: &str) -> String {
+    let root = std::env::temp_dir().join(format!("oxidise-{name}-{}", std::process::id()));
+    for (path, text) in &export.extra {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let program = root.join("replay.exe");
+    let library = root.join("liblifted.rlib");
+    let rustc = |from: &str, to: &std::path::Path, more: &[&str]| {
+        let built = std::process::Command::new("rustc")
+            .args(["--edition", "2024", "-O"])
+            .args(more)
+            .args([std::path::Path::new("-o"), to, &root.join(from)])
+            .output()
+            .unwrap();
+        let why = String::from_utf8_lossy(&built.stderr);
+        assert!(built.status.success(), "{why}");
+    };
+    let lifted = ["--crate-type", "rlib", "--crate-name", "lifted"];
+    rustc("replay/lifted/src/lib.rs", &library, &lifted);
+    let library_at = format!("lifted={}", library.display());
+    rustc("replay/src/main.rs", &program, &["--extern", &library_at]);
+    let output = std::process::Command::new(program).output().unwrap();
+    let why = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{why}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    text
 }
 
 // Takes the next of eight rows of 12 bytes, or returns null, at 0x10a0.
@@ -250,10 +275,7 @@ ListRow\tstate\t4\t4\ti32\t\tt\t\t
     let binding = Binding {
         owners: oxidise::owners::Table::from_tsv(owners, fields).unwrap(),
         globals: oxidise::binary::clean::bind::globals(globals).unwrap(),
-        methods: Default::default(),
-        inputs: BTreeMap::new(),
-        names: BTreeMap::new(),
-        variants: BTreeMap::new(),
+        ..Binding::default()
     };
     let run = |binding: &Binding| {
         let names = [(0x10a0, "take_row".to_owned())].into();
@@ -286,32 +308,8 @@ ListRow\tstate\t4\t4\ti32\t\tt\t\t
         "{source}"
     );
 
-    let root = std::env::temp_dir().join(format!("oxidise-bound-{}", std::process::id()));
-    for (path, text) in &export.extra {
-        let path = root.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-    let program = root.join("replay.exe");
-    let library = root.join("liblifted.rlib");
-    let rustc = |from: &str, to: &std::path::Path, more: &[&str]| {
-        let built = std::process::Command::new("rustc")
-            .args(["--edition", "2024", "-O"])
-            .args(more)
-            .args([std::path::Path::new("-o"), to, &root.join(from)])
-            .output()
-            .unwrap();
-        let why = String::from_utf8_lossy(&built.stderr);
-        assert!(built.status.success(), "{why}");
-    };
-    let lifted = ["--crate-type", "rlib", "--crate-name", "lifted"];
-    rustc("replay/lifted/src/lib.rs", &library, &lifted);
-    let library_at = format!("lifted={}", library.display());
-    rustc("replay/src/main.rs", &program, &["--extern", &library_at]);
-    let output = std::process::Command::new(program).output().unwrap();
-    let text = String::from_utf8(output.stdout).unwrap();
+    let text = compared(&export, "rows");
     assert!(text.contains("\t20000/20000\t"), "{text}");
-    std::fs::remove_dir_all(root).unwrap();
 
     // Without the row's type the address stays an address.
     let mut untyped = binding;
@@ -323,4 +321,241 @@ ListRow\tstate\t4\t4\ti32\t\tt\t\t
         "{:?}",
         export.refused
     );
+}
+
+// Clears every other byte of a buffer, from a position on, at 0x10e0.
+const CLEAR: &[u8] = &[
+    0x8b, 0x48, 8, // mov ecx,[eax+8]
+    0x8b, 0x50, 4, // mov edx,[eax+4]
+    0x85, 0xd2, // test edx,edx
+    0x74, 9, // je 13
+    0xc6, 1, 0, // mov byte [ecx],0
+    0x83, 0xc1, 2,    // add ecx,2
+    0x4a, // dec edx
+    0xeb, 0xf3, // jmp 6
+    0x89, 0x48, 8, // mov [eax+8],ecx
+    0x33, 0xc0, // xor eax,eax
+    0xc3,
+];
+
+/// A pointer that steps through an owned buffer is a position in it, and the
+/// field that kept the pointer keeps that position.
+#[test]
+fn a_pointer_that_steps_through_a_buffer_becomes_a_position() {
+    let image = image(&[(0xe0, CLEAR)]);
+    let owners = "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity
+Cursor\tcursor\t12\ta\tb\tt\t\t
+";
+    let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam
+Cursor\tbytes\t0\t4\tu32\t\tt\t\t
+Cursor\tcount\t4\t4\tu32\t\tt\t\t
+Cursor\tat\t8\t4\tu32\t\tt\t\t
+";
+    let key = |field: &str| ("Cursor".to_owned(), field.to_owned());
+    let buffers = "type\tfield\telement\tlength\tsource\nCursor\tbytes\tu8\tcount\tt\n";
+    let mut binding = Binding {
+        owners: oxidise::owners::Table::from_tsv(owners, fields).unwrap(),
+        inputs: [((0x10e0, "eax".into()), "Cursor".into())].into(),
+        buffers: oxidise::binary::clean::bind::buffers(buffers).unwrap(),
+        positions: [(key("at"), "bytes".into())].into(),
+        ..Binding::default()
+    };
+    let run = |binding: &Binding| {
+        let entries = [0x10e0].into();
+        let names = BTreeMap::new();
+        clean(&image, &entries, &profile(), None, &names, Some(binding)).unwrap()
+    };
+    let export = run(&binding);
+    let [f] = &export.functions[..] else {
+        panic!("{:?}", export.refused);
+    };
+    let source = f.source.replace(char::is_whitespace, "");
+    assert!(
+        source.contains(".bytes") && source.contains(".at="),
+        "{source}"
+    );
+    assert!(!source.contains("memory"), "{source}");
+    let text = compared(&export, "position");
+    // A count of billions is slow, so the time limit ends the replay early.
+    let cases = text.split('\t').nth(1).and_then(|c| c.split_once('/'));
+    let (same, all) = cases.unwrap();
+    assert!(same == all && all.parse::<u32>().unwrap() > 100, "{text}");
+    assert!(text.contains("missed []"), "{text}");
+
+    // Without the buffer it is an address of nothing known.
+    binding.positions.clear();
+    let export = run(&binding);
+    assert!(export.functions.is_empty());
+}
+
+/// A caller keeps the type of a result on the x87 stack, and a function that is
+/// refused does not hide what its caller needs.
+#[test]
+fn a_survey_lists_every_function_with_a_reason_or_none() {
+    let image = image(&[
+        // mov eax,[460000]; ret
+        (0xa0, &[0xa1, 0, 0, 0x46, 0, 0xc3]),
+        // call 10a0; xor eax,eax; ret
+        (0xb0, &[0xe8, 0xeb, 0xff, 0xff, 0xff, 0x33, 0xc0, 0xc3]),
+        // mov eax,7; ret
+        (0xc0, &[0xb8, 7, 0, 0, 0, 0xc3]),
+    ]);
+    let mut found = oxidise::binary::clean::survey::Survey {
+        wanted: [0x10a0, 0x10b0, 0x10c0].into(),
+        ..Default::default()
+    };
+    let names = Default::default();
+    let binding = Binding::default();
+    oxidise::binary::clean::survey(&image, &profile(), None, &names, &binding, &mut found).unwrap();
+    assert!(found.own[&0x10a0].contains("no typed base"), "{:?}", found.own);
+    assert_eq!(found.own.keys().collect::<Vec<_>>(), [&0x10a0]);
+    let files: std::collections::BTreeMap<_, _> = found.report(&names).into_iter().collect();
+    let first = &files["clean-first-reason.tsv"];
+    assert!(
+        first.contains("000010b0\tg000010a0\tcallee refused"),
+        "{first}"
+    );
+    assert!(first.contains("000010c0\tg000010c0\taccepted"), "{first}");
+}
+
+/// Another function can start inside a body. What comes after that still
+/// belongs to the first one.
+#[test]
+fn a_survey_sees_calls_behind_an_entry_inside_a_body() {
+    let image = image(&[
+        // xor ecx,ecx; 10a2: call 10b0; xor eax,eax; ret
+        (0xa0, &[0x33, 0xc9, 0xe8, 9, 0, 0, 0, 0x33, 0xc0, 0xc3]),
+        // mov eax,[460000]; ret
+        (0xb0, &[0xa1, 0, 0, 0x46, 0, 0xc3]),
+        // call 10a2; ret
+        (0xc0, &[0xe8, 0xdd, 0xff, 0xff, 0xff, 0xc3]),
+    ]);
+    let mut found = oxidise::binary::clean::survey::Survey {
+        wanted: [0x10a0, 0x10b0, 0x10c0].into(),
+        ..Default::default()
+    };
+    let names = Default::default();
+    let binding = Binding::default();
+    oxidise::binary::clean::survey(&image, &profile(), None, &names, &binding, &mut found).unwrap();
+    assert!(found.calls[&0x10a0].contains(&0x10b0), "{:?}", found.calls);
+    let files: std::collections::BTreeMap<_, _> = found.report(&names).into_iter().collect();
+    let first = &files["clean-first-reason.tsv"];
+    assert!(!first.contains("accepted"), "{first}");
+}
+
+// Chooses a row of a shelf and keeps what it leads to, at 0x10a0.
+const CHOOSE: &[u8] = &[
+    0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+    0x89, 0x41, 4, // mov [ecx+4],eax
+    0x0f, 0xb7, 0xc0, // movzx eax,ax
+    0x8b, 0x15, 0, 0, 0x46, 0, // mov edx,[460000]
+    0x8b, 0x44, 0xc2, 4, // mov eax,[edx+eax*8+4]
+    0x89, 0x41, 8, // mov [ecx+8],eax
+    0xc2, 4, 0, // ret 4
+];
+// Each finds one half of the chosen part, at 0x10c0 and 0x10d0.
+const FIRST: &[u8] = &[0x8b, 0x41, 8, 0x8b, 0x40, 4, 0xc3];
+const SECOND: &[u8] = &[0x8b, 0x41, 8, 0x8b, 0x40, 8, 0xc3];
+// Calls both through the table of its object, at 0x10e0.
+const THROUGH: &[u8] = &[
+    0x56, // push esi
+    0x8b, 0xf1, // mov esi,ecx
+    0xff, 0x74, 0x24, 8, // push [esp+8]
+    0x8b, 0x06, // mov eax,[esi]
+    0xff, 0x50, 4, // call [eax+4]
+    0x8b, 0x16, // mov edx,[esi]
+    0x8b, 0xce, // mov ecx,esi
+    0xff, 0x52, 8, // call [edx+8]
+    0x8b, 0x00, // mov eax,[eax]
+    0x5e, // pop esi
+    0xc2, 4, 0, // ret 4
+];
+
+/// Calls through tables that are all known become calls of the functions in
+/// them, and what an object keeps of a list is a reference into that list.
+#[test]
+fn an_object_with_known_tables_calls_its_own_functions() {
+    let words = |words: [u32; 3]| words.map(u32::to_le_bytes).concat();
+    let (one, two) = (words([0, 0x10a0, 0x10c0]), words([0, 0x10a0, 0x10d0]));
+    let image = image(&[
+        (0xa0, CHOOSE),
+        (0xc0, FIRST),
+        (0xd0, SECOND),
+        (0xe0, THROUGH),
+        (0x140, &one),
+        (0x150, &two),
+    ]);
+    let files = [
+        (
+            "globals.tsv",
+            "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t4\tShelf\trows\tpointer\t\t\tShelfRow\tt\n",
+        ),
+        (
+            "owners.tsv",
+            "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity\nShelf\tshelf\t4\ta\tb\tt\t\t\nShelfRow\tshelf_row\t8\ta\tb\tt\t\t\nPart\tpart\t12\ta\tb\tt\t\t\nHalf\thalf\t4\ta\tb\tt\t\t\nThing\tthing\t12\ta\tb\tt\t\t\n",
+        ),
+        (
+            "fields.tsv",
+            "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam\nShelfRow\tkey\t0\t4\tu32\t\tt\t\t\nShelfRow\tpart\t4\t4\tu32\tPart\tt\t\t\nPart\tkey\t0\t4\tu32\t\tt\t\t\nPart\tfirst\t4\t4\tu32\tHalf\tt\t\t\nPart\tsecond\t8\t4\tu32\tHalf\tt\t\t\nHalf\tsize\t0\t4\tu32\t\tt\t\t\nThing\tside\t0\t4\tu32\t\tt\t\t\nThing\trow\t4\t4\tu32\t\tt\t\t\nThing\tchosen\t8\t4\tu32\tPart\tt\t\t\n",
+        ),
+        (
+            "methods.tsv",
+            "owner\tslot\tname\targuments\tresult\tparameters\nThing\t4\tchoose\t1\t\t\nThing\t8\thalf\t0\tHalf\t\n",
+        ),
+        ("params.tsv", "entry\tinput\ttype\n000010e0\tecx\tThing\n"),
+        (
+            "implementations.tsv",
+            "owner\tfield\tkind\ttable\tvariant\tslot\tentry\nThing\tside\tSide\t00001140\tFirst\t4\t000010a0\nThing\tside\tSide\t00001150\tSecond\t4\t000010a0\nThing\tside\tSide\t00001140\tFirst\t8\t000010c0\nThing\tside\tSide\t00001150\tSecond\t8\t000010d0\n",
+        ),
+        (
+            "loans.tsv",
+            "owner\tfield\tlender\tlist\tpart\tindex\nThing\tchosen\tShelf\trows\tpart\trow\n",
+        ),
+    ];
+    let dir = std::env::temp_dir().join(format!("oxidise-known-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let run = |binding: &Binding| {
+        let entries = [0x10a0, 0x10c0, 0x10d0, 0x10e0].into();
+        clean(
+            &image,
+            &entries,
+            &profile(),
+            None,
+            &BTreeMap::new(),
+            Some(binding),
+        )
+    };
+    let export = run(&Binding::load(&dir).unwrap()).unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    assert_eq!(export.functions.len(), 5);
+    let all = export.functions.iter().map(|f| f.source.as_str());
+    let all = all.collect::<String>().replace(char::is_whitespace, "");
+    assert!(all.contains("==Side::"), "{all}");
+    assert!(all.contains(".chosen=Some(&"), "{all}");
+    assert!(
+        all.contains("shelf:&'tShelf,") && all.contains("&mutThing<'t>"),
+        "{all}"
+    );
+    assert!(!all.contains("memory") && !all.contains("dyn"), "{all}");
+
+    let text = compared(&export, "tables");
+    let compared: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("\toriginal left"))
+        .collect();
+    assert_eq!(compared.len(), 5, "{text}");
+    for line in compared {
+        let (same, total) = line.split('\t').nth(1).unwrap().split_once('/').unwrap();
+        assert!(same == total && total != "0", "{text}");
+    }
+
+    // A table that the image does not have is an error, not a guess.
+    let wrong = files[5].1.replace("000010d0", "000010c0");
+    std::fs::write(dir.join("implementations.tsv"), wrong).unwrap();
+    let why = run(&Binding::load(&dir).unwrap()).err().unwrap();
+    assert!(why.contains("does not have 000010c0"), "{why}");
+    std::fs::remove_dir_all(dir).unwrap();
 }

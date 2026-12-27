@@ -16,6 +16,7 @@ use syn::{BinOp, Block, Expr, Pat, Stmt, parse_quote};
 pub const MASKED: &str = "wrapping negation of a flag plus 1 as its opposite";
 pub const POWER: &str = "x > 1 and x & (x - 1) == 0 as is_power_of_two";
 pub const LOG: &str = "shift loop as checked_ilog2, 0 for 0";
+pub const SIGN: &str = "sign of a low part as a test of its top bit";
 
 type Types = BTreeMap<String, String>;
 
@@ -60,6 +61,32 @@ struct Idioms<'a> {
 impl Idioms<'_> {
     fn word(&self, e: &Expr) -> Option<String> {
         path_name(e).filter(|n| self.types.get(n).is_some_and(|t| t == "u32"))
+    }
+
+    /// `((x >> 8) as i8) < 0` asks for bit 15.
+    fn sign(&self, e: &Expr) -> Option<Expr> {
+        let Expr::Binary(test) = e else { return None };
+        let Expr::Cast(cast) = bare(&test.left) else {
+            return None;
+        };
+        let width = match text(&cast.ty).as_str() {
+            "i8" => 8,
+            "i16" => 16,
+            _ => return None,
+        };
+        let (x, shift) = match bare(&cast.expr) {
+            Expr::Binary(b) if matches!(b.op, BinOp::Shr(_)) => (bare(&b.left), number(&b.right)?),
+            x => (x, 0),
+        };
+        self.word(x)?;
+        let top = u32::try_from(shift).ok()?.checked_add(width - 1)?;
+        let bit = 1u32.checked_shl(top)?;
+        let bit: Expr = syn::parse_str(&format!("{bit:#x}")).unwrap();
+        match (&test.op, number(&test.right)?) {
+            (BinOp::Lt(_), 0) => Some(parse_quote!(#x & #bit != 0)),
+            (BinOp::Ge(_), 0) => Some(parse_quote!(#x & #bit == 0)),
+            _ => None,
+        }
     }
 
     /// `x > 1 && x & x.wrapping_sub(1) == 0`.
@@ -124,6 +151,9 @@ impl VisitMut for Idioms<'_> {
         } else if let Some(new) = self.power(e) {
             *e = new;
             self.used.push(POWER);
+        } else if let Some(new) = self.sign(e) {
+            *e = new;
+            self.used.push(SIGN);
         }
     }
 }
@@ -188,19 +218,30 @@ fn log(b: &Block, types: &Types) -> Option<Block> {
     Some(parse_quote!({ #x.checked_ilog2().unwrap_or(0) as #ty }))
 }
 
-struct Bound<'a>(&'a mut Types);
+#[derive(Default)]
+struct Bound(BTreeMap<String, usize>);
 
-impl<'a> syn::visit::Visit<'a> for Bound<'_> {
+impl<'a> syn::visit::Visit<'a> for Bound {
     fn visit_pat_ident(&mut self, p: &'a syn::PatIdent) {
-        self.0.remove(&p.ident.to_string());
+        *self.0.entry(p.ident.to_string()).or_default() += 1;
     }
 }
 
-/// `types` has the inputs. Returns what was replaced.
-pub(super) fn settle(b: &mut Block, types: &Types) -> Vec<&'static str> {
-    // An input that is bound again is not always the input.
+/// `types` has the inputs and variables, `input` says which are inputs.
+/// Returns what was replaced.
+pub(super) fn settle(
+    b: &mut Block,
+    types: &Types,
+    input: &dyn Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    // A name that is bound twice can have two types.
+    let mut bound = Bound::default();
+    syn::visit::Visit::visit_block(&mut bound, b);
     let mut kept = types.clone();
-    syn::visit::Visit::visit_block(&mut Bound(&mut kept), b);
+    kept.retain(|name, _| {
+        let within = bound.0.get(name).copied().unwrap_or_default();
+        within + usize::from(input(name)) < 2
+    });
     let mut idioms = Idioms {
         types: &kept,
         used: Vec::new(),
@@ -220,7 +261,7 @@ mod tests {
     fn settled(source: &str) -> (String, Vec<&'static str>) {
         let mut f: syn::ItemFn = syn::parse_str(source).unwrap();
         let types = BTreeMap::from([("x".to_owned(), "u32".to_owned())]);
-        let used = settle(&mut f.block, &types);
+        let used = settle(&mut f.block, &types, &|_| true);
         (text(&f.block).replace(' ', ""), used)
     }
 
@@ -247,6 +288,15 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_that_is_bound_once_has_its_type() {
+        let mut b: Block =
+            syn::parse_str("{ let v = g(); if ((v >> 8) as i8) < 0 { h() } }").unwrap();
+        let types = BTreeMap::from([("v".to_owned(), "u32".to_owned())]);
+        settle(&mut b, &types, &|_| false);
+        assert!(text(&b).replace(' ', "").contains("v&0x8000!=0"));
+    }
+
+    #[test]
     fn what_differs_at_zero_or_by_a_number_stays() {
         for source in [
             // True for zero.
@@ -254,6 +304,10 @@ mod tests {
             "fn f(x: u32) -> bool { x > 2 && x & x.wrapping_sub(1) == 0 }",
             "fn f(x: u32) -> bool { x > 1 && x & x.wrapping_sub(2) == 0 }",
             "fn f(x: u32) -> bool { x > 1 && x & y.wrapping_sub(1) == 0 }",
+            "fn f(x: u32) -> bool { ((x >> 25) as i8) < 0 }",
+            "fn f(y: i32) -> bool { ((y >> 8) as i8) < 0 }",
+            "fn f(x: u32) -> bool { let x = g(); ((x >> 8) as i8) < 0 }",
+            "fn f(x: u32) -> bool { ((x >> 8) as i8) < 1 }",
             "fn f(x: u32) -> u8 { 1u8.wrapping_sub(u8::from(x != 0)).wrapping_add(1) }",
             &FLOOR.replace("0u32", "1u32"),
             &FLOOR.replace("s >> 1", "s >> 2"),
@@ -261,6 +315,18 @@ mod tests {
         ] {
             let (_, used) = settled(source);
             assert!(used.is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn the_sign_of_a_low_part_is_one_bit() {
+        for (from, to) in [
+            ("((x >> 8) as i8) < 0", "x&0x8000!=0"),
+            ("(x as i16) >= 0", "x&0x8000==0"),
+        ] {
+            let (body, used) = settled(&format!("fn f(x: u32) -> bool {{ {from} }}"));
+            assert_eq!(used, [SIGN]);
+            assert!(body.contains(to), "{body}");
         }
     }
 
@@ -283,6 +349,8 @@ mod tests {
         assert_eq!(negated, u8::from(mask == 0), "{x:#x}");
         assert_eq!(x > 1 && mask == 0, x > 1 && x.is_power_of_two(), "{x:#x}");
         assert_eq!(floor(x), x.checked_ilog2().unwrap_or(0), "{x:#x}");
+        assert_eq!(((x >> 8) as i8) < 0, x & 0x8000 != 0, "{x:#x}");
+        assert_eq!((x as i16) >= 0, x & 0x8000 == 0, "{x:#x}");
     }
 
     #[test]

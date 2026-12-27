@@ -2,6 +2,7 @@ use oxidise::hybrid::{CHECKS, Engine, Observations, benchmark_cases};
 use oxidise::synth::{Expr, Network, OPS, PROBES, Signature};
 use std::hint::black_box;
 use std::io::{self, BufRead};
+use std::path::Path;
 use std::time::Instant;
 
 fn main() -> Result<(), String> {
@@ -894,10 +895,99 @@ fn replay() -> Result<(), String> {
 }
 
 /// Export the functions that need no guest memory as an ordinary crate.
+/// Copy an export and run the rules that need one function only on every file.
+fn passes(from: &Path, out: &Path, word: &oxidise::binary::clean::pass::Word) -> Result<(), String> {
+    use oxidise::binary::clean::pass;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if out.exists() {
+        return Err(format!("{} exists", out.display()));
+    }
+    let error = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let (mut files, mut folders) = (Vec::new(), vec![from.to_owned()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).map_err(|e| error(&folder, e))? {
+            let path = entry.map_err(|e| error(&folder, e))?.path();
+            if !path.is_dir() {
+                files.push(path);
+            } else if path.file_name().is_none_or(|name| name != "target") {
+                folders.push(path);
+            }
+        }
+    }
+    files.sort();
+    let one = |path: &Path| -> Result<pass::Report, String> {
+        let to = out.join(path.strip_prefix(from).unwrap());
+        let folder = to.parent().unwrap();
+        std::fs::create_dir_all(folder).map_err(|e| error(folder, e))?;
+        let mut report = pass::Report::default();
+        if path.extension().is_some_and(|e| e == "rs") {
+            let source = std::fs::read_to_string(path).map_err(|e| error(path, e))?;
+            let (new, found) =
+                pass::file(&source, word, &format).map_err(|e| format!("{}: {e}", path.display()))?;
+            report = found;
+            if let Some(new) = new {
+                std::fs::write(&to, new).map_err(|e| error(&to, e))?;
+                return Ok(report);
+            }
+        }
+        std::fs::copy(path, &to).map_err(|e| error(path, e))?;
+        Ok(report)
+    };
+    let (next, all) = (AtomicUsize::new(0), Mutex::new((pass::Report::default(), Vec::new())));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let work = || {
+                while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let done = one(path);
+                    let mut all = all.lock().unwrap();
+                    match done {
+                        Ok(report) => all.0.add(&report),
+                        Err(why) => all.1.push(why),
+                    }
+                }
+            };
+            // Some functions are nested deeply.
+            let thread = std::thread::Builder::new().stack_size(512 << 20);
+            thread.spawn_scoped(s, work).expect("a thread");
+        }
+    });
+    let (report, errors) = all.into_inner().unwrap();
+    if let Some(first) = errors.first() {
+        return Err(format!("{} files failed, such as {first}", errors.len()));
+    }
+    for (name, text) in [("passes.tsv", report.rules()), ("left.tsv", report.left())] {
+        print!("{text}");
+        std::fs::write(out.join(name), text).map_err(|e| error(&out.join(name), e))?;
+    }
+    Ok(())
+}
+
+/// The text as rustfmt has it.
+fn format(source: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("rustfmt")
+        .args(["--edition", "2024", "--config", "max_width=120"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("rustfmt: {e}"))?;
+    let mut input = child.stdin.take().unwrap();
+    let out = std::thread::scope(|s| {
+        s.spawn(move || input.write_all(source.as_bytes()));
+        child.wait_with_output()
+    });
+    let out = out.map_err(|e| format!("rustfmt: {e}"))?;
+    if !out.status.success() {
+        return Err("rustfmt could not read a function".into());
+    }
+    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+}
+
 fn clean() -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::path::Path;
-    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR] [--profile FILE]";
+    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR] [--profile FILE] [--survey yes [--library FILE] [--domains FILE]] | oxidise clean IMAGE --passes EXPORT --out DIR [--profile FILE]";
     let mut args = std::env::args().skip(2);
     let image = args.next().filter(|a| !a.starts_with("--")).ok_or(usage)?;
     let mut flags = BTreeMap::new();
@@ -909,6 +999,10 @@ fn clean() -> Result<(), String> {
             "--names",
             "--owners",
             "--profile",
+            "--survey",
+            "--library",
+            "--domains",
+            "--passes",
         ];
         if !known.contains(&flag.as_str()) {
             return Err(usage.into());
@@ -946,10 +1040,47 @@ fn clean() -> Result<(), String> {
         })
         .collect();
     let bytes = std::fs::read(&image).map_err(|e| format!("{image}: {e}"))?;
+    if let Some(from) = flags.get("--passes") {
+        let out = Path::new(flags.get("--out").ok_or(usage)?);
+        return oxidise::binary::clean::constants(&bytes, &profile, |word| {
+            passes(Path::new(from), out, word)
+        })?;
+    }
     let binding = flags
         .get("--owners")
         .map(|dir| oxidise::binary::clean::Binding::load(Path::new(dir)))
         .transpose()?;
+    if flags.contains_key("--survey") {
+        let binding = binding.ok_or("--survey needs --owners")?;
+        let library: BTreeSet<u32> = (text("--library")?.iter())
+            .flat_map(|t| t.lines())
+            .filter_map(|l| address(l.split('\t').next()?))
+            .collect();
+        let mut survey = oxidise::binary::clean::survey::Survey {
+            wanted: entries.difference(&library).copied().collect(),
+            domains: (text("--domains")?.iter())
+                .flat_map(|t| t.lines())
+                .filter_map(|l| l.split_once('\t'))
+                .filter_map(|(id, domain)| Some((address(id)?, domain.to_owned())))
+                .collect(),
+            ..Default::default()
+        };
+        oxidise::binary::clean::survey(
+            &bytes,
+            &profile,
+            signatures,
+            &names,
+            &binding,
+            &mut survey,
+        )?;
+        let out = Path::new(flags.get("--out").ok_or(usage)?);
+        std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+        for (name, text) in survey.report(&names) {
+            let path = out.join(name);
+            std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        return Ok(());
+    }
     let export = oxidise::binary::clean::clean(
         &bytes,
         &entries,
@@ -968,26 +1099,44 @@ fn clean() -> Result<(), String> {
     let mut modules = BTreeMap::<&str, Vec<&str>>::new();
     let mut index = String::from("entry\tname\tsignature\tfile\n");
     for f in &export.functions {
-        let (module, _) = f.file.split_once('/').unwrap();
-        modules.entry(module).or_default().push(&f.name);
-        write(&out.join("src").join(&f.file), &f.source)?;
-        if let Some(adapter) = &f.adapter {
-            write(&out.join(format!("binds/{:08x}.rs", f.entry)), adapter)?;
-        }
         index.push_str(&format!(
             "{:08x}\t{}\t{}\tsrc/{}\n",
             f.entry, f.name, f.signature, f.file
         ));
+        if f.placed {
+            continue;
+        }
+        let (module, _) = f.file.split_once('/').unwrap();
+        modules.entry(module).or_default().push(&f.name);
+        let marked = oxidise::binary::clean::layout::mark(&f.source);
+        write(&out.join("src").join(&f.file), &marked)?;
+        if let Some(adapter) = &f.adapter {
+            write(&out.join(format!("binds/{:08x}.rs", f.entry)), adapter)?;
+        }
     }
     let list = |names: &mut dyn Iterator<Item = &str>| {
         names.map(|n| format!("pub mod {n};\n")).collect::<String>()
     };
     let mut lib = list(&mut modules.keys().copied());
+    let mut below = BTreeMap::<&str, String>::new();
     for (path, text) in &export.extra {
-        write(&out.join(path), text)?;
-        if path == "src/owners.rs" {
-            lib.push_str("pub mod owners;\n");
+        let file = (path.strip_prefix("src/")).and_then(|p| p.strip_suffix(".rs"));
+        let Some(file) = file else {
+            write(&out.join(path), text)?;
+            continue;
+        };
+        write(&out.join(path), &oxidise::binary::clean::layout::mark(text))?;
+        match file.split_once('/') {
+            Some((module, name)) => {
+                let list = below.entry(module).or_default();
+                list.push_str(&format!("pub mod {name};\n"));
+            }
+            None => lib.push_str(&format!("pub mod {file};\n")),
         }
+    }
+    for (module, list) in below {
+        write(&out.join(format!("src/{module}/mod.rs")), &list)?;
+        lib.push_str(&format!("pub mod {module};\n"));
     }
     write(&out.join("src/lib.rs"), &lib)?;
     for (module, mut names) in modules {
@@ -1037,7 +1186,7 @@ fn clean() -> Result<(), String> {
         .iter()
         .map(|f| out.join("src").join(&f.file))
         .chain(extra.map(|p| out.join(p)))
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
     if sources.is_empty() {
         // Without a file rustfmt waits for one on its input.
         println!("0 functions, {} refused", export.refused.len());
@@ -1045,11 +1194,16 @@ fn clean() -> Result<(), String> {
     }
     let status = std::process::Command::new("rustfmt")
         .args(["--edition", "2024"])
-        .args(sources)
+        .args(&sources)
         .status()
         .map_err(|e| format!("rustfmt: {e}"))?;
     if !status.success() {
         return Err("rustfmt could not read the generated files".into());
+    }
+    for path in sources {
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        write(&path, &oxidise::binary::clean::layout::space(&text))?;
     }
     println!(
         "{} functions, {} refused",

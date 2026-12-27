@@ -1,12 +1,15 @@
 //! Calls through a declared virtual method. The host form of a call carries
 //! every register and leaves its arguments on the guest stack. A declared
 //! method needs only its object, its arguments and its result.
+pub(super) mod passed;
+
 use super::lift::INPUTS;
 use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
+use passed::{Passed, Region, SPAN};
 use std::collections::BTreeMap;
 
 /// Position of the stack pointer among the inputs and call arguments.
-const STACK: usize = 4;
+pub(super) const STACK: usize = 4;
 
 /// A method becomes accesses at `object + BASE + slot * 16`: one write per
 /// argument, then a read of the result. No guest object reaches this far.
@@ -22,28 +25,42 @@ pub struct Method {
     pub arguments: u32,
     /// The owner it returns a pointer to, a scalar, or nothing.
     pub result: Option<String>,
+    /// Declared name and handle type of each argument, if any are.
+    pub parameters: Vec<(String, String)>,
 }
 
 /// Byte offset in the table of functions to its method.
 pub type Methods = BTreeMap<u32, Method>;
 
-/// Columns `owner slot name arguments result`. An empty result means none.
+/// Columns `owner slot name arguments result parameters`. An empty result means
+/// none. The last is optional and lists `name: Type` for every argument.
 pub fn from_tsv(text: &str) -> Result<Methods, String> {
     let mut out = Methods::new();
     for (n, line) in text.lines().enumerate().skip(1) {
         let bad = || format!("methods.tsv line {}: {line:?}", n + 1);
         let f: Vec<_> = line.split('\t').collect();
-        let [owner, slot, name, arguments, result, ..] = f[..] else {
+        let [owner, slot, name, arguments, result, ref rest @ ..] = f[..] else {
             return Err(bad());
         };
         let slot: u32 = slot.parse().map_err(|_| bad())?;
+        let parameters = rest.first().copied().unwrap_or_default();
+        let parameters = parameters.split(',').filter(|p| !p.trim().is_empty());
+        let parameters = parameters.map(|p| {
+            let (name, ty) = p.split_once(':')?;
+            Some((name.trim().into(), ty.trim().into()))
+        });
         let method = Method {
             owner: owner.into(),
             name: name.into(),
             arguments: arguments.parse().map_err(|_| bad())?,
             result: (!result.is_empty()).then(|| result.into()),
+            parameters: parameters.collect::<Option<_>>().ok_or_else(bad)?,
         };
-        if slot > 0x1000 || method.arguments > 15 || out.insert(slot, method).is_some() {
+        if slot > 0x1000
+            || method.arguments > 15
+            || !matches!(method.parameters.len() as u32, n if n == 0 || n == method.arguments)
+            || out.insert(slot, method).is_some()
+        {
             return Err(bad());
         }
     }
@@ -66,10 +83,11 @@ fn root(defs: &BTreeMap<usize, Op>, v: Value) -> (Value, u32) {
     (v, offset)
 }
 
-/// Stack arguments, counted from one, that a function only writes through.
-pub(super) type Outs = BTreeMap<u32, Vec<u32>>;
-
-const NAMES: [&str; 4] = ["out_1", "out_2", "out_3", "out_4"];
+/// Names for the words that come back.
+const NAMES: [&str; 16] = [
+    "out_1", "out_2", "out_3", "out_4", "out_5", "out_6", "out_7", "out_8", "out_9", "out_10",
+    "out_11", "out_12", "out_13", "out_14", "out_15", "out_16",
+];
 
 /// The value last pushed at an offset from the stack pointer of a call.
 fn pushed(defs: &BTreeMap<usize, Op>, ops: &[Op], stack: Value, offset: u32) -> Option<Value> {
@@ -220,7 +238,7 @@ fn linked<'a>(exit: &'a Exit, map: &dyn Fn(Value) -> Value, known: &Directs) -> 
 
 struct Rewrite<'a> {
     methods: &'a Methods,
-    outs: &'a Outs,
+    passed: &'a Passed,
     directs: &'a Directs,
     found: usize,
 }
@@ -312,17 +330,34 @@ fn copy(
         v => v,
     };
     if let Some((id, arguments, results, count, after)) = linked(&from.exit, &map, to.directs) {
-        let mut pointers = Vec::new();
-        for &n in to.outs.get(&id).into_iter().flatten() {
+        let mut arguments = arguments;
+        let (mut pointers, stack) = (Vec::new(), arguments[STACK]);
+        for region in to.passed.get(&id).into_iter().flatten() {
             // The word is still where the caller pushed it.
-            out.ops
-                .push(Op::Binary(Binary::Add, arguments[STACK], (4 * n).into()));
-            out.ops.push(Op::Load {
-                address: Value::Slot(next),
+            let mut emit = |op| {
+                out.ops.push(op);
+                next += 1;
+                Value::Slot(next - 1)
+            };
+            let word = |address| Op::Load {
+                address,
                 ty: Type::U32,
-            });
-            pointers.push(Value::Slot(next + 1));
-            next += 2;
+            };
+            let at = emit(Op::Binary(Binary::Add, stack, (4 * region.argument).into()));
+            let pointer = emit(word(at));
+            for &n in &region.reads {
+                let at = emit(Op::Binary(Binary::Add, pointer, n.into()));
+                arguments.push(emit(word(at)));
+            }
+            for &n in &region.writes {
+                pointers.push(emit(Op::Binary(Binary::Add, pointer, n.into())));
+            }
+        }
+        if to.passed.contains_key(&id) {
+            // As in [pass_values].
+            while ir::reserved_arity(arguments.len()) {
+                arguments.push(0u32.into());
+            }
         }
         let mut inner = env.clone();
         inner.extend(results.into_iter().map(|r| match r {
@@ -337,7 +372,16 @@ fn copy(
             value: Value::Slot(first + n),
         });
         after.ops.splice(..0, stores);
+        // The x87 stack is wider than a word.
+        let names = to.directs[&id].results.iter();
+        let mut types = vec![Type::U32];
+        types.extend(names.map(|name| match *name {
+            "st0" | "st1" => Type::F80,
+            _ => Type::U32,
+        }));
+        types.resize(count, Type::U32);
         let (target, count) = (id.into(), count + pointers.len());
+        types.resize(count, Type::U32);
         out.exit = if count == 1 {
             Exit::Call {
                 target,
@@ -348,7 +392,7 @@ fn copy(
             Exit::CallMany {
                 target,
                 arguments,
-                results: vec![Type::U32; count],
+                results: types,
                 next: after,
             }
         };
@@ -426,6 +470,28 @@ fn copy(
     out
 }
 
+/// The place in the table of functions that a host call goes through, and the
+/// value that holds the table.
+pub(super) fn through_table(
+    defs: &BTreeMap<usize, Op>,
+    ops: &[Op],
+    target: usize,
+    arguments: &[Value],
+    known: &Methods,
+) -> Option<(u32, usize)> {
+    if !ir::reserved_arity(arguments.len()) {
+        return None;
+    }
+    let (slot, ..) = method(defs, ops, Value::Slot(target), arguments, known)?;
+    let Some(Op::Load { address, .. }) = defs.get(&target) else {
+        return None;
+    };
+    match root(defs, *address).0 {
+        Value::Slot(table) => Some((slot, table)),
+        Value::Literal(..) => None,
+    }
+}
+
 /// The slot, the argument words and whether there is a result, if this is
 /// `[[ecx] + slot]` with as much cleanup as the declaration has arguments.
 fn method(
@@ -469,12 +535,12 @@ fn method(
 pub(super) fn rewrite(
     f: &mut Function,
     methods: &Methods,
-    outs: &Outs,
+    passed: &Passed,
     directs: &Directs,
 ) -> usize {
     let mut to = Rewrite {
         methods,
-        outs,
+        passed,
         directs,
         found: 0,
     };
@@ -485,115 +551,12 @@ pub(super) fn rewrite(
     to.found
 }
 
-/// Find the inputs that are only written through, one word each, and written
-/// before every return.
-/// Gives the types that a join arm yields.
-fn only_written(
-    b: &Block,
-    mut written: Vec<usize>,
-    types: &mut Vec<Type>,
-    bad: &mut Vec<usize>,
-) -> Vec<Type> {
-    let count = types.len();
-    let mut use_of = |v: Value| {
-        if let Value::Slot(i) = v {
-            bad.push(i);
-        }
-    };
-    for op in &b.ops {
-        if let Op::Store {
-            address: Value::Slot(i),
-            value,
-        } = *op
-        {
-            let word = match value {
-                Value::Literal(ty, _) => ty == Type::U32,
-                Value::Slot(v) => types.get(v) == Some(&Type::U32),
-            };
-            if word {
-                written.push(i);
-            } else {
-                use_of(Value::Slot(i));
-            }
-            use_of(value);
-        } else if !matches!(op, Op::Binary(Binary::Xor | Binary::Sub, x, y) if x == y) {
-            let mut op = *op;
-            op.map_values(&mut |v| {
-                use_of(v);
-                v
-            });
-        }
-        if let Ok(Some(ty)) = ir::infer(*op, types) {
-            types.push(ty);
-        }
-    }
-    let returns = match &b.exit {
-        Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
-            use_of(*value);
-            true
-        }
-        Exit::ReturnMany { values, .. } => {
-            values.iter().for_each(|&v| use_of(v));
-            true
-        }
-        Exit::Yield(v) | Exit::Continue(v) | Exit::Loop { initial: v, .. } => {
-            v.iter().for_each(|&v| use_of(v));
-            false
-        }
-        Exit::Call { arguments, .. } | Exit::CallMany { arguments, .. } => {
-            arguments.iter().for_each(|&v| use_of(v));
-            false
-        }
-        Exit::TailCall { .. } => {
-            bad.extend(0..count);
-            false
-        }
-        Exit::Join { .. } | Exit::Branch { .. } => false,
-    };
-    if returns {
-        bad.extend((0..count).filter(|k| !written.contains(k)));
-    }
-    let of = |types: &[Type], v: &Value| match *v {
-        Value::Literal(ty, _) => ty,
-        Value::Slot(i) => types[i],
-    };
-    let yielded = |types: &[Type], v: &[Value]| v.iter().map(|v| of(types, v)).collect::<Vec<_>>();
-    let mut go = |types: &mut Vec<Type>, b: &Block, extra: &[Type]| {
-        let inner = types.len();
-        types.extend(extra);
-        let out = only_written(b, written.clone(), types, bad);
-        types.truncate(inner);
-        out
-    };
-    let out = match &b.exit {
-        Exit::Join { yes, no, next, .. } => {
-            let joined = go(types, yes, &[]);
-            go(types, no, &[]);
-            go(types, next, &joined)
-        }
-        Exit::Branch { yes, no, .. } => {
-            go(types, yes, &[]);
-            go(types, no, &[])
-        }
-        Exit::Loop { initial, body } => {
-            let extra = yielded(types, initial);
-            go(types, body, &extra)
-        }
-        Exit::Call { next, .. } => go(types, next, &[Type::U32]),
-        Exit::CallMany { next, results, .. } => go(types, next, results),
-        Exit::Yield(v) => yielded(types, v),
-        _ => Vec::new(),
-    };
-    types.truncate(count);
-    out
-}
-
 /// Far below any frame, so the frame pass keeps it apart from everything.
 fn hidden(k: u32) -> u32 {
-    0x8000 + 4 * k
+    0x8000 + 2 * SPAN * k
 }
 
-fn return_outs(b: &mut Block, mut next: usize, cells: &[usize]) {
+fn return_outs(b: &mut Block, mut next: usize, cells: &[(usize, u32)]) {
     next += b.ops.iter().filter(|op| op.produces_value()).count();
     let extra = b.exit.child_slots();
     let (values, pointer) = match &mut b.exit {
@@ -621,13 +584,15 @@ fn return_outs(b: &mut Block, mut next: usize, cells: &[usize]) {
         _ => return,
     };
     let mut values = values;
-    for &cell in cells {
+    for &(cell, at) in cells {
+        b.ops
+            .push(Op::Binary(Binary::Add, Value::Slot(cell), at.into()));
         b.ops.push(Op::Load {
-            address: Value::Slot(cell),
+            address: Value::Slot(next),
             ty: Type::U32,
         });
-        values.push(Value::Slot(next));
-        next += 1;
+        values.push(Value::Slot(next + 1));
+        next += 2;
     }
     b.exit = Exit::ReturnMany { values, pointer };
 }
@@ -653,46 +618,51 @@ pub(super) fn clear(b: &mut Block) {
     }
 }
 
-/// Find the stack arguments that a function only writes through. This needs
-/// a body whose frame was recovered.
-pub(super) fn outputs(f: &Function) -> Vec<u32> {
-    let mut types: Vec<_> = f.inputs.iter().map(|(_, ty)| *ty).collect();
-    let mut bad = Vec::new();
-    only_written(&f.body, Vec::new(), &mut types, &mut bad);
-    let names = f
-        .inputs
-        .iter()
-        .enumerate()
-        .filter(|(k, _)| !bad.contains(k));
-    let found: Vec<_> = names
-        .filter_map(|(_, (name, _))| name.strip_prefix("arg_")?.parse().ok())
-        .collect();
-    if found.len() > NAMES.len() {
-        return Vec::new();
+/// Take what lies behind these arguments as values, and return what the
+/// function writes there. It works on hidden words, which the frame pass then
+/// removes. Callers need [rewrite] with the same regions.
+pub(super) fn pass_values(f: &mut Function, names: &mut Vec<&'static str>, regions: &[Region]) {
+    let old = f.inputs.len();
+    for region in regions {
+        let word = |at: &u32| (format!("in_{}_{at}", region.argument), Type::U32);
+        f.inputs.extend(region.reads.iter().map(word));
     }
-    found
-}
-
-/// Return what the function writes through these arguments. It gets hidden
-/// words to write to, which the frame pass then removes. Callers need
-/// [rewrite] with the same arguments.
-pub(super) fn return_outputs(f: &mut Function, names: &mut Vec<&'static str>, found: &[u32]) {
+    while ir::reserved_arity(f.inputs.len()) {
+        f.inputs
+            .push((format!("unused_{}", f.inputs.len()), Type::U32));
+    }
     let count = f.inputs.len();
-    let env = (0..count).map(Value::Slot).collect();
-    let cells: Vec<_> = (0..found.len()).map(|n| count + 2 * n).collect();
-    super::frames::renumber(&mut f.body, env, count + 2 * found.len(), &BTreeMap::new());
+    let (mut ops, mut next) = (Vec::new(), count);
+    let mut emit = |op: Op| {
+        ops.push(op);
+        next += usize::from(op.produces_value());
+        Value::Slot(next - 1)
+    };
     let stack = Value::Slot(STACK);
-    let first = found.iter().enumerate().flat_map(|(n, &at)| {
-        [
-            Op::Binary(Binary::Sub, stack, hidden(n as u32).into()),
-            Op::Binary(Binary::Add, stack, (4 * at).into()),
-            Op::Store {
-                address: Value::Slot(cells[n] + 1),
-                value: Value::Slot(cells[n]),
-            },
-        ]
-    });
-    f.body.ops.splice(..0, first);
+    let (mut cells, mut input) = (Vec::new(), old);
+    for (n, region) in regions.iter().enumerate() {
+        let base = emit(Op::Binary(Binary::Sub, stack, hidden(n as u32).into()));
+        for &at in &region.reads {
+            let address = emit(Op::Binary(Binary::Add, base, at.into()));
+            emit(Op::Store {
+                address,
+                value: Value::Slot(input),
+            });
+            input += 1;
+        }
+        let address = emit(Op::Binary(Binary::Add, stack, (4 * region.argument).into()));
+        emit(Op::Store {
+            address,
+            value: base,
+        });
+        let Value::Slot(base) = base else {
+            unreachable!()
+        };
+        cells.extend(region.writes.iter().map(|&at| (base, at)));
+    }
+    let env = (0..old).map(Value::Slot).collect();
+    super::frames::renumber(&mut f.body, env, next, &BTreeMap::new());
+    f.body.ops.splice(..0, ops);
     return_outs(&mut f.body, count, &cells);
-    names.extend(&NAMES[..found.len()]);
+    names.extend(&NAMES[..cells.len()]);
 }

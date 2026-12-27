@@ -1,0 +1,1240 @@
+//! Functions become methods of the types that hold what they change.
+//!
+//! What each function reads and writes says which type that is. A table can
+//! name the methods and files, and group owners that go together into a view,
+//! a struct of references.
+
+use super::closed::{Closed, LENT};
+use super::emit::callees;
+use super::flow::{names, text};
+use super::own::{Answer, Owned, snake};
+use super::surface::{bare, number, path_name};
+use super::words::callee;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use syn::visit::{self, Visit};
+use syn::visit_mut::{self, VisitMut};
+use syn::{Expr, Member};
+
+/// Where a function goes: its file, the type it belongs to and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub file: String,
+    pub owner: String,
+    pub name: String,
+}
+
+/// Owners that are passed on together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct View {
+    pub name: String,
+    /// What a function calls it.
+    pub input: String,
+    /// Field and owner type.
+    pub fields: Vec<(String, String)>,
+}
+
+/// Inputs that travel together, as one small struct.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bundle {
+    pub name: String,
+    /// What a function calls it.
+    pub input: String,
+    /// Field and the input it stands for.
+    pub fields: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tree {
+    pub bundles: Vec<Bundle>,
+    pub places: BTreeMap<u32, Place>,
+    pub views: Vec<View>,
+    /// New name and file of a type.
+    pub types: BTreeMap<String, (String, String)>,
+}
+
+impl Tree {
+    /// Columns `entry file owner name`, `view input field owner`,
+    /// `type name file` and `struct input field parameter`.
+    pub fn from_tsv(places: &str, views: &str, types: &str, bundles: &str) -> Result<Self, String> {
+        fn rows<const N: usize>(file: &str, text: &str) -> Result<Vec<[String; N]>, String> {
+            let row = |(n, line): (usize, &str)| {
+                let all: Vec<_> = line.split('\t').take(N).map(str::to_owned).collect();
+                all.try_into()
+                    .map_err(|_| format!("{file} line {}: too few columns", n + 2))
+            };
+            text.lines().skip(1).enumerate().map(row).collect()
+        }
+        let mut out = Self::default();
+        for [entry, file, owner, name] in rows("places.tsv", places)? {
+            let entry = u32::from_str_radix(&entry, 16)
+                .map_err(|_| format!("places.tsv: {entry} is not an entry"))?;
+            out.places.insert(entry, Place { file, owner, name });
+        }
+        for [name, input, field, owner] in rows("views.tsv", views)? {
+            let at = out.views.iter().position(|v| v.name == name);
+            let at = at.unwrap_or_else(|| {
+                out.views.push(View {
+                    name,
+                    input,
+                    fields: Vec::new(),
+                });
+                out.views.len() - 1
+            });
+            out.views[at].fields.push((field, owner));
+        }
+        for [name, input, field, parameter] in rows("bundles.tsv", bundles)? {
+            let at = out.bundles.iter().position(|v| v.name == name);
+            let at = at.unwrap_or_else(|| {
+                out.bundles.push(Bundle {
+                    name,
+                    input,
+                    fields: Vec::new(),
+                });
+                out.bundles.len() - 1
+            });
+            out.bundles[at].fields.push((field, parameter));
+        }
+        for [ty, name, file] in rows("types.tsv", types)? {
+            out.types.insert(ty, (name, file));
+        }
+        Ok(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+
+    fn renamed<'a>(&'a self, ty: &'a str) -> &'a str {
+        self.types.get(ty).map_or(ty, |(name, _)| name)
+    }
+
+    /// Give the types in a finished text their new names.
+    pub fn rename(&self, source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut rest = source;
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        while !rest.is_empty() {
+            let end = rest.find(|c| !part(c)).unwrap_or(rest.len());
+            out.push_str(self.renamed(&rest[..end]));
+            rest = &rest[end..];
+            let next = rest.find(part).unwrap_or(rest.len());
+            out.push_str(&rest[..next]);
+            rest = &rest[next..];
+        }
+        out
+    }
+}
+
+/// What a function takes besides its own inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Head {
+    /// An owner, by the name of its input.
+    Owner(String),
+    /// Several, by the number of the view.
+    View(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Receiver {
+    /// It belongs to a type without taking one.
+    None,
+    Head(usize),
+    /// One of its own inputs.
+    Input(usize),
+}
+
+/// The new form of one function.
+#[derive(Clone, Debug)]
+pub(super) struct Placed {
+    pub place: Place,
+    pub heads: Vec<Head>,
+    pub receiver: Receiver,
+    /// Name and type of each head.
+    names: Vec<(String, String)>,
+    /// Its inputs, and those that one struct stands for: name, type, field and
+    /// input of each.
+    own: Vec<String>,
+    bundles: Vec<Bundle>,
+}
+
+impl Placed {
+    /// The inputs in order, the receiver first as `self`.
+    pub fn inputs(&self, f: &Owned) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        match self.receiver {
+            Receiver::None => {}
+            Receiver::Head(n) => out.push(("self".to_owned(), self.names[n].1.clone())),
+            Receiver::Input(n) => out.push(("self".to_owned(), f.inputs[n].1.clone())),
+        }
+        let heads = self.names.iter().enumerate();
+        out.extend(
+            heads
+                .filter(|(n, _)| self.receiver != Receiver::Head(*n))
+                .map(|(_, input)| input.clone()),
+        );
+        let own = f.inputs.iter().enumerate().skip(f.owners);
+        for (_, input) in own.filter(|(n, _)| self.receiver != Receiver::Input(*n)) {
+            let bundle =
+                (self.bundles.iter()).find(|b| b.fields.iter().any(|(_, p)| *p == input.0));
+            let input = bundle.map_or_else(|| input.clone(), |b| (b.input.clone(), b.name.clone()));
+            if !out.contains(&input) {
+                out.push(input);
+            }
+        }
+        out
+    }
+
+    /// A call of it with each owner written as `owner` says, and its own
+    /// inputs as `args` has them.
+    pub fn call(
+        &self,
+        view: impl Fn(usize) -> String,
+        owner: impl Fn(&str) -> String,
+        args: &[String],
+    ) -> String {
+        let head = |h: &Head| match h {
+            Head::Owner(name) => owner(name),
+            Head::View(n) => view(*n),
+        };
+        let receiver = match self.receiver {
+            Receiver::None => None,
+            Receiver::Head(n) => Some(head(&self.heads[n])),
+            Receiver::Input(n) => Some(args[n].clone()),
+        };
+        let heads = self.heads.iter().enumerate();
+        let heads = heads
+            .filter(|(n, _)| self.receiver != Receiver::Head(*n))
+            .map(|(_, h)| head(h));
+        let mut all: Vec<_> = heads.collect();
+        let mut seen = BTreeSet::new();
+        for (n, a) in args.iter().enumerate() {
+            if self.receiver == Receiver::Input(n) || a.is_empty() {
+                continue;
+            }
+            let bundle =
+                (self.bundles.iter()).find(|b| b.fields.iter().any(|(_, p)| *p == self.own[n]));
+            match bundle {
+                None => all.push(a.clone()),
+                Some(b) if seen.insert(&b.name) => all.push(self.bundled(b, args)),
+                Some(_) => {}
+            }
+        }
+        let Place { owner, name, .. } = &self.place;
+        match receiver {
+            Some(e) => format!("({e}).{name}({})", all.join(", ")),
+            None if owner.is_empty() => format!("{name}({})", all.join(", ")),
+            None => format!("{owner}::{name}({})", all.join(", ")),
+        }
+    }
+}
+
+impl Placed {
+    /// One struct with the values that the call has for its fields.
+    fn bundled(&self, b: &Bundle, args: &[String]) -> String {
+        let value = |input: &String| {
+            let at = self.own.iter().position(|n| n == input);
+            at.map_or("", |n| args[n].as_str()).replace(' ', "")
+        };
+        // The caller has it as one already.
+        let whole = |(field, input): &(String, String)| {
+            let value = value(input);
+            value.strip_suffix(&format!(".{field}")).map(str::to_owned)
+        };
+        let first = whole(&b.fields[0]);
+        if let Some(name) = &first
+            && *name == b.input
+            && b.fields.iter().all(|f| whole(f) == first)
+        {
+            return name.clone();
+        }
+        let fields = b.fields.iter().map(|(field, input)| {
+            let at = self.own.iter().position(|n| n == input).unwrap();
+            match args[at] == *field {
+                true => field.clone(),
+                false => format!("{field}: {}", args[at]),
+            }
+        });
+        let fields: Vec<_> = fields.collect();
+        format!("{} {{ {} }}", b.name, fields.join(", "))
+    }
+}
+
+/// What a function touches, `Type.field`, itself and through what it calls.
+#[derive(Clone, Default)]
+struct Foot {
+    reads: BTreeSet<String>,
+    writes: BTreeSet<String>,
+}
+
+struct Touch<'a> {
+    /// Type of each input that is a reference.
+    types: BTreeMap<String, String>,
+    symbols: &'a BTreeMap<String, u32>,
+    foot: Foot,
+}
+
+impl Touch<'_> {
+    /// The field of an input that a place lies in.
+    fn field(&self, e: &Expr) -> Option<String> {
+        match bare(e) {
+            Expr::Field(f) => {
+                if let (Some(name), Member::Named(field)) = (path_name(&f.base), &f.member)
+                    && let Some(ty) = self.types.get(&name)
+                {
+                    return Some(format!("{ty}.{field}"));
+                }
+                self.field(&f.base)
+            }
+            Expr::Index(i) => self.field(&i.expr),
+            Expr::Try(t) => self.field(&t.expr),
+            Expr::Reference(r) => self.field(&r.expr),
+            Expr::MethodCall(m) => self.field(&m.receiver),
+            _ => None,
+        }
+    }
+
+    fn write(&mut self, e: &Expr) {
+        self.foot.writes.extend(self.field(e));
+    }
+}
+
+impl<'a> Visit<'a> for Touch<'_> {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        match e {
+            Expr::Assign(a) => {
+                self.write(&a.left);
+                // Setting a field does not read it.
+                let mut place = &*a.left;
+                while let Expr::Field(f) = place {
+                    place = &f.base;
+                }
+                if let Expr::Path(_) = place {
+                    return self.visit_expr(&a.right);
+                }
+            }
+            Expr::Binary(b) if text(&b.op).ends_with('=') && text(&b.op).len() > 1 => {
+                // `==`, `<=`, `>=` and `!=` compare.
+                if !matches!(text(&b.op).as_str(), "==" | "<=" | ">=" | "!=") {
+                    self.write(&b.left);
+                }
+            }
+            Expr::Reference(r) if r.mutability.is_some() => self.write(&r.expr),
+            Expr::MethodCall(m)
+                if m.method == "at_mut"
+                    || m.method == "select"
+                    || m.method.to_string().ends_with("_mut") =>
+            {
+                self.write(&m.receiver);
+            }
+            Expr::Field(_) => self.foot.reads.extend(self.field(e)),
+            _ => {}
+        }
+        if callee(e, self.symbols).is_some()
+            && let Expr::Call(c) = e
+        {
+            // Handing on an owner is not a use of it.
+            for a in &c.args {
+                if path_name(a).is_none() {
+                    self.visit_expr(a);
+                }
+            }
+            return;
+        }
+        visit::visit_expr(self, e);
+    }
+}
+
+fn inner(ty: &str) -> &str {
+    ty.trim_start_matches('&').trim_start_matches("mut ").trim()
+}
+
+/// A group with its functions in their places.
+pub(super) struct Placement<'a> {
+    pub tree: &'a Tree,
+    closed: &'a Closed,
+    pub placed: BTreeMap<u32, Placed>,
+    /// Owner inputs of the group that something writes.
+    changed: BTreeSet<String>,
+    feet: BTreeMap<u32, Foot>,
+    /// Without what the calls do.
+    direct: BTreeMap<u32, Foot>,
+    /// The type that what is written speaks for, and why.
+    narrow: BTreeMap<u32, (String, String)>,
+    /// Type of each input that is a field of a small struct now.
+    kinds: BTreeMap<String, String>,
+    constants: BTreeMap<String, String>,
+}
+
+/// Drop the words of a name that its type or file already says.
+fn short(name: &str, owner: &str, file: &str) -> String {
+    let said: BTreeSet<String> = (snake(owner).split('_').chain(file.split(['_', '/'])))
+        .map(str::to_owned)
+        .collect();
+    let words: Vec<_> = name.split('_').collect();
+    let left: Vec<_> = (words.iter().copied())
+        .filter(|w| !said.contains(*w) && !said.contains(&format!("{w}s")))
+        .collect();
+    let out = left.join("_");
+    if syn::parse_str::<syn::Ident>(&out).is_ok() {
+        out
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Put every function of the group in its place.
+pub(super) fn settle<'a>(
+    tree: &'a Tree,
+    closed: &'a Closed,
+    group: &mut BTreeMap<u32, Owned>,
+    symbols: &BTreeMap<String, u32>,
+    homes: &BTreeMap<u32, (String, String)>,
+) -> Placement<'a> {
+    let calls: BTreeMap<u32, BTreeSet<u32>> = (group.iter())
+        .map(|(&id, f)| (id, callees(&f.block, symbols)))
+        .collect();
+    let view_of: Vec<BTreeMap<String, String>> = (tree.views.iter())
+        .map(|v| {
+            let field = |(field, owner): &(String, String)| (snake(owner), field.clone());
+            v.fields.iter().map(field).collect()
+        })
+        .collect();
+    let owners = |f: &Owned| -> BTreeSet<String> {
+        let all = f.inputs[..f.owners].iter();
+        all.map(|(name, _)| name.clone()).collect()
+    };
+
+    // What each touches.
+    let mut feet: BTreeMap<u32, Foot> = (group.iter())
+        .map(|(&id, f)| {
+            let types = f.inputs.iter().filter(|(_, ty)| ty.starts_with('&'));
+            let mut touch = Touch {
+                types: types.map(|(n, ty)| (n.clone(), inner(ty).into())).collect(),
+                symbols,
+                foot: Foot::default(),
+            };
+            touch.visit_block(&f.block);
+            (id, touch.foot)
+        })
+        .collect();
+    let direct = feet.clone();
+    loop {
+        let mut changed = false;
+        for (&id, to) in &calls {
+            let mut foot = feet[&id].clone();
+            let size = foot.reads.len() + foot.writes.len();
+            for to in to.iter().filter_map(|to| feet.get(to)) {
+                foot.reads.extend(to.reads.iter().cloned());
+                foot.writes.extend(to.writes.iter().cloned());
+            }
+            changed |= foot.reads.len() + foot.writes.len() != size;
+            feet.insert(id, foot);
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // The narrowest type that holds everything written.
+    let mut narrow = BTreeMap::new();
+    for (&id, f) in group.iter() {
+        let written: Vec<(&str, &str)> = (f.inputs.iter())
+            .filter(|(_, ty)| ty.starts_with("&mut"))
+            .map(|(name, ty)| (name.as_str(), inner(ty)))
+            .collect();
+        let found = match &written[..] {
+            [] => (String::new(), "writes nothing it is given".to_owned()),
+            [(_, ty)] => ((*ty).to_owned(), format!("writes only {ty}")),
+            all => {
+                let names: BTreeSet<_> = all.iter().map(|(name, _)| *name).collect();
+                let holds = |v: &BTreeMap<String, String>| names.iter().all(|n| v.contains_key(*n));
+                let list = all
+                    .iter()
+                    .map(|(_, ty)| *ty)
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                match view_of.iter().position(holds) {
+                    Some(n) => (tree.views[n].name.clone(), format!("writes {list}")),
+                    None => (String::new(), format!("writes {list}, which no view holds")),
+                }
+            }
+        };
+        narrow.insert(id, found);
+    }
+
+    let mut places = BTreeMap::new();
+    for &id in group.keys() {
+        let place = tree.places.get(&id).cloned().unwrap_or_else(|| {
+            let (file, name) = homes[&id].clone();
+            let owner = narrow[&id].0.clone();
+            let name = short(&name, &owner, &file);
+            Place { file, owner, name }
+        });
+        places.insert(id, place);
+    }
+
+    // Views that a function or anything it calls needs.
+    let mut takes: BTreeMap<u32, BTreeSet<usize>> = (group.iter())
+        .map(|(&id, f)| {
+            let own = owners(f);
+            let single = |ty: &str| f.inputs[..f.owners].iter().any(|(_, t)| inner(t) == ty);
+            let needs = |(n, v): (usize, &BTreeMap<String, String>)| {
+                let shared = own.iter().filter(|o| v.contains_key(*o)).count();
+                let mine = places[&id].owner == tree.views[n].name;
+                // A method of one owner takes the others one by one.
+                let one = single(&places[&id].owner)
+                    && own
+                        .iter()
+                        .any(|o| *o == snake(&places[&id].owner) && v.contains_key(o));
+                (mine || shared > 1 && !one).then_some(n)
+            };
+            (id, view_of.iter().enumerate().filter_map(needs).collect())
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for (id, to) in &calls {
+            let more: BTreeSet<usize> = to
+                .iter()
+                .filter_map(|to| takes.get(to))
+                .flatten()
+                .copied()
+                .collect();
+            let mine = takes.get_mut(id).unwrap();
+            let size = mine.len();
+            mine.extend(more);
+            changed |= mine.len() != size;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut changed = BTreeSet::new();
+    for f in group.values() {
+        let written = f.inputs[..f.owners].iter();
+        let written = written.filter(|(_, ty)| ty.starts_with("&mut"));
+        changed.extend(written.map(|(name, _)| name.clone()));
+    }
+    let mut placed = BTreeMap::new();
+    let mut paths = BTreeMap::new();
+    for (&id, f) in group.iter() {
+        let place = places[&id].clone();
+        let written = |name: &str| {
+            let input = f.inputs.iter().find(|(n, _)| n == name);
+            input.is_some_and(|(_, ty)| ty.starts_with("&mut"))
+        };
+        let mut heads = Vec::new();
+        let mut list = Vec::new();
+        for &n in &takes[&id] {
+            let v = &tree.views[n];
+            let by = if view_of[n].keys().any(|name| written(name)) {
+                "&mut "
+            } else {
+                "&"
+            };
+            heads.push(Head::View(n));
+            list.push((v.input.clone(), format!("{by}{}", v.name)));
+        }
+        for (name, ty) in &f.inputs[..f.owners] {
+            if takes[&id].iter().any(|&n| view_of[n].contains_key(name)) {
+                continue;
+            }
+            heads.push(Head::Owner(name.clone()));
+            list.push((snake(tree.renamed(inner(ty))), ty.clone()));
+        }
+        // A local of the same name would hide it.
+        for (name, _) in &mut list {
+            let own = f.inputs[f.owners..].iter().any(|(n, _)| n == name);
+            if own || names(&f.block, name) && !f.inputs.iter().any(|(n, _)| n == name) {
+                name.push_str("_owner");
+            }
+        }
+        let same = |(_, ty): &(String, String)| inner(ty) == place.owner;
+        let receiver = if let Some(n) = list.iter().position(same) {
+            Receiver::Head(n)
+        } else if let Some(n) = f.inputs[f.owners..].iter().position(same) {
+            Receiver::Input(f.owners + n)
+        } else {
+            Receiver::None
+        };
+        let mut to = BTreeMap::<String, String>::new();
+        let mut own = BTreeMap::new();
+        for (n, head) in heads.iter().enumerate() {
+            let name = match receiver == Receiver::Head(n) {
+                true => "self".to_owned(),
+                false => list[n].0.clone(),
+            };
+            match head {
+                Head::Owner(owner) => _ = to.insert(owner.clone(), name),
+                Head::View(v) => {
+                    for (owner, field) in &view_of[*v] {
+                        to.insert(owner.clone(), format!("{name}.{field}"));
+                    }
+                    own.insert(*v, name);
+                }
+            }
+        }
+        let mut bundles = tree.bundles.clone();
+        let has = |input: &str| f.inputs[f.owners..].iter().any(|(n, _)| n == input);
+        bundles.retain(|b| {
+            let free = !has(&b.input) && !hides(&f.block, b);
+            free && b.fields.iter().all(|(_, input)| has(input))
+        });
+        for b in &bundles {
+            for (field, input) in &b.fields {
+                to.insert(input.clone(), format!("{}.{field}", b.input));
+            }
+        }
+        if let Receiver::Input(n) = receiver {
+            to.insert(f.inputs[n].0.clone(), "self".into());
+        }
+        paths.insert(id, (to, own));
+        placed.insert(
+            id,
+            Placed {
+                place,
+                heads,
+                receiver,
+                names: list,
+                own: f.inputs.iter().map(|(n, _)| n.clone()).collect(),
+                bundles,
+            },
+        );
+    }
+    let counts: BTreeMap<u32, usize> = group.iter().map(|(&id, f)| (id, f.owners)).collect();
+    let mut kinds = BTreeMap::new();
+    for (id, f) in group.iter() {
+        for b in &placed[id].bundles {
+            for (_, input) in &b.fields {
+                let ty = f.inputs.iter().find(|(n, _)| n == input);
+                kinds.extend(ty.cloned());
+            }
+        }
+    }
+    let types: BTreeMap<u32, Vec<String>> = (group.iter())
+        .map(|(&id, f)| (id, f.inputs.iter().map(|(_, ty)| ty.clone()).collect()))
+        .collect();
+    let mut constants = BTreeMap::new();
+    for (id, f) in group.iter_mut() {
+        let (to, own) = &paths[id];
+        let mut put = Put {
+            symbols,
+            placed: &placed,
+            counts: &counts,
+            to,
+            own,
+            types: &types,
+            constants: &mut constants,
+        };
+        put.visit_block_mut(&mut f.block);
+    }
+    Placement {
+        tree,
+        closed,
+        placed,
+        changed,
+        feet,
+        direct,
+        narrow,
+        kinds,
+        constants,
+    }
+}
+
+/// Whether a local of its name would hide a struct that is still needed. One
+/// that comes after the last use of the fields does not.
+fn hides(block: &syn::Block, b: &Bundle) -> bool {
+    let Some(at) = block.stmts.iter().position(|s| names(s, &b.input)) else {
+        return false;
+    };
+    let binds = matches!(&block.stmts[at], syn::Stmt::Local(l)
+        if matches!(&l.pat, syn::Pat::Ident(p) if p.ident == b.input));
+    let needed = |s: &syn::Stmt| b.fields.iter().any(|(_, input)| names(s, input));
+    !binds || block.stmts[at + 1..].iter().any(needed)
+}
+
+struct Put<'a> {
+    types: &'a BTreeMap<u32, Vec<String>>,
+    /// Numbers that got a name: name, type.
+    constants: &'a mut BTreeMap<String, String>,
+    symbols: &'a BTreeMap<String, u32>,
+    placed: &'a BTreeMap<u32, Placed>,
+    /// Owners among the inputs of each function.
+    counts: &'a BTreeMap<u32, usize>,
+    /// Where this function finds each owner, and what it calls each view.
+    to: &'a BTreeMap<String, String>,
+    own: &'a BTreeMap<usize, String>,
+}
+
+impl VisitMut for Put<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        let to = callee(e, self.symbols)
+            .and_then(|id| Some((self.placed.get(&id)?, self.counts[&id], id)));
+        if let Some((placed, owners, id)) = to
+            && let Expr::Call(c) = e
+        {
+            let args = c.args.iter_mut().enumerate().map(|(n, a)| {
+                if n < owners {
+                    return String::new();
+                }
+                self.visit_expr_mut(a);
+                // No flag at all reads better than a zero.
+                if placed.own[n].ends_with("flags") && number(a) == Some(0) {
+                    let name = format!("NO_{}", placed.own[n].to_uppercase());
+                    (self.constants).insert(name.clone(), self.types[&id][n].clone());
+                    return name;
+                }
+                text(a)
+            });
+            let args: Vec<_> = args.collect();
+            let source = placed.call(
+                |n| self.own[&n].clone(),
+                |name| self.to.get(name).cloned().unwrap_or_else(|| name.into()),
+                &args,
+            );
+            let mut call: Expr = syn::parse_str(&source).expect("a call of a placed function");
+            if let Expr::MethodCall(m) = &mut call {
+                *m.receiver = plain(&m.receiver);
+            }
+            *e = call;
+            return;
+        }
+        if let Expr::Path(_) = e
+            && let Some(to) = path_name(e).and_then(|n| self.to.get(&n))
+        {
+            *e = syn::parse_str(to).expect("a path to an owner");
+            return;
+        }
+        visit_mut::visit_expr_mut(self, e);
+    }
+
+    /// `S { list }` needs the name of the field once the value has another.
+    fn visit_field_value_mut(&mut self, f: &mut syn::FieldValue) {
+        visit_mut::visit_field_value_mut(self, f);
+        if f.colon_token.is_none() {
+            f.colon_token = Some(Default::default());
+        }
+    }
+}
+
+/// A receiver needs no parentheses around a path or a chain of calls.
+fn plain(e: &Expr) -> Expr {
+    match e {
+        Expr::Paren(p)
+            if matches!(
+                &*p.expr,
+                Expr::Path(_) | Expr::Field(_) | Expr::MethodCall(_) | Expr::Call(_) | Expr::Try(_)
+            ) =>
+        {
+            (*p.expr).clone()
+        }
+        // A call borrows its receiver by itself.
+        Expr::Paren(p) if let Expr::Reference(r) = &*p.expr => plain(&r.expr),
+        e => e.clone(),
+    }
+}
+
+impl Placement<'_> {
+    /// The views as structs of references.
+    pub fn declare(&self) -> String {
+        let mut out = String::new();
+        for v in self.views() {
+            let lives = if self.holds(v) { "'a, 't" } else { "'a" };
+            _ = writeln!(out, "pub struct {}<{lives}> {{", v.name);
+            for (field, owner) in &v.fields {
+                let by = if self.changed.contains(&snake(owner)) {
+                    "&'a mut"
+                } else if self.holds(v) && self.closed.is_lender(owner) {
+                    "&'t"
+                } else {
+                    "&'a"
+                };
+                let owner = self.closed.with_life(owner, LENT);
+                _ = writeln!(out, "pub {field}: {by} {owner},");
+            }
+            out.push_str("}\n\n");
+        }
+        for b in &self.tree.bundles {
+            if !self.placed.values().any(|p| p.bundles.contains(b)) {
+                continue;
+            }
+            _ = writeln!(
+                out,
+                "#[derive(Clone, Copy, Debug)]\npub struct {} {{",
+                b.name
+            );
+            for (field, input) in &b.fields {
+                _ = writeln!(out, "pub {field}: {},", self.kinds[input]);
+            }
+            out.push_str("}\n\n");
+        }
+        for (name, ty) in &self.constants {
+            _ = writeln!(out, "pub const {name}: {ty} = 0;\n");
+        }
+        out
+    }
+
+    /// Whether something in a view borrows from a list.
+    fn holds(&self, v: &View) -> bool {
+        let mut owners = v.fields.iter().map(|(_, owner)| owner);
+        owners.any(|owner| self.closed.holders.contains(owner))
+    }
+
+    fn views(&self) -> impl Iterator<Item = &View> {
+        self.tree.views.iter().enumerate().filter_map(|(n, v)| {
+            let used = |p: &Placed| p.heads.contains(&Head::View(n));
+            self.placed.values().any(used).then_some(v)
+        })
+    }
+
+    /// Types that hold a method but nothing else declares.
+    pub fn missing(&self, declared: &BTreeSet<&str>) -> String {
+        let owners: BTreeSet<_> = (self.placed.values())
+            .map(|p| p.place.owner.as_str())
+            .collect();
+        let lost = owners.into_iter().filter(|o| {
+            !o.is_empty() && !declared.contains(o) && !self.tree.views.iter().any(|v| v.name == **o)
+        });
+        lost.map(|o| format!("pub struct {o};\n\n")).collect()
+    }
+
+    /// `w.owner` for the replay, where `w` holds every owner.
+    pub fn world_call(&self, id: u32, f: &Owned, args: &[String]) -> String {
+        let placed = &self.placed[&id];
+        let by = |name: &str| {
+            if self.changed.contains(name) {
+                "&mut "
+            } else {
+                "&"
+            }
+        };
+        let world = |name: &str| match self.closed.lends(name) {
+            true => format!("lend(&w.{name})"),
+            false => format!("{}w.{name}", by(name)),
+        };
+        let view = |n: usize| {
+            let v = &self.tree.views[n];
+            let fields = v.fields.iter().map(|(field, owner)| {
+                format!("{field}: {}", world(&snake(owner)))
+            });
+            let fields: Vec<_> = fields.collect();
+            format!("&mut {} {{ {} }}", v.name, fields.join(", "))
+        };
+        let mut all = vec![String::new(); f.owners];
+        all.extend(args.iter().cloned());
+        placed.call(view, world, &all)
+    }
+
+    /// The first line of a function in its place.
+    pub fn signature(&self, id: u32, f: &Owned, plain: &str) -> String {
+        let placed = &self.placed[&id];
+        let root = match &f.answer {
+            Answer::Object { root, .. } if root != LENT => Some(root.as_str()),
+            _ => None,
+        };
+        let own = placed.receiver;
+        let roots = |head: &Head| matches!(head, Head::Owner(name) if Some(name.as_str()) == root);
+        let from_self = match own {
+            Receiver::Head(n) => roots(&placed.heads[n]),
+            _ => false,
+        };
+        let arrow = plain.split_once(") ->").map_or("", |(_, arrow)| arrow);
+        let arrow = if from_self {
+            arrow.replace("&'a ", "&")
+        } else {
+            arrow.to_owned()
+        };
+        let arrow = if arrow.is_empty() {
+            String::new()
+        } else {
+            format!(" ->{arrow}")
+        };
+        let inputs = placed.inputs(f).into_iter().map(|(name, ty)| {
+            if name == "self" {
+                return if ty.starts_with("&mut") {
+                    "&mut self"
+                } else {
+                    "&self"
+                }
+                .to_owned();
+            }
+            let life = !from_self && root.is_some_and(|r| snake(inner(&ty)) == r);
+            let ty = if life {
+                ty.replacen('&', "&'a ", 1)
+            } else {
+                ty
+            };
+            format!("{name}: {ty}")
+        });
+        let inputs: Vec<_> = inputs.collect();
+        let life = if root.is_some() && !from_self {
+            "<'a>"
+        } else {
+            ""
+        };
+        let head = format!(
+            "pub fn {}{life}({}){arrow}",
+            placed.place.name,
+            inputs.join(", ")
+        );
+        let owner = &placed.place.owner;
+        let view = self.tree.views.iter().find(|v| v.name == *owner);
+        let within = view.is_some_and(|v| self.holds(v)) || self.closed.holders.contains(owner);
+        self.closed.signature(&head, within)
+    }
+
+    /// Whether the type of a function is a view, whose name takes a lifetime.
+    fn head(&self, owner: &str, functions: &str) -> String {
+        let named = functions.contains("&'t ") || functions.contains("<'t>");
+        let (lives, life) = if named { ("<'t>", "'t") } else { ("", "'_") };
+        let view = self.tree.views.iter().find(|v| v.name == owner);
+        match view {
+            Some(v) if self.holds(v) => format!("impl{lives} {owner}<'_, {life}>"),
+            Some(_) => format!("impl {owner}<'_>"),
+            None if self.closed.holders.contains(owner) => format!("impl{lives} {owner}<{life}>"),
+            None => format!("impl {owner}"),
+        }
+    }
+
+    /// A method in a block of its own, or a plain function.
+    pub fn wrap(&self, id: u32, function: &str) -> String {
+        let owner = &self.placed[&id].place.owner;
+        if owner.is_empty() {
+            return function.to_owned();
+        }
+        format!("{} {{ {function} }}\n", self.head(owner, function))
+    }
+
+    /// The files of the group. `functions` has the text of each function,
+    /// `owners` the types.
+    pub fn files(
+        &self,
+        functions: &BTreeMap<u32, String>,
+        owners: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let parsed = syn::parse_file(owners).map_err(|e| format!("the owners: {e}"))?;
+        let mut files = BTreeMap::<String, String>::new();
+        let mut homes = BTreeMap::<String, String>::new();
+        let by_type: BTreeMap<&str, &str> = (self.placed.values())
+            .map(|p| (p.place.owner.as_str(), p.place.file.as_str()))
+            .collect();
+        for item in &parsed.items {
+            let name = match item {
+                syn::Item::Struct(s) => s.ident.to_string(),
+                syn::Item::Enum(s) => s.ident.to_string(),
+                syn::Item::Trait(s) => s.ident.to_string(),
+                syn::Item::Const(s) => s.ident.to_string(),
+                syn::Item::Type(s) => s.ident.to_string(),
+                syn::Item::Fn(s) => s.sig.ident.to_string(),
+                syn::Item::Impl(i) => {
+                    // An impl goes where its type is.
+                    let of = match &*i.self_ty {
+                        syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                        _ => None,
+                    };
+                    let file = of.and_then(|of| homes.get(&of).cloned());
+                    let file = file.unwrap_or_else(|| "owners".into());
+                    _ = writeln!(files.entry(file).or_default(), "{}\n", text(item));
+                    continue;
+                }
+                _ => String::new(),
+            };
+            let table = self.tree.types.get(&name).map(|(_, file)| file.as_str());
+            let file = table
+                .filter(|f| !f.is_empty())
+                .or_else(|| by_type.get(name.as_str()).copied());
+            let file = file.unwrap_or("owners").to_owned();
+            _ = writeln!(files.entry(file.clone()).or_default(), "{}\n", text(item));
+            homes.insert(name, file);
+        }
+        // The methods of one type stay together, in the order of the program.
+        let mut blocks = BTreeMap::<(String, String), String>::new();
+        for (id, source) in functions {
+            let Place { file, owner, name } = &self.placed[id].place;
+            if owner.is_empty() {
+                homes.insert(name.clone(), file.clone());
+            }
+            let block = blocks.entry((file.clone(), owner.clone())).or_default();
+            _ = writeln!(block, "{source}\n");
+        }
+        for ((file, owner), source) in blocks {
+            let out = files.entry(file).or_default();
+            match owner.is_empty() {
+                true => out.push_str(&source),
+                false => _ = writeln!(out, "{} {{ {source} }}\n", self.head(&owner, &source)),
+            }
+        }
+        // Each file names what it takes from the others.
+        let mut out = Vec::new();
+        for (file, source) in &files {
+            let words: BTreeSet<_> = super::group::words(source).into_iter().collect();
+            let mut uses = BTreeMap::<&str, BTreeSet<String>>::new();
+            for (name, home) in &homes {
+                let mine = words.contains(name.as_str())
+                    || name == "At" && (source.contains(". at (") || source.contains(". at_mut ("));
+                if home != file && mine && !name.is_empty() {
+                    uses.entry(home)
+                        .or_default()
+                        .insert(self.tree.renamed(name).to_owned());
+                }
+            }
+            let uses: String = (uses.into_iter())
+                .map(|(home, names)| {
+                    let names: Vec<_> = names.into_iter().collect();
+                    let path = home.replace('/', "::");
+                    format!("use crate::{path}::{{{}}};\n", names.join(", "))
+                })
+                .collect();
+            out.push((
+                format!("src/{file}.rs"),
+                format!("{uses}\n{}", self.tree.rename(source)),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Columns `entry name reads writes writes_in_calls narrowest placed agrees
+    /// why`, and how
+    /// many methods had to stay on a type that holds several owners.
+    pub fn footprint(&self, homes: &BTreeMap<u32, (String, String)>) -> String {
+        let mut out = String::from(
+            "entry\tname\treads\twrites\twrites_in_calls\tnarrowest\tplaced\tagrees\twhy\n",
+        );
+        for (id, p) in &self.placed {
+            let list = |all: &BTreeSet<String>| all.iter().cloned().collect::<Vec<_>>().join(",");
+            let (foot, (narrow, why)) = (&self.feet[id], &self.narrow[id]);
+            let own = &self.direct[id];
+            let below = foot.writes.difference(&own.writes).cloned().collect();
+            // One that writes nothing has no say.
+            let agrees = why.starts_with("writes nothing") || *narrow == p.place.owner;
+            _ = writeln!(
+                out,
+                "{id:08x}\t{}\t{}\t{}\t{}\t{narrow}\t{}\t{}\t{why}",
+                homes[id].1,
+                list(&foot.reads),
+                list(&own.writes),
+                list(&below),
+                p.place.owner,
+                u8::from(agrees),
+            );
+        }
+        self.tree.rename(&out)
+    }
+
+    /// Columns `entry old path`.
+    pub fn aliases(&self, homes: &BTreeMap<u32, (String, String)>) -> String {
+        let mut out = String::from("entry\told\tpath\n");
+        for (id, p) in &self.placed {
+            let (module, old) = &homes[id];
+            let Place { file, owner, name } = &p.place;
+            let file = file.replace('/', "::");
+            let owner = self.tree.renamed(owner);
+            let sep = if owner.is_empty() { "" } else { "::" };
+            _ = writeln!(out, "{id:08x}\t{module}::{old}\t{file}::{owner}{sep}{name}");
+        }
+        out
+    }
+}
+
+/// Names that say nothing, which some evidence should replace. Columns
+/// `entry function name`.
+pub(super) fn unnamed(
+    group: &BTreeMap<u32, Owned>,
+    homes: &BTreeMap<u32, (String, String)>,
+) -> String {
+    struct Empty(BTreeSet<String>);
+    impl<'a> Visit<'a> for Empty {
+        fn visit_pat_ident(&mut self, p: &'a syn::PatIdent) {
+            self.add(&p.ident.to_string());
+        }
+    }
+    impl Empty {
+        fn add(&mut self, name: &str) {
+            let word = name.trim_end_matches(|c: char| c.is_ascii_digit());
+            let word = word.trim_end_matches('_');
+            let empty = [
+                "result",
+                "flag",
+                "argument",
+                "arg",
+                "value",
+                "condition",
+                "selected",
+            ];
+            if empty.contains(&word) {
+                self.0.insert(name.to_owned());
+            }
+        }
+    }
+    let mut out = String::from("entry\tfunction\tname\n");
+    for (id, f) in group {
+        let mut empty = Empty(BTreeSet::new());
+        f.inputs.iter().for_each(|(name, _)| empty.add(name));
+        empty.visit_block(&f.block);
+        for name in empty.0 {
+            _ = writeln!(out, "{id:08x}\t{}\t{name}", homes[id].1);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::own::example;
+    use super::*;
+
+    #[test]
+    fn a_later_local_does_not_hide_a_struct() {
+        let b = Bundle {
+            name: "Filter".into(),
+            input: "levels".into(),
+            fields: vec![("allowed".into(), "allowed_levels".into())],
+        };
+        let hides = |source: &str| hides(&syn::parse_str(source).unwrap(), &b);
+        assert!(!hides(
+            "{ let levels = mask & allowed_levels; item.levels = levels; }"
+        ));
+        assert!(hides("{ let levels = 1; f(levels, allowed_levels); }"));
+        assert!(hides(
+            "{ if a { let levels = 1; f(levels); } f(allowed_levels); }"
+        ));
+    }
+
+    const ADD: &str = "fn add(tag_table: &TagTable, faces: &mut Faces, list: &mut List, kind: u32) { faces.model.select(kind); list.count = tag_table.size; }";
+    const SUBMIT: &str = "fn submit(faces: &mut Faces, lists: &mut Lists, tag_table: &TagTable, n: u32) { let list = lists.headers.at_mut(n as usize)?; add(tag_table, faces, list, n)?; Ok(()) }";
+
+    fn tree() -> Tree {
+        Tree::from_tsv(
+            "entry\tfile\towner\tname\n00000001\tdraw/list\tList\tadd\n00000002\tdraw/list\tLists\tsubmit\n",
+            "view\tinput\tfield\towner\nPaints\tpaints\ttags\tTagTable\nPaints\tpaints\tfaces\tFaces\n",
+            "type\tname\tfile\nLists\tDrawLists\tdraw/list\n",
+            "",
+        )
+        .unwrap()
+    }
+
+    fn placed(tree: &Tree) -> (BTreeMap<u32, Owned>, Placement<'_>) {
+        let symbols = [("add".to_owned(), 1), ("store".to_owned(), 2)].into();
+        let mut group: BTreeMap<u32, Owned> =
+            [(1, example(ADD, &[])), (2, example(SUBMIT, &[]))].into();
+        group.get_mut(&1).unwrap().owners = 2;
+        group.get_mut(&2).unwrap().owners = 3;
+        let homes = [(1, "add"), (2, "store")]
+            .map(|(id, name)| (id, ("draw".to_owned(), name.to_owned())))
+            .into();
+        let closed = Box::leak(Box::default());
+        let placement = settle(tree, &*closed, &mut group, &symbols, &homes);
+        (group, placement)
+    }
+
+    #[test]
+    fn a_function_becomes_a_method_of_what_it_changes() {
+        let tree = tree();
+        let (group, placement) = placed(&tree);
+        let body = |id: u32| text(&group[&id].block).replace(' ', "");
+        assert_eq!(
+            body(1),
+            "{paints.faces.model.select(kind);self.count=paints.tags.size;}"
+        );
+        let want = "letlist=self.headers.at_mut(nasusize)?;list.add(paints,n)?;Ok(())";
+        assert!(body(2).contains(want), "{}", body(2));
+        assert_eq!(
+            placement.signature(1, &group[&1], "pub fn add()"),
+            "pub fn add(&mut self, paints: &mut Paints, kind: u32)"
+        );
+        assert!(placement.declare().contains("pub tags: &'a TagTable,"));
+        assert!(placement.declare().contains("pub faces: &'a mut Faces,"));
+        let call = placement.world_call(2, &group[&2], &["3".into()]);
+        let call = tree.rename(&call).replace(' ', "");
+        assert_eq!(
+            call,
+            "(&mutw.lists).submit(&mutPaints{tags:&w.tag_table,faces:&mutw.faces},3)"
+        );
+    }
+
+    #[test]
+    fn values_that_travel_together_are_one() {
+        let mut tree = tree();
+        tree.bundles = vec![Bundle {
+            name: "Layers".into(),
+            input: "levels".into(),
+            fields: vec![("all".into(), "a".into()), ("more".into(), "b".into())],
+        }];
+        let symbols = [
+            ("put".to_owned(), 1),
+            ("f".to_owned(), 2),
+            ("g".to_owned(), 3),
+        ]
+        .into();
+        let put = "fn put(a: u32, k: u8, b: u32, draw_flags: u8) { h(a | b, k); }";
+        let f = "fn f(a: u32, b: u32) { put(a, 1, b, 0); }";
+        let g = "fn g(n: u32) { put(n, 1, 0, 4); }";
+        let mut group: BTreeMap<u32, Owned> = [
+            (1, example(put, &[])),
+            (2, example(f, &[])),
+            (3, example(g, &[])),
+        ]
+        .into();
+        let homes = [1, 2, 3]
+            .map(|id| (id, ("m".to_owned(), format!("f{id}"))))
+            .into();
+        let closed = Closed::default();
+        let placement = settle(&tree, &closed, &mut group, &symbols, &homes);
+        let body = |id: u32| text(&group[&id].block).replace(' ', "");
+        assert_eq!(body(1), "{h(levels.all|levels.more,k);}");
+        assert!(body(2).contains("(levels,1,NO_DRAW_FLAGS)"), "{}", body(2));
+        assert!(
+            body(3).contains("(Layers{all:n,more:0},1,4)"),
+            "{}",
+            body(3)
+        );
+        let declared = placement.declare();
+        assert!(
+            declared.contains("pub struct Layers {\npub all: u32,"),
+            "{declared}"
+        );
+        assert!(
+            declared.contains("pub const NO_DRAW_FLAGS: u8 = 0;"),
+            "{declared}"
+        );
+    }
+
+    #[test]
+    fn the_footprint_says_where_the_table_disagrees() {
+        let tree = tree();
+        let (_, placement) = placed(&tree);
+        let homes = [(1, "add"), (2, "store")]
+            .map(|(id, name)| (id, ("draw".to_owned(), name.to_owned())))
+            .into();
+        let table = placement.footprint(&homes);
+        let add: Vec<_> = table.lines().nth(1).unwrap().split('\t').collect();
+        assert_eq!(add[2], "Faces.model,TagTable.size");
+        assert_eq!(add[3], "Faces.model,List.count");
+        assert_eq!((add[6], add[7]), ("List", "0"), "{table}");
+        assert!(add[8].contains("Faces and List"), "{table}");
+        let submit: Vec<_> = table.lines().nth(2).unwrap().split('\t').collect();
+        assert_eq!(
+            (submit[3], submit[4]),
+            ("DrawLists.headers", "Faces.model,List.count")
+        );
+        let aliases = placement.aliases(&homes);
+        assert!(aliases.contains("draw::store\tdraw::list::DrawLists::submit"));
+    }
+
+    #[test]
+    fn a_name_drops_what_its_type_says() {
+        assert_eq!(short("store_geometry", "StoreQueue", "store"), "geometry");
+        assert_eq!(short("add_triangle", "TriangleList", "draw"), "add");
+        assert_eq!(short("add", "Add", "add"), "add");
+    }
+
+    #[test]
+    fn a_new_name_replaces_whole_words_only() {
+        assert_eq!(
+            tree().rename("Lists ListsX x.Lists"),
+            "DrawLists ListsX x.DrawLists"
+        );
+    }
+}

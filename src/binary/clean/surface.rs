@@ -1277,7 +1277,7 @@ pub(super) fn finish(
     f.block.stmts = prologue;
     tidy(&mut f.block, &types);
     polish(&mut f.block);
-    let idioms = super::idioms::settle(&mut f.block, &types);
+    let idioms = super::idioms::settle(&mut f.block, &types, &|_| true);
     f.sig.ident = ident(name);
     f.sig.inputs = inputs.into_iter().collect();
     let result: syn::Type = syn::parse_str(&face.result.rust()).unwrap();

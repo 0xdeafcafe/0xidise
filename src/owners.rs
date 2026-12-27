@@ -510,13 +510,35 @@ impl Owner {
 impl Table {
     /// Read `owners.tsv` and `fields.tsv` from a directory.
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
+        Self::load_with(dir, [""; 3])
+    }
+
+    /// The same with further rows for `owners.tsv`, `fields.tsv` and
+    /// `globals.tsv`.
+    pub(crate) fn load_with(dir: &std::path::Path, more: [&str; 3]) -> Result<Self, String> {
         let read = |name| {
             let path = dir.join(name);
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
-        let mut table = Self::from_tsv(&read("owners.tsv")?, &read("fields.tsv")?)?;
+        let with = |name, more: &str| {
+            let mut text = read(name)?;
+            let columns = |line: &str| line.matches('\t').count();
+            let wide = text.lines().next().map_or(0, columns);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            for line in more.lines() {
+                // Other tools may have added columns.
+                let blank = "\t".repeat(wide.saturating_sub(columns(line)));
+                text += &format!("{line}{blank}\n");
+            }
+            Ok::<_, String>(text)
+        };
+        let [owners, fields, globals] = more;
+        let owners = with("owners.tsv", owners)?;
+        let mut table = Self::from_tsv(&owners, &with("fields.tsv", fields)?)?;
         if dir.join("globals.tsv").exists() {
-            table.add_globals(&read("globals.tsv")?)?;
+            table.add_globals(&with("globals.tsv", globals)?)?;
         }
         if dir.join("arrays.tsv").exists() {
             table.add_arrays(&read("arrays.tsv")?)?;

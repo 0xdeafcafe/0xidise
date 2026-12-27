@@ -10,11 +10,44 @@ use super::context::{Lookups, locals, singular};
 use super::own::Owned;
 use super::surface::{bare, number, path_name};
 use super::words::callee;
+use crate::binary::methods::Methods;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{Block, Expr, Stmt, parse_quote};
+
+/// Hands the declared methods of an object their handles whole.
+pub(super) fn arguments(group: &mut BTreeMap<u32, Owned>, methods: &Methods, known: &Handles) {
+    struct Whole<'a>(BTreeMap<&'a str, &'a [(String, String)]>);
+    impl VisitMut for Whole<'_> {
+        fn visit_expr_method_call_mut(&mut self, m: &mut syn::ExprMethodCall) {
+            visit_mut::visit_expr_method_call_mut(self, m);
+            let Some(all) = self.0.get(m.method.to_string().as_str()) else {
+                return;
+            };
+            for (arg, (_, ty)) in m.args.iter_mut().zip(*all) {
+                let inner = match bare(arg) {
+                    Expr::Field(f) if matches!(&f.member, syn::Member::Unnamed(i) if i.index == 0) => {
+                        Some((*f.base).clone())
+                    }
+                    _ => None,
+                };
+                *arg = inner.unwrap_or_else(|| {
+                    let ty = syn::Ident::new(ty, proc_macro2::Span::call_site());
+                    parse_quote!(#ty(#arg))
+                });
+            }
+        }
+    }
+    let types: BTreeSet<_> = known.lists.values().collect();
+    let all = methods.values().filter(|m| !m.parameters.is_empty());
+    let all = all.filter(|m| m.parameters.iter().all(|(_, ty)| types.contains(ty)));
+    let mut whole = Whole(all.map(|m| (m.name.as_str(), &m.parameters[..])).collect());
+    for f in group.values_mut() {
+        whole.visit_block_mut(&mut f.block);
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Handles {
@@ -64,13 +97,17 @@ impl Handles {
                 true => "/// No element.\npub const NONE: Self = Self(u32::MAX);\n",
                 false => "",
             };
-            let index = match found[key].signed {
-                true => "usize::try_from(self.0 as i16).map_err(|_| Outside::Index)",
-                false => "Ok(usize::from(self.0 as u16))",
-            };
+            let ways = found[key].ways().map(|(_, signed, end)| {
+                let index = match signed {
+                    true => "usize::try_from(self.0 as i16).map_err(|_| Outside::Index)",
+                    false => "Ok(usize::from(self.0 as u16))",
+                };
+                format!("pub fn index{end}(self) -> Result<usize, Outside> {{ {index} }}\n")
+            });
+            let ways: String = ways.collect();
             _ = writeln!(
                 out,
-                "/// Finds an element of `{}::{}`. The low half is its place there.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct {ty}(pub u32);\n\nimpl {ty} {{\n{none}pub fn index(self) -> Result<usize, Outside> {{ {index} }}\n}}\n",
+                "/// Finds an element of `{}::{}`. The low half is its place there.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct {ty}(pub u32);\n\nimpl {ty} {{\n{none}{ways}}}\n",
                 key.0, key.1
             );
         }
@@ -405,8 +442,10 @@ pub(super) fn settle(
     for (owner, field) in found.keys() {
         let ty = name(&element(owner, field));
         let one = singular(field).unwrap();
-        methods.insert(format!("{one}_mut"), ty.clone());
-        methods.insert(one, ty.clone());
+        for (_, _, end) in found[&(owner.clone(), field.clone())].ways() {
+            methods.insert(format!("{one}{end}_mut"), ty.clone());
+            methods.insert(format!("{one}{end}"), ty.clone());
+        }
         handles.lists.insert((owner.clone(), field.clone()), ty);
     }
     let inputs: BTreeMap<u32, Vec<_>> = group

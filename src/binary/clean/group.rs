@@ -1,9 +1,10 @@
 //! Write a closed group on the program's own types, with a crate that replays
 //! it against the lifted code.
 
+use super::closed::Closed;
 use super::{
-    Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, idioms,
-    kinds, own, surface, tidy, total,
+    Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, hoist,
+    idioms, kinds, options, own, surface, tidy, total, tree,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -26,10 +27,54 @@ fn declared(owners: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+/// The first thing that keeps each function from a clean form. `stubs` have a
+/// reason already, and a body that stands for nothing.
+pub(super) fn reasons(
+    binding: &Binding,
+    closed: &Closed,
+    sources: &BTreeMap<u32, String>,
+    stubs: BTreeSet<u32>,
+) -> Result<BTreeMap<u32, String>, String> {
+    let (mut symbols, mut functions) = (BTreeMap::new(), BTreeMap::new());
+    for (&id, source) in sources {
+        let mut f: syn::ItemFn =
+            syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
+        super::prepare::memory(&mut f);
+        symbols.insert(f.sig.ident.to_string(), id);
+        flow::simplify(&mut f);
+        functions.insert(id, f);
+    }
+    let tables = own::Tables {
+        stubs,
+        ..tables(binding, closed)
+    };
+    let mut out = own::reasons(&tables, &symbols, &mut functions);
+    out.retain(|id, _| !tables.stubs.contains(id));
+    Ok(out)
+}
+
+fn tables<'a>(binding: &'a Binding, closed: &'a Closed) -> own::Tables<'a> {
+    own::Tables {
+        closed,
+        owners: &binding.owners,
+        globals: &binding.globals,
+        methods: &binding.methods,
+        inputs: &binding.inputs,
+        variants: &binding.variants,
+        names: &binding.names,
+        buffers: &binding.buffers,
+        positions: &binding.positions,
+        constants: &binding.constants,
+        parents: &binding.parents,
+        stubs: BTreeSet::new(),
+    }
+}
+
 /// `sources` holds the lifted function of each entry, `homes` its module and
 /// name. `program` has the names of all functions, `results` the declared integers.
 pub(super) fn group(
     binding: &Binding,
+    closed: &Closed,
     sources: &BTreeMap<u32, String>,
     homes: &BTreeMap<u32, (String, String)>,
     program: &BTreeMap<u32, String>,
@@ -40,8 +85,9 @@ pub(super) fn group(
     let mut symbols = BTreeMap::new();
     let mut lifted = String::from(emit::LIFTED);
     for (&id, source) in sources {
-        let f: syn::ItemFn =
+        let mut f: syn::ItemFn =
             syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
+        super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
         lifted.push_str(&flow::text(&emit::concrete(f.clone())));
         lifted.push('\n');
@@ -49,14 +95,7 @@ pub(super) fn group(
     }
     let mut functions = raw.clone();
     functions.values_mut().for_each(flow::simplify);
-    let tables = own::Tables {
-        owners: &binding.owners,
-        globals: &binding.globals,
-        methods: &binding.methods,
-        inputs: &binding.inputs,
-        variants: &binding.variants,
-        names: &binding.names,
-    };
+    let tables = tables(binding, closed);
     let (known, bound) = own::group(&tables, &symbols, &mut functions);
     let mut good = BTreeMap::new();
     for (id, result) in bound {
@@ -87,6 +126,8 @@ pub(super) fn group(
         shared: None,
         handles: None,
         flags: None,
+        placed: None,
+        options: None,
     };
     total::settle(&mut good, &symbols, &emit.lengths(), &emit.kinds());
     let readers = kinds::settle(&mut good, &emit.kinds(), |kind, field| {
@@ -103,23 +144,49 @@ pub(super) fn group(
         program,
         |owner, field| emit.element(owner, field),
     );
+    handles::arguments(&mut good, &binding.methods, &handles);
     let mut bytes = emit.words("u8");
     // These are read by kind, as a number.
     bytes.retain(|name| !readers.contains_key(name));
     let flags = flags::settle(&mut good, &symbols, &bytes);
     declared::settle(&mut good, &symbols, results);
     let sums = floats::settle(&mut good, &symbols, &emit.floats());
-    let shared = context::settle(&mut good, &symbols);
+    // A view leaves out what nothing uses.
+    let roots = emit.roots();
+    let mut tree = binding.tree.clone();
+    for v in &mut tree.views {
+        v.fields.retain(|(_, owner)| roots.contains(owner));
+    }
+    let tree = Some(&tree).filter(|t| !t.is_empty());
+    let shared = match tree {
+        Some(_) => None,
+        None => context::settle(&mut good, &symbols),
+    };
     good.values_mut().for_each(context::once);
     good.values_mut().for_each(tidy::settle);
+    hoist::settle(&mut good, &symbols);
+    let units: BTreeSet<u32> = (good.iter())
+        .filter(|(_, f)| f.stops && f.results.is_empty() && f.answer == own::Answer::Unit)
+        .map(|(&id, _)| id)
+        .collect();
+    let unit =
+        |e: &syn::Expr| super::words::callee(e, &symbols).is_some_and(|id| units.contains(&id));
+    good.values_mut().for_each(|f| tidy::last(f, &unit));
+    let options = options::settle(&mut good, &symbols);
     let mut used: BTreeMap<u32, Vec<_>> = (good.iter_mut())
         .map(|(&id, f)| {
-            let types = f.inputs.iter().cloned().collect();
-            (id, idioms::settle(&mut f.block, &types))
+            let types = context::locals(f);
+            let inputs: BTreeSet<_> = f.inputs.iter().map(|(name, _)| name.as_str()).collect();
+            let used = idioms::settle(&mut f.block, &types, &|name| inputs.contains(name));
+            (id, used)
         })
         .collect();
     let groups = tidy::groups(&mut good, &emit.groups());
+    good.values_mut().for_each(|f| closed.name(&mut f.block));
+    let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
     let emit = emit::Emit {
+        placed: placed.as_ref(),
+        options: Some(&options),
         shared: shared.as_ref(),
         handles: Some(&handles),
         flags: Some(&flags),
@@ -129,13 +196,19 @@ pub(super) fn group(
     if !sums.is_empty() {
         owners.push_str(floats::DECLARED);
     }
+    owners.push_str(&closed.declare());
     owners.push_str(&groups);
     owners.push_str(&handles.declare(&found));
     owners.push_str(&context::methods(&found, &handles, |owner, field| {
         emit.element(owner, field)
     }));
+    if let Some(placed) = &placed {
+        owners.push_str(&placed.declare());
+        let more = placed.missing(&declared(&owners));
+        owners.push_str(&more);
+    }
     // The replay counts what is found, to tell how far a case got.
-    let noted = owners
+    let mut noted = owners
         .replace(
             ".ok_or(Outside::Index)",
             ".inspect(|_| crate::step_on()).ok_or(Outside::Index)",
@@ -146,6 +219,7 @@ pub(super) fn group(
     let declared = declared(&owners);
     let mut list = String::new();
     let mut names = BTreeMap::new();
+    let mut functions = BTreeMap::new();
     for (&id, f) in &good {
         let (module, name) = &homes[&id];
         names.insert(id, name.clone());
@@ -159,24 +233,33 @@ pub(super) fn group(
             })
             .collect();
         let head = emit.signature(name, f);
+        let head = match &placed {
+            Some(placed) => placed.signature(id, f, &head),
+            None => closed.signature(&head, false),
+        };
         let body = flow::text(&block);
         let owned = words(&format!("{head} {body}"))
             .iter()
             .any(|word| declared.contains(word));
         let owned = if owned { "use crate::owners::*;\n" } else { "" };
         let source = format!("{owned}{uses}\n{head} {body}\n");
+        if placed.is_some() {
+            functions.insert(id, format!("{head} {body}"));
+        }
+        closed.note(&mut block);
         emit::instrument(id, &mut block);
         let uses: String = to
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
             .collect();
-        export.extra.push((
-            format!("replay/src/{name}.rs"),
-            format!(
-                "use crate::owners::*;\n{uses}\n{head} {}\n",
-                flow::text(&block)
-            ),
-        ));
+        export.extra.push((format!("replay/src/{name}.rs"), {
+            let function = format!("{head} {}", flow::text(&block));
+            let function = match &placed {
+                Some(placed) => placed.wrap(id, &function),
+                None => function,
+            };
+            format!("use crate::owners::*;\n{uses}\n{function}\n")
+        }));
         _ = writeln!(list, "mod {name};");
         export.functions.push(Clean {
             entry: id,
@@ -186,12 +269,45 @@ pub(super) fn group(
             source,
             adapter: None,
             idioms: used.remove(&id).unwrap_or_default(),
+            placed: false,
         });
     }
-    let main = emit.replay(&names, &raw, &good);
-    let cargo = "[package]\nname = \"replay\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlifted = { path = \"lifted\" }\n\n[workspace]\n\n[profile.dev]\ndebug = false\nopt-level = 1\n";
+    let mut main = emit.replay(&names, &raw, &good);
+    if let (Some(placed), Some(tree)) = (&placed, tree) {
+        let files = placed.files(&functions, &owners)?;
+        for f in &mut export.functions {
+            let p = &placed.placed[&f.entry].place;
+            f.file = format!("{}.rs", p.file);
+            let path = format!("src/{}", f.file);
+            let whole = files.iter().find(|(name, _)| *name == path);
+            f.source = whole.map(|(_, text)| text.clone()).unwrap_or_default();
+            f.name = p.name.clone();
+            f.signature = tree.rename(&f.signature);
+            f.placed = true;
+        }
+        main = tree.rename(&main);
+        noted = tree.rename(&noted);
+        for (path, text) in &mut export.extra {
+            if path.starts_with("replay/src/") {
+                *text = tree.rename(text);
+            }
+        }
+        export.extra.extend(files);
+        export
+            .extra
+            .push(("footprint.tsv".into(), placed.footprint(homes)));
+        export
+            .extra
+            .push(("aliases.tsv".into(), placed.aliases(homes)));
+        export
+            .extra
+            .push(("unnamed.tsv".into(), tree::unnamed(&good, homes)));
+    }
+    let cargo = "[package]\nname = \"replay\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlifted = { path = \"lifted\" }\n\n[workspace]\n\n[profile.dev]\ndebug = false\nopt-level = 1\n\n[profile.dev.package.lifted]\nopt-level = 0\n";
+    if placed.is_none() {
+        export.extra.push(("src/owners.rs".into(), owners));
+    }
     for (path, text) in [
-        ("src/owners.rs", owners),
         ("replay/src/owners.rs", noted),
         ("replay/lifted/src/lib.rs", lifted),
         (

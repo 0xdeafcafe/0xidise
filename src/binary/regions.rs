@@ -498,6 +498,37 @@ pub(super) fn callees(b: &Block, functions: &BTreeMap<u32, Function>, out: &mut 
     }
 }
 
+/// Every known address that a body calls, in whatever form.
+pub(super) fn targets(b: &Block) -> BTreeSet<u32> {
+    let (mut work, mut out) = (vec![b], BTreeSet::new());
+    while let Some(b) = work.pop() {
+        let target = match &b.exit {
+            Exit::Join { yes, no, next, .. } => {
+                work.extend([&**yes, &**no, &**next]);
+                continue;
+            }
+            Exit::Branch { yes, no, .. } => {
+                work.extend([&**yes, &**no]);
+                continue;
+            }
+            Exit::Loop { body, .. } => {
+                work.push(body);
+                continue;
+            }
+            Exit::Call { target, next, .. } | Exit::CallMany { target, next, .. } => {
+                work.push(next);
+                target
+            }
+            Exit::TailCall { target, .. } => target,
+            _ => continue,
+        };
+        if let Value::Literal(_, id) = target {
+            out.insert(*id as u32);
+        }
+    }
+    out
+}
+
 /// Every function after the ones it calls. A back edge is left unresolved.
 pub(super) fn callee_first(functions: &BTreeMap<u32, Function>) -> Vec<u32> {
     let (mut seen, mut order) = (BTreeSet::new(), Vec::new());

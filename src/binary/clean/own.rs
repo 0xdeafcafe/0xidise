@@ -3,7 +3,8 @@
 //! Rust every address is a sum. Its base is a global or a pointer whose type
 //! is known, and the rest has to land on a declared field. One address that
 //! does not refuses the function.
-use super::bind::Global;
+use super::bind::{Global, Parent};
+use super::closed::{Closed, LENT};
 use super::flow::{leaves, text};
 use super::surface::{bare, ident, number, path_name, place_key};
 use crate::binary::methods::{BASE, Methods};
@@ -12,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Block, Expr, Pat, Stmt, UnOp, parse_quote};
+
+mod steps;
 
 pub(super) struct Tables<'a> {
     pub owners: &'a Table,
@@ -23,6 +26,18 @@ pub(super) struct Tables<'a> {
     pub variants: &'a BTreeMap<String, Vec<String>>,
     /// Names for inputs that nothing in the code explains.
     pub names: &'a BTreeMap<(u32, String), String>,
+    /// Pointer fields that own a run-time buffer, and what it holds.
+    pub buffers: &'a BTreeMap<(String, String), super::bind::Buffer>,
+    /// Pointer fields that lead into the buffer of a field beside them.
+    pub positions: &'a BTreeMap<(String, String), String>,
+    /// Pointer fields that lead back to what owns the object.
+    pub parents: &'a BTreeMap<(String, String), Parent>,
+    /// Number fields that hold the same in every object.
+    pub constants: &'a BTreeMap<(String, String), u32>,
+    /// Objects whose tables of functions are all known.
+    pub closed: &'a Closed,
+    /// Functions that were refused before. Their bodies say nothing.
+    pub stubs: BTreeSet<u32>,
 }
 
 /// `constant + Σ factor * term`, modulo 2^32.
@@ -117,6 +132,10 @@ struct Var {
     from: Option<(String, String)>,
     /// What it was set to, if it never changes.
     value: Option<Expr>,
+    /// Where it starts, if it counts steps of this size from there.
+    start: Option<(Sum, u32)>,
+    /// The refused function that returned it.
+    given: Option<u32>,
 }
 
 /// What a function returns in place of EAX.
@@ -160,6 +179,16 @@ pub(super) struct Known {
     pub written: BTreeSet<(u32, String)>,
     /// Pointer fields that something reads through.
     pub followed: BTreeSet<(String, String)>,
+    /// How far each variable that steps through a row can move at once.
+    strides: BTreeMap<(u32, String), u32>,
+    /// Inputs that the function needs the owner of.
+    pub raised: BTreeSet<(u32, String)>,
+    /// Functions that something in the group calls.
+    called: BTreeSet<u32>,
+    /// Those whose first result some caller keeps.
+    kept: BTreeSet<u32>,
+    /// Inputs that lead to more than one element.
+    rows: BTreeSet<(u32, String)>,
 }
 
 pub(super) struct Bound {
@@ -188,12 +217,48 @@ pub(super) fn variant(name: &str) -> String {
     snake(short.unwrap_or(name))
 }
 
+/// What a slice type holds.
+pub(super) fn element(ty: &str) -> Option<&str> {
+    ty.strip_prefix('[')?.strip_suffix(']')
+}
+
+/// An element and all that follow it.
+fn from_here(path: &Expr) -> Expr {
+    match path {
+        Expr::Index(i) if number(&i.index) == Some(0) => (*i.expr).clone(),
+        Expr::Index(i) => {
+            let (row, at) = (&i.expr, &i.index);
+            parse_quote!(#row[#at..])
+        }
+        path => path.clone(),
+    }
+}
+
 struct Place {
     path: Expr,
     root: String,
     rust: String,
     pointee: Option<String>,
     held: Option<(String, String)>,
+    /// The first bit and the width in bytes, if it is only part of a number.
+    part: Option<(u32, u32)>,
+}
+
+impl Place {
+    /// What a register holds after reading it.
+    fn word(&self) -> Expr {
+        let path = &self.path;
+        let Some((shift, width)) = self.part else {
+            return word(path, &self.rust);
+        };
+        let ty = ident(if width == 1 { "u8" } else { "u16" });
+        if shift == 0 {
+            return parse_quote!(u32::from(#path as #ty));
+        }
+        let shift: Expr = syn::parse_str(&format!("{shift}u32")).unwrap();
+        // Its sign goes with the bits above it.
+        parse_quote!(u32::from((#path >> #shift) as #ty))
+    }
 }
 
 pub(super) struct Walk<'a> {
@@ -213,6 +278,12 @@ pub(super) struct Walk<'a> {
     tested: BTreeSet<String>,
     /// Variables read beyond their low byte.
     whole: BTreeSet<String>,
+    /// Variables computed from one that has changed since.
+    stale: BTreeSet<String>,
+    /// EAX holds an address of no use to any caller.
+    leftover: bool,
+    /// It returns more than EAX.
+    several: bool,
     answers: Vec<Seen>,
 }
 
@@ -329,6 +400,9 @@ impl<'a> Walk<'a> {
             pushed: Vec::new(),
             tested: BTreeSet::new(),
             whole: BTreeSet::new(),
+            stale: BTreeSet::new(),
+            leftover: false,
+            several: false,
             answers: Vec::new(),
         }
     }
@@ -339,6 +413,19 @@ impl<'a> Walk<'a> {
             let key = (self.id, name.clone());
             let given = self.tables.inputs.get(&key);
             if let Some(ty) = given.or_else(|| self.known.inputs.get(&key)).cloned() {
+                let ty = match self.known.rows.contains(&key) && !ty.starts_with('[') {
+                    true => format!("[{ty}]"),
+                    false => ty,
+                };
+                if let Some((owner, pointer)) = self.raised(name, &ty) {
+                    self.next.inputs.insert(key, owner);
+                    let var = Var {
+                        pointer: Some(pointer),
+                        ..Var::default()
+                    };
+                    self.vars.insert(name.clone(), var);
+                    continue;
+                }
                 self.next.inputs.insert(key, ty.clone());
                 let x = ident(name);
                 let pointer = Pointer {
@@ -389,6 +476,9 @@ impl<'a> Walk<'a> {
     }
 
     fn lead(&self, ty: String) -> To {
+        if let Some(element) = element(&ty) {
+            return To::Many(element.into());
+        }
         if self.tables.methods.values().any(|m| m.owner == ty) {
             To::Methods(ty)
         } else {
@@ -397,6 +487,9 @@ impl<'a> Walk<'a> {
     }
 
     fn answer(&self) -> Answer {
+        if self.leftover {
+            return Answer::Unit;
+        }
         let all = &self.answers;
         let numbers: BTreeSet<_> = all
             .iter()
@@ -465,6 +558,13 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// The number that a local read from a field, if the field has only one.
+    fn constant(&self, e: &Expr) -> Option<u32> {
+        let name = path_name(bare(e)).filter(|n| !self.stale.contains(n))?;
+        let from = self.vars.get(&name)?.from.as_ref()?;
+        self.tables.constants.get(from).copied()
+    }
+
     fn linear(&mut self, e: &Expr) -> Sum {
         if let Some(n) = number(e) {
             return Sum {
@@ -489,6 +589,12 @@ impl<'a> Walk<'a> {
                         if let Some(n) = number(&a) {
                             return Sum::default().plus(self.linear(&m.receiver), n as u32);
                         }
+                        // The size of an element that the object itself has.
+                        for (size, by) in [(&*m.receiver, &a), (&a, &*m.receiver)] {
+                            if let Some(n) = self.constant(size) {
+                                return Sum::default().plus(self.linear(by), n);
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -499,7 +605,17 @@ impl<'a> Walk<'a> {
                 }
             }
             Expr::Path(_) => {
-                let var = path_name(e).and_then(|n| self.vars.get(&n));
+                let name = path_name(e).unwrap_or_default();
+                let var = self.vars.get(&name);
+                if self.stale.contains(&name) {
+                    let sum = var.and_then(|v| v.sum.as_ref());
+                    if var.is_some_and(|v| v.pointer.is_some())
+                        || sum.is_some_and(|s| self.address(s))
+                    {
+                        self.fail(format!("`{name}` keeps an address that has moved"));
+                    }
+                    return Sum::term(bare(e).clone());
+                }
                 if let Some(sum) = var.and_then(|v| v.sum.clone()) {
                     return sum;
                 }
@@ -546,6 +662,13 @@ impl<'a> Walk<'a> {
                     for (name, offset) in open {
                         let uses = self.next.open.entry((self.id, name)).or_default();
                         uses.insert((offset, 4, true));
+                    }
+                    let given = sum
+                        .terms
+                        .iter()
+                        .find_map(|t| self.vars.get(&var(t)?)?.given);
+                    if let Some(id) = given {
+                        return Err(format!("follows the result of {id:08x}, which is refused"));
                     }
                     let terms: Vec<_> = sum.terms.iter().map(|t| t.1.as_str()).collect();
                     return Err(format!(
@@ -605,6 +728,7 @@ impl<'a> Walk<'a> {
                 rust: "u32".into(),
                 pointee: Some(ty),
                 held,
+                part: None,
             });
         }
         let mut kind = match &to {
@@ -617,6 +741,15 @@ impl<'a> Walk<'a> {
                     // It has to lead to a row. The next pass will know.
                     self.next.many.insert(held.clone());
                     return Err(format!("{}.{} leads to a row", held.0, held.1));
+                }
+                if held.is_none()
+                    && size.is_some_and(|n| !terms.is_empty() || at >= n)
+                    && let Some(name) = path_name(&path)
+                    && self.signatures[&self.id].contains(&name)
+                {
+                    let why = format!("`{name}` leads to a row");
+                    self.next.rows.insert((self.id, name));
+                    return Err(why);
                 }
                 kind
             }
@@ -652,6 +785,7 @@ impl<'a> Walk<'a> {
                             rust: ty,
                             pointee: None,
                             held: from,
+                            part: None,
                         });
                     }
                     let owner = self.tables.owners.types.get(&ty);
@@ -666,13 +800,39 @@ impl<'a> Walk<'a> {
                     at -= f.offset;
                     let name = ident(&f.name);
                     path = parse_quote!(#path.#name);
-                    pointee = f.pointee.clone();
+                    let buffer = self.tables.buffers.get(&(ty.clone(), f.name.clone()));
+                    let buffer = buffer.map(|b| b.element.clone());
+                    pointee = f.pointee.clone().or(buffer);
                     from = Some((ty, f.name.clone()));
                     kind = f.kind.clone();
                 }
                 Kind::Scalar(rust) => {
                     let size = size_of(self.tables.owners, &Kind::Scalar(rust.clone()));
-                    if at != 0 || !terms.is_empty() || size != width {
+                    if width.is_none()
+                        && at == 0
+                        && terms.is_empty()
+                        && matches!(path, Expr::Index(_))
+                    {
+                        return Ok(Place {
+                            path,
+                            root,
+                            rust: format!("[{rust}]"),
+                            pointee: None,
+                            held: from,
+                            part: None,
+                        });
+                    }
+                    let whole = at == 0 && size == width;
+                    let part = size.zip(width).filter(|(size, width)| {
+                        let plain = matches!(rust.as_str(), "u16" | "i16" | "u32" | "i32");
+                        let led = from.as_ref();
+                        plain
+                            && !whole
+                            && at + width <= *size
+                            && pointee.is_none()
+                            && led.is_none_or(|h| !self.tables.positions.contains_key(h))
+                    });
+                    if !terms.is_empty() || !whole && part.is_none() {
                         return Err(format!("{} read as another width or place", text(&path)));
                     }
                     self.typed(&path, &rust);
@@ -682,6 +842,7 @@ impl<'a> Walk<'a> {
                         rust,
                         pointee,
                         held: from,
+                        part: part.map(|(_, width)| (8 * at, width)),
                     });
                 }
                 Kind::Unknown => return Err(format!("{} has no type", text(&path))),
@@ -717,9 +878,13 @@ impl<'a> Walk<'a> {
             return Ok(p);
         }
         let place = self.place(sum, None)?;
+        let path = match element(&place.rust) {
+            Some(_) => from_here(&place.path),
+            None => place.path,
+        };
         Ok(Pointer {
             to: self.lead(place.rust),
-            path: place.path,
+            path,
             reference: false,
             root: place.root,
             held: None,
@@ -810,6 +975,7 @@ impl<'a> Walk<'a> {
         };
         let Expr::Call(c) = e else { unreachable!() };
         let signatures = self.signatures;
+        self.next.called.insert(id);
         let mut args: Vec<Expr> = Vec::new();
         let roots = self.known.roots.get(&id).cloned().unwrap_or_default();
         for (root, mutable) in &roots {
@@ -824,14 +990,35 @@ impl<'a> Walk<'a> {
             let key = (id, name.clone());
             let sum = self.linear(a);
             if self.address(&sum) || self.next.inputs.contains_key(&key) {
-                match self.pointer(sum) {
+                let mut found = self.pointer(sum);
+                let raised = self.known.raised.contains(&key);
+                if raised && let Ok(p) = &found {
+                    found = self.raise(&p.clone());
+                }
+                match found {
                     Ok(p) => {
-                        let (To::One(ty) | To::Methods(ty)) = p.to.clone() else {
-                            self.fail("passes a row".into());
-                            continue;
+                        let old = self.next.inputs.get(&key).cloned();
+                        let row = self.known.rows.contains(&key)
+                            || old.as_ref().is_some_and(|ty| element(ty).is_some());
+                        let mut p = p;
+                        let ty = match p.to.clone() {
+                            To::Many(ty) => format!("[{ty}]"),
+                            To::One(ty) if row => {
+                                if !matches!(p.path, Expr::Index(_)) {
+                                    self.fail(format!("passes one {ty} as a row"));
+                                }
+                                p.path = from_here(&p.path);
+                                format!("[{ty}]")
+                            }
+                            To::One(ty) | To::Methods(ty) => ty,
+                            To::Functions => {
+                                self.fail("passes a table of functions".into());
+                                continue;
+                            }
                         };
-                        let old = self.next.inputs.insert(key.clone(), ty.clone());
-                        if old.is_some_and(|old| old != ty) {
+                        self.next.inputs.insert(key.clone(), ty.clone());
+                        let one = |ty: &str| element(ty).unwrap_or(ty).to_owned();
+                        if old.is_some_and(|old| one(&old) != one(&ty)) {
                             self.fail(format!("passes {ty} for `{name}` of {id:08x}"));
                         }
                         let mutable = self.known.written.contains(&key);
@@ -851,6 +1038,7 @@ impl<'a> Walk<'a> {
     /// Bind one variable to a value. Pointers need no variable of their own.
     fn bind(&mut self, name: &str, mutable: bool, init: &Expr) -> Vec<Stmt> {
         let x = ident(name);
+        self.stale.remove(name);
         // `memory.read(..)? as u8`
         let inner = match bare(init) {
             Expr::Cast(c) if Self::read(&c.expr).is_some() => &c.expr,
@@ -902,12 +1090,47 @@ impl<'a> Walk<'a> {
             match self.place(sum, Some(width)) {
                 Ok(place) => {
                     self.touch(&place.root, false);
+                    if let Some(owner) = self.owner(&place) {
+                        match owner {
+                            Ok(p) => {
+                                self.vars.entry(name.into()).or_default().pointer = Some(p);
+                            }
+                            Err(why) => self.fail(why),
+                        }
+                        return Vec::new();
+                    }
+                    if let Some(out) = self.read_position(name, mutable, &place) {
+                        return out;
+                    }
+                    let buffer = place.held.as_ref();
+                    let buffer = buffer.and_then(|h| self.tables.buffers.get(h));
+                    if let Some(buffer) = buffer {
+                        let row = self.row(&place, &buffer.element.clone());
+                        if mutable {
+                            return self.walker(name, row);
+                        }
+                        self.vars.entry(name.into()).or_default().sum = Some(row);
+                        return Vec::new();
+                    }
+                    if let Some(ty) = &place.pointee
+                        && self.loan(&place).is_some()
+                    {
+                        // It leads into the list and not into this object.
+                        let path = &place.path;
+                        let pointer = Pointer {
+                            to: self.lead(ty.clone()),
+                            path: parse_quote!(#path.ok_or(Outside::Tag)?),
+                            reference: true,
+                            root: LENT.into(),
+                            held: None,
+                        };
+                        self.vars.entry(name.into()).or_default().pointer = Some(pointer);
+                        return Vec::new();
+                    }
                     if let Some(ty) = place.pointee {
                         self.next.followed.extend(place.held.clone());
-                        let many = place
-                            .held
-                            .as_ref()
-                            .is_some_and(|h| self.known.many.contains(h));
+                        let held = place.held.as_ref();
+                        let many = held.is_some_and(|h| self.known.many.contains(h));
                         let to = if many { To::Many(ty) } else { self.lead(ty) };
                         let pointer = Pointer {
                             to,
@@ -916,11 +1139,16 @@ impl<'a> Walk<'a> {
                             root: place.root,
                             held: place.held,
                         };
+                        if mutable {
+                            let row = format!("{name}_row");
+                            self.vars.entry(row.clone()).or_default().pointer = Some(pointer);
+                            return self.walker(name, Sum::term(ident_expr(&row)));
+                        }
                         self.vars.entry(name.into()).or_default().pointer = Some(pointer);
                         return Vec::new();
                     }
                     self.vars.entry(name.into()).or_default().from = place.held.clone();
-                    let value = word(&place.path, &place.rust);
+                    let value = place.word();
                     let value: Expr = match bare(init) {
                         Expr::Cast(c) => {
                             let ty = &c.ty;
@@ -942,8 +1170,13 @@ impl<'a> Walk<'a> {
         }
         if let Some(id) = self.target(init) {
             let call = self.call(init, id);
+            self.next.kept.insert(id);
             if self.whole.contains(name) {
                 self.next.wide.insert(id);
+            }
+            if self.tables.stubs.contains(&id) {
+                self.vars.entry(name.into()).or_default().given = Some(id);
+                return vec![parse_quote!(let #x = #call;)];
             }
             let answer = self.known.answers.get(&id).cloned().unwrap_or_default();
             let (pointer, nullable) = match answer {
@@ -963,12 +1196,12 @@ impl<'a> Walk<'a> {
                     };
                     (pointer, nullable)
                 }
-                Answer::Object { ty, nullable, .. } => {
+                Answer::Object { ty, nullable, root } => {
                     let pointer = Pointer {
                         to: self.lead(ty.clone()),
                         path: parse_quote!(#x),
                         reference: true,
-                        root: name.into(),
+                        root: if root == LENT { root } else { name.into() },
                         held: None,
                     };
                     (pointer, nullable)
@@ -1002,6 +1235,9 @@ impl<'a> Walk<'a> {
         }
         let sum = self.linear(init);
         if self.address(&sum) {
+            if mutable {
+                return self.walker(name, sum);
+            }
             let var = self.vars.entry(name.into()).or_default();
             var.sum = Some(sum);
             return Vec::new();
@@ -1132,7 +1368,9 @@ impl<'a> Walk<'a> {
         {
             found.retain(|ty| fits_all(ty, shared));
         }
+        let told = self.tables.closed.payloads.get(&(self.id, sum.constant));
         let one = match found[..] {
+            _ if told.is_some_and(|ty| variants.contains(ty)) => told.unwrap(),
             [one] => one,
             [one, ..] if plain => one,
             _ => return Some(Err(format!("{} could be any of {found:?}", text(&p.path)))),
@@ -1323,6 +1561,41 @@ impl<'a> Walk<'a> {
         parse_quote!({ #(#stmts)* })
     }
 
+    /// Whether this reads a pointer, and not a number.
+    fn follows(&mut self, e: &Expr) -> bool {
+        let Some((address, 4)) = Self::read(e) else {
+            return false;
+        };
+        let sum = self.linear(address);
+        let open = sum.terms.iter().any(|t| {
+            let pointer = self.vars.get(&t.1).and_then(|v| v.pointer.as_ref());
+            matches!(pointer.map(|p| &p.to), Some(To::One(ty)) if self.tables.variants.contains_key(ty))
+        });
+        open || self.place(sum, Some(4)).is_ok_and(|p| p.pointee.is_some())
+    }
+
+    /// Give the object that a callee found a name before it is returned.
+    fn handed_on(&mut self, e: &Expr, out: &mut Vec<Stmt>) -> Expr {
+        let inner = match bare(e) {
+            Expr::Call(c) if path_name(&c.func).as_deref() == Some("Ok") => &c.args[0],
+            e => e,
+        };
+        if self.follows(inner) {
+            out.extend(self.bind("found", false, inner));
+            return ident_expr("found");
+        }
+        let Some(id) = self.target(e).filter(|_| !self.several) else {
+            return e.clone();
+        };
+        if let Some(Answer::Index { nullable: true, .. } | Answer::Object { nullable: true, .. }) =
+            self.known.answers.get(&id)
+        {
+            self.fail("hands on what a callee may not have found".into());
+        }
+        out.extend(self.bind("found", false, e));
+        ident_expr("found")
+    }
+
     /// The value of `Ok(..)`, as this function now returns it.
     fn result(&mut self, e: &Expr) -> Expr {
         let value = match bare(e) {
@@ -1341,10 +1614,32 @@ impl<'a> Walk<'a> {
         let first = parts.pop().unwrap();
         let sum = self.linear(&first);
         let mut pointer = None;
-        if self.address(&sum) {
+        let void = self.tables.closed.is_void(self.id);
+        if void {
+            self.leftover = true;
+        } else if self.address(&sum) {
+            let globals = self.tables.globals;
             match self.pointer(sum) {
-                Ok(p) => pointer = Some(p),
-                Err(why) => self.fail(why),
+                Ok(p)
+                    if p.root == LENT || globals.iter().any(|g| snake(&g.owner) == p.root) =>
+                {
+                    pointer = Some(p);
+                }
+                // It leads into what the caller passed.
+                other => {
+                    let of =
+                        other.map_or_else(|why| why, |p| format!("an address in `{}`", p.root));
+                    self.leftover |=
+                        self.known.called.contains(&self.id) && !self.known.kept.contains(&self.id);
+                    if !self.leftover {
+                        self.fail(format!("returns {of}"));
+                    }
+                    self.answers.push(Seen::Number(0));
+                    return match &outs[..] {
+                        [one] => one.clone(),
+                        _ => parse_quote!((#(#outs),*)),
+                    };
+                }
             }
         }
         let class = match &pointer {
@@ -1362,7 +1657,11 @@ impl<'a> Walk<'a> {
                     let owner = owner.map(|g| g.owner.clone()).unwrap_or_default();
                     Seen::Index(owner, field, ty.clone())
                 }
-                (To::One(ty) | To::Methods(ty), _) => Seen::Object(ty.clone(), p.root.clone()),
+                (To::One(ty) | To::Methods(ty), _) => {
+                    let lent = self.tables.closed.lends(&p.root);
+                    let root = if lent { LENT } else { &p.root };
+                    Seen::Object(ty.clone(), root.to_owned())
+                }
                 _ => Seen::Word,
             },
             None => self.classify(&first),
@@ -1493,6 +1792,9 @@ impl<'a> Walk<'a> {
                                 continue;
                             };
                             let call = self.call(&init.expr, id);
+                            if matches!(t.elems.first(), Some(Pat::Ident(_))) {
+                                self.next.kept.insert(id);
+                            }
                             if let Some(Pat::Ident(p)) = t.elems.first()
                                 && self.whole.contains(&p.ident.to_string())
                             {
@@ -1564,11 +1866,25 @@ impl<'a> Walk<'a> {
                         continue;
                     }
                     let cond = self.expr((*i.cond).clone());
+                    // What one arm changes is lost after it, unless it leaves.
+                    let before = self.stale.clone();
                     let yes = self.block(&i.then_branch, last);
-                    let no = i.else_branch.as_ref().map(|(_, e)| match &**e {
-                        Expr::Block(b) => self.block(&b.block, last),
-                        e => self.block(&parse_quote!({ #e }), last),
+                    let mut lost = std::mem::replace(&mut self.stale, before.clone());
+                    if leaves(&i.then_branch) {
+                        lost.clone_from(&before);
+                    }
+                    let no = i.else_branch.as_ref().map(|(_, e)| {
+                        let b = match &**e {
+                            Expr::Block(b) => b.block.clone(),
+                            e => parse_quote!({ #e }),
+                        };
+                        let no = self.block(&b, last);
+                        if leaves(&b) {
+                            self.stale.clone_from(&before);
+                        }
+                        no
                     });
+                    self.stale.extend(lost);
                     let e: Expr = match no {
                         None => parse_quote!(if #cond { #(#yes)* }),
                         Some(no) if no.is_empty() => parse_quote!(if #cond { #(#yes)* }),
@@ -1578,11 +1894,19 @@ impl<'a> Walk<'a> {
                 }
                 Stmt::Expr(Expr::Loop(l), semi) => {
                     let mut l = l.clone();
-                    l.body.stmts = self.block(&l.body, false);
+                    l.body.stmts = self.round(&l.body);
                     out.push(Stmt::Expr(Expr::Loop(l), *semi));
                 }
+                Stmt::Expr(Expr::While(w), semi) => {
+                    let mut w = w.clone();
+                    self.changed(&steps::assigned(&w.body));
+                    *w.cond = self.expr((*w.cond).clone());
+                    w.body.stmts = self.round(&w.body);
+                    out.push(Stmt::Expr(Expr::While(w), *semi));
+                }
                 Stmt::Expr(Expr::Return(r), _) => {
-                    let value = self.result(r.expr.as_ref().unwrap());
+                    let e = self.handed_on(r.expr.as_ref().unwrap(), &mut out);
+                    let value = self.result(&e);
                     out.push(parse_quote!(return #value;));
                 }
                 Stmt::Expr(Expr::Assign(a), _) => out.extend(self.assign(a)),
@@ -1591,13 +1915,40 @@ impl<'a> Walk<'a> {
                     out.push(Stmt::Expr(e.clone(), *semi));
                 }
                 Stmt::Expr(e, None) if last => {
-                    let value = self.result(e);
+                    let e = self.handed_on(e, &mut out);
+                    let value = self.result(&e);
                     out.push(Stmt::Expr(value, None));
                 }
                 _ => self.fail(format!("cannot follow `{}`", text(s))),
             }
         }
         out
+    }
+
+    /// How a field gets what it leads to, if it does not own that.
+    fn loan(&self, place: &Place) -> Option<&super::closed::Loan> {
+        self.tables.closed.loans.get(place.held.as_ref()?)
+    }
+
+    /// Keep a reference to something that a list owns.
+    fn lend(&mut self, place: &Place, value: &Expr) -> Vec<Stmt> {
+        let path = &place.path;
+        self.touch(&place.root, true);
+        if number(value) == Some(0) {
+            return vec![parse_quote!(#path = None;)];
+        }
+        let sum = self.linear(value);
+        match self.pointer(sum) {
+            Ok(p) if p.root == LENT || self.tables.closed.lends(&p.root) => {
+                self.touch(&p.root, false);
+                let borrow = p.borrow(false);
+                vec![parse_quote!(#path = Some(#borrow);)]
+            }
+            _ => {
+                self.fail(format!("keeps another address in {}", text(path)));
+                Vec::new()
+            }
+        }
     }
 
     fn assign(&mut self, a: &syn::ExprAssign) -> Vec<Stmt> {
@@ -1611,11 +1962,22 @@ impl<'a> Walk<'a> {
             (l, r) => vec![(l.clone(), r.clone())],
         };
         let (mut left, mut right) = (Vec::new(), Vec::new());
+        let mut changed = BTreeSet::new();
         for (l, r) in pairs {
             let name = path_name(&l).unwrap_or_default();
+            changed.insert(name.clone());
             let var = self.vars.get(&name).cloned().unwrap_or_default();
             if var.pointer.is_some() || var.sum.is_some() {
                 let new = self.linear(&r);
+                if self.address(&new)
+                    && let Some(steps) = self.step(&name, &var, &new)
+                {
+                    if var.start.is_some() || number(&steps) != Some(0) {
+                        left.push(l);
+                        right.push(steps);
+                    }
+                    continue;
+                }
                 let old = self.linear(&l);
                 let (new, old) = (self.pointer(new), self.pointer(old));
                 match (new, old) {
@@ -1627,6 +1989,7 @@ impl<'a> Walk<'a> {
             left.push(l);
             right.push(self.expr(r));
         }
+        self.changed(&changed);
         match (&left[..], &right[..]) {
             ([], _) => Vec::new(),
             ([l], [r]) => vec![parse_quote!(#l = #r;)],
@@ -1639,6 +2002,15 @@ impl<'a> Walk<'a> {
             self.fail(format!("cannot follow `{}`", text(e)));
             return Vec::new();
         };
+        if m.method == "copy" || m.method == "fill" {
+            return match self.run_of(m) {
+                Ok(s) => vec![s],
+                Err(why) => {
+                    self.fail(why);
+                    Vec::new()
+                }
+            };
+        }
         let args: Vec<_> = m.args.iter().collect();
         let (true, [address, width, value]) = (m.method == "write", &args[..]) else {
             self.fail(format!("cannot follow `{}`", text(e)));
@@ -1665,12 +2037,41 @@ impl<'a> Walk<'a> {
             self.fail(why);
             return Vec::new();
         }
-        match self.place(sum, Some(width)) {
+        let whole = self.place(sum.clone(), Some(width));
+        if whole.is_err()
+            && let Some(n) = number(value)
+            && let Some(out) = self.spread(&sum, width, n as u32)
+        {
+            return out;
+        }
+        match whole {
             Ok(place) => {
+                if let Some(owner) = self.owner(&place) {
+                    // It already belongs to that.
+                    let sum = self.linear(value);
+                    let same = match (owner, self.pointer(sum)) {
+                        (Ok(p), Ok(q)) => p.key() == q.key(),
+                        _ => false,
+                    };
+                    if !same {
+                        self.fail(format!("gives {} another owner", text(&place.path)));
+                    }
+                    return Vec::new();
+                }
+                if place.part.is_some() {
+                    self.fail(format!("changes part of {}", text(&place.path)));
+                }
+                if self.loan(&place).is_some() {
+                    return self.lend(&place, value);
+                }
                 if place.pointee.is_some() {
                     self.fail(format!("changes the pointer {}", text(&place.path)));
                 }
                 self.touch(&place.root, true);
+                if let Some(value) = self.new_position(&place, value) {
+                    let path = &place.path;
+                    return vec![parse_quote!(#path = #value;)];
+                }
                 let value = typed(self.expr((*value).clone()), &place.rust);
                 let path = &place.path;
                 vec![parse_quote!(#path = #value;)]
@@ -1696,9 +2097,14 @@ impl VisitMut for Words<'_, '_> {
         if let Some((address, width)) = Walk::read(e) {
             let sum = self.0.linear(address);
             *e = match self.0.place(sum, Some(width)) {
+                Ok(p) if self.0.position(&p).is_some() => {
+                    self.0
+                        .fail(format!("uses the position {} as a number", text(&p.path)));
+                    parse_quote!(0u32)
+                }
                 Ok(p) if p.pointee.is_none() => {
                     self.0.touch(&p.root, false);
-                    word(&p.path, &p.rust)
+                    p.word()
                 }
                 Ok(p) => {
                     self.0.fail(format!("uses the pointer {}", text(&p.path)));
@@ -1709,6 +2115,10 @@ impl VisitMut for Words<'_, '_> {
                     parse_quote!(0u32)
                 }
             };
+            return;
+        }
+        if let Some(new) = self.0.compared(e) {
+            *e = new;
             return;
         }
         if let Some(name) = path_name(e)
@@ -1784,15 +2194,27 @@ pub(super) fn bind(
         .collect();
     let mut known = Known::default();
     let mut round = 0;
+    // Each function sees what those before it showed. For a whole program that
+    // is too much to hand over every time.
+    let step = functions.len() / 500 + 1;
     loop {
         round += 1;
         let mut out = BTreeMap::new();
         let mut learnt = known.clone();
-        for (&id, f) in functions {
-            let mut walk = Walk::new(tables, symbols, &signatures, &learnt, id);
+        let mut seen = learnt.clone();
+        for (n, (&id, f)) in functions.iter().enumerate() {
+            if n % step == 0 {
+                seen.clone_from(&learnt);
+            }
+            let mut walk = Walk::new(tables, symbols, &signatures, &seen, id);
+            walk.next = std::mem::take(&mut learnt);
+            walk.several = text(&f.sig.output).replace("()", "").contains("(u");
             let bound = walk.run(&f.block);
             let result = match walk.error.take() {
                 Some(why) => Err(why),
+                None if super::flow::names(&bound.block, "memory") => {
+                    Err("still uses memory".into())
+                }
                 None => Ok(bound),
             };
             let result = result.map(|mut b| {
@@ -1843,13 +2265,34 @@ pub(super) struct Owned {
     pub types: BTreeMap<String, String>,
 }
 
+/// Why each function of a program cannot be bound, for those that cannot.
+pub(super) fn reasons(
+    tables: &Tables<'_>,
+    symbols: &BTreeMap<String, u32>,
+    functions: &mut BTreeMap<u32, syn::ItemFn>,
+) -> BTreeMap<u32, String> {
+    ready(functions, symbols);
+    let (_, bound) = bind(tables, symbols, functions);
+    let refused = bound.into_iter().filter_map(|(id, b)| Some((id, b.err()?)));
+    refused.collect()
+}
+
+/// Bring the lifted code into the form that is bound.
+fn ready(functions: &mut BTreeMap<u32, syn::ItemFn>, symbols: &BTreeMap<String, u32>) {
+    super::words::trim(functions, symbols);
+    for f in functions.values_mut() {
+        super::prepare::divisions(&mut f.block);
+        super::runs::settle(&mut f.block);
+    }
+}
+
 /// Bind a closed group and give every word its type.
 pub(super) fn group(
     tables: &Tables<'_>,
     symbols: &BTreeMap<String, u32>,
     functions: &mut BTreeMap<u32, syn::ItemFn>,
 ) -> (Known, BTreeMap<u32, Result<Owned, String>>) {
-    super::words::trim(functions, symbols);
+    ready(functions, symbols);
     let (known, bound) = bind(tables, symbols, functions);
     let mut out = BTreeMap::new();
     let mut typed = BTreeMap::new();
@@ -1965,9 +2408,10 @@ pub(super) fn group(
 /// A bound function for the tests of the passes that come after this one.
 #[cfg(test)]
 pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
+    let of = |ty: &syn::Type| text(ty).replace(' ', "").replace("&mut", "&mut ");
     let f: syn::ItemFn = syn::parse_str(source).unwrap();
     let inputs = f.sig.inputs.iter().map(|i| match i {
-        syn::FnArg::Typed(t) => (text(&t.pat), text(&t.ty).replace(' ', "")),
+        syn::FnArg::Typed(t) => (text(&t.pat), of(&t.ty)),
         syn::FnArg::Receiver(_) => unreachable!(),
     });
     Owned {

@@ -70,6 +70,14 @@ impl Check<'_> {
             Expr::Index(i) => {
                 self.place(&mut i.expr, change);
                 self.visit_expr_mut(&mut i.index);
+                if matches!(bare(&i.index), Expr::Range(_)) {
+                    let (base, part) = (&i.expr, bare(&i.index));
+                    *e = match change {
+                        true => parse_quote!(#base.get_mut(#part).ok_or(Outside::Index)?),
+                        false => parse_quote!(#base.get(#part).ok_or(Outside::Index)?),
+                    };
+                    return true;
+                }
                 if !self.inside(i) {
                     let (base, index) = (&i.expr, &i.index);
                     *e = match change {
@@ -80,7 +88,17 @@ impl Check<'_> {
                 }
             }
             Expr::MethodCall(m) => {
-                self.place(&mut m.receiver, change);
+                let runs = ["copy_from_slice", "fill", "copy_within"];
+                let runs = runs.iter().any(|name| m.method == name);
+                self.place(&mut m.receiver, change || runs);
+                if m.method == "copy_within"
+                    && let Some(Expr::Range(r)) = m.args.first()
+                    && let Some(end) = &r.end
+                {
+                    // It only moves elements down, so this is all it uses.
+                    let row = &m.receiver;
+                    *m.receiver = parse_quote!(#row.get_mut(..#end).ok_or(Outside::Index)?);
+                }
                 m.args.iter_mut().for_each(|a| self.visit_expr_mut(a));
                 if m.args.is_empty() && self.kinds.contains(&m.method.to_string()) {
                     let call = m.clone();
@@ -255,5 +273,36 @@ pub(super) fn settle(
         } else {
             pass.end(&mut f.block);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checked(source: &str) -> String {
+        let mut b: Block = syn::parse_str(source).unwrap();
+        let (lengths, kinds) = (BTreeMap::new(), BTreeSet::new());
+        let mut check = Check {
+            lengths: &lengths,
+            kinds: &kinds,
+        };
+        check.visit_block_mut(&mut b);
+        text(&b).replace(' ', "")
+    }
+
+    #[test]
+    fn a_run_past_the_end_is_an_error() {
+        let out = checked("{ s.to[at..][..n].copy_from_slice(&s.from[..n]); }");
+        assert_eq!(
+            out,
+            "{s.to.get_mut(at..).ok_or(Outside::Index)?.get_mut(..n).ok_or(Outside::Index)?\
+             .copy_from_slice(s.from.get(..n).ok_or(Outside::Index)?);}"
+        );
+        let out = checked("{ s.row.copy_within(n..n + n, 0); }");
+        assert_eq!(
+            out,
+            "{s.row.get_mut(..n+n).ok_or(Outside::Index)?.copy_within(n..n+n,0);}"
+        );
     }
 }

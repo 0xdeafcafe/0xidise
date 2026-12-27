@@ -150,11 +150,29 @@ impl VisitMut for Fields<'_> {
 /// How the elements of a list are looked up by the low half of a word.
 #[derive(Default)]
 pub(super) struct Lookup {
-    /// The half has a sign somewhere.
-    pub signed: bool,
+    /// The half has a sign, so that its top bit means an index below zero.
+    pub signed: Option<Uses>,
+    pub unsigned: Option<Uses>,
+}
+
+#[derive(Default)]
+pub(super) struct Uses {
     reads: bool,
     changes: bool,
 }
+
+impl Lookup {
+    /// Each way that something here needs, and what its names end with. The
+    /// plain name is for the one with a sign if both are there.
+    pub fn ways(&self) -> impl Iterator<Item = (&Uses, bool, &'static str)> {
+        let both = self.signed.is_some() && self.unsigned.is_some();
+        let signed = self.signed.iter().map(|uses| (uses, true, ""));
+        let end = if both { UNSIGNED } else { "" };
+        signed.chain(self.unsigned.iter().map(move |uses| (uses, false, end)))
+    }
+}
+
+const UNSIGNED: &str = "_unsigned";
 
 /// Lookups by owner and field.
 pub(super) type Lookups = BTreeMap<(String, String), Lookup>;
@@ -209,15 +227,20 @@ pub(super) fn lookups(
             if !(self.word)(&self.types, index) {
                 return;
             }
+            let end = if signed { "" } else { UNSIGNED };
             let method = match changes {
-                true => quote::format_ident!("{one}_mut"),
-                false => quote::format_ident!("{one}"),
+                true => quote::format_ident!("{one}{end}_mut"),
+                false => quote::format_ident!("{one}{end}"),
             };
             let key = (owner.clone(), name.to_string());
             let lookup = self.found.entry(key).or_default();
-            lookup.signed |= signed;
-            lookup.reads |= !changes;
-            lookup.changes |= changes;
+            let uses = match signed {
+                true => &mut lookup.signed,
+                false => &mut lookup.unsigned,
+            };
+            let uses = uses.get_or_insert_default();
+            uses.reads |= !changes;
+            uses.changes |= changes;
             let (base, index) = (&field.base, bare(index));
             *e = parse_quote!(#base.#method(#index));
         }
@@ -236,6 +259,30 @@ pub(super) fn lookups(
             found: &mut found,
         };
         find.visit_block_mut(&mut f.block);
+    }
+    // Without the other way there is nothing to tell apart.
+    struct Plain(BTreeMap<String, String>);
+    impl VisitMut for Plain {
+        fn visit_expr_method_call_mut(&mut self, m: &mut syn::ExprMethodCall) {
+            visit_mut::visit_expr_method_call_mut(self, m);
+            if let Some(name) = self.0.get(&m.method.to_string()) {
+                m.method = quote::format_ident!("{name}");
+            }
+        }
+    }
+    let one = |field: &str| singular(field).unwrap();
+    let both = found.iter().filter(|(_, l)| l.ways().count() == 2);
+    let both: BTreeSet<_> = both.map(|((_, field), _)| one(field)).collect();
+    // A method of this name keeps it for every list, so its lists do too.
+    let single = found.keys().map(|(_, field)| one(field));
+    let mut plain = Plain(BTreeMap::new());
+    for one in single.filter(|one| !both.contains(one)) {
+        for end in ["", "_mut"] {
+            (plain.0).insert(format!("{one}{UNSIGNED}{end}"), format!("{one}{end}"));
+        }
+    }
+    for f in group.values_mut() {
+        plain.visit_block_mut(&mut f.block);
     }
     found
 }
@@ -393,17 +440,19 @@ pub(super) fn methods(
         let one = singular(field).unwrap();
         let ty = element(owner, field);
         let by_type = &handles.lists[&(owner.clone(), field.clone())];
-        let mut method = |name: String, by: &str, at: &str| {
-            _ = writeln!(
-                out,
-                "impl {owner} {{\npub fn {name}(&{by}self, index: {by_type}) -> Result<&{by}{ty}, Outside> {{ self.{field}.{at}(index.index()?) }}\n}}\n"
-            );
-        };
-        if lookup.reads {
-            method(one.clone(), "", "at");
-        }
-        if lookup.changes {
-            method(format!("{one}_mut"), "mut ", "at_mut");
+        for (uses, _, end) in lookup.ways() {
+            let mut method = |name: String, by: &str, at: &str| {
+                _ = writeln!(
+                    out,
+                    "impl {owner} {{\npub fn {name}(&{by}self, index: {by_type}) -> Result<&{by}{ty}, Outside> {{ self.{field}.{at}(index.index{end}()?) }}\n}}\n"
+                );
+            };
+            if uses.reads {
+                method(format!("{one}{end}"), "", "at");
+            }
+            if uses.changes {
+                method(format!("{one}{end}_mut"), "mut ", "at_mut");
+            }
         }
     }
     out

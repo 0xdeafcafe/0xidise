@@ -1,0 +1,325 @@
+//! Empty lines between the parts of a function.
+//!
+//! How long a statement is shows only once it is formatted. So [mark] puts a
+//! note between two statements that may need an empty line, and [space] turns
+//! it into one or drops it in the formatted text.
+
+use super::flow::{names, text};
+use std::collections::BTreeSet;
+use syn::visit::Visit;
+use syn::visit_mut::{self, VisitMut};
+use syn::{Block, Expr, ItemFn, Pat, Stmt, parse_quote};
+
+const NOTE: &str = "__gap!(";
+/// A function with fewer lines has no empty ones.
+const SHORT: usize = 6;
+
+fn block_like(s: &Stmt) -> bool {
+    let Stmt::Expr(e, _) = s else { return false };
+    matches!(
+        e,
+        Expr::If(_) | Expr::Match(_) | Expr::Loop(_) | Expr::While(_) | Expr::ForLoop(_)
+    )
+}
+
+fn leaves(s: &Stmt) -> bool {
+    let out = |b: &Block| {
+        matches!(b.stmts.last(), Some(Stmt::Expr(e, _))
+            if matches!(e, Expr::Return(_) | Expr::Continue(_) | Expr::Break(_)))
+    };
+    match s {
+        Stmt::Expr(Expr::If(i), _) => i.else_branch.is_none() && out(&i.then_branch),
+        Stmt::Local(l) => l.init.as_ref().is_some_and(|i| i.diverge.is_some()),
+        _ => false,
+    }
+}
+
+fn is_let(s: &Stmt) -> bool {
+    matches!(s, Stmt::Local(_)) && !leaves(s)
+}
+
+/// Whether a statement is there for what it does.
+fn acts(s: &Stmt) -> bool {
+    let Stmt::Expr(e, Some(_)) = s else {
+        return false;
+    };
+    let mut e = e;
+    while let Expr::Try(t) = e {
+        e = &t.expr;
+    }
+    match e {
+        Expr::Call(_) | Expr::MethodCall(_) => true,
+        Expr::Assign(a) => !matches!(&*a.left, Expr::Path(_)),
+        Expr::Binary(b) => !matches!(&*b.left, Expr::Path(_)),
+        _ => false,
+    }
+}
+
+struct Bound(BTreeSet<String>);
+
+impl<'a> Visit<'a> for Bound {
+    fn visit_pat_ident(&mut self, p: &'a syn::PatIdent) {
+        self.0.insert(p.ident.to_string());
+    }
+}
+
+struct Mark;
+
+impl VisitMut for Mark {
+    fn visit_block_mut(&mut self, b: &mut Block) {
+        visit_mut::visit_block_mut(self, b);
+        let old = std::mem::take(&mut b.stmts);
+        let first = old.iter().take_while(|s| leaves(s)).count();
+        // Values that only a test at the top needs belong to it.
+        let top = old.iter().take_while(|s| leaves(s) || is_let(s)).count();
+        let guards = old[..top].iter().rposition(leaves).map_or(0, |n| n + 1);
+        for (n, s) in old.iter().enumerate() {
+            if n != 0 {
+                let mut why = String::new();
+                let lets = old[..n].iter().rev().take_while(|s| is_let(s)).count();
+                let mut bound = Bound(BTreeSet::new());
+                for s in &old[n - lets..n] {
+                    if let Stmt::Local(l) = s {
+                        bound.visit_pat(&l.pat as &Pat);
+                    }
+                }
+                let used = bound.0.iter().any(|name| names(s, name));
+                if n == first || n == guards || lets > 1 && acts(s) && used {
+                    why.push('A');
+                }
+                if block_like(&old[n - 1]) {
+                    why.push('B');
+                }
+                if block_like(s) {
+                    why.push('C');
+                }
+                if n + 1 == old.len() && matches!(s, Stmt::Expr(_, None)) && !block_like(s) {
+                    why.push('F');
+                }
+                if !why.is_empty() {
+                    let why = quote::format_ident!("{why}");
+                    b.stmts.push(parse_quote!(__gap!(#why);));
+                }
+            }
+            b.stmts.push(s.clone());
+        }
+    }
+}
+
+/// Note in the source of one function where an empty line may go.
+pub fn mark(source: &str) -> String {
+    let Ok(mut file) = syn::parse_file(source) else {
+        return source.to_owned();
+    };
+    if source.contains("//") {
+        // Comments would be lost.
+        return source.to_owned();
+    }
+    for item in &mut file.items {
+        match item {
+            syn::Item::Fn(ItemFn { block, .. }) => Mark.visit_block_mut(block),
+            syn::Item::Impl(i) => {
+                for item in &mut i.items {
+                    if let syn::ImplItem::Fn(f) = item {
+                        Mark.visit_block_mut(&mut f.block);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Items keep the empty lines between them.
+    let items = file.items.iter().map(text);
+    let mut out = String::new();
+    let mut before = false;
+    for (item, text) in file.items.iter().zip(items) {
+        let import = matches!(item, syn::Item::Use(_));
+        if !out.is_empty() && !(before && import) {
+            out.push('\n');
+        }
+        out.push_str(&docs(&text));
+        out.push('\n');
+        before = import;
+    }
+    out
+}
+
+/// Doc attributes as comments again.
+fn docs(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("# [doc = \"") {
+        let Some(end) = rest[at..].find("\"]") else {
+            break;
+        };
+        // One comment of several lines stays one.
+        let before = &rest[..at];
+        if !(out.ends_with('\n') && before.trim().is_empty()) {
+            out.push_str(before);
+            out.push('\n');
+        }
+        let words = rest[at + 10..at + end].replace("\\\"", "\"");
+        out.push_str(&format!("///{words}\n"));
+        rest = &rest[at + end + 2..];
+    }
+    out + rest
+}
+
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// Lines of the block that a note on line `n` lies in.
+fn own_lines(lines: &[&str], n: usize, at: usize) -> usize {
+    let inside = |line: &&&str| line.is_empty() || indent(line) >= at;
+    let mine = |line: &&&str| !line.trim_start().starts_with(NOTE);
+    let before = lines[..n].iter().rev().take_while(inside).filter(mine);
+    before.count() + lines[n..].iter().take_while(inside).filter(mine).count()
+}
+
+/// Turn the notes in formatted text into empty lines, or drop them.
+pub fn space(source: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let note = |n: usize| lines[n].trim_start().starts_with(NOTE);
+    // Lines from `n` on, or before it, that belong to one statement.
+    let size = |mut n: usize, back: bool, at: usize| {
+        let mut size = 0;
+        loop {
+            let next = if back { n.checked_sub(1) } else { Some(n) };
+            let Some(line) = next.filter(|&l| l < lines.len()) else {
+                break size;
+            };
+            let closes = indent(lines[line]) < at;
+            if closes || note(line) && indent(lines[line]) == at {
+                break size;
+            }
+            size += usize::from(!note(line));
+            // The statement before a one-line statement starts at its indent.
+            let whole = lines[line].trim_end();
+            if back
+                && indent(lines[line]) == at
+                && size > 1
+                && !whole.trim_start().starts_with(['}', ')', ']'])
+            {
+                break size;
+            }
+            if !back && indent(lines[line]) == at && size > 1 && !whole.ends_with('{') {
+                break size;
+            }
+            n = if back { line } else { line + 1 };
+        }
+    };
+    let mut out = String::new();
+    for (n, line) in lines.iter().enumerate() {
+        if !note(n) {
+            // Functions of one block stand apart.
+            let starts = ["pub fn ", "fn ", "///", "#["];
+            let start = starts.iter().any(|s| line.trim_start().starts_with(s));
+            let ends = |l: &&str| l.trim() == "}" && indent(l) == indent(line);
+            if start && n.checked_sub(1).is_some_and(|n| ends(&lines[n])) {
+                out.push('\n');
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let at = indent(line);
+        // The function around it, by its own indent.
+        let opens = |l: &usize| lines[*l].contains("fn ") && indent(lines[*l]) < at;
+        let top = (0..n).rev().find(opens).unwrap_or(0);
+        let own = indent(lines[top]);
+        let body = (top..lines.len()).find(|&l| lines[l].ends_with('{') && indent(lines[l]) == own);
+        let body = body.unwrap_or(top);
+        let close = (n..lines.len()).find(|&l| indent(lines[l]) <= own && !lines[l].is_empty());
+        let total = (body + 1..close.unwrap_or(lines.len()))
+            .filter(|&l| !note(l))
+            .count();
+        let why = line.trim_start().trim_start_matches(NOTE);
+        // `if c {`, two lines and `}`.
+        let wanted = why.contains('A')
+            || why.contains('B') && size(n, true, at) >= 4
+            || why.contains('C') && size(n + 1, false, at) >= 4
+            || why.contains('F') && own_lines(&lines, n, at) > SHORT;
+        if wanted && total >= SHORT {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_comment_of_several_lines_stays_whole() {
+        let source =
+            "#[doc = \" One.\"]\n#[doc = \" Two.\"]\nstruct A;\n#[doc = \" B.\"]\nstruct B;";
+        let out = mark(source);
+        assert!(out.contains("/// One.\n/// Two.\n"), "{out}");
+        assert!(out.contains("\n\n/// B.\n"), "{out}");
+    }
+
+    #[test]
+    fn parts_of_a_function_stand_apart() {
+        let marked = mark(
+            "fn f(n: u32) -> u32 { if n == 0 { return 1; } let a = g(n); let b = g(a); h(a, b); if a < b { h(b, a); h(a, a); } let c = g(b); c }",
+        );
+        assert_eq!(marked.matches("__gap").count(), 5, "{marked}");
+        let formatted = "\
+fn f(n: u32) -> u32 {
+    if n == 0 {
+        return 1;
+    }
+    __gap!(AB);
+    let a = g(n);
+    let b = g(a);
+    __gap!(A);
+    h(a, b);
+    __gap!(C);
+    if a < b {
+        h(b, a);
+        h(a, a);
+    }
+    __gap!(B);
+    let c = g(b);
+    __gap!(F);
+    c
+}
+";
+        let want = "\
+fn f(n: u32) -> u32 {
+    if n == 0 {
+        return 1;
+    }
+
+    let a = g(n);
+    let b = g(a);
+
+    h(a, b);
+
+    if a < b {
+        h(b, a);
+        h(a, a);
+    }
+
+    let c = g(b);
+
+    c
+}
+";
+        assert_eq!(space(formatted), want);
+    }
+
+    #[test]
+    fn functions_of_one_block_stand_apart() {
+        let source = "impl A {\n    fn f() {\n    }\n    /// Text.\n    pub fn g() {\n    }\n}\n";
+        assert_eq!(space(source), source.replace("    ///", "\n    ///"));
+    }
+
+    #[test]
+    fn a_short_function_or_test_has_none() {
+        let formatted = "fn f() {\n    if a {\n        b();\n    }\n    __gap!(AB);\n    c()\n}\n";
+        assert!(!space(formatted).contains("\n\n"));
+    }
+}
