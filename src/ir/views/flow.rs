@@ -77,6 +77,8 @@ pub(super) struct Known {
     /// held, which is enough for types but not for the emitted code.
     pub at: Option<i32>,
     number: Option<u32>,
+    /// A count or a small number, which no address is.
+    amount: bool,
 }
 
 impl Known {
@@ -90,6 +92,7 @@ impl Known {
             index: None,
             at: None,
             number: None,
+            amount: false,
         }
     }
 
@@ -156,6 +159,7 @@ impl Known {
         Self {
             at: self.at.filter(|_| self.at == other.at),
             number: self.number.filter(|_| self.number == other.number),
+            amount: self.amount && other.amount,
             ..Self::new(None).with((step, x))
         }
     }
@@ -187,6 +191,27 @@ impl Known {
             (Mul, ..) => (whole(s, x).saturating_mul(whole(t, y)), 0),
             (Shl, _, 0) if (0..31).contains(&y) => times(s, x, 1 << y),
             _ => (1, 0),
+        }
+    }
+
+    /// Whether a result is no address, whatever it was made of: a narrow or a
+    /// shifted word, or small numbers put together.
+    fn counts(op: Op, get: impl Fn(Value) -> Self) -> bool {
+        use Binary::{Add, And, Mul, Sar, Shl, Shr, Sub};
+        const LARGEST: u32 = 0xffff;
+        let small = |v| match v {
+            Value::Literal(_, n) => (n as i32).unsigned_abs() <= LARGEST,
+            Value::Slot(_) => get(v).amount,
+        };
+        match op {
+            Op::Cast(Cast::ZeroExtend | Cast::SignExtend, ..) => true,
+            Op::Binary(And, v, Value::Literal(_, n)) | Op::Binary(And, Value::Literal(_, n), v) => {
+                n as u32 <= LARGEST || small(v)
+            }
+            Op::Binary(Shr | Sar, _, Value::Literal(_, n)) => n != 0,
+            Op::Binary(Add | Sub | Mul, a, b) => small(a) && small(b),
+            Op::Binary(Shl, a, Value::Literal(..)) => small(a),
+            _ => false,
         }
     }
 
@@ -461,6 +486,7 @@ impl Flow {
             known.entry = spill.entry;
             (known.step, known.rest) = (spill.step, spill.rest);
             (known.at, known.number) = (spill.at, spill.number);
+            known.amount = spill.amount;
             if let Source::At(b, 0) = spill.source() {
                 self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
             }
@@ -550,17 +576,22 @@ impl Flow {
         if let Op::Cast(_, v, _) | Op::Binary(And, v, Value::Literal(_, 0xffff)) = op {
             return Known {
                 index: index(v),
+                amount: Known::counts(op, &get),
                 ..Known::new(None)
             };
         }
         let Op::Binary(kind @ (Add | Mul | Shl | Sub), a, b) = op else {
-            return Known::new(None);
+            return Known {
+                amount: Known::counts(op, &get),
+                ..Known::new(None)
+            };
         };
         let literal = |v| match v {
             Value::Literal(_, n) => Some(n as u32),
             Value::Slot(_) => None,
         };
         let mut known = Known::result(op, &get);
+        known.amount = Known::counts(op, &get);
         known.index = match (index(a), index(b)) {
             (Some(x), Some(y)) if x != y => None,
             (x, y) => x.or(y),
@@ -616,17 +647,21 @@ impl Flow {
                 (Some(s), None) => (s, b),
                 (None, Some(s)) => (s, a),
                 // A loaded index also has a base. The scaled one is the index.
+                (Some(s), Some(_)) if get(b).amount && !get(a).amount => (s, b),
+                (Some(_), Some(s)) if get(a).amount && !get(b).amount => (s, a),
                 (Some(s), Some(_)) if get(b).step > 1 => (s, b),
                 (Some(_), Some(s)) if get(a).step > 1 => (s, a),
                 _ => return known,
             };
-            let Known { step, rest, .. } = get(index);
-            if step >= 4 && literal(index).is_none() {
+            let Known {
+                step, rest, amount, ..
+            } = get(index);
+            if (step >= 4 || amount) && literal(index).is_none() {
                 let base = self.derive();
                 let offset = pointer.offset.wrapping_add(rest as u32);
                 self.rules
                     .push(Rule::Element(pointer.base, offset, step, base));
-                if let Some(word) = get(index).word() {
+                if let Some(word) = get(index).word().filter(|_| step >= 4) {
                     self.rules.push(Rule::Chosen(base, word));
                 }
                 known.site = Some(site(base, slot));
@@ -767,11 +802,23 @@ impl Flow {
             .collect()
     }
 
-    pub fn start(&mut self, initial: Vec<Known>, slot: usize) -> Vec<Known> {
+    pub fn start(&mut self, initial: Vec<Known>, steady: &[Known], slot: usize) -> Vec<Known> {
         let mut state = Loop::default();
         let mut out = Vec::new();
         for (n, known) in initial.iter().enumerate() {
             let source = known.source();
+            // Moves from a fixed address by a step.
+            let moves = steady[n].number.is_none() && steady[n].at.is_none();
+            if let Some(at) = known.number.filter(|&at| at > 0xffff && moves)
+                && steady[n].step >= 2
+            {
+                let base = self.derive();
+                self.rules.push(Rule::Indexed(at, steady[n].step, base));
+                out.push(Known::new(Some(site(base, slot + n))));
+                state.slots.push(None);
+                state.from.push(vec![source]);
+                continue;
+            }
             // A null start can still walk a list.
             let base = (source != Source::Unknown).then(|| self.derive());
             if let Some(base) = base

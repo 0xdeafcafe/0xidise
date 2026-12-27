@@ -1103,7 +1103,6 @@ impl Table {
         }
     }
 
-    /// Owner behind the word at an offset.
     /// Whether only its use describes this record.
     pub(crate) fn unnamed(&self, ty: &str) -> bool {
         self.unnamed.contains(ty)
@@ -1158,6 +1157,7 @@ impl Table {
         }
     }
 
+    /// Owner behind the word at an offset.
     pub fn pointee(&self, ty: &str, offset: u32) -> Option<String> {
         let declared = self.resolve(ty, offset, Type::U32).ok();
         declared.and_then(|place| place.pointee).or_else(|| {
@@ -1301,6 +1301,18 @@ impl Table {
         if owner.device {
             return Err(Reject::Device);
         }
+        // A pointer to a number can move along a row of them.
+        let offset = match (&owner.fields[..], owner.size) {
+            ([only], Some(size))
+                if (only.offset, only.width) == (0, size)
+                    && only.pointee.is_none()
+                    && matches!(only.kind, Kind::Scalar(_))
+                    && offset <= i32::MAX as u32 =>
+            {
+                offset % size
+            }
+            _ => offset,
+        };
         if owner
             .size
             .is_some_and(|size| u64::from(offset) + u64::from(bytes) > size.into())
@@ -1540,6 +1552,25 @@ mod tests {
             let error = read(rows).unwrap_err();
             assert!(error.contains(why), "{error}");
         }
+    }
+
+    #[test]
+    fn a_pointer_to_a_number_can_move_along_a_row() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource\n\
+                      Command\t\t4\tshop\tshared\ttest\nRoot\t\t4\tshop\tshared\ttest\n\
+                      Pair\t\t8\tshop\tshared\ttest\n";
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\n\
+                      Command\tword\t0\t4\tu32\t\ttest\nRoot\tpair\t0\t4\tu32\tPair\ttest\n\
+                      Pair\tfirst\t0\t4\tu32\t\ttest\n";
+        let t = Table::from_tsv(owners, fields).unwrap();
+        assert_eq!(t.resolve("Command", 12, Type::U32).unwrap().name, "word");
+        assert_eq!(
+            t.resolve("Command", 6, Type::U32),
+            Err(Reject::OutsideOwner)
+        );
+        // A word that holds a pointer stands alone, and so does a record.
+        assert_eq!(t.resolve("Root", 4, Type::U32), Err(Reject::OutsideOwner));
+        assert_eq!(t.resolve("Pair", 8, Type::U32), Err(Reject::OutsideOwner));
     }
 
     #[test]

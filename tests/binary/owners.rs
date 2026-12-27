@@ -1033,3 +1033,53 @@ fn one_caller_does_not_speak_for_the_others() {
     let rows = report.conflicts_tsv();
     assert!(rows.contains("00001020 argument 1\tCart < "), "{rows}");
 }
+
+#[test]
+fn a_loop_that_starts_at_a_fixed_address_walks_its_table() {
+    let image = caller(
+        &[
+            0xba, 0, 0x30, 0x40, 0, // mov edx,403000
+            0x31, 0xc0, // xor eax,eax
+            0x03, 0x42, 8, // add eax,[edx+8]
+            0x83, 0xc2, 16, // add edx,16
+            0x81, 0xfa, 0x40, 0x30, 0x40, 0, // cmp edx,403040
+            0x75, 0xf2, // jne 1007
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let mut owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let header = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n";
+    let row = "00403000\t64\tShop\tshown\tarray\t16\t4\tItem\ttest\n";
+    owners.add_globals(&format!("{header}{row}")).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let text =
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv();
+    assert!(text.contains("\tItem\t8\t4\tr\tglobal\n"), "{text}");
+}
+
+#[test]
+fn a_narrow_word_added_to_a_pointer_is_never_the_pointer() {
+    // The word at 16 points to bytes, and a masked count picks one.
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x40, 16, // mov eax,[eax+16]
+            0x8b, 0x4c, 0x24, 8, // mov ecx,[esp+8]
+            0xc1, 0xe9, 3, // shr ecx,3
+            0x01, 0xc8, // add eax,ecx
+            0x0f, 0xb6, 0x00, // movzx eax,byte [eax]
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let rows = owned(&image, FIELDS).unnamed_tsv();
+    assert!(rows.contains("\tCart0x10Target\t[u8]\t\t1\t"), "{rows}");
+}

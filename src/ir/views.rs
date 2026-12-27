@@ -411,7 +411,7 @@ impl Evidence {
                 let start = list(&scope, initial);
                 let child = &plan.children[0];
                 let steady = flow!().looped(body, child, &scope, &start, &mut spills);
-                scope.extend(flow!().start(start, outer));
+                scope.extend(flow!().start(start, &steady, outer));
                 for (slot, steady) in scope[outer..].iter_mut().zip(steady) {
                     slot.keep(&steady);
                 }
