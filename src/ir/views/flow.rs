@@ -43,6 +43,9 @@ pub(super) enum Node {
     Stack(u32, u32),
     Result(u32, usize),
     Global(u32),
+    /// A variable in a function's frame, by distance from the entry stack
+    /// pointer.
+    Local(u32, i32),
 }
 
 #[derive(Clone)]
@@ -360,6 +363,8 @@ pub(super) struct Flow {
     pub placed: BTreeSet<Base>,
     /// Record that the first result points to, by the function's symbol.
     declared: BTreeMap<u32, String>,
+    /// Addresses of variables that the function being read passes on.
+    locals: BTreeMap<i32, Base>,
     id: u32,
     count: usize,
 }
@@ -373,6 +378,7 @@ impl Flow {
         self.id = id;
         self.visits.insert(id, Visits::default());
         self.returns = None;
+        self.locals.clear();
         self.first = self.rules.len();
         for (i, input) in inputs.iter_mut().enumerate().take(8) {
             input.entry = Some(i);
@@ -491,6 +497,20 @@ impl Flow {
     /// An address takes the type of everything that arrives at a node.
     fn link(&mut self, node: Node, base: Base) {
         self.rules.push(Rule::Same(node, base));
+    }
+
+    /// The address of a variable, passed to `node`. A callee that has a type
+    /// for it tells the other callees what they get.
+    fn local(&mut self, at: i32, node: Node) -> Base {
+        let place = Node::Local(self.id, at);
+        self.rules.push(Rule::Use(node, place));
+        if let Some(&base) = self.locals.get(&at) {
+            return base;
+        }
+        let base = self.derive();
+        self.locals.insert(at, base);
+        self.link(place, base);
+        base
     }
 
     /// One load. `site` is the address, `fresh` the base of the loaded word.
@@ -732,19 +752,23 @@ impl Flow {
             Value::Slot(_) => None,
         };
         if let Some(id) = id {
-            let mut pass = |node, mut known: Known| {
+            let mut pass = |node, known: Known| {
+                // Callees come first. An unread argument has no node.
+                if !self.arriving.contains_key(&node) {
+                    return;
+                }
                 // Only EBP says where a frame is. Another pointer into one is
                 // the address of a local, which has a type of its own.
-                if !matches!(node, Node::Register(_, 5)) && known.framed() {
-                    known.site = None;
+                let local = known.site.filter(|s| s.base == FRAME);
+                let local = local.filter(|_| !matches!(node, Node::Register(_, 4 | 5)));
+                let source = match local {
+                    Some(s) => Source::At(self.local(s.offset as i32, node), 0),
+                    None => known.source(),
+                };
+                if let (Source::At(b, 0), None) = (source, local) {
+                    self.rules.push(Rule::Use(node, Node::Base(b)));
                 }
-                // Callees come first. An unread argument has no node.
-                if let Some(from) = self.arriving.get_mut(&node) {
-                    from.push(known.source());
-                    if let Source::At(b, 0) = known.source() {
-                        self.rules.push(Rule::Use(node, Node::Base(b)));
-                    }
-                }
+                self.arriving.entry(node).or_default().push(source);
             };
             for (i, &v) in arguments.iter().enumerate().take(8) {
                 pass(Node::Register(id, i), get(v));
@@ -1403,6 +1427,7 @@ impl Node {
             Node::Stack(id, n) => format!("{id:08x} argument {n}"),
             Node::Result(id, n) => format!("{id:08x} result {n}"),
             Node::Global(at) => format!("global {at:08x}"),
+            Node::Local(id, at) => format!("{id:08x} local {at}"),
         }
     }
 }
@@ -1886,6 +1911,7 @@ impl Solver<'_> {
                                 Node::Register(..) | Node::Stack(..) => Origin::Entry,
                                 Node::Result(..) => Origin::Result,
                                 Node::Global(_) => Origin::Global,
+                                Node::Local(..) => Origin::Computed,
                                 Node::Base(_) => {
                                     follow(*from);
                                     continue;
@@ -2155,6 +2181,7 @@ impl Solver<'_> {
                     Node::Register(..) | Node::Stack(..) => "argument",
                     Node::Result(..) => "result",
                     Node::Global(_) => "global",
+                    Node::Local(..) => "local",
                     Node::Base(_) => "join",
                 },
             };

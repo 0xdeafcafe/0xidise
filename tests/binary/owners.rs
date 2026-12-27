@@ -1179,3 +1179,46 @@ fn a_register_of_a_block_loop_has_a_type_for_each_block() {
     // The saved word is a cart or an item when M starts, but nobody reads it.
     assert!(!conflicts.contains("\t1\n"), "{conflicts}");
 }
+
+#[test]
+fn a_callee_that_declares_a_variable_types_it_for_the_other_callees() {
+    let mut image = caller(&[], &[]);
+    let code = [
+        0x83, 0xec, 0x50, // sub esp,80
+        0x8d, 0x44, 0x24, 4,    // lea eax,[esp+4]
+        0x50, // push eax
+        0xe8, 0x33, 0, 0, 0, // call 1040
+        0x83, 0xc4, 4, // add esp,4
+        0x8d, 0x44, 0x24, 4,    // lea eax,[esp+4]
+        0x50, // push eax
+        0xe8, 0x46, 0, 0, 0, // call 1060
+        0x8d, 0x44, 0x24, 16,   // lea eax,[esp+16]
+        0x50, // push eax
+        0xe8, 0x5c, 0, 0, 0, // call 1080
+        0x83, 0xc4, 0x58, // add esp,88
+        0xc3, // ret
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    for (at, field) in [(0x140, 12), (0x160, 4), (0x180, 4)] {
+        let callee = [
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x40, field, // mov eax,[eax+field]
+            0xc3,  // ret
+        ];
+        image[at..at + callee.len()].copy_from_slice(&callee);
+    }
+    let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let signatures = signatures::Table::from_tsv(&ROWS.replace("00001000", "00001040"));
+    let signatures = Some(signatures.unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let t = t.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let text = t.graph.owners.unwrap().accesses_tsv();
+    let has = |row: &str| text.lines().any(|l| l.starts_with(row));
+    assert!(has("00001040\tCart\t12\t4\tr\t"), "{text}");
+    assert!(has("00001060\tCart\t4\t4\tr\t"), "{text}");
+    // This one gets the address of another variable.
+    assert!(!has("00001080\tCart\t"), "{text}");
+}
