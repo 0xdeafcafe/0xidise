@@ -571,3 +571,34 @@ fn a_check_refuses_an_export_with_a_function_over_the_limit() {
 
     assert!(Profile::from_toml("[analysis]\nmax_function_lines=0").is_err());
 }
+
+#[test]
+fn a_register_that_comes_back_from_a_call_is_still_the_callers() {
+    let mut image = caller(
+        &[
+            0xe8, 0x3b, 0, 0, 0, // call 1040
+            0x8b, 0x46, 4,    // mov eax,[esi+4]
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let helper = [
+        0x56, // push esi
+        0xbe, 3, 0, 0, 0, // mov esi,3
+        0xe8, 0x35, 0, 0, 0,    // call 1080
+        0x4e, // dec esi
+        0x75, 0xf8, // jnz the call
+        0x5e, // pop esi
+        0xc3, // ret
+    ];
+    image[0x140..0x140 + helper.len()].copy_from_slice(&helper);
+    let rows = "entry\tmodule\tmangled\tsignature\n\
+        00001000\tshop\t?total\tint __cdecl total(struct s_cart *)\n";
+    let signatures = Some(signatures::Table::from_tsv(rows).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Default::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, None, known).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let conflict = &t.graph.conflicts[&0x1000];
+    assert!(conflict.code.contains("incoming ESI"), "{conflict:?}");
+}

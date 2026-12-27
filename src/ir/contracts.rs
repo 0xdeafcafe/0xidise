@@ -41,6 +41,22 @@ struct Uses {
     used: BTreeSet<Source>,
     addresses: BTreeSet<Source>,
     words: u32,
+    /// The incoming value that each result still is on every return.
+    kept: Option<Vec<Option<Source>>>,
+}
+
+impl Uses {
+    fn returns(&mut self, values: Vec<Option<Source>>) {
+        self.kept = Some(match self.kept.take() {
+            Some(kept) if kept.len() == values.len() => {
+                let both = kept.into_iter().zip(values);
+                both.map(|(a, b)| a.filter(|_| a == b)).collect()
+            }
+            // Returns that disagree about their results keep nothing.
+            Some(_) => Vec::new(),
+            None => values,
+        });
+    }
 }
 
 /// Track incoming values through constant displacements, spills and calls.
@@ -167,6 +183,7 @@ impl Scan<'_> {
                 scope.push(result);
             }
         }
+        let mut results = Vec::new();
         if let Exit::Call {
             target, arguments, ..
         }
@@ -185,6 +202,12 @@ impl Scan<'_> {
             let base = arguments.get(STACK).and_then(|&v| offset(v));
             let word = |n: u32| *spills.get(&(base? + 4 * n as i32))?;
             if let Some(callee) = plan.link.as_ref().and_then(|l| self.known.get(&l.target)) {
+                // A register that the callee saves comes back as a result.
+                let kept = callee.kept.iter().flatten();
+                results.extend(kept.map(|&source| match source? {
+                    Source::Register(i) => root(*arguments.get(i)?),
+                    Source::Word(n) => word(n),
+                }));
                 for (from, to) in [
                     (&callee.used, &mut self.seen.used),
                     (&callee.addresses, &mut self.seen.addresses),
@@ -207,6 +230,21 @@ impl Scan<'_> {
                 spills.clear();
             }
         }
+        let list = |values: &[Value]| {
+            let root = |&v| match v {
+                Value::Slot(i) => scope[i],
+                Value::Literal(..) => None,
+            };
+            values.iter().map(root).collect::<Vec<_>>()
+        };
+        match &body.exit {
+            Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
+                self.seen.returns(list(&[*value]));
+            }
+            Exit::ReturnMany { values, .. } => self.seen.returns(list(values)),
+            Exit::TailCall { .. } => self.seen.returns(results.clone()),
+            _ => {}
+        }
         let start = scope.len();
         if let Some((slot, block)) = self.block
             && let Exit::Branch { yes, no, .. } = &body.exit
@@ -223,12 +261,7 @@ impl Scan<'_> {
                 Some(&Value::Literal(_, n)) => Some(n as u32),
                 _ => None,
             },
-            slots: (values.iter())
-                .map(|&v| match v {
-                    Value::Slot(i) => scope[i],
-                    Value::Literal(..) => None,
-                })
-                .collect(),
+            slots: list(values),
             spills,
         };
         match &body.exit {
@@ -254,7 +287,14 @@ impl Scan<'_> {
                 }
             }
             Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
-                visit(next, &plan.children[0], body.exit.child_slots(), spills)
+                // The places agree only if every result is listed.
+                let count = body.exit.child_slots();
+                if results.len() != count {
+                    results = vec![None; count];
+                }
+                scope.truncate(start);
+                scope.extend(results);
+                self.block(next, &plan.children[0], &scope, spills);
             }
             _ => {}
         }
@@ -361,6 +401,7 @@ pub(super) fn settle(
             used,
             addresses,
             words,
+            ..
         } = &uses[id];
         let registers = |set: &BTreeSet<Source>| {
             set.iter()
