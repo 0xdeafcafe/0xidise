@@ -133,8 +133,9 @@ pub struct Report {
     pub unmatched: Vec<(String, String, &'static str)>,
     /// In the order each function makes them.
     pub accesses: Vec<Access>,
-    /// A value, then two types that reach it, each with its way back.
-    pub conflicts: Vec<[String; 3]>,
+    /// A value, then two types that reach it, each with its way back. The
+    /// flag says whether an access gets its address from the value.
+    pub conflicts: Vec<([String; 3], bool)>,
     /// Every access of each function, in body order.
     pub(crate) visits: BTreeMap<u32, Vec<Visit>>,
     pub(crate) extended: crate::ir::Widened,
@@ -174,9 +175,9 @@ impl Report {
     }
 
     pub fn conflicts_tsv(&self) -> String {
-        let mut out = String::from("value\tfirst\tsecond\n");
-        for row in &self.conflicts {
-            out += &format!("{}\n", row.join("\t"));
+        let mut out = String::from("value\tfirst\tsecond\taddress\n");
+        for (row, address) in &self.conflicts {
+            out += &format!("{}\t{}\n", row.join("\t"), u8::from(*address));
         }
         out
     }
@@ -211,7 +212,7 @@ impl Report {
 impl fmt::Display for Reject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::OutsideOwner => "outside the owner",
+            Self::OutsideOwner => "past base: derived or interior",
             Self::Undeclared => "no declared field",
             Self::Width => "width disagrees",
             Self::Ambiguous => "several union fields fit",

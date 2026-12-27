@@ -175,7 +175,8 @@ fn each_access_names_its_rule_and_disagreeing_types_are_listed() {
     let fields = FIELDS.replace("next\t0\t4\tu32\tItem", "next\t0\t4\tu32\tLabel");
     let t = translate_with(&owners, &fields);
     let report = t.graph.owners.as_ref().unwrap();
-    let [value, first, second] = &report.conflicts[0];
+    let ([value, first, second], address) = &report.conflicts[0];
+    assert!(*address);
     assert!(value.starts_with("00001020"), "{:?}", report.conflicts);
     assert!(
         first.starts_with("Item < ") && second.starts_with("Label < "),
@@ -266,4 +267,57 @@ fn each_access_site_says_how_it_fits_or_why_it_has_no_type() {
     assert_eq!(outcome("0000100d"), "\t\tfield without a type");
     assert_eq!(outcome("00001013"), "\t\targument without callers");
     assert_eq!(outcome("00001016"), "\t\tunknown stride");
+}
+
+#[test]
+fn an_input_that_comes_back_keeps_the_type_its_own_caller_gave_it() {
+    let image = caller(
+        &[
+            0x56, // push esi
+            0x8b, 0x74, 0x24, 8, // mov esi,[esp+8]
+            0x56, 0x56, // push esi twice
+            0xe8, 20, 0, 0, 0, // call 1020
+            0x8b, 0x50, 12, // mov edx,[eax+12]
+            0xeb, 0x2f, // jmp 1040
+        ],
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x85, 0xc0, // test eax,eax
+            0x75, 0x04, // jnz 102c
+            0x8b, 0x44, 0x24, 8, // mov eax,[esp+8]
+            0xc2, 8, 0, // ret 8
+        ],
+    );
+    let mut image = image;
+    let tail = [
+        0x89, 0x56, 12, // mov [esi+12],edx
+        0xff, 0x76, 4, // push [esi+4]
+        0xff, 0x76, 4, // push [esi+4]
+        0xe8, 0xd2, 0xff, 0xff, 0xff, // call 1020
+        0x8b, 0x40, 8,    // mov eax,[eax+8]
+        0x5e, // pop esi
+        0xc3,
+    ];
+    image[0x140..0x140 + tail.len()].copy_from_slice(&tail);
+    let t = translate_with_knowledge(
+        &image,
+        &Profile::default(),
+        &Externals::default(),
+        Some(signatures::Table::from_tsv(ROWS).unwrap()),
+        Some(owners::Table::from_tsv(OWNERS, FIELDS).unwrap()),
+        Facts::default(),
+    )
+    .unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let report = t.graph.owners.as_ref().unwrap();
+    let text = report.accesses_tsv();
+    assert!(text.contains("\tCart\t12\t4\tr\t"), "{text}");
+    assert!(text.contains("\tItem\t8\t4\tr\t"), "{text}");
+    // The callee itself sees both, and never uses either as an address.
+    assert!(!report.conflicts.is_empty());
+    assert!(
+        report.conflicts.iter().all(|c| !c.1),
+        "{:?}",
+        report.conflicts
+    );
 }

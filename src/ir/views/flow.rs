@@ -131,6 +131,13 @@ pub(super) struct Visits {
     pub calls: Vec<Option<i32>>,
 }
 
+/// An input that a result can still hold when the function returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Register(usize),
+    Stack(u32),
+}
+
 /// Rules for one batch, and the state of the function being read.
 #[derive(Default)]
 pub(super) struct Flow {
@@ -139,6 +146,11 @@ pub(super) struct Flow {
     /// Inputs a function returns unchanged, by result position.
     kept: BTreeMap<u32, Vec<Option<usize>>>,
     returns: Option<Vec<Option<usize>>>,
+    /// Inputs that some paths return, by function and result position. What
+    /// the other paths return arrives at the result's node.
+    passed: BTreeMap<(u32, usize), Vec<Input>>,
+    /// First rule of the function being read.
+    first: usize,
     loops: Vec<Loop>,
     pub visits: BTreeMap<u32, Visits>,
     id: u32,
@@ -154,6 +166,7 @@ impl Flow {
         self.id = id;
         self.visits.insert(id, Visits::default());
         self.returns = None;
+        self.first = self.rules.len();
         for (i, input) in inputs.iter_mut().enumerate().take(8) {
             input.entry = Some(i);
             if input.site.is_some() {
@@ -167,6 +180,63 @@ impl Flow {
     pub fn leave(&mut self) {
         if let Some(kept) = self.returns.take() {
             self.kept.insert(self.id, kept);
+        }
+        self.split_results();
+    }
+
+    /// Tell what a caller gets back of its own from what the function adds.
+    /// Otherwise each caller would receive what the others passed in.
+    fn split_results(&mut self) {
+        let mut joins = HashMap::new();
+        let mut inputs = HashMap::new();
+        for rule in &self.rules[self.first..] {
+            match rule {
+                Rule::All(Node::Base(to), from) => {
+                    joins.insert(*to, from);
+                }
+                Rule::Same(Node::Stack(_, n), to) => {
+                    inputs.insert(*to, Input::Stack(*n));
+                }
+                _ => {}
+            }
+        }
+        for n in 0..RESULTS.len() {
+            let node = Node::Result(self.id, n);
+            let Some(from) = self.arriving.get(&node) else {
+                continue;
+            };
+            let (mut passed, mut own) = (Vec::new(), Vec::new());
+            let mut seen = BTreeSet::new();
+            let mut work = from.clone();
+            while let Some(source) = work.pop() {
+                let Source::At(base, 0) = source else {
+                    if !own.contains(&source) {
+                        own.push(source);
+                    }
+                    continue;
+                };
+                if !seen.insert(base) {
+                    continue;
+                }
+                let register = (base.1 < 8).then_some(Input::Register(base.1));
+                if let Some(input) = register.or_else(|| inputs.get(&base).copied()) {
+                    passed.push(input);
+                } else if let Some(from) = joins.get(&base) {
+                    work.extend(from.iter());
+                } else {
+                    own.push(source);
+                }
+            }
+            if passed.is_empty() {
+                continue;
+            }
+            self.passed.insert((self.id, n), passed);
+            own.retain(|s| *s != Source::Null);
+            if own.is_empty() {
+                self.arriving.remove(&node);
+            } else {
+                self.arriving.insert(node, own);
+            }
         }
     }
 
@@ -420,6 +490,18 @@ impl Flow {
                 );
             }
         }
+        let passed: Vec<Option<Vec<Source>>> = (0..results.min(RESULTS.len()))
+            .map(|n| {
+                let inputs = self.passed.get(&(id?, n))?.iter();
+                let held = |n: &u32| spills.get(&(stack? + 4 * *n as i32)).copied();
+                let source = |input: &Input| match input {
+                    Input::Register(i) => arguments.get(*i).map(|&v| get(v)),
+                    Input::Stack(n) => held(n),
+                };
+                let sources = inputs.map(|i| source(i).map_or(Source::Unknown, Known::source));
+                Some(sources.collect())
+            })
+            .collect();
         // The callee owns its arguments and everything below them.
         match stack {
             Some(at) => spills.retain(|&held, _| held > at),
@@ -444,6 +526,14 @@ impl Flow {
                         .merge(vec![known.source()], slot + n)
                         .map(|(_, site)| site);
                     return out;
+                }
+                if let (Some(id), Some(Some(sources))) = (id, passed.get(n)) {
+                    let mut sources = sources.clone();
+                    let node = Node::Result(id, n);
+                    if self.arriving.contains_key(&node) {
+                        sources.push(self.arrive(node, slot + n).source());
+                    }
+                    return Known::new(self.merge(sources, slot + n).map(|(_, site)| site));
                 }
                 match id {
                     Some(id) if n < RESULTS.len() => self.arrive(Node::Result(id, n), slot + n),
@@ -548,8 +638,9 @@ pub(super) struct Trace {
     pub rules: BTreeMap<Base, &'static str>,
     /// Bases left untyped because their sources disagree.
     pub clashes: BTreeSet<Base>,
-    /// A value, then two types that reach it, each with its way back.
-    pub conflicts: Vec<[String; 3]>,
+    /// A value, then two types that reach it, each with its way back. The
+    /// flag says whether an access gets its address from the value.
+    pub conflicts: Vec<([String; 3], bool)>,
     /// Bases that point into a record, where no field has a type to name.
     pub interior: BTreeMap<Base, (String, u32)>,
     /// Where each base without a type came from.
@@ -912,7 +1003,32 @@ impl Solver<'_> {
             .collect()
     }
 
-    fn trace(&mut self, rules: &[Dense], nodes: &[Node]) -> Trace {
+    /// Nodes that an access gets its address from.
+    fn addressed(rules: &[Dense], mut work: Vec<u32>, count: usize) -> Vec<bool> {
+        let mut from = vec![Vec::new(); count];
+        for rule in rules {
+            match rule {
+                Dense::All(to, sources) => {
+                    from[*to as usize].extend(sources.iter().flatten().map(|s| s.0));
+                }
+                Dense::Same(source, to)
+                | Dense::Field(source, _, to)
+                | Dense::Element(source, .., to) => from[*to as usize].push(*source),
+                // This is evidence about the second, not a way to get there.
+                Dense::Use(..) | Dense::Indexed(..) => {}
+            }
+        }
+        let mut found = vec![false; count];
+        while let Some(node) = work.pop() {
+            if !std::mem::replace(&mut found[node as usize], true) {
+                work.extend(&from[node as usize]);
+            }
+        }
+        found
+    }
+
+    fn trace(&mut self, rules: &[Dense], nodes: &[Node], accessed: Vec<u32>) -> Trace {
+        let addressed = Self::addressed(rules, accessed, nodes.len());
         let mut trace = Trace::default();
         let mut reaching = BTreeMap::<u32, BTreeMap<u32, u32>>::new();
         for rule in rules {
@@ -947,7 +1063,7 @@ impl Solver<'_> {
             if let (Node::Base(base), None) = (nodes[to as usize], self.facts[to as usize]) {
                 trace.clashes.insert(base);
             }
-            trace.conflicts.push(row);
+            trace.conflicts.push((row, addressed[to as usize]));
         }
         trace.conflicts.sort();
         for (at, node) in nodes.iter().enumerate() {
@@ -985,6 +1101,7 @@ impl Flow {
         mut self,
         table: &Table,
         types: &BTreeMap<Base, String>,
+        accessed: &BTreeSet<Base>,
         mut root: impl FnMut(Base) -> Base,
     ) -> (Vec<(Base, String)>, Trace) {
         for (node, from) in std::mem::take(&mut self.arriving) {
@@ -1042,6 +1159,7 @@ impl Flow {
             )
             .map(|(node, ty)| (dense(node), ty))
             .collect();
+        let accessed = accessed.iter().map(|b| dense(Node::Base(*b))).collect();
         let count = nodes.len();
         let mut solver = Solver {
             table,
@@ -1110,7 +1228,7 @@ impl Flow {
                 break;
             }
         }
-        let trace = solver.trace(&rules, &nodes);
+        let trace = solver.trace(&rules, &nodes, accessed);
         let types = nodes
             .iter()
             .zip(&solver.facts)
