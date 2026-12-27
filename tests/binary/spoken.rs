@@ -9,6 +9,16 @@ fn replayed(name: &str, code: &[u8], edit: impl Fn(&str) -> String) -> (Verdict,
 }
 
 fn report(name: &str, code: &[u8], edit: impl Fn(&str) -> String) -> (Report, String) {
+    report_with(name, code, edit, &[])
+}
+
+/// `more` holds files to add to the export.
+fn report_with(
+    name: &str,
+    code: &[u8],
+    edit: impl Fn(&str) -> String,
+    more: &[(&str, &str)],
+) -> (Report, String) {
     let bytes = caller(code, &[0xc3]);
     let config = "[analysis]\nblock_loops=true\nstructural_recovery=true\nreplay_text=true";
     let profile = Profile::from_toml(config).unwrap();
@@ -22,6 +32,11 @@ fn report(name: &str, code: &[u8], edit: impl Fn(&str) -> String) -> (Report, St
     let text = std::fs::read_to_string(&file).unwrap();
     let new = edit(&text);
     std::fs::write(&file, &new).unwrap();
+    for (path, text) in more {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
     let choice = Choice {
         only: None,
         callees: true,
@@ -238,4 +253,37 @@ fn a_name_that_moves_on_says_nothing_about_where_it_began() {
     assert_eq!(report.verdicts[&0x1000], Verdict::Equal, "{text}");
     let (blocks, entered) = report.blocks[&0x1000];
     assert_eq!((report.dead[&0x1000], entered), (0, blocks));
+}
+
+#[test]
+fn an_imported_type_is_the_one_of_its_crate() {
+    // The comment names a type that this crate does not have.
+    let body = "use ::ox_devices::handles::Device;
+
+/// `unsigned long __stdcall next(struct Device *)`
+pub fn sub_00001000(eax: u32) -> u32 {
+    let device = Device(eax);
+    device.next()
+}";
+    let device = |by: u32| {
+        format!(
+            "pub struct Device(pub u32);
+
+impl Device {{
+    pub fn next(self) -> u32 {{
+        self.0.wrapping_add({by}u32)
+    }}
+}}
+"
+        )
+    };
+    let (right, wrong) = (device(1), device(2));
+    let more = [
+        ("crates/devices/src/handles.rs", right.as_str()),
+        ("crates/another/src/handles.rs", wrong.as_str()),
+    ];
+    // inc eax; ret
+    let edit = |text: &str| with_body(text, body);
+    let (report, text) = report_with("imported", &[0x40, 0xc3], edit, &more);
+    assert_eq!(report.verdicts[&0x1000], Verdict::Equal, "{text}");
 }
