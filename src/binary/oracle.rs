@@ -718,7 +718,7 @@ fn blocks(b: &crate::ir::Block) -> Vec<&crate::ir::Block> {
 }
 
 /// Numbers the body compares with or combines, in order.
-fn constants(b: &crate::ir::Block) -> Vec<u32> {
+pub(super) fn constants(b: &crate::ir::Block) -> Vec<u32> {
     use crate::ir::{Op, Value};
     let mut out = BTreeSet::new();
     for b in blocks(b) {

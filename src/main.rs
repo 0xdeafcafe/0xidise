@@ -81,7 +81,7 @@ fn main() -> Result<(), String> {
         }
         _ => {
             return Err(
-                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--recover-frames] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--bind FILE.rs] [--root DIR] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--profile FILE]\n       oxidise facts FILE --source NAME\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
+                "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--replay-text] [--recover-frames] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]\n       oxidise replay IMAGE ENTRY REWRITE.rs [--function NAME] [--bind FILE.rs] [--root DIR] [--signatures FILE] [--profile FILE] [--cases N] [--inputs FILE] [--record FILE]\n       oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--profile FILE]\n       oxidise facts FILE --source NAME\n       oxidise check DIR [--against BEFORE]\n       oxidise (trace | trace-guided) [--hint U32]... [--compact] [--refine FILE] [--limit N] | inputs | hybrid | enumerate | probes | neural | search | bench"
                     .into(),
             );
         }
@@ -91,7 +91,7 @@ fn main() -> Result<(), String> {
 
 fn binary() -> Result<(), String> {
     let mut args = std::env::args_os().skip(2);
-    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--recover-frames] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
+    let usage = "Usage: oxidise binary IMAGE [--out DIR | --stdout] [--linux-runner] [--unwind-entries] [--entries FILE] [--match-reference ELF] [--profile FILE] [--externals FILE] [--signatures FILE] [--owners DIR] [--layout FILE] [--facts FILE]... [--native FILE] [--bridge-calls] [--frame-blocks] [--block-loops] [--stack-results] [--partial-cleanup] [--sites] [--replay-text] [--recover-frames] [--learned-reconstruction] [--learned-cleanup] [--recover-structure] [--hooks] [--stubs] [--report FILE] [--controls FILE]";
     let path = args.next().ok_or(usage)?;
     let (mut output, mut stdout) = (None, false);
     let (mut config, mut report, mut controls) = (None, None, None);
@@ -101,6 +101,7 @@ fn binary() -> Result<(), String> {
     let mut frames = false;
     let (mut block_loops, mut stack_results, mut partial) = (false, false, false);
     let (mut sites, mut recover) = (false, false);
+    let mut replay = false;
     let mut learned = false;
     let mut cleanup = false;
     let mut structure = false;
@@ -148,6 +149,9 @@ fn binary() -> Result<(), String> {
             continue;
         } else if flag == "--sites" && !sites {
             sites = true;
+            continue;
+        } else if flag == "--replay-text" && !replay {
+            replay = true;
             continue;
         } else if flag == "--recover-frames" && !recover {
             recover = true;
@@ -224,6 +228,7 @@ fn binary() -> Result<(), String> {
     profile.analysis.stack_results |= stack_results;
     profile.analysis.partial_cleanup |= partial;
     profile.analysis.access_sites |= sites;
+    profile.analysis.replay_text |= replay;
     profile.analysis.recover_frames |= recover;
     profile.analysis.learned_reconstruction |= learned;
     profile.analysis.learned_cleanup |= cleanup;
@@ -459,6 +464,28 @@ fn binary() -> Result<(), String> {
             "{} locals, {} named from evidence, {} still have a generated name, {} functions kept as written",
             names.locals, names.named, names.numbered, names.declined
         );
+        if result.profile.analysis.replay_text {
+            let report = result.replay_text(&bytes, &dir)?;
+            std::fs::write(dir.join("text_replay.tsv"), report.tsv()).map_err(|e| e.to_string())?;
+            let show = |what: &str, only: Option<&std::collections::BTreeSet<u32>>| {
+                let [checked, equal, different, unfinished, unknown] = report.counts(only);
+                eprintln!(
+                    "{what}: {checked} checked, {equal} equal, {different} different, {unfinished} never reached an end, {unknown} not runnable"
+                );
+            };
+            show("Text replay", None);
+            if !result.requested().is_empty() {
+                show("Of the listed entries", Some(result.requested()));
+            }
+            let (blocks, entered) = report
+                .blocks
+                .values()
+                .fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
+            eprintln!(
+                "{entered} of {blocks} blocks entered in {} runs, {} events compared",
+                report.runs, report.events
+            );
+        }
         if hooks && !result.graph.boundaries.is_empty() {
             eprintln!(
                 "Editable stubs in {}. See {}",

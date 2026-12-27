@@ -71,6 +71,9 @@ pub struct Analysis {
     pub partial_cleanup: bool,
     /// Write one row per guest memory access with its instruction and view.
     pub access_sites: bool,
+    /// Keep the lifted functions, so [replay_text](super::Translation::replay_text)
+    /// can compare the written Rust with them.
+    pub replay_text: bool,
     /// Turn private stack slots, saved registers and stack arguments into values.
     pub recover_frames: bool,
     /// Group related functions using the bundled island classifier.
@@ -112,6 +115,7 @@ impl Default for Analysis {
             stack_results: false,
             partial_cleanup: false,
             access_sites: false,
+            replay_text: false,
             recover_frames: false,
             learned_islands: true,
             jump_tables: true,

@@ -186,6 +186,7 @@ cargo run --release -- binary app.exe --profile examples/x86.toml
 | `analysis.stack_results` | `--stack-results` exports code that starts inside a frame and [returns ESP](#candidates). Off by default. |
 | `analysis.partial_cleanup` | `--partial-cleanup` bridges a callee using its known returns when it also has [an unknown exit](#guest-calls). If it has no return at all, each call shows its own cleanup. Off by default. |
 | `analysis.access_sites` | `--sites` writes `region_sites.tsv`, one row per guest memory access. It lifts each function a second time. Off by default. |
+| `analysis.replay_text` | `--replay-text` [runs the written Rust](#replaying-the-written-text) against the lifted functions and writes `text_replay.tsv`. Off by default. |
 | `analysis.runtime_stack_checks` | Allow [checked returns](#image-and-calling-constraints) when a call or reload obscures a saved frame. On by default. |
 | `analysis.bridge_calls` | Retry blocked callers through [guest calls](#guest-calls). Off by default. |
 | `analysis.multi_call_cleanup` | In host mode with `auto` ABI, use `"paths"` for return equations, `"pushes"` to also try argument groups (default), or `"off"` for single-site inference only. |
@@ -710,6 +711,16 @@ With `branch_joins` on, the first 24 continuations along a path after calls, joi
 For a structured loop, use `Exit::Loop { initial, body }`. The body inherits the outer slots and appends the initial values as loop parameters. `Exit::Continue(values)` updates the nearest loop's parameters simultaneously. It must match their count and types. A loop may run forever. A function with no return keeps the ordinary `u32` signature. A pre-test with one repeating arm can become `while` when the condition preserves all header effects, including a single comparison read. When a body exit and the failed header test lead to identical straight-line cleanup, the body can `break` and run that cleanup after the loop. The [comparison](src/ir/suffix.rs) accounts for private slot numbers and checks every operation and return value. Escaping header temporaries and more complex header effects keep the explicit `loop`. The emitter follows dependencies across iterations to drop unused parameters and updates. Reads and writes stay in order even when their results go unused. [Example and validation tests](tests/flow.rs).
 
 With `--block-loops`, a function that has no structured form becomes `loop { match block { .. } }`. The [lifter](src/binary/lift/machine.rs) starts a block only where paths meet, so straight code and private branches stay nested. It passes a register, flag, XMM lane or x87 value between blocks only if some path reads it. A stack pointer at a fixed distance from the entry pointer is recalculated instead of passed. If a call or reload hides it, the return checks it when it runs. A function that already converts takes this form only if its structured version has more than 4,096 operations and blocks need at most half as many. Splitting paths at every branch repeats the code after them, and rustc needs gigabytes for the worst cases.
+
+### Replaying the written text
+
+The replay below compares lifted forms, so it says nothing about what emission, loop nesting or renaming do afterwards. Add `--replay-text` to check those too. Once the export is on disk, an [interpreter](src/binary/spoken.rs) reads every file back and runs each function from its text. Accessors and table lookups run from their text as well. The lifted function runs on the same registers and memory, with the same arithmetic. Every read, write, call, processor effect, failed check and result must match in order.
+
+Each body is checked alone: both sides get the same made-up answer from every call. A function gets between 12 and 256 inputs, and stops early once more inputs reach no new block. `text_replay.tsv` has one row per function with its verdict, its blocks and how many of them ran. `equal` needs an input that ran to a return or a failed check. `unfinished` agreed as far as it went, but only ever ran out of steps. `not-runnable` met code that the interpreter does not know, and it never guesses. A block that no input entered is unchecked, whatever the verdict.
+
+This compares the text with the lifted function, not with the machine code. Types are not checked either, so run `cargo check` too.
+
+### Replaying lifted forms
 
 [A replay test](src/binary/calls/replay.rs) lifts each structured function a second time in block form. It runs both on made-up registers and memory, then compares every read, write, call, failed check and result. Floating-point arithmetic is symbolic. Point it at an image:
 

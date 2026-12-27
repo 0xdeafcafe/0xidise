@@ -1738,6 +1738,8 @@ mod loop_flow;
 mod machine;
 #[path = "binary/proposals.rs"]
 mod proposals;
+#[path = "binary/spoken.rs"]
+mod spoken;
 #[path = "binary/stack_contracts.rs"]
 mod stack_contracts;
 #[path = "binary/stack_helpers.rs"]

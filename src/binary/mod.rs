@@ -15,6 +15,7 @@ pub mod oracle;
 pub mod profile;
 mod proposals;
 mod regions;
+pub mod spoken;
 pub use regions::Regions;
 mod runner;
 #[cfg(feature = "proposal-study")]
@@ -94,9 +95,26 @@ pub struct Translation {
     pub facts: Facts,
     /// Functions that already exist in handwritten Rust.
     pub native: crate::native::Native,
+    /// Input to the linker, if the profile asked to keep it.
+    lifted: BTreeMap<u32, crate::ir::Function>,
 }
 
 impl Translation {
+    /// Entries named by the caller rather than discovered.
+    pub fn requested(&self) -> &BTreeSet<u32> {
+        &self.entries
+    }
+
+    /// Interpret the project written to `dir` and compare every function with
+    /// its lifted form. The profile has to set `analysis.replay_text`.
+    pub fn replay_text(
+        &self,
+        bytes: &[u8],
+        dir: &std::path::Path,
+    ) -> Result<spoken::Report, String> {
+        spoken::replay(bytes, dir, &self.graph, &self.lifted)
+    }
+
     /// Write editable Rust crates, a source index and translation diagnostics.
     pub fn write_project(
         &self,
@@ -760,6 +778,11 @@ fn translate_impl(
         );
     }
     let roots = functions.keys().copied().collect::<Vec<_>>();
+    let lifted = if profile.analysis.replay_text {
+        functions.clone()
+    } else {
+        BTreeMap::new()
+    };
     let mut linker = calls::linker(profile, &host_reasons, &stack_results);
     if profile.analysis.access_sites {
         linker.trace_views();
@@ -827,5 +850,6 @@ fn translate_impl(
         signatures,
         facts,
         native: Default::default(),
+        lifted,
     })
 }
