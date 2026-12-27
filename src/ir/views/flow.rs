@@ -1679,7 +1679,9 @@ impl Solver<'_> {
                     Content::Record(ty) => {
                         let ty = self.name(ty);
                         self.passes(node, ty)
-                            || fact.is_some_and(|fact| self.shared(fact, ty).is_none())
+                            || fact.is_some_and(|fact| {
+                                !self.yields(fact, ty) && self.shared(fact, ty).is_none()
+                            })
                     }
                     Content::Pointer => false,
                     Content::Number => fact.is_some(),
@@ -1761,6 +1763,32 @@ impl Solver<'_> {
         Some(ty)
     }
 
+    /// Whether a type says that there is an address, but not of what.
+    fn loose(&self, ty: u32) -> bool {
+        let name = self.names[ty as usize].as_str();
+        matches!(
+            name,
+            FRAME_TYPE | "GuestBytes" | "GuestPointer" | "TagPayload"
+        )
+    }
+
+    /// Whether one type is no evidence against the other, which says more. A
+    /// variable can hold any record, but it is no part of another one. Bytes
+    /// say less than a name, and so does a record that has none.
+    fn yields(&self, less: u32, more: u32) -> bool {
+        let is_frame = |ty: u32| self.names[ty as usize] == FRAME_TYPE;
+        if less == more || is_frame(more) {
+            return false;
+        }
+        if is_frame(less) {
+            return !self.interior.contains_key(&more);
+        }
+        if self.weak[more as usize] {
+            return false;
+        }
+        self.weak[less as usize] || self.loose(less) && !self.loose(more)
+    }
+
     /// The one record that two types both point to the start of. That is an
     /// embedded record two ways lead to, or the first part of the larger one.
     fn shared(&mut self, one: u32, other: u32) -> Option<u32> {
@@ -1838,26 +1866,35 @@ impl Solver<'_> {
         Some(match *rule {
             Dense::All(to, ref from) => {
                 // Assume the missing ones agree. The check comes later.
-                let (mut found, mut weak) = (None, None);
+                let mut found: Option<u32> = None;
                 let mut torn = false;
                 for &(node, offset) in from.iter().flatten() {
                     let ty = match (fact(self, node), self.moved(node, offset)) {
                         (_, Some(ty)) => ty,
-                        (Some((ty, _)), None) if self.weak[ty as usize] => continue,
+                        (Some((ty, _)), None) if self.weak[ty as usize] || self.loose(ty) => {
+                            continue;
+                        }
                         (Some(_), None) => return None,
                         (None, None) => continue,
                     };
-                    if self.weak[ty as usize] {
-                        torn |= weak.is_some_and(|w| w != ty);
-                        weak = Some(ty);
+                    let Some(old) = found else {
+                        found = Some(ty);
+                        continue;
+                    };
+                    if self.yields(ty, old) {
                         continue;
                     }
-                    found = Some(match found {
-                        Some(found) => self.shared(found, ty)?,
-                        None => ty,
+                    found = Some(if self.yields(old, ty) {
+                        torn = false;
+                        ty
+                    } else if self.weak[old as usize] && self.weak[ty as usize] {
+                        torn |= old != ty;
+                        old
+                    } else {
+                        self.shared(old, ty)?
                     });
                 }
-                (to, Some((found.or(weak.filter(|_| !torn))?, false)))
+                (to, Some((found.filter(|_| !torn)?, false)))
             }
             Dense::Use(from, to) => {
                 // What one caller passes says nothing about the others, so only
@@ -1954,6 +1991,7 @@ impl Solver<'_> {
             }
             // Two ways to an embedded record do not disagree.
             let ty = match self.facts[at] {
+                Some((old, _)) if self.yields(old, ty) || self.yields(ty, old) => ty,
                 Some((old, _)) if !weak(self, old) && !weak(self, ty) => {
                     let shared = self.shared(old, ty);
                     if shared.is_some_and(|shared| shared != old) {
@@ -1971,15 +2009,15 @@ impl Solver<'_> {
                 _ => ty,
             };
             self.facts[at] = match self.facts[at] {
-                Some((old, _)) if old != ty && weak(self, ty) && !weak(self, old) => continue,
-                Some((old, _)) if old != ty && weak(self, ty) => {
+                Some((old, _)) if self.yields(ty, old) => continue,
+                Some((old, _)) if self.yields(old, ty) => {
+                    self.why[at] = Some(n);
+                    Some((ty, direct))
+                }
+                Some((old, _)) if old != ty && weak(self, ty) && weak(self, old) => {
                     self.meet(old, ty);
                     self.torn[at] = true;
                     None
-                }
-                Some((old, _)) if old != ty && weak(self, old) => {
-                    self.why[at] = Some(n);
-                    Some((ty, direct))
                 }
                 Some((old, _)) if old != ty => {
                     let way = |s: &mut Self, n: u32, ty| {
@@ -2330,6 +2368,10 @@ impl Solver<'_> {
             {
                 types.insert(ty, to);
             }
+            let all: Vec<u32> = types.keys().copied().collect();
+            types.retain(|ty, _| {
+                !self.loose(*ty) || !all.iter().any(|more| self.yields(*ty, *more))
+            });
             let (weak, named): (Vec<u32>, Vec<u32>) =
                 types.keys().partition(|ty| self.weak[**ty as usize]);
             for (n, &one) in weak.iter().enumerate() {
@@ -2807,10 +2849,18 @@ impl Flow {
                 if solver.fixed[at] || direct {
                     continue;
                 }
+                let closed =
+                    !solver.open[at] && matches!(nodes[at], Node::Register(..) | Node::Stack(..));
                 let agrees = from.iter().all(|s| {
                     let fact = s.and_then(|(node, _)| solver.facts[node as usize]);
                     let held = s.and_then(|(node, offset)| solver.moved(node, offset));
                     let held = held.or(fact.map(|_| u32::MAX));
+                    if let Some((held, _)) = fact
+                        && solver.loose(held)
+                        && solver.yields(held, ty)
+                    {
+                        return !closed;
+                    }
                     // A record without a name is no evidence against one.
                     let yields = fact.is_some_and(|(held, _)| solver.weak[held as usize]);
                     match held.filter(|held| *held == ty || !yields) {
@@ -2827,7 +2877,8 @@ impl Flow {
                     solver.torn[at] = true;
                 } else if !agrees {
                     let given = solver.given(rule);
-                    if let Some(other) = given.iter().find(|g| g.1 != ty)
+                    if let Some(other) =
+                        (given.iter()).find(|g| g.1 != ty && !solver.yields(g.1, ty))
                         && let Some(one) = given.iter().find(|g| g.1 == ty)
                     {
                         solver.clash(&rules, &nodes, *to, [*one, *other]);

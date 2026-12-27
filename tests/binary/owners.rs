@@ -1442,3 +1442,56 @@ fn a_loop_over_a_table_moves_by_the_step_in_the_code() {
     // The address itself is no multiple of 16.
     assert!(text.contains("\tItem\t8\t4\tr\tglobal\n"), "{text}");
 }
+
+#[test]
+fn a_callee_that_takes_bytes_does_not_contradict_the_record() {
+    let mut image = caller(&[], &[]);
+    let code = [
+        0x56, // push esi
+        0x8b, 0x74, 0x24, 8, // mov esi,[esp+8]
+        0x8b, 0x76, 4,    // mov esi,[esi+4]
+        0x56, // push esi
+        0xe8, 0x32, 0, 0, 0, // call 1040
+        0x83, 0xc4, 4, // add esp,4
+        0x8b, 0x46, 8,    // mov eax,[esi+8]
+        0x5e, // pop esi
+        0xc3, // ret
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    // mov eax,[esp+4]; movzx eax,byte [eax]; ret
+    let callee = [0x8b, 0x44, 0x24, 4, 0x0f, 0xb6, 0x00, 0xc3];
+    image[0x140..0x148].copy_from_slice(&callee);
+    let rows = format!("{ROWS}00001040\tshop\t?sum\tint __cdecl sum(unsigned char *)\n");
+    let owners = format!("{OWNERS}GuestBytes\t\t\tshop\tshared\ttest\n");
+    let owners = Some(owners::Table::from_tsv(&owners, FIELDS).unwrap());
+    let signatures = Some(signatures::Table::from_tsv(&rows).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, owners, known);
+    let report = t.unwrap().graph.owners.unwrap();
+    let (text, conflicts) = (report.accesses_tsv(), report.conflicts_tsv());
+    assert!(report.conflicts.is_empty(), "{conflicts}");
+    assert!(text.contains("00001000\tItem\t8\t4\tr\t"), "{text}");
+}
+
+#[test]
+fn a_variable_that_stands_in_for_a_record_does_not_contradict_it() {
+    let mut image = caller(&[], &[]);
+    let code = [
+        0x83, 0xec, 16, // sub esp,16
+        0x8b, 0x44, 0x24, 20, // mov eax,[esp+20]
+        0x8b, 0x48, 4, // mov ecx,[eax+4]
+        0x8d, 0x04, 0x24, // lea eax,[esp]
+        0x85, 0xc9, // test ecx,ecx
+        0x74, 2, // jz L
+        0x89, 0xc8, // mov eax,ecx
+        0x8b, 0x40, 8, // L: mov eax,[eax+8]
+        0x83, 0xc4, 16,   // add esp,16
+        0xc3, // ret
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    let report = owned(&image, FIELDS);
+    let (text, conflicts) = (report.accesses_tsv(), report.conflicts_tsv());
+    assert!(report.conflicts.is_empty(), "{conflicts}");
+    assert!(text.contains("00001000\tItem\t8\t4\tr\t"), "{text}");
+}
