@@ -230,6 +230,13 @@ fn attach(plan: &mut Plan, contract: &Arc<Contract>) {
     }
 }
 
+fn attach_words(plan: &mut Plan, words: &Arc<Contract>) {
+    plan.stack_words = Some(words.clone());
+    for child in &mut plan.children {
+        attach_words(child, words);
+    }
+}
+
 /// Compare every signature with its body and keep the ones that agree.
 pub(super) fn settle(
     graph: &mut LinkedGraph,
@@ -292,6 +299,8 @@ pub(super) fn settle(
             let contract = Arc::new(contract);
             attach(plan, &contract);
             graph.contracts.insert(*id, contract);
+        } else if let Some(words) = contract.stack_only(&seen) {
+            attach_words(plan, &Arc::new(words));
         }
     }
 }

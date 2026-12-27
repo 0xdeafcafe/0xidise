@@ -341,6 +341,29 @@ impl Contract {
         Ok(())
     }
 
+    /// The stack parameters alone, for code that takes its registers another
+    /// way. Every return pops exactly the declared words, so their places hold.
+    pub fn stack_only(&self, seen: &Evidence) -> Option<Self> {
+        let callee_cleans = matches!(
+            self.convention,
+            Convention::Stdcall | Convention::Thiscall | Convention::Fastcall
+        );
+        let float = matches!(self.result, Shape::Float | Shape::Double);
+        if self.variadic || self.aggregate || !callee_cleans || float != seen.float_result {
+            return None;
+        }
+        let mut out = self.clone();
+        out.parameters
+            .retain(|p| matches!(p.place, Place::Stack(_)));
+        let words = out.parameters.iter().map(|p| p.shape.words());
+        let words = words.sum::<Option<u32>>().filter(|&n| n > 0)?;
+        if u32::from(seen.cleanup?) != words * 4 || seen.stack_words > words {
+            return None;
+        }
+        out.place();
+        Some(out)
+    }
+
     fn convention_name(&self) -> &'static str {
         match self.convention {
             Convention::Cdecl => "__cdecl",
@@ -1235,6 +1258,13 @@ mod tests {
             make(text).check(&register).unwrap_err().1,
             "dereferences incoming ESI (ret 8)"
         );
+        // The stack words still hold, unless the returns disagree too.
+        let kept = make(text).stack_only(&register).unwrap();
+        assert!(kept.stack_word(2).is_some());
+        assert!(make(text).stack_only(&cleanup(4)).is_none());
+        let method = "public: void __thiscall c_cart::add(long)";
+        let kept = make(method).stack_only(&cleanup(4)).unwrap();
+        assert!(kept.register(1).is_none() && kept.stack_word(1).is_some());
         let float = Evidence {
             float_result: true,
             ..cleanup(8)

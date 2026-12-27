@@ -17,6 +17,9 @@ pub(super) struct Plan {
     pub fields: std::collections::BTreeMap<usize, views::Site>,
     pub labels: std::collections::BTreeMap<usize, views::Label>,
     pub contract: Option<std::sync::Arc<crate::signatures::Contract>>,
+    /// Stack parameters of a signature that the code otherwise contradicts.
+    /// They give types to addresses and change nothing in the emitted code.
+    pub stack_words: Option<std::sync::Arc<crate::signatures::Contract>>,
     /// Inputs emitted with a shared handle type. Set on the root plan only.
     pub nominal: std::collections::BTreeMap<usize, String>,
     pub frame: Option<Frame>,
@@ -723,6 +726,7 @@ fn block(
         fields: Default::default(),
         labels: Default::default(),
         contract: None,
+        stack_words: None,
         nominal: Default::default(),
         frame,
         uses: vec![0; types.len()],

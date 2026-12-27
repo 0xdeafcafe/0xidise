@@ -251,7 +251,10 @@ impl Evidence {
                     ty: Type::U32,
                 } => {
                     if let Some(symbols) = symbols
-                        && let Some(contract) = &plan.contract
+                        && let Some(contract) = plan
+                            .contract
+                            .as_ref()
+                            .or(plan.stack_words.as_ref().filter(|_| self.flow.is_some()))
                         && let Some(n) = plan.frame.as_ref().and_then(|f| f.argument(address, 4))
                         && let Some(p) = contract.stack_word(n)
                         && let Some(ty) = contracts::record_handle(&p.shape, symbols)
