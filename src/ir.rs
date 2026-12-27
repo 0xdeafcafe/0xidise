@@ -5,6 +5,7 @@
 //! Loads, stores, fences and calls execute in order, even when their results are dead.
 mod accesses;
 pub(crate) use accesses::AccessView;
+mod blocks;
 mod cleanup;
 mod concepts;
 mod contracts;

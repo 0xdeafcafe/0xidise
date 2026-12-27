@@ -1,7 +1,7 @@
 //! Apply symbol signatures at the interface of a finished body. Evidence is
 //! gathered from the lifted IR first. A contradiction drops the signature for
 //! that function and is reported, never repaired.
-use super::{validate::Plan, *};
+use super::{blocks, validate::Plan, *};
 use crate::signatures::{Contract, Evidence, Origin, Shape};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -48,20 +48,51 @@ struct Uses {
 struct Scan<'a> {
     known: &'a BTreeMap<u32, Uses>,
     seen: Uses,
+    /// Slot and value of the block's number in a loop over basic blocks.
+    block: Option<(usize, u32)>,
+    /// What each way back gives the next pass of the innermost loop.
+    back: Vec<Pass>,
+    depth: usize,
+}
+
+/// Incoming values in the slots of a loop and in the frame, and the number of
+/// the block that reads them.
+#[derive(Clone, PartialEq)]
+struct Pass {
+    block: Option<u32>,
+    slots: Vec<Option<Source>>,
+    spills: Spills,
+}
+
+/// Known contents of frame words, by byte offset from the return slot.
+type Spills = BTreeMap<i32, Option<Source>>;
+
+/// Loops inside each other to follow.
+const NESTED: usize = 3;
+
+impl Pass {
+    /// Keep the values that both ways in agree on.
+    fn meet(&self, other: &Self) -> Self {
+        let slots = self.slots.iter().zip(&other.slots);
+        let words = self.spills.keys().chain(other.spills.keys());
+        Self {
+            block: self.block,
+            slots: slots.map(|(&a, &b)| a.filter(|_| a == b)).collect(),
+            spills: words
+                .map(|at| {
+                    let (a, b) = (self.spills.get(at), other.spills.get(at));
+                    (*at, a.copied().flatten().filter(|_| a == b))
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Slot in the lifter's register order holding the stack pointer.
 const STACK: usize = 4;
 
 impl Scan<'_> {
-    fn block(
-        &mut self,
-        body: &Block,
-        plan: &Plan,
-        outer: &[Option<Source>],
-        // Known contents of frame words, by byte offset from the return slot.
-        mut spills: BTreeMap<i32, Option<Source>>,
-    ) {
+    fn block(&mut self, body: &Block, plan: &Plan, outer: &[Option<Source>], mut spills: Spills) {
         let mut scope = outer.to_vec();
         let offset = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
         for &op in &body.ops {
@@ -177,6 +208,37 @@ impl Scan<'_> {
             }
         }
         let start = scope.len();
+        if let Some((slot, block)) = self.block
+            && let Exit::Branch { yes, no, .. } = &body.exit
+            && let Some(test) = blocks::chosen(body, start, slot)
+        {
+            let (arm, plan) = match test.holds(block) {
+                true => (yes, &plan.children[0]),
+                false => (no, &plan.children[1]),
+            };
+            return self.block(arm, plan, &scope, spills);
+        }
+        let pass = |values: &[Value], spills| Pass {
+            block: match values.last() {
+                Some(&Value::Literal(_, n)) => Some(n as u32),
+                _ => None,
+            },
+            slots: (values.iter())
+                .map(|&v| match v {
+                    Value::Slot(i) => scope[i],
+                    Value::Literal(..) => None,
+                })
+                .collect(),
+            spills,
+        };
+        match &body.exit {
+            Exit::Loop { initial, body } => {
+                let first = pass(initial, spills);
+                return self.repeat(body, &plan.children[0], scope, first);
+            }
+            Exit::Continue(values) => return self.back.push(pass(values, spills)),
+            _ => {}
+        }
         let mut visit = |child: &Block, p: &Plan, extra: usize, spills| {
             scope.resize(start + extra, None);
             self.block(child, p, &scope, spills);
@@ -191,13 +253,54 @@ impl Scan<'_> {
                     visit(next, &plan.children[2], body.exit.child_slots(), kept);
                 }
             }
-            Exit::Loop { body: next, .. }
-            | Exit::Call { next, .. }
-            | Exit::CallMany { next, .. } => {
+            Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
                 visit(next, &plan.children[0], body.exit.child_slots(), spills)
             }
             _ => {}
         }
+    }
+
+    /// Find what each pass of a loop starts with, then read each once.
+    fn repeat(&mut self, body: &Block, plan: &Plan, mut scope: Vec<Option<Source>>, first: Pass) {
+        let (outer, count) = (scope.len(), first.slots.len());
+        let numbered = first.block.is_some() && blocks::numbered(body, outer, count);
+        let around = (self.block, std::mem::take(&mut self.back));
+        let seen = self.seen.clone();
+        self.depth += 1;
+        let mut first = first;
+        if self.depth > NESTED {
+            first.slots.fill(None);
+            first.spills.values_mut().for_each(|word| *word = None);
+        }
+        let key = |pass: &Pass| pass.block.filter(|_| numbered);
+        let mut read = |scan: &mut Self, pass: &Pass| {
+            scan.block = key(pass).map(|block| (outer + count - 1, block));
+            scope.truncate(outer);
+            scope.extend(&pass.slots);
+            scan.block(body, plan, &scope, pass.spills.clone());
+            std::mem::take(&mut scan.back)
+        };
+        let mut work = BTreeSet::from([key(&first)]);
+        let mut passes = BTreeMap::from([(key(&first), first)]);
+        // Each round leaves fewer values, or is the last.
+        while let Some(next) = work.pop_first() {
+            let pass = passes[&next].clone();
+            for way in read(self, &pass) {
+                let to = key(&way);
+                let new = passes.get(&to).map_or(way.clone(), |old| old.meet(&way));
+                if passes.get(&to) != Some(&new) {
+                    passes.insert(to, new);
+                    work.insert(to);
+                }
+            }
+        }
+        // The first rounds believed more than what holds in the end.
+        self.seen = seen;
+        for pass in passes.values() {
+            read(self, pass);
+        }
+        self.depth -= 1;
+        (self.block, self.back) = around;
     }
 }
 
@@ -214,6 +317,9 @@ fn gather(bodies: &[(u32, Function, Plan)]) -> BTreeMap<u32, Uses> {
         let mut scan = Scan {
             known: &known,
             seen: Uses::default(),
+            block: None,
+            back: Vec::new(),
+            depth: 0,
         };
         scan.block(&f.body, plan, &roots, BTreeMap::new());
         let mut seen = scan.seen;

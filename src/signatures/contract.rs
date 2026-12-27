@@ -373,15 +373,18 @@ impl Contract {
         if self.variadic || self.aggregate || !callee_cleans || float != seen.float_result {
             return None;
         }
-        let declared: BTreeSet<_> = (self.parameters.iter())
+        let declared: BTreeMap<_, _> = (self.parameters.iter())
             .filter_map(|p| match p.place {
-                Place::Register(i) => Some(i),
+                Place::Register(i) => Some((i, matches!(p.shape, Shape::Handle(_)))),
                 Place::Stack(_) => None,
             })
             .collect();
-        let read = || seen.used_registers.iter().chain(&seen.registers);
-        if declared.iter().any(|i| !read().any(|r| r == i)) && read().any(|i| !declared.contains(i))
-        {
+        // Passing a pointer on is no read, unless the callee looks behind it.
+        let read = |(i, address): (&usize, &bool)| {
+            seen.registers.contains(i) || !address && seen.used_registers.contains(i)
+        };
+        let mut others = seen.used_registers.iter().chain(&seen.registers);
+        if !declared.iter().all(read) && others.any(|i| !declared.contains_key(i)) {
             return None;
         }
         let mut out = self.clone();
@@ -1305,6 +1308,13 @@ mod tests {
             ..cleanup(4)
         };
         assert!(make(method).stack_only(&moved).is_none());
+        // The receiver is only passed on, and nothing looks behind it.
+        let forwarded = Evidence {
+            used_registers: [1, 3].into(),
+            registers: [3].into(),
+            ..cleanup(4)
+        };
+        assert!(make(method).stack_only(&forwarded).is_none());
         let float = Evidence {
             float_result: true,
             ..cleanup(8)

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const SUFFIX: &str = "Target";
 /// Fields to follow one after another, from the last type with a name.
 const DEPTH: usize = 3;
-/// Rounds of merging and measuring before what is known has to do.
+/// Rounds of finding and measuring before what is known has to do.
 const ROUNDS: usize = 16;
 
 type Place = (String, u32);
@@ -53,20 +53,6 @@ impl Seen {
         }
         Ok(Shape::Record(Some(step)))
     }
-
-    /// Two records can be one if no access of either cuts one of the other.
-    fn agrees(&self, other: &Self) -> bool {
-        let end = |s: (u32, u32)| u64::from(s.0) + u64::from(s.1);
-        let steps = |s: &Self| s.steps.iter().map(|s| s.1).min();
-        let same = match (steps(self), steps(other)) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        };
-        same && (self.parts.iter()).all(|&a| {
-            (other.parts.iter())
-                .all(|&b| a == b || u64::from(a.0) >= end(b) || u64::from(b.0) >= end(a))
-        })
-    }
 }
 
 pub(super) struct Search<'a> {
@@ -78,8 +64,6 @@ pub(super) struct Search<'a> {
     shapes: BTreeMap<String, Shape>,
     seen: BTreeMap<String, Seen>,
     candidates: BTreeMap<String, BTreeSet<String>>,
-    /// Pairs that meet and still are not one record.
-    apart: BTreeSet<(String, String)>,
     rounds: usize,
 }
 
@@ -99,7 +83,6 @@ impl<'a> Search<'a> {
             shapes: BTreeMap::new(),
             seen: BTreeMap::new(),
             candidates: BTreeMap::new(),
-            apart: BTreeSet::new(),
             rounds: 0,
         }
     }
@@ -135,12 +118,12 @@ impl<'a> Search<'a> {
             seen.accesses += 1;
             seen.functions.insert(function);
         }
-        self.candidates.clear();
+        self.compare(&trace.meetings);
         self.rounds += 1;
         if self.rounds >= ROUNDS {
             return false;
         }
-        let mut changed = self.merge(&trace.meetings);
+        let mut changed = false;
         for hole in &trace.holes {
             if hole.0.matches(SUFFIX).count() < DEPTH
                 && self.table.can_point(&hole.0, hole.1)
@@ -149,7 +132,7 @@ impl<'a> Search<'a> {
                 changed |= (self.groups.entry(name(hole)).or_default()).insert(hole.clone());
             }
         }
-        // Records that merged have to be seen together first.
+        // A new record has to be seen from everywhere first.
         if !changed {
             for (record, seen) in &self.seen {
                 // Once it has a size, a step no longer shows.
@@ -173,63 +156,19 @@ impl<'a> Search<'a> {
         changed
     }
 
-    /// Make one record of two that reach the same place.
-    fn merge(&mut self, meetings: &BTreeSet<(String, String)>) -> bool {
-        let mut into = BTreeMap::<String, String>::new();
-        let mut changed = false;
+    /// Note what else reaches the places a record does. That two values pass
+    /// through one place, such as the parameter of a helper, never makes them
+    /// one record.
+    fn compare(&mut self, meetings: &BTreeSet<(String, String)>) {
+        self.candidates.clear();
         for (one, other) in meetings {
-            let mut pair = [one, other].map(|ty| {
-                let mut ty = ty;
-                while let Some(next) = into.get(ty) {
-                    ty = next;
+            for (one, other) in [(one, other), (other, one)] {
+                if self.table.unnamed(one) {
+                    let others = self.candidates.entry(one.clone()).or_default();
+                    others.insert(other.clone());
                 }
-                ty.clone()
-            });
-            pair.sort_by_key(|ty| (ty.matches(SUFFIX).count(), ty.clone()));
-            let [keep, gone] = pair;
-            if keep == gone {
-                continue;
             }
-            match (self.table.unnamed(&keep), self.table.unnamed(&gone)) {
-                (true, true) => {}
-                (true, false) => {
-                    self.candidates.entry(keep).or_default().insert(gone);
-                    continue;
-                }
-                (false, true) => {
-                    self.candidates.entry(gone).or_default().insert(keep);
-                    continue;
-                }
-                (false, false) => continue,
-            }
-            let [a, b] = [&keep, &gone].map(|ty| self.seen.get(ty).cloned().unwrap_or_default());
-            let shapes = [&keep, &gone].map(|ty| self.shapes.get(ty));
-            let same = shapes[0].is_none() || shapes[1].is_none() || shapes[0] == shapes[1];
-            if !same || !a.agrees(&b) || self.apart.contains(&(keep.clone(), gone.clone())) {
-                self.candidates
-                    .entry(keep.clone())
-                    .or_default()
-                    .insert(gone.clone());
-                self.apart.insert((keep, gone));
-                continue;
-            }
-            let origins = self.groups.remove(&gone).unwrap_or_default();
-            // What it points to is found again behind the record that stays.
-            self.groups.retain(|_, places| {
-                places.retain(|place| place.0 != gone);
-                !places.is_empty()
-            });
-            self.groups.entry(keep.clone()).or_default().extend(origins);
-            // The shape comes from what both show together.
-            self.shapes.remove(&keep);
-            self.shapes.remove(&gone);
-            let seen = self.seen.entry(keep.clone()).or_default();
-            seen.parts.extend(b.parts);
-            seen.steps.extend(b.steps);
-            into.insert(gone, keep);
-            changed = true;
         }
-        changed
     }
 
     pub fn report(&self) -> Vec<Unnamed> {

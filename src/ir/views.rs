@@ -389,9 +389,12 @@ impl Evidence {
                 let [left, right] = &mut plan.children[..] else {
                     unreachable!()
                 };
-                let held = spills.clone();
-                self.scan(yes, left, &scope, next, reader, symbols, held);
-                self.scan(no, right, &scope, next, reader, symbols, spills);
+                for (child, plan, taken) in [(yes, left, true), (no, right, false)] {
+                    let (mut scope, mut held) = (scope.clone(), spills.clone());
+                    let before = flow!().narrow(body, taken, &mut scope, &mut held);
+                    self.scan(child, plan, &scope, next, reader, symbols, held);
+                    flow!().widen(before);
+                }
             }
             Exit::Join {
                 yes,
@@ -413,11 +416,9 @@ impl Evidence {
             Exit::Loop { initial, body } => {
                 let start = list(&scope, initial);
                 let child = &plan.children[0];
-                let steady = flow!().looped(body, child, &scope, &start, &mut spills);
-                scope.extend(flow!().start(start, &steady, outer));
-                for (slot, steady) in scope[outer..].iter_mut().zip(steady) {
-                    slot.keep(&steady);
-                }
+                let passes = flow!().looped(body, child, &scope, &start, &spills);
+                let (slots, spills) = flow!().start(&start, &spills, passes, outer);
+                scope.extend(slots);
                 self.scan(
                     body,
                     &mut plan.children[0],
@@ -471,7 +472,7 @@ impl Evidence {
                 flow!().returned(values.iter().map(|&v| known(&scope, v)));
             }
             Exit::Continue(values) => {
-                flow!().repeat(values.iter().map(|&v| known(&scope, v)));
+                flow!().repeat(&list(&scope, values), &spills);
             }
             Exit::Yield(values) => return Some((list(&scope, values), spills)),
         }

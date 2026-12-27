@@ -857,27 +857,40 @@ fn an_array_without_a_count_types_every_element_a_step_reaches() {
 #[test]
 fn a_field_without_a_type_points_to_a_record_that_its_use_describes() {
     // The word at 16 has no type. The callee reads two fields behind it.
-    let image = caller(
-        &[
+    let image = |own: [u8; 3]| {
+        let mut code = vec![
             0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
-            0xff, 0x70, 16, // push [eax+16]
-            0xe8, 20, 0, 0, 0,    // call 1020
+            0x8b, 0x48, 16, // mov ecx,[eax+16]
+        ];
+        code.extend(own);
+        code.extend([
+            0x51, // push ecx
+            0xe8, 16, 0, 0, 0,    // call 1020
             0xc3, // ret
-        ],
-        &[
+        ]);
+        let callee = [
             0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
             0x8b, 0x50, 8, // mov edx,[eax+8]
             0x89, 0x50, 12, // mov [eax+12],edx
             0xc2, 4, 0, // ret 4
-        ],
+        ];
+        caller(&code, &callee)
+    };
+    // Passing the word on does not make it a pointer.
+    assert!(
+        !owned(&image([0x90; 3]), FIELDS)
+            .unnamed_tsv()
+            .contains("Target")
     );
+    // mov edx,[ecx+8]
+    let image = image([0x8b, 0x51, 8]);
     let report = owned(&image, FIELDS);
     let text = report.accesses_tsv();
     for row in ["Cart0x10Target\t8\t4\tr\t", "Cart0x10Target\t12\t4\tw\t"] {
         assert!(text.contains(row), "{text}");
     }
     let rows = report.unnamed_tsv();
-    let row = "Cart\t16\tCart0x10Target\trecord\t\t2\t1\t8:4 12:4\t\t00001020\n";
+    let row = "Cart\t16\tCart0x10Target\trecord\t\t3\t2\t8:4 12:4\t\t00001000\n";
     assert!(rows.contains(row), "{rows}");
     // A type with a name takes its place.
     let named = FIELDS.to_owned() + "Cart\tlast\t16\t4\tu32\tItem\ttest\n";
@@ -1115,4 +1128,54 @@ fn a_parameter_that_only_the_code_places_has_a_rule_of_its_own() {
         text.contains("00001020\tCart\t12\t4\tr\tplaced\n"),
         "{text}"
     );
+}
+
+#[test]
+fn a_register_of_a_block_loop_has_a_type_for_each_block() {
+    let mut image = caller(&[], &[]);
+    let code = [
+        0x56, // push esi
+        0x51, // push ecx
+        0xbf, 0, 0x20, 0x40, 0, // mov edi,402000
+        0x8b, 0x74, 0x24, 12, // mov esi,[esp+12]
+        0x8b, 0x46, 12, // L: mov eax,[esi+12]
+        0x89, 0x34, 0x24, // mov [esp],esi
+        0x89, 0xd9, // mov ecx,ebx
+        0xf3, 0xa4, // rep movsb
+        0x8b, 0x34, 0x24, // mov esi,[esp]
+        0x4a, // dec edx
+        0x75, 0xf0, // jne L
+        0x8b, 0x76, 4, // mov esi,[esi+4]
+        0x8b, 0x46, 8, // M: mov eax,[esi+8]
+        0x89, 0x34, 0x24, // mov [esp],esi
+        0x89, 0xd9, // mov ecx,ebx
+        0xf3, 0xa4, // rep movsb
+        0x8b, 0x34, 0x24, // mov esi,[esp]
+        0x48, // dec eax
+        0x75, 0xf0, // jne M
+        0x59, // pop ecx
+        0x5e, // pop esi
+        0xc3, // ret
+    ];
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    let owners = owners::Table::from_tsv(OWNERS, FIELDS).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let config = "[analysis]\nshared_loop_exits=false\nblock_loops=true";
+    let profile = Profile::from_toml(config).unwrap();
+    let (external, known) = (Externals::default(), Facts::default());
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let t = t.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let report = t.graph.owners.unwrap();
+    let text = report.accesses_tsv();
+    for row in [
+        "\tCart\t12\t4\tr\t",
+        "\tCart\t4\t4\tr\t",
+        "\tItem\t8\t4\tr\t",
+    ] {
+        assert!(text.contains(row), "{row}: {text}");
+    }
+    let conflicts = report.conflicts_tsv();
+    // The saved word is a cart or an item when M starts, but nobody reads it.
+    assert!(!conflicts.contains("\t1\n"), "{conflicts}");
 }

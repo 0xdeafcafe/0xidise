@@ -6,6 +6,7 @@
 //! A type only names an address. It never changes which bytes are accessed.
 //! A value that might be something else stays untyped all the same.
 use super::*;
+use crate::ir::blocks;
 use crate::owners::Table;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -146,17 +147,12 @@ impl Known {
         Self::new(None).with(Self::progress(op, get))
     }
 
-    /// Take what holds on every pass of a loop.
-    pub fn keep(&mut self, steady: &Self) {
-        (self.at, self.number) = (steady.at, steady.number);
-        (self.step, self.rest) = (steady.step, steady.rest);
-    }
-
     /// What holds for both values.
     fn meet(&self, other: &Self) -> Self {
         let ((a, x), (b, y)) = (self.series(), other.series());
         let step = gcd(gcd(a, b), x.wrapping_sub(y).unsigned_abs());
         Self {
+            entry: self.entry.filter(|_| self.entry == other.entry),
             at: self.at.filter(|_| self.at == other.at),
             number: self.number.filter(|_| self.number == other.number),
             amount: self.amount && other.amount,
@@ -284,10 +280,34 @@ fn site(base: Base, slot: usize) -> Site {
 
 type Spills = BTreeMap<i32, Known>;
 
+/// A slot or frame word that a loop can change, and what each way into a pass
+/// puts in it.
+#[derive(Clone)]
+struct Carried {
+    base: Option<Base>,
+    from: Vec<Source>,
+    /// A fixed address that the loop moves on from, and the step.
+    fixed: Option<(u32, u32)>,
+}
+
+/// What a pass starts with.
+#[derive(Clone, Default)]
+struct Pass {
+    scope: Scope,
+    slots: Vec<Carried>,
+    words: BTreeMap<i32, Carried>,
+}
+
+/// A loop over basic blocks has one pass for each block, by its number. Its
+/// slots and frame words hold unrelated values in different blocks.
 #[derive(Default, Clone)]
 struct Loop {
-    slots: Vec<Option<Base>>,
-    from: Vec<Vec<Source>>,
+    /// Slot with the number of the block, and the first slot of the loop.
+    selector: Option<usize>,
+    outer: usize,
+    passes: BTreeMap<u32, Pass>,
+    /// Blocks that the code being read can belong to.
+    possible: Vec<u32>,
 }
 
 /// Where one access goes, before types are known.
@@ -799,62 +819,190 @@ impl Flow {
                 site: self
                     .merge(vec![a.source(), b.source()], slot + n)
                     .map(|(_, site)| site),
-                entry: a.entry.filter(|_| a.entry == b.entry),
                 ..a.meet(b)
             })
             .collect()
     }
 
-    pub fn start(&mut self, initial: Vec<Known>, steady: &[Known], slot: usize) -> Vec<Known> {
-        let mut state = Loop::default();
-        let mut out = Vec::new();
-        for (n, known) in initial.iter().enumerate() {
-            let source = known.source();
-            // Moves from a fixed address by a step.
-            let moves = steady[n].number.is_none() && steady[n].at.is_none();
-            if let Some(at) = known.number.filter(|&at| at > 0xffff && moves)
-                && steady[n].step >= 2
-            {
-                let base = self.derive();
-                self.rules.push(Rule::Indexed(at, steady[n].step, base));
-                out.push(Known::new(Some(site(base, slot + n))));
-                state.slots.push(None);
-                state.from.push(vec![source]);
-                continue;
+    /// Read a loop's body next. Returns its slots and frame words, unless they
+    /// depend on the block.
+    pub fn start(
+        &mut self,
+        initial: &[Known],
+        spills: &Spills,
+        passes: Passes,
+        outer: usize,
+    ) -> (Vec<Known>, Spills) {
+        let Passes {
+            numbered,
+            first,
+            states,
+            touched,
+        } = passes;
+        let mut state = Loop {
+            selector: numbered.then(|| outer + initial.len() - 1),
+            outer,
+            ..Loop::default()
+        };
+        for (key, mut scope) in states {
+            let enters = key == first;
+            let mut slots = Vec::new();
+            for (n, steady) in scope.slots.iter_mut().enumerate() {
+                let start = enters.then_some(&initial[n]);
+                slots.push(self.carry(start, steady, numbered, outer + n));
             }
-            // A null start can still walk a list.
-            let base = (source != Source::Unknown).then(|| self.derive());
-            if let Some(base) = base
-                && let Source::At(b, 0) = source
-            {
-                self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
-            }
-            out.push(Known::new(base.map(|b| site(b, slot + n))));
-            state.slots.push(base);
-            state.from.push(vec![source]);
+            let mut words = BTreeMap::new();
+            scope.words.retain(|at, steady| {
+                let start = spills.get(at);
+                if *at > touched.low && !touched.words.contains(at) {
+                    // Nothing in the loop writes it.
+                    return start.is_some_and(|known| {
+                        *steady = *known;
+                        true
+                    });
+                }
+                // A counter that the loop moves by whole elements.
+                if steady.at.is_none() && steady.number.is_none() && steady.step < 4 {
+                    let start = start.filter(|_| enters);
+                    words.insert(*at, self.carry(start, steady, true, 0));
+                }
+                true
+            });
+            state.passes.insert(
+                key,
+                Pass {
+                    scope,
+                    slots,
+                    words,
+                },
+            );
         }
+        state.possible = state.passes.keys().copied().collect();
+        let scope = match &state.possible[..] {
+            [only] => state.passes[only].scope.clone(),
+            _ => Scope {
+                slots: vec![Known::new(None); initial.len()],
+                words: Spills::new(),
+            },
+        };
         self.loops.push(state);
-        out
+        (scope.slots, scope.words)
     }
 
-    pub fn repeat(&mut self, values: impl Iterator<Item = Known>) {
-        let state = self.loops.last_mut().expect("inside a loop");
-        for ((from, slot), known) in state.from.iter_mut().zip(&state.slots).zip(values) {
-            let source = known.source();
-            if slot.is_none_or(|b| source != Source::At(b, 0)) {
-                from.push(source);
+    /// Give a slot or word that a loop changes a place of its own. `always`
+    /// also when nothing is known about its first value.
+    fn carry(
+        &mut self,
+        start: Option<&Known>,
+        steady: &mut Known,
+        always: bool,
+        slot: usize,
+    ) -> Carried {
+        let source = start.map(|known| known.source());
+        let wanted = match source {
+            // A null start can still walk a list.
+            Some(source) => source != Source::Unknown || always,
+            None => true,
+        };
+        let moves = steady.number.is_none() && steady.at.is_none();
+        let fixed = start.and_then(|known| moved_from(known, steady));
+        let base = (fixed.is_some() || wanted && (moves || !always)).then(|| self.derive());
+        if let Some(base) = base {
+            if let Some(Source::At(b, 0)) = source {
+                self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
             }
+            steady.site = Some(site(base, slot));
+        }
+        Carried {
+            base,
+            from: source.into_iter().collect(),
+            fixed,
+        }
+    }
+
+    /// The way back into the innermost loop.
+    pub fn repeat(&mut self, values: &[Known], spills: &Spills) {
+        let state = self.loops.last_mut().expect("inside a loop");
+        let numbered = state.selector.is_some();
+        let block = (values.last().filter(|_| numbered)).and_then(|known| known.number);
+        let pass = match block {
+            Some(block) => state.passes.get_mut(&block),
+            None => state.passes.values_mut().next(),
+        };
+        // Code that no block reaches leads nowhere.
+        let Some(pass) = pass else {
+            return;
+        };
+        let slots = (pass.slots.iter_mut().zip(&pass.scope.slots)).zip(values.iter().map(Some));
+        let words = (pass.words.iter_mut())
+            .map(|(at, carried)| ((carried, &pass.scope.words[at]), spills.get(at)));
+        for ((carried, steady), known) in slots.chain(words) {
+            let source = known.map_or(Source::Unknown, |known| known.source());
+            if carried.base.is_some_and(|b| source == Source::At(b, 0)) {
+                continue;
+            }
+            if numbered && let Some(known) = known {
+                carried.fixed = carried.fixed.or_else(|| moved_from(known, steady));
+                if let (Some(base), Source::At(b, 0)) = (carried.base, source) {
+                    self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
+                }
+            }
+            carried.from.push(source);
         }
     }
 
     pub fn finish(&mut self) {
         let state = self.loops.pop().expect("inside a loop");
-        for (base, from) in state.slots.into_iter().zip(state.from) {
-            if let Some(base) = base {
-                self.rules.push(Rule::All(Node::Base(base), from));
+        for pass in state.passes.into_values() {
+            for carried in pass.slots.into_iter().chain(pass.words.into_values()) {
+                let Some(base) = carried.base else {
+                    continue;
+                };
+                self.rules.push(match carried.fixed {
+                    Some((at, step)) => Rule::Indexed(at, step, base),
+                    None => Rule::All(Node::Base(base), carried.from),
+                });
             }
         }
     }
+
+    /// Enter one arm of a branch. Where it tests the number of the block and
+    /// leaves only one, the slots and frame words are those of that block.
+    /// Returns the blocks that were possible before, for [Flow::widen].
+    pub fn narrow(
+        &mut self,
+        body: &Block,
+        taken: bool,
+        scope: &mut [Known],
+        spills: &mut Spills,
+    ) -> Option<Vec<u32>> {
+        let state = self.loops.last_mut()?;
+        let test = blocks::chosen(body, scope.len(), state.selector?)?;
+        let before = state.possible.clone();
+        state.possible.retain(|&block| test.holds(block) == taken);
+        if before.len() > 1
+            && let [only] = state.possible[..]
+        {
+            let pass = &state.passes[&only].scope;
+            scope[state.outer..][..pass.slots.len()].copy_from_slice(&pass.slots);
+            spills.clone_from(&pass.words);
+        }
+        Some(before)
+    }
+
+    pub fn widen(&mut self, before: Option<Vec<u32>>) {
+        if let Some(before) = before {
+            self.loops.last_mut().expect("inside a loop").possible = before;
+        }
+    }
+}
+
+/// Where a slot walks from, if one way in gives it a fixed address and the
+/// others move it by a step.
+fn moved_from(start: &Known, steady: &Known) -> Option<(u32, u32)> {
+    let moves = steady.number.is_none() && steady.at.is_none() && steady.step >= 2;
+    let at = start.number.filter(|&at| at > 0xffff && moves)?;
+    Some((at, steady.step))
 }
 
 /// Frame words that a loop body can change.
@@ -881,10 +1029,34 @@ impl Touched {
 }
 
 /// Slots and frame words in a loop, without a place of their own.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Scope {
     slots: Vec<Known>,
     words: Spills,
+}
+
+impl Scope {
+    /// Keep what also holds for another way in. Tells whether that is less.
+    fn meet(&mut self, other: &Self) -> bool {
+        let old = self.clone();
+        for (held, new) in self.slots.iter_mut().zip(&other.slots) {
+            *held = held.meet(new);
+        }
+        meet(&mut self.words, &other.words);
+        let equal = |(a, b): (&Known, &Known)| a.same(b);
+        old.words.len() != self.words.len()
+            || !old.slots.iter().zip(&self.slots).all(equal)
+            || !old.words.values().zip(self.words.values()).all(equal)
+    }
+}
+
+/// What holds at the start of each pass of a loop, by the number of the block
+/// if it is a loop over basic blocks.
+pub(super) struct Passes {
+    numbered: bool,
+    first: u32,
+    states: BTreeMap<u32, Scope>,
+    touched: Touched,
 }
 
 impl Flow {
@@ -900,7 +1072,7 @@ impl Flow {
         }
     }
 
-    /// What a loop's slots are on every pass, and the frame words it keeps.
+    /// What a loop's slots and frame words are at the start of every pass.
     /// `scope` has the slots outside.
     pub fn looped(
         &self,
@@ -908,11 +1080,13 @@ impl Flow {
         plan: &Plan,
         scope: &[Known],
         initial: &[Known],
-        spills: &mut Spills,
-    ) -> Vec<Known> {
+        spills: &Spills,
+    ) -> Passes {
         let placeless = |k: &Known| Known {
             at: k.at,
             number: k.number,
+            entry: k.entry,
+            amount: k.amount,
             ..Known::new(None).with(k.series())
         };
         let mut scope = Scope {
@@ -920,58 +1094,62 @@ impl Flow {
             words: Spills::new(),
         };
         let start = scope.slots.len();
-        let mut held = Scope {
+        let held = Scope {
             slots: initial.iter().map(placeless).collect(),
             words: spills.iter().map(|(&at, k)| (at, placeless(k))).collect(),
         };
-        // Each round leaves less that holds for all passes, or is the last.
-        let touched = loop {
-            let mut next = held.clone();
-            scope.slots.extend(&held.slots);
-            scope.words.clone_from(&held.words);
-            let (_, touched) = self.written(body, plan, &mut scope, &mut next);
+        let block = |held: &Scope| held.slots.last().and_then(|known| known.number);
+        let first = block(&held).filter(|_| blocks::numbered(body, start, initial.len()));
+        let selector = first.map(|_| start + initial.len() - 1);
+        let first = first.unwrap_or(0);
+        let mut states = BTreeMap::from([(first, held)]);
+        let mut changes = BTreeMap::new();
+        let mut work = BTreeSet::from([first]);
+        // Each round leaves less that holds for all ways in, or is the last.
+        while let Some(key) = work.pop_first() {
+            scope.slots.extend(&states[&key].slots);
+            scope.words.clone_from(&states[&key].words);
+            let mut back = Vec::new();
+            let (_, touched) = self.written(body, plan, &mut scope, selector, &mut back);
             scope.slots.truncate(start);
-            let equal = |a: &Known, b: &Known| a.same(b);
-            let slots = next.slots.iter().zip(&held.slots).all(|(a, b)| equal(a, b));
-            if slots
-                && next.words.len() == held.words.len()
-                && next
-                    .words
-                    .values()
-                    .zip(held.words.values())
-                    .all(|(a, b)| equal(a, b))
-            {
-                break touched.unwrap_or_default();
+            changes.insert(key, touched.unwrap_or_default());
+            for way in back {
+                let to = selector.map_or(first, |_| block(&way).expect("a literal"));
+                let less = match states.entry(to) {
+                    std::collections::btree_map::Entry::Vacant(state) => {
+                        state.insert(way);
+                        true
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut state) => {
+                        state.get_mut().meet(&way)
+                    }
+                };
+                if less {
+                    work.insert(to);
+                }
             }
-            held = next;
-        };
-        spills.retain(|at, known| {
-            if *at <= touched.low {
-                return false;
-            }
-            if !touched.words.contains(at) {
-                return true;
-            }
-            // A counter that the loop moves by whole elements.
-            let counter = held.words.get(at).filter(|k| k.step >= 4 && k.at.is_none());
-            counter.is_some_and(|counter| {
-                *known = *counter;
-                true
-            })
-        });
-        held.slots
+        }
+        let mut touched = Touched::default();
+        changes.into_values().for_each(|change| touched.add(change));
+        Passes {
+            numbered: selector.is_some(),
+            first,
+            states,
+            touched,
+        }
     }
 
-    /// Read one block of a loop. Slots of `repeat` that a pass changes are
-    /// cleared. Returns what a join arm yields, and what the block changes if
-    /// the loop can repeat after it. The code after a loop is inside its body
+    /// Read one block of a loop, and collect in `back` what each way back gives
+    /// the next pass. Returns what a join arm yields, and what the block changes
+    /// if the loop can repeat after it. The code after a loop is inside its body
     /// too, and changes nothing for the next pass.
     fn written(
         &self,
         body: &Block,
         plan: &Plan,
         scope: &mut Scope,
-        repeat: &mut Scope,
+        selector: Option<usize>,
+        back: &mut Vec<Scope>,
     ) -> (Option<Vec<Known>>, Option<Touched>) {
         let outer = scope.slots.len();
         let mut own = Touched::default();
@@ -1015,11 +1193,24 @@ impl Flow {
         };
         let mut yielded = None;
         let after = match &body.exit {
+            // Only one arm belongs to this block.
+            Exit::Branch { yes, no, .. }
+                if let Some((block, test)) = selector.and_then(|slot| {
+                    let block = scope.slots[slot].number?;
+                    Some((block, blocks::chosen(body, scope.slots.len(), slot)?))
+                }) =>
+            {
+                let (arm, plan) = match test.holds(block) {
+                    true => (yes, &plan.children[0]),
+                    false => (no, &plan.children[1]),
+                };
+                self.written(arm, plan, scope, selector, back).1
+            }
             Exit::Branch { yes, no, .. } => {
                 let words = scope.words.clone();
-                let (_, a) = self.written(yes, &plan.children[0], scope, repeat);
+                let (_, a) = self.written(yes, &plan.children[0], scope, selector, back);
                 scope.words = words;
-                let (_, b) = self.written(no, &plan.children[1], scope, repeat);
+                let (_, b) = self.written(no, &plan.children[1], scope, selector, back);
                 match (a, b) {
                     (Some(mut a), Some(b)) => {
                         a.add(b);
@@ -1030,13 +1221,13 @@ impl Flow {
             }
             Exit::Join { yes, no, next, .. } => {
                 let words = scope.words.clone();
-                let (a, left) = self.written(yes, &plan.children[0], scope, repeat);
+                let (a, left) = self.written(yes, &plan.children[0], scope, selector, back);
                 let words = std::mem::replace(&mut scope.words, words);
-                let (b, right) = self.written(no, &plan.children[1], scope, repeat);
+                let (b, right) = self.written(no, &plan.children[1], scope, selector, back);
                 let (a, b) = a.zip(b).expect("join arms yield");
                 scope.slots.extend(a.iter().zip(&b).map(|(a, b)| a.meet(b)));
                 meet(&mut scope.words, &words);
-                let (values, rest) = self.written(next, &plan.children[2], scope, repeat);
+                let (values, rest) = self.written(next, &plan.children[2], scope, selector, back);
                 yielded = values;
                 rest.map(|mut rest| {
                     for arm in [left, right].into_iter().flatten() {
@@ -1069,15 +1260,15 @@ impl Flow {
                     let same = self.same(id, n, count).and_then(|i| given.get(i));
                     same.copied().unwrap_or(Known::new(None))
                 }));
-                let (values, rest) = self.written(next, &plan.children[0], scope, repeat);
+                let (values, rest) = self.written(next, &plan.children[0], scope, selector, back);
                 yielded = values;
                 rest
             }
             Exit::Continue(values) => {
-                for (held, new) in repeat.slots.iter_mut().zip(list(scope, values)) {
-                    *held = held.meet(&new);
-                }
-                meet(&mut repeat.words, &scope.words);
+                back.push(Scope {
+                    slots: list(scope, values),
+                    words: scope.words.clone(),
+                });
                 Some(Touched::default())
             }
             Exit::Yield(values) => {
@@ -1824,10 +2015,14 @@ impl Solver<'_> {
             .collect()
     }
 
-    /// Nodes that an access gets its address from.
-    fn addressed(rules: &[Dense], mut work: Vec<u32>, count: usize) -> Vec<bool> {
+    /// Nodes that an access gets its address from. With `own`, only those
+    /// that the function of the access reads itself.
+    fn addressed(rules: &[Dense], mut work: Vec<u32>, count: usize, own: bool) -> Vec<bool> {
         let mut from = vec![Vec::new(); count];
         for rule in rules {
+            if own && !matches!(rule, Dense::All(..) | Dense::Element(..)) {
+                continue;
+            }
             match rule {
                 Dense::All(to, sources) => {
                     from[*to as usize].extend(sources.iter().flatten().map(|s| s.0));
@@ -1849,7 +2044,9 @@ impl Solver<'_> {
     }
 
     fn trace(&mut self, rules: &[Dense], nodes: &[Node], accessed: Vec<u32>) -> Trace {
-        let addressed = Self::addressed(rules, accessed.clone(), nodes.len());
+        let addressed = Self::addressed(rules, accessed.clone(), nodes.len(), false);
+        // A value that only another function follows can be a number here.
+        let followed = Self::addressed(rules, accessed.clone(), nodes.len(), true);
         let mut trace = Trace::default();
         let mut reaching = BTreeMap::<u32, BTreeMap<u32, u32>>::new();
         for rule in rules {
@@ -1893,7 +2090,7 @@ impl Solver<'_> {
         }
         for rule in rules {
             if let Dense::Same(from, to) = *rule
-                && addressed[to as usize]
+                && followed[to as usize]
                 && let Node::Global(at) = nodes[from as usize]
                 && self.facts[from as usize].is_none()
                 && !self.clashes.contains_key(&from)
@@ -1901,7 +2098,7 @@ impl Solver<'_> {
                 trace.holes.insert((String::new(), at));
             }
             if let Dense::Field(from, offset, to) = *rule
-                && addressed[to as usize]
+                && followed[to as usize]
                 && self.facts[to as usize].is_none()
                 && !self.clashes.contains_key(&to)
                 && let Some((ty, _)) = self.facts[from as usize]
