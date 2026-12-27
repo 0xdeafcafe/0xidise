@@ -23,6 +23,7 @@ struct Field {
 pub(super) struct Emit<'a> {
     pub tables: &'a Tables<'a>,
     pub known: &'a Known,
+    pub shared: Option<&'a super::context::Context>,
 }
 
 fn sized(width: u32) -> String {
@@ -174,7 +175,63 @@ impl Emit<'_> {
         seen
     }
 
-    pub fn owners(&self) -> String {
+    /// What a list holds.
+    pub fn element(&self, ty: &str, field: &str) -> String {
+        let fields = self.fields(ty);
+        let list = fields.iter().find(|f| f.name == field);
+        let rust = list.map_or("", |f| &f.rust);
+        let rust = rust.strip_prefix("Vec<").unwrap_or(rust);
+        let rust = rust.trim_start_matches('[').trim_end_matches('>');
+        rust.split("; ").next().unwrap().to_owned()
+    }
+
+    /// How to read a field of one kind of tag from the others too. None if no
+    /// other kind has a word there.
+    pub fn reader(&self, kind: &str, field: &str) -> Option<super::kinds::Reader> {
+        let word = |ty: &str| matches!(ty, "u8" | "i8" | "u16" | "i16" | "u32" | "i32");
+        let mut unions = self.tables.variants.iter();
+        let (union, own) = unions.find_map(|(union, all)| {
+            let own = all.iter().find(|v| variant(v) == kind)?;
+            Some(((union, all), own))
+        })?;
+        let fields = self.fields(own);
+        let field = fields.iter().find(|f| f.name == field && word(&f.rust))?;
+        let cases: Vec<_> = union
+            .1
+            .iter()
+            .filter_map(|v| {
+                let fields = self.fields(v);
+                let same = |f: &&Field| f.offset == field.offset && f.width == field.width;
+                let one = fields.iter().filter(same).find(|f| word(&f.rust))?;
+                Some((camel(&variant(v)), one.name.clone(), one.rust.clone()))
+            })
+            .collect();
+        (cases.len() > 1).then(|| super::kinds::Reader {
+            union: union.0.clone(),
+            ty: field.rust.clone(),
+            cases,
+        })
+    }
+
+    /// Fields that are arrays of one fixed length, whatever type has them.
+    pub fn lengths(&self) -> BTreeMap<String, u64> {
+        let mut all = BTreeMap::<String, Option<u64>>::new();
+        for f in self.types().iter().flat_map(|ty| self.fields(ty)) {
+            let length = f.rust.strip_suffix(']').and_then(|r| r.rsplit_once("; "));
+            let length = length.and_then(|(_, n)| n.parse().ok());
+            let known = all.entry(f.name).or_insert(length);
+            *known = (*known).zip(length).map(|(a, b)| a.min(b));
+        }
+        all.into_iter().filter_map(|(f, n)| Some((f, n?))).collect()
+    }
+
+    /// Methods that take a tag for one of its kinds.
+    pub fn kinds(&self) -> BTreeSet<String> {
+        let all = self.tables.variants.values().flatten();
+        all.map(|v| variant(v)).collect()
+    }
+
+    pub fn owners(&self, stops: bool) -> String {
         let mut out = String::from("//! What the functions here work on.\n\n");
         for ty in self.types() {
             if self.is_trait(&ty) {
@@ -201,10 +258,9 @@ impl Emit<'_> {
                 _ = writeln!(out, "}}\n\nimpl {ty} {{");
                 for v in all {
                     let (name, case) = (variant(v), camel(&variant(v)));
-                    let what = name.replace('_', " ");
                     _ = writeln!(
                         out,
-                        "pub fn {name}(&self) -> &{v} {{ match self {{ Self::{case}(it) => it, _ => panic!(\"the tag is no {what}\") }} }}"
+                        "pub fn {name}(&self) -> Result<&{v}, Outside> {{ match self {{ Self::{case}(it) => Ok(it), _ => Err(Outside::Tag) }} }}"
                     );
                 }
                 out.push_str("}\n\n");
@@ -219,6 +275,12 @@ impl Emit<'_> {
                 _ = writeln!(out, "pub {}: {},", ident(&f.name), f.rust);
             }
             out.push_str("}\n\n");
+        }
+        if let Some(context) = self.shared {
+            out.push_str(&context.declare());
+        }
+        if out.contains("Outside") || stops {
+            out.push_str(super::total::OUTSIDE);
         }
         out
     }
@@ -246,23 +308,28 @@ impl Emit<'_> {
                 })
             }
         };
-        let args: Vec<_> = f
-            .inputs
-            .iter()
-            .map(|(name, ty)| match &f.answer {
+        let own = if f.context { f.owners } else { 0 };
+        let shared = self.shared.filter(|_| f.context);
+        let shared = shared.map(|c| format!("{}: &mut {}", super::context::NAME, c.name));
+        let args = f.inputs.iter().skip(own);
+        let args = args.map(|(name, ty)| match &f.answer {
                 Answer::Object { root, .. } if root == name => {
                     format!("{name}: {}", ty.replacen('&', "&'a ", 1))
                 }
                 _ => format!("{name}: {ty}"),
-            })
-            .collect();
+            });
+        let args: Vec<_> = shared.into_iter().chain(args).collect();
         let skip = usize::from(answer.is_some());
         let outs = f.results.iter().skip(skip).cloned();
         let all: Vec<String> = answer.into_iter().chain(outs).collect();
-        let arrow = match &all[..] {
-            [] => String::new(),
-            [one] => format!(" -> {one}"),
-            all => format!(" -> ({})", all.join(", ")),
+        let whole = match &all[..] {
+            [one] => one.clone(),
+            all => format!("({})", all.join(", ")),
+        };
+        let arrow = match (f.stops, all.is_empty()) {
+            (true, _) => format!(" -> Result<{whole}, Outside>"),
+            (false, true) => String::new(),
+            (false, false) => format!(" -> {whole}"),
         };
         let life = if life.is_empty() { "" } else { "<'a>" };
         format!("pub fn {name}{life}({}){arrow}", args.join(", "))
@@ -327,7 +394,18 @@ impl Emit<'_> {
                 _ = writeln!(out, "impl Layout for {ty} {{ const SIZE: u32 = 4;");
                 _ = writeln!(
                     out,
-                    "fn random(r: &mut Rng) -> Self {{ match r.below({n}) {{"
+                    "fn random(r: &mut Rng) -> Self {{ match r.kind({n}, &[{}]) {{",
+                    all.iter()
+                        .enumerate()
+                        .filter_map(|(n, v)| {
+                            let mut names = self.tables.owners.originals.iter();
+                            let (group, _) = names.find(|(_, ty)| *ty == v)?;
+                            let group = group.strip_prefix("tag_")?;
+                            let group = <[u8; 4]>::try_from(group.as_bytes()).ok()?;
+                            Some(format!("({:#x}, {n})", u32::from_be_bytes(group)))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 );
                 for (n, v) in all.iter().enumerate() {
                     let n = if n + 1 == all.len() {
@@ -470,8 +548,19 @@ impl Emit<'_> {
             }
         }
         let mut args = Vec::new();
+        if let Some(c) = self.shared.filter(|_| f.context) {
+            let fields = c.fields.iter().map(|(name, (field, ty))| {
+                let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
+                format!("{field}: {by}w.{name}")
+            });
+            let fields = fields.collect::<Vec<_>>().join(", ");
+            args.push(format!("&mut {} {{ {fields} }}", c.name));
+        }
         let mut lifted = raw_args.clone().into_iter();
         for (n, (name, ty)) in f.inputs.iter().enumerate() {
+            if n < f.owners && f.context {
+                continue;
+            }
             if n < f.owners {
                 let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
                 args.push(format!("{by}w.{name}"));
@@ -502,26 +591,22 @@ impl Emit<'_> {
                 ty => format!("{raw_name} as {ty}"),
             });
         }
+        // None if the original left the memory made up for it.
         let fallible = text(&raw.sig.output).contains("Result");
-        let try_raw = if fallible {
-            raw_args.push("a".into());
-            "Ok(raw)"
-        } else {
-            "raw"
+        let (open, close) = match fallible {
+            true => ("", ".ok()"),
+            false => ("Some(", ")"),
         };
+        if fallible {
+            raw_args.push("a".into());
+        }
         _ = writeln!(out, "a.arm();");
         _ = writeln!(
             out,
-            "let {try_raw} = raw::{}({}) else {{ return Verdict::Skip }};",
+            "let raw = {open}lifted::{}({}){close};",
             raw.sig.ident,
             raw_args.join(", ")
         );
-        if !fallible {
-            // Irrefutable, so spell it without `else`.
-            let end = out.rfind(" else { return Verdict::Skip };").unwrap();
-            out.truncate(end);
-            out.push_str(";\n");
-        }
         if let Answer::Object { root, .. } = &f.answer {
             let held = self
                 .tables
@@ -538,9 +623,8 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "CALLS.with(|c| c.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear());"
+            "CALLS.with(|c| c.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear());"
         );
-        // The panic of a wrong variant or index only says the case makes no sense.
         let wrap = |body: &str| {
             format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
         };
@@ -549,6 +633,7 @@ impl Emit<'_> {
         let outs = parts - usize::from(f.answer != Answer::Unit);
         let raw_first = if outs == 0 { "raw" } else { "raw.0" };
         let first = if parts > 1 { "own.0" } else { "own" };
+        let mut base = String::new();
         let same = match &f.answer {
             Answer::Unit => "true".into(),
             Answer::Bool => format!("({raw_first} as u8) == u8::from({first})"),
@@ -569,7 +654,7 @@ impl Emit<'_> {
                 let size = self.size(ty);
                 let i = if *nullable { "i" } else { "own" };
                 let one = format!("{raw_first} == base + {i} as u32 * {size}");
-                _ = writeln!(out, "let base = a.peek({at:#x});");
+                base = format!("let base = a.peek({at:#x});");
                 if *nullable {
                     format!("match {first} {{ None => {raw_first} == 0, Some(i) => {one} }}")
                 } else {
@@ -597,12 +682,23 @@ impl Emit<'_> {
             }
         };
         let call = match &f.answer {
+            Answer::Object { .. } if f.stops => wrap(&format!(
+                "{call}.map(|x| x.map(|x| &raw const *x as *const ()))"
+            )),
             Answer::Object { .. } => wrap(&format!("{call}.map(|x| &raw const *x as *const ())")),
             _ => wrap(&call),
         };
+        // No input may end in a panic, whether or not there is a result to
+        // compare with.
+        let stop = match f.stops {
+            true => {
+                "let own = match own { Ok(own) => own, Err(why) => return stopped(why, raw.is_none()) };"
+            }
+            false => "",
+        };
         _ = writeln!(
             out,
-            "let own = match {call} {{ Ok(own) => own, Err(p) => return stopped(p) }};"
+            "let Ok(own) = {call} else {{ return Verdict::Panic }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
         );
         _ = writeln!(out, "let mut same = {same}; _ = (&raw, &own);");
         for n in 0..outs {
@@ -625,6 +721,13 @@ impl Emit<'_> {
             "if !same {{ return Verdict::Result }}\na.compare(b) }}"
         );
     }
+}
+
+pub(super) fn camel_or_empty(name: &str) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    camel(name)
 }
 
 pub(super) fn camel(name: &str) -> String {
@@ -678,6 +781,47 @@ fn blocks(b: &syn::Block) -> usize {
 }
 
 const HARNESS: &str = include_str!("replay.rs.txt");
+
+/// What the lifted code of a group needs. It is a crate of its own, because it
+/// is large and stays the same while the typed code changes.
+pub(super) const LIFTED: &str = r#"//! The lifted form of each function, to compare the typed one with.
+#![allow(warnings)]
+
+pub trait Memory {
+    type Error;
+    fn read(&mut self, at: u32, width: u32) -> Result<u32, Self::Error>;
+    fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
+}
+
+/// Arithmetic on the bits of single floats.
+pub struct Float32;
+impl Float32 {
+    pub fn add(a: u32, b: u32) -> u32 { (f32::from_bits(a) + f32::from_bits(b)).to_bits() }
+    pub fn sub(a: u32, b: u32) -> u32 { (f32::from_bits(a) - f32::from_bits(b)).to_bits() }
+    pub fn mul(a: u32, b: u32) -> u32 { (f32::from_bits(a) * f32::from_bits(b)).to_bits() }
+    pub fn div(a: u32, b: u32) -> u32 { (f32::from_bits(a) / f32::from_bits(b)).to_bits() }
+}
+
+"#;
+
+/// A lifted function for one type of memory, so that its crate compiles it
+/// and not each program that calls it.
+pub(super) fn concrete(mut f: syn::ItemFn) -> syn::ItemFn {
+    struct Error;
+    impl VisitMut for Error {
+        fn visit_type_mut(&mut self, t: &mut syn::Type) {
+            visit_mut::visit_type_mut(self, t);
+            if let syn::Type::ImplTrait(_) = t {
+                *t = parse_quote!(dyn Memory<Error = ()>);
+            } else if text(t) == "E" {
+                *t = parse_quote!(());
+            }
+        }
+    }
+    f.sig.generics = Default::default();
+    Error.visit_signature_mut(&mut f.sig);
+    f
+}
 
 struct Callees<'a> {
     symbols: &'a BTreeMap<String, u32>,

@@ -439,6 +439,31 @@ fn paths(s: &Stmt) -> Vec<String> {
     paths.0
 }
 
+/// Every variable and other one-word path in an expression.
+pub(super) fn words(e: &Expr) -> Vec<String> {
+    let mut paths = Paths(Vec::new());
+    paths.visit_expr(e);
+    paths.0
+}
+
+/// Every variable a block binds or reads.
+pub(super) fn all(b: &Block) -> BTreeSet<String> {
+    struct All(BTreeSet<String>);
+    impl<'a> Visit<'a> for All {
+        fn visit_ident(&mut self, i: &'a syn::Ident) {
+            self.0.insert(i.to_string());
+        }
+    }
+    let mut all = All(BTreeSet::new());
+    all.visit_block(b);
+    all.0
+}
+
+/// Whether a pattern binds a name.
+pub(super) fn binds(p: &Pat, name: &str) -> bool {
+    text(p).split(' ').any(|w| w == name)
+}
+
 fn tokens(e: &Expr) -> usize {
     text(e).split(' ').count()
 }

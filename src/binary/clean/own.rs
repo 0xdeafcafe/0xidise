@@ -110,8 +110,11 @@ struct Var {
     pointer: Option<Pointer>,
     /// Null if the callee found nothing. Not a pointer until that is tested.
     maybe: Option<Pointer>,
-    /// Read through a pointer whose type is still open.
-    origin: Option<(String, u32)>,
+    /// Read through a pointer whose type is still open: that pointer, and the
+    /// offsets followed from it.
+    origin: Option<(String, Vec<u32>)>,
+    /// The field a plain word was read from.
+    from: Option<(String, String)>,
     /// What it was set to, if it never changes.
     value: Option<Expr>,
 }
@@ -144,9 +147,9 @@ pub(super) enum Answer {
 pub(super) struct Known {
     /// Pointer fields that lead to more than one element.
     pub many: BTreeSet<(String, String)>,
-    /// How each pointer of an open type is used: offset, width, and whether
-    /// the word there is a pointer itself.
-    open: BTreeMap<(u32, String), BTreeSet<(u32, u32, bool)>>,
+    /// How each pointer of an open type is used: the offsets followed from it,
+    /// the width of the last read, and whether that word is a pointer itself.
+    open: BTreeMap<(u32, String), BTreeSet<(Vec<u32>, u32, bool)>>,
     pub inputs: BTreeMap<(u32, String), String>,
     pub answers: BTreeMap<u32, Answer>,
     /// Functions whose result some caller reads beyond the low byte.
@@ -225,7 +228,7 @@ enum Seen {
 struct Value {
     expr: Expr,
     pointer: Option<Pointer>,
-    origin: Option<(String, u32)>,
+    origin: Option<(String, Vec<u32>)>,
 }
 
 type Outcome<T> = Result<T, String>;
@@ -885,10 +888,16 @@ impl<'a> Walk<'a> {
             if let Some(open) = self.open(&sum, width) {
                 if let Err(why) = open {
                     self.fail(why);
-                    let from = sum.terms.first().map(|t| (t.1.clone(), sum.constant));
+                    let from = sum.terms.first().map(|t| (t.1.clone(), vec![sum.constant]));
                     self.vars.entry(name.into()).or_default().origin = from;
                     return Vec::new();
                 }
+            }
+            if let Some((root, path)) = self.beyond(&sum, width) {
+                let why = format!("`{root}` could be of several types");
+                self.fail(why);
+                self.vars.entry(name.into()).or_default().origin = Some((root, path));
+                return Vec::new();
             }
             match self.place(sum, Some(width)) {
                 Ok(place) => {
@@ -910,6 +919,7 @@ impl<'a> Walk<'a> {
                         self.vars.entry(name.into()).or_default().pointer = Some(pointer);
                         return Vec::new();
                     }
+                    self.vars.entry(name.into()).or_default().from = place.held.clone();
                     let value = word(&place.path, &place.rust);
                     let value: Expr = match bare(init) {
                         Expr::Cast(c) => {
@@ -1030,6 +1040,46 @@ impl<'a> Walk<'a> {
             })
     }
 
+    /// Note a read through a word that itself came from a pointer of an open
+    /// type. Returns that pointer and the offsets followed from it.
+    fn beyond(&mut self, sum: &Sum, width: u32) -> Option<(String, Vec<u32>)> {
+        let [(1, term, _)] = &sum.terms[..] else {
+            return None;
+        };
+        let (root, mut path) = self.vars.get(term)?.origin.clone()?;
+        let uses = self.next.open.entry((self.id, root.clone())).or_default();
+        uses.insert((path.clone(), 4, true));
+        path.push(sum.constant);
+        uses.insert((path.clone(), width, false));
+        Some((root, path))
+    }
+
+    /// The one field that the indices in a path were read from.
+    fn index_field(&self, path: &Expr) -> Option<String> {
+        struct Names(BTreeSet<String>);
+        impl<'a> syn::visit::Visit<'a> for Names {
+            fn visit_expr_index(&mut self, e: &'a syn::ExprIndex) {
+                struct Inner<'b>(&'b mut BTreeSet<String>);
+                impl<'a> syn::visit::Visit<'a> for Inner<'_> {
+                    fn visit_expr_path(&mut self, p: &'a syn::ExprPath) {
+                        self.0.extend(p.path.get_ident().map(ToString::to_string));
+                    }
+                }
+                Inner(&mut self.0).visit_expr(&e.index);
+                self.visit_expr(&e.expr);
+            }
+        }
+        use syn::visit::Visit;
+        let mut names = Names(BTreeSet::new());
+        names.visit_expr(path);
+        let from = |n: &String| self.vars.get(n)?.from.clone();
+        let fields: BTreeSet<_> = names.0.iter().map(from).collect();
+        match fields.into_iter().collect::<Vec<_>>().as_slice() {
+            [Some((owner, field))] => Some(format!("{owner}.{field}")),
+            _ => None,
+        }
+    }
+
     /// Settle the type behind a pointer that may lead to one of several.
     fn open(&mut self, sum: &Sum, width: u32) -> Option<Outcome<()>> {
         let (name, p) = sum.terms.iter().find_map(|t| {
@@ -1040,20 +1090,51 @@ impl<'a> Walk<'a> {
         let variants = self.tables.variants.get(ty)?;
         let key = (self.id, name.clone());
         let uses = self.next.open.entry(key.clone()).or_default();
-        uses.insert((sum.constant, width, false));
+        uses.insert((vec![sum.constant], width, false));
         let uses = self.known.open.get(&key).cloned().unwrap_or_default();
         let owners = self.tables.owners;
-        let fits = |ty: &&String| {
-            let fields = owners.types.get(*ty).map_or(&[][..], |o| &o.fields);
-            uses.iter().all(|(at, width, pointer)| {
-                fields.iter().any(|f| {
-                    f.offset == *at && f.width == *width && (!pointer || f.pointee.is_some())
-                })
+        let field = |ty: &str, at: u32, width: u32| {
+            let fields = owners.types.get(ty).map_or(&[][..], |o| &o.fields);
+            fields.iter().find(|f| f.offset == at && f.width == width)
+        };
+        let reach = |ty: &str, path: &[u32], width: u32| {
+            let (last, before) = path.split_last()?;
+            let mut ty = ty.to_string();
+            for at in before {
+                ty = field(&ty, *at, 4)?.pointee.clone()?;
+            }
+            field(&ty, *last, width)
+        };
+        let fits_all = |ty: &str, uses: &BTreeSet<(Vec<u32>, u32, bool)>| {
+            uses.iter().all(|(path, width, pointer)| {
+                reach(ty, path, *width).is_some_and(|f| !pointer || f.pointee.is_some())
             })
         };
-        let found: Vec<_> = variants.iter().filter(fits).collect();
-        let [one] = found[..] else {
-            return Some(Err(format!("{} could be any of {found:?}", text(&p.path))));
+        let fits = |ty: &&String| fits_all(ty, &uses);
+        let mut found: Vec<_> = variants.iter().filter(fits).collect();
+        // One field holds the indices of one kind, so everything reached
+        // through that field tells which.
+        let field = self.index_field(&p.path);
+        if let Some(field) = &field {
+            let shared = self.next.open.entry((0, field.clone())).or_default();
+            shared.extend(uses.iter().cloned());
+        }
+        // Several kinds with a plain word in each place: any of them will do,
+        // as the word is read by kind in the end.
+        let plain = found.iter().all(|ty| {
+            uses.iter()
+                .all(|(path, width, _)| reach(ty, path, *width).is_some_and(|f| f.pointee.is_none()))
+        });
+        if found.len() > 1
+            && !plain
+            && let Some(shared) = field.and_then(|f| self.known.open.get(&(0, f)))
+        {
+            found.retain(|ty| fits_all(ty, shared));
+        }
+        let one = match found[..] {
+            [one] => one,
+            [one, ..] if plain => one,
+            _ => return Some(Err(format!("{} could be any of {found:?}", text(&p.path)))),
         };
         let (path, call) = (&p.path, ident(&variant(one)));
         let pointer = Pointer {
@@ -1750,6 +1831,12 @@ pub(super) struct Owned {
     pub answer: Answer,
     /// Type of each part of the result. Empty for an index or object.
     pub results: Vec<String>,
+    /// Whether it returns an error where the original leaves the objects.
+    pub stops: bool,
+    /// Whether one context stands for its owners.
+    pub context: bool,
+    /// Types of places.
+    pub types: BTreeMap<String, String>,
 }
 
 /// Bind a closed group and give every word its type.
@@ -1862,6 +1949,9 @@ pub(super) fn group(
                 inputs: f.inputs,
                 answer: known.answers[&id].clone(),
                 results: f.results,
+                stops: false,
+                context: false,
+                types,
             }),
         );
     }

@@ -97,7 +97,8 @@ pub(super) fn type_of(e: &Expr, types: &BTreeMap<String, String>) -> Option<Stri
         Expr::Field(f) => {
             let member = f.member.to_token_stream();
             let ty = |key: String| types.get(&key).cloned();
-            ty(place_key(e)?)
+            place_key(e)
+                .and_then(ty)
                 .or_else(|| ty(format!(".{member}")))
                 .filter(|t| !t.is_empty())
         }

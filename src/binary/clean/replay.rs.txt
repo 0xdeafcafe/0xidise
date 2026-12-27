@@ -1,7 +1,7 @@
 // Compares typed functions with their lifted form on made-up owners.
 #![allow(warnings)]
 mod owners;
-mod raw;
+use lifted::Memory;
 include!("list.rs");
 use owners::*;
 use std::cell::RefCell;
@@ -9,6 +9,13 @@ use std::cell::RefCell;
 thread_local! {
     static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static HITS: RefCell<std::collections::BTreeSet<(u32, usize)>> = const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+thread_local! {
+    static KINDS: RefCell<std::collections::BTreeSet<&'static str>> = const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+/// A payload of this kind was read before its kind was known.
+pub fn note(kind: &'static str) {
+    KINDS.with(|k| _ = k.borrow_mut().insert(kind));
 }
 pub fn hit(id: u32, n: usize) {
     HITS.with(|h| h.borrow_mut().insert((id, n)));
@@ -18,21 +25,6 @@ const PARTS: usize = 1 << 20;
 pub fn part(id: u32, n: usize, holds: bool) -> bool {
     hit(id, PARTS + 2 * n + holds as usize);
     holds
-}
-
-pub trait Memory {
-    type Error;
-    fn read(&mut self, at: u32, width: u32) -> Result<u32, Self::Error>;
-    fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
-}
-
-/// Arithmetic of the lifted code, on the bits of single floats.
-pub struct Float32;
-impl Float32 {
-    pub fn add(a: u32, b: u32) -> u32 { (f32::from_bits(a) + f32::from_bits(b)).to_bits() }
-    pub fn sub(a: u32, b: u32) -> u32 { (f32::from_bits(a) - f32::from_bits(b)).to_bits() }
-    pub fn mul(a: u32, b: u32) -> u32 { (f32::from_bits(a) * f32::from_bits(b)).to_bits() }
-    pub fn div(a: u32, b: u32) -> u32 { (f32::from_bits(a) / f32::from_bits(b)).to_bits() }
 }
 
 const LOW: u32 = 0x0045_0000;
@@ -147,7 +139,7 @@ impl Memory for Mem {
 /// Draws the values of a case. Each value takes one entry of `tape`, so a kept
 /// tape gives the same case again, and changing an entry changes one value.
 /// Small words come mostly from `pool`, so that indices agree.
-pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2] }
+pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32 }
 
 fn step(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -159,7 +151,7 @@ fn pick(state: &mut u64, n: usize) -> usize { (step(state) >> 32) as usize % n }
 
 impl Rng {
     fn new(tape: Vec<u64>, fresh: u64) -> Self {
-        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2] };
+        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0 };
         r.value();
         r.pool = [r.next() % 8, r.next() % 8];
         r
@@ -182,6 +174,12 @@ impl Rng {
         self.at += 1;
     }
     fn next(&mut self) -> u32 { (step(&mut self.state) >> 32) as u32 }
+    /// A kind of payload: half of the time the one that fits the tag's group.
+    fn kind(&mut self, n: u32, groups: &[(u32, u32)]) -> u32 {
+        let kind = self.below(2 * n);
+        if self.quiet || kind < n { return kind; }
+        groups.iter().find(|g| g.0 == self.group).map_or(kind - n, |g| g.1)
+    }
     fn below(&mut self, n: u32) -> u32 {
         if self.quiet { return 0; }
         self.value();
@@ -214,7 +212,8 @@ impl Rng {
         if self.quiet { return 0; }
         if GROUPS.is_empty() { return self.word(); }
         self.value();
-        match self.next() % 3 { 0 => self.small(), _ => GROUPS[self.next() as usize % GROUPS.len()] }
+        self.group = match self.next() % 3 { 0 => self.small(), _ => GROUPS[self.next() as usize % GROUPS.len()] };
+        self.group
     }
     fn float(&mut self) -> f32 {
         if self.quiet { return 0.0; }
@@ -270,17 +269,16 @@ impl<T: Layout> Layout for Vec<T> {
 }
 
 #[derive(Debug)]
-pub enum Verdict { Same, Skip, Refused(&'static str), Panic, Result, Calls, Memory(u32) }
+pub enum Verdict { Same, Skip, Stopped(&'static str), Panic, Result, Calls, Memory(u32) }
 
-/// Why typed code stopped. The first two are accesses that the original makes
-/// outside the object, or to an object of another type. Anything else counts
-/// as a difference, because the original came to an end.
-fn stopped(p: Box<dyn std::any::Any + Send>) -> Verdict {
-    let text = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
-    let text = text.unwrap_or_default();
-    if text.contains("index out of bounds") || text.contains("but the index is") { Verdict::Refused("index") }
-    else if text.starts_with("the tag is no") { Verdict::Refused("tag") }
-    else { Verdict::Panic }
+/// The function returned an error instead of a result.
+fn stopped(why: Outside, both: bool) -> Verdict {
+    Verdict::Stopped(match (why, both) {
+        (Outside::Index, false) => "index",
+        (Outside::Tag, false) => "tag",
+        (Outside::Index, true) => "index, as the original",
+        (Outside::Tag, true) => "tag, as the original",
+    })
 }
 
 fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &mut Mem, &mut Mem) -> Verdict) {
@@ -295,6 +293,7 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
     // for each set of blocks is kept, and changed a little where it matters.
     let mut good = Vec::<(Vec<u64>, Vec<usize>)>::new();
     let mut paths = std::collections::BTreeSet::new();
+    let mut classes = std::collections::BTreeMap::new();
     // The kept cases that reached a block or an outcome first.
     let (mut new, mut known) = (Vec::new(), std::collections::BTreeSet::new());
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -329,9 +328,16 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         let mut r = Rng::new(tape, step(&mut state));
         match case(&mut r, &mut a, &mut b) {
             Verdict::Skip => { skipped += 1; continue; }
-            Verdict::Refused(why) => { *refused.entry(why).or_insert(0) += 1; continue; }
+            Verdict::Stopped(why) => { *refused.entry(why).or_insert(0) += 1; continue; }
             Verdict::Same => {
                 same += 1;
+                // The kind of payload and the interface that this case used.
+                let via: std::collections::BTreeSet<_> = CALLS.with(|c| c.borrow().iter().map(|c| c.0).collect());
+                for kind in KINDS.with(|k| k.borrow().clone()) {
+                    let class: &mut (u32, std::collections::BTreeSet<usize>) = classes.entry((kind, via.clone())).or_default();
+                    class.0 += 1;
+                    HITS.with(|h| class.1.extend(h.borrow().iter().filter(|h| h.0 == id && h.1 < PARTS).map(|h| h.1)));
+                }
                 let path: Vec<_> = HITS.with(|h| h.borrow().iter().filter(|h| h.0 == id).map(|h| h.1).collect());
                 if paths.insert(path.clone()) {
                     let before = known.len();
@@ -345,7 +351,10 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         total += 1;
         HITS.with(|h| seen.extend(h.borrow().iter().filter(|h| h.0 == id && h.1 < PARTS).map(|h| h.1)));
     }
+    for ((kind, via), (cases, reached)) in &classes {
+        println!("  {name} payload {kind}, interfaces called {via:x?}: {cases} compared, {} blocks {reached:?}", reached.len());
+    }
     let missed: Vec<_> = (0..blocks).filter(|n| !seen.contains(n)).collect();
-    println!("{name}\t{same}/{total}\t{}/{blocks}\toutside memory {skipped}, typed code stopped {refused:?}\tmissed {missed:?}", seen.len());
+    println!("{name}\t{same}/{total}\t{}/{blocks}\toriginal left memory {skipped}, errors {refused:?}\tmissed {missed:?}", seen.len());
 }
 

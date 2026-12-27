@@ -1,0 +1,259 @@
+//! Accesses that may leave the object they start in.
+//!
+//! The original reads whatever lies at an address, also past the end of an
+//! array or in a tag of another kind. The types here have nothing there. Such
+//! an access returns an error, and so does every function that makes one, so
+//! that no input can end in a panic.
+
+use super::flow::text;
+use super::own::{Answer, Owned};
+use super::surface::{bare, number};
+use super::words::callee;
+use std::collections::{BTreeMap, BTreeSet};
+use syn::visit::Visit;
+use syn::visit_mut::{self, VisitMut};
+use syn::{BinOp, Block, Expr, Stmt, parse_quote};
+
+/// Goes into the owners of a group where some function needs it.
+pub(super) const OUTSIDE: &str = r#"
+/// Why a function stopped: the original goes on to use memory that is not
+/// part of the objects here. What was written before that stays written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outside {
+    /// An index below zero or past the end of an array.
+    Index,
+    /// A tag of another kind than the one the code expects.
+    Tag,
+}
+
+/// Checked access to the elements of an array.
+pub trait At<T> {
+    fn at(&self, index: usize) -> Result<&T, Outside>;
+    fn at_mut(&mut self, index: usize) -> Result<&mut T, Outside>;
+}
+
+impl<T> At<T> for [T] {
+    fn at(&self, index: usize) -> Result<&T, Outside> {
+        self.get(index).ok_or(Outside::Index)
+    }
+    fn at_mut(&mut self, index: usize) -> Result<&mut T, Outside> {
+        self.get_mut(index).ok_or(Outside::Index)
+    }
+}
+
+"#;
+
+struct Check<'a> {
+    /// Length of each field that is an array of a fixed length.
+    lengths: &'a BTreeMap<String, u64>,
+    /// Methods that take a tag for one of its kinds.
+    kinds: &'a BTreeSet<String>,
+}
+
+impl Check<'_> {
+    fn inside(&self, i: &syn::ExprIndex) -> bool {
+        let Expr::Field(f) = bare(&i.expr) else {
+            return false;
+        };
+        let syn::Member::Named(name) = &f.member else {
+            return false;
+        };
+        let length = self.lengths.get(&name.to_string());
+        matches!((number(&i.index), length), (Some(n), Some(&all)) if n < all)
+    }
+
+    /// Rewrite a place. True if it is now a reference to the place instead.
+    fn place(&mut self, e: &mut Expr, change: bool) -> bool {
+        match e {
+            Expr::Paren(p) => return self.place(&mut p.expr, change),
+            Expr::Field(f) => _ = self.place(&mut f.base, change),
+            Expr::Index(i) => {
+                self.place(&mut i.expr, change);
+                self.visit_expr_mut(&mut i.index);
+                if !self.inside(i) {
+                    let (base, index) = (&i.expr, &i.index);
+                    *e = match change {
+                        true => parse_quote!(#base.at_mut(#index)?),
+                        false => parse_quote!(#base.at(#index)?),
+                    };
+                    return true;
+                }
+            }
+            Expr::MethodCall(m) => {
+                self.place(&mut m.receiver, change);
+                m.args.iter_mut().for_each(|a| self.visit_expr_mut(a));
+                if m.args.is_empty() && self.kinds.contains(&m.method.to_string()) {
+                    let call = m.clone();
+                    *e = parse_quote!(#call?);
+                }
+            }
+            e => self.visit_expr_mut(e),
+        }
+        false
+    }
+
+    fn value(&mut self, e: &mut Expr, change: bool) {
+        if self.place(e, change) {
+            let inner = e.clone();
+            *e = parse_quote!(*#inner);
+        }
+    }
+}
+
+fn assigns(op: &BinOp) -> bool {
+    use BinOp::*;
+    matches!(
+        op,
+        AddAssign(_)
+            | SubAssign(_)
+            | MulAssign(_)
+            | DivAssign(_)
+            | RemAssign(_)
+            | BitXorAssign(_)
+            | BitAndAssign(_)
+            | BitOrAssign(_)
+            | ShlAssign(_)
+            | ShrAssign(_)
+    )
+}
+
+impl VisitMut for Check<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Assign(a) => {
+                self.visit_expr_mut(&mut a.right);
+                self.value(&mut a.left, true);
+            }
+            Expr::Binary(b) if assigns(&b.op) => {
+                self.visit_expr_mut(&mut b.right);
+                self.value(&mut b.left, true);
+            }
+            Expr::Reference(r) => {
+                if self.place(&mut r.expr, r.mutability.is_some()) {
+                    *e = (*r.expr).clone();
+                }
+            }
+            Expr::Index(_) | Expr::Field(_) | Expr::MethodCall(_) => self.value(e, false),
+            e => visit_mut::visit_expr_mut(self, e),
+        }
+    }
+}
+
+/// Whether a function can stop: it has a `?`, or calls one that can.
+fn stops(b: &Block, able: &BTreeSet<u32>, symbols: &BTreeMap<String, u32>) -> bool {
+    struct Find<'a>(bool, &'a BTreeSet<u32>, &'a BTreeMap<String, u32>);
+    impl<'a> Visit<'a> for Find<'_> {
+        fn visit_expr(&mut self, e: &'a Expr) {
+            self.0 |= matches!(e, Expr::Try(_))
+                || callee(e, self.2).is_some_and(|id| self.1.contains(&id));
+            syn::visit::visit_expr(self, e);
+        }
+    }
+    let mut find = Find(false, able, symbols);
+    find.visit_block(b);
+    find.0
+}
+
+/// Pass the error of a call on, and hand every result over as `Ok`.
+struct Pass<'a> {
+    able: &'a BTreeSet<u32>,
+    symbols: &'a BTreeMap<String, u32>,
+    /// Whether the function itself can stop.
+    wrap: bool,
+}
+
+impl Pass<'_> {
+    fn ok(&self, e: &Expr) -> Expr {
+        match e {
+            Expr::Try(t) if callee(&t.expr, self.symbols).is_some() => (*t.expr).clone(),
+            e => parse_quote!(Ok(#e)),
+        }
+    }
+
+    /// The value a block ends with.
+    fn end(&self, b: &mut Block) {
+        if let Some(Stmt::Expr(e, None)) = b.stmts.last_mut() {
+            self.last(e);
+        }
+    }
+
+    fn last(&self, e: &mut Expr) {
+        match e {
+            Expr::If(i) => {
+                self.end(&mut i.then_branch);
+                if let Some((_, no)) = &mut i.else_branch {
+                    self.last(no);
+                }
+            }
+            Expr::Block(b) => self.end(&mut b.block),
+            Expr::Return(_) | Expr::Loop(_) | Expr::Continue(_) => {}
+            e => *e = self.ok(e),
+        }
+    }
+}
+
+impl VisitMut for Pass<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        visit_mut::visit_expr_mut(self, e);
+        if callee(e, self.symbols).is_some_and(|id| self.able.contains(&id)) {
+            let call = e.clone();
+            *e = parse_quote!(#call?);
+        } else if let Expr::Return(r) = e
+            && self.wrap
+        {
+            r.expr = Some(Box::new(match &r.expr {
+                Some(e) => self.ok(e),
+                None => parse_quote!(Ok(())),
+            }));
+        }
+    }
+}
+
+/// Make every function of a group total.
+pub(super) fn settle(
+    group: &mut BTreeMap<u32, Owned>,
+    symbols: &BTreeMap<String, u32>,
+    lengths: &BTreeMap<String, u64>,
+    kinds: &BTreeSet<String>,
+) {
+    for f in group.values_mut() {
+        Check { lengths, kinds }.visit_block_mut(&mut f.block);
+    }
+    let mut able = BTreeSet::new();
+    loop {
+        let more = group.iter().filter(|(id, _)| !able.contains(*id));
+        let more: Vec<u32> = more
+            .filter(|(_, f)| stops(&f.block, &able, symbols))
+            .map(|(&id, _)| id)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        able.extend(more);
+    }
+    for (id, f) in group {
+        f.stops = able.contains(id);
+        let mut pass = Pass {
+            able: &able,
+            symbols,
+            wrap: f.stops,
+        };
+        pass.visit_block_mut(&mut f.block);
+        if !f.stops {
+            continue;
+        }
+        if f.answer == Answer::Unit && f.results.is_empty() {
+            let b = &mut f.block;
+            b.stmts
+                .pop_if(|s| matches!(text(s).as_str(), "return Ok (()) ;" | "return Ok (())"));
+            if let Some(Stmt::Expr(e, semi @ None)) = b.stmts.last_mut()
+                && !matches!(e, Expr::If(_) | Expr::Loop(_) | Expr::Block(_))
+            {
+                *semi = Some(Default::default());
+            }
+            b.stmts.push(Stmt::Expr(parse_quote!(Ok(())), None));
+        } else {
+            pass.end(&mut f.block);
+        }
+    }
+}

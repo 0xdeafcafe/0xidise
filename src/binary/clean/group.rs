@@ -1,0 +1,141 @@
+//! Write a closed group on the program's own types, with a crate that replays
+//! it against the lifted code.
+
+use super::{Binding, Clean, Export, absent, context, emit, flow, kinds, own, surface, total};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+/// `sources` holds the lifted function of each entry, `homes` its module and
+/// name.
+pub(super) fn group(
+    binding: &Binding,
+    sources: &BTreeMap<u32, String>,
+    homes: &BTreeMap<u32, (String, String)>,
+) -> Result<Export, String> {
+    let mut export = Export::default();
+    let mut raw = BTreeMap::new();
+    let mut symbols = BTreeMap::new();
+    let mut lifted = String::from(emit::LIFTED);
+    for (&id, source) in sources {
+        let f: syn::ItemFn =
+            syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
+        symbols.insert(f.sig.ident.to_string(), id);
+        lifted.push_str(&flow::text(&emit::concrete(f.clone())));
+        lifted.push('\n');
+        raw.insert(id, f);
+    }
+    let mut functions = raw.clone();
+    functions.values_mut().for_each(flow::simplify);
+    let tables = own::Tables {
+        owners: &binding.owners,
+        globals: &binding.globals,
+        methods: &binding.methods,
+        inputs: &binding.inputs,
+        variants: &binding.variants,
+        names: &binding.names,
+    };
+    let (known, bound) = own::group(&tables, &symbols, &mut functions);
+    let mut good = BTreeMap::new();
+    for (id, result) in bound {
+        match result {
+            Ok(f) => _ = good.insert(id, f),
+            Err(why) => _ = export.refused.insert(id, why),
+        }
+    }
+    for id in absent::settle(&mut good, &symbols) {
+        good.remove(&id);
+        let why = "uses an object that a call may not have found";
+        export.refused.insert(id, why.into());
+    }
+    // A caller goes with a callee that cannot be written.
+    loop {
+        let lost = good.iter().find_map(|(&id, f)| {
+            let to = emit::callees(&f.block, &symbols);
+            let gone = to.into_iter().find(|to| !good.contains_key(to))?;
+            Some((id, format!("calls {gone:08x}, which is refused")))
+        });
+        let Some((id, why)) = lost else { break };
+        good.remove(&id);
+        export.refused.insert(id, why);
+    }
+    let emit = emit::Emit {
+        tables: &tables,
+        known: &known,
+        shared: None,
+    };
+    total::settle(&mut good, &symbols, &emit.lengths(), &emit.kinds());
+    let readers = kinds::settle(&mut good, &emit.kinds(), |kind, field| {
+        emit.reader(kind, field)
+    });
+    let found = context::lookups(&mut good, |types, e| {
+        surface::type_of(e, types).as_deref() == Some("u32")
+    });
+    let shared = context::settle(&mut good, &symbols);
+    good.values_mut().for_each(context::once);
+    let emit = emit::Emit {
+        shared: shared.as_ref(),
+        ..emit
+    };
+    let mut owners = emit.owners(good.values().any(|f| f.stops));
+    owners.push_str(&context::methods(&found, |owner, field| emit.element(owner, field)));
+    let noted = owners.clone() + &kinds::methods(&readers, true);
+    owners.push_str(&kinds::methods(&readers, false));
+    let mut list = String::new();
+    let mut names = BTreeMap::new();
+    for (&id, f) in &good {
+        let (module, name) = &homes[&id];
+        names.insert(id, name.clone());
+        let mut block = f.block.clone();
+        let to = emit::call_by_name(&mut block, &symbols, homes);
+        let uses: String = to
+            .iter()
+            .map(|to| {
+                let (home, name) = &homes[to];
+                format!("use crate::{home}::{name};\n")
+            })
+            .collect();
+        let head = emit.signature(name, f);
+        let source = format!(
+            "use crate::owners::*;\n{uses}\n{head} {}\n",
+            flow::text(&block)
+        );
+        emit::instrument(id, &mut block);
+        let uses: String = to
+            .iter()
+            .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
+            .collect();
+        export.extra.push((
+            format!("replay/src/{name}.rs"),
+            format!(
+                "use crate::owners::*;\n{uses}\n{head} {}\n",
+                flow::text(&block)
+            ),
+        ));
+        _ = writeln!(list, "mod {name};");
+        export.functions.push(Clean {
+            entry: id,
+            name: name.clone(),
+            signature: head.trim_start_matches("pub ").to_owned(),
+            file: format!("{module}/{name}.rs"),
+            source,
+            adapter: None,
+        });
+    }
+    let main = emit.replay(&names, &raw, &good);
+    let cargo = "[package]\nname = \"replay\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlifted = { path = \"lifted\" }\n\n[workspace]\n\n[profile.dev]\ndebug = false\nopt-level = 1\n";
+    for (path, text) in [
+        ("src/owners.rs", owners),
+        ("replay/src/owners.rs", noted),
+        ("replay/lifted/src/lib.rs", lifted),
+        (
+            "replay/lifted/Cargo.toml",
+            "[package]\nname = \"lifted\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n".into(),
+        ),
+        ("replay/src/list.rs", list),
+        ("replay/src/main.rs", main),
+        ("replay/Cargo.toml", cargo.to_owned()),
+    ] {
+        export.extra.push((path.into(), text));
+    }
+    Ok(export)
+}

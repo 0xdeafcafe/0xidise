@@ -972,7 +972,7 @@ fn clean() -> Result<(), String> {
     )?;
     // The lifted code is only there to be compared with.
     let extra = export.extra.iter().map(|(path, _)| path);
-    let extra = extra.filter(|p| p.ends_with(".rs") && !p.ends_with("/raw.rs"));
+    let extra = extra.filter(|p| p.ends_with(".rs") && !p.contains("/lifted/"));
     let sources = export
         .functions
         .iter()

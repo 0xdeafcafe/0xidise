@@ -273,8 +273,14 @@ ListRow\tstate\t4\t4\ti32\t\tt\t\t
     };
     let source = f.source.replace(char::is_whitespace, "");
     assert!(source.contains("row_list:&mutRowList"), "{source}");
-    assert!(source.contains("->Option<usize>"), "{source}");
-    assert!(source.contains("].state=0"), "{source}");
+    assert!(
+        source.contains("->Result<Option<usize>,Outside>"),
+        "{source}"
+    );
+    assert!(
+        source.contains(".state=0") && !source.contains('['),
+        "{source}"
+    );
     assert!(
         !source.contains("memory") && !source.contains("0x46"),
         "{source}"
@@ -287,16 +293,21 @@ ListRow\tstate\t4\t4\ti32\t\tt\t\t
         std::fs::write(path, text).unwrap();
     }
     let program = root.join("replay.exe");
-    let built = std::process::Command::new("rustc")
-        .args(["--edition", "2024", "-O", "-o"])
-        .args([&program, &root.join("replay/src/main.rs")])
-        .output()
-        .unwrap();
-    assert!(
-        built.status.success(),
-        "{}",
-        String::from_utf8_lossy(&built.stderr)
-    );
+    let library = root.join("liblifted.rlib");
+    let rustc = |from: &str, to: &std::path::Path, more: &[&str]| {
+        let built = std::process::Command::new("rustc")
+            .args(["--edition", "2024", "-O"])
+            .args(more)
+            .args([std::path::Path::new("-o"), to, &root.join(from)])
+            .output()
+            .unwrap();
+        let why = String::from_utf8_lossy(&built.stderr);
+        assert!(built.status.success(), "{why}");
+    };
+    let lifted = ["--crate-type", "rlib", "--crate-name", "lifted"];
+    rustc("replay/lifted/src/lib.rs", &library, &lifted);
+    let library_at = format!("lifted={}", library.display());
+    rustc("replay/src/main.rs", &program, &["--extern", &library_at]);
     let output = std::process::Command::new(program).output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("\t20000/20000\t"), "{text}");
