@@ -300,6 +300,7 @@ fn imports(source: &str, owner: &str, graph: &LinkedGraph, homes: &Homes<'_>) ->
         "Frame",
         "FrameError",
         "Host",
+        "Machine",
         "Memory",
         "TargetError",
         "WideMemory",

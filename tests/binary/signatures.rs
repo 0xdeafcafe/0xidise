@@ -338,6 +338,50 @@ fn a_layout_makes_one_package_per_crate_and_lists_wrong_uses() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A typed entry takes the same host as its body, also for processor state.
+#[test]
+fn a_typed_entry_that_needs_a_machine_imports_it() {
+    let image = caller(&[0x0f, 0x31, 0xc3], &[0xc3]); // rdtsc; ret
+    let t = translate_with_signatures(
+        &image,
+        &Profile::default(),
+        &Externals::default(),
+        Table::from_tsv(ROWS).unwrap(),
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!("oxidise-typed-machine-{}", std::process::id()));
+    t.write_project(&dir, false).unwrap();
+    let entry = walk(&dir.join("crates"))
+        .into_iter()
+        .filter(|f| f.ends_with("shop_api.rs"))
+        .map(|f| fs::read_to_string(f).unwrap())
+        .collect::<String>();
+    assert!(entry.contains("use ::ox_runtime::Machine;"), "{entry}");
+    assert!(
+        std::process::Command::new(env!("CARGO"))
+            .args(["check", "--quiet", "--offline", "--workspace"])
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
 #[test]
 fn uses_that_assume_the_old_size_of_a_widened_field_are_listed() {
     let image = caller(
