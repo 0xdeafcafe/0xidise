@@ -71,6 +71,10 @@ pub(super) struct Known {
     times: Option<(usize, u32)>,
     /// Word that this is an index from.
     index: Option<Base>,
+    /// Distance from the entry stack pointer. This believes what the frame
+    /// held, which is enough for types but not for the emitted code.
+    pub at: Option<i32>,
+    number: Option<u32>,
 }
 
 impl Known {
@@ -81,6 +85,8 @@ impl Known {
             step: 1,
             times: None,
             index: None,
+            at: None,
+            number: None,
         }
     }
 
@@ -92,13 +98,41 @@ impl Known {
 
     /// Equal on both paths into a join.
     pub fn same(&self, other: &Self) -> bool {
-        self.source() == other.source() && self.entry == other.entry && self.step == other.step
+        self.source() == other.source()
+            && self.entry == other.entry
+            && self.step == other.step
+            && self.at == other.at
+            && self.number == other.number
     }
 
     pub fn literal(n: u32) -> Self {
         Self {
             step: n,
+            number: Some(n),
             ..Self::new(None)
+        }
+    }
+
+    /// Follow the stack pointer through one operation.
+    pub fn moved(op: Op, get: impl Fn(Value) -> Self) -> Option<i32> {
+        use Binary::{Add, And, Sub};
+        match op {
+            Op::Binary(Add, a, b) => {
+                let (a, b) = (get(a), get(b));
+                let sum = |a: Self, b: Self| Some(a.at?.wrapping_add(b.number? as i32));
+                sum(a, b).or_else(|| sum(b, a))
+            }
+            Op::Binary(Sub, a, b) => Some(get(a).at?.wrapping_sub(get(b).number? as i32)),
+            Op::Cast(_, v, Type::U32) => get(v).at,
+            // An aligned frame. Nothing depends on where the caller's frame ends,
+            // so take one that is aligned already.
+            Op::Binary(And, v, Value::Literal(_, mask))
+            | Op::Binary(And, Value::Literal(_, mask), v)
+                if (mask as u32).leading_ones() + (mask as u32).trailing_zeros() == 32 =>
+            {
+                Some(get(v).at? & mask as i32)
+            }
+            _ => None,
         }
     }
 
@@ -107,8 +141,9 @@ impl Known {
     }
 
     /// The same value where the frame is not followed any further.
-    pub fn leaving(self, frame: Option<i32>) -> Self {
-        match (self.site, frame) {
+    pub fn leaving(mut self, frame: Option<i32>) -> Self {
+        self.at = frame.or(self.at);
+        match (self.site, self.at) {
             (None, Some(at)) => Self {
                 site: Some(Site {
                     offset: at as u32,
@@ -339,6 +374,7 @@ impl Flow {
         if let Some(spill) = frame.and_then(|at| spills.get(&at)) {
             known.entry = spill.entry;
             known.step = spill.step;
+            (known.at, known.number) = (spill.at, spill.number);
             if let Source::At(b, 0) = spill.source() {
                 self.rules.push(Rule::Use(Node::Base(base), Node::Base(b)));
             }
@@ -640,6 +676,8 @@ impl Flow {
                 step: gcd(a.step, b.step),
                 times: None,
                 index: None,
+                at: a.at.filter(|_| a.at == b.at),
+                number: a.number.filter(|_| a.number == b.number),
             })
             .collect()
     }
@@ -685,34 +723,69 @@ impl Flow {
 }
 
 /// Frame words a loop body can change, and the highest stack pointer it
-/// passes to a call.
-pub(super) fn written(body: &Block, plan: &Plan, words: &mut BTreeSet<i32>, low: &mut i32) {
-    let offset = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
-    for op in &body.ops {
+/// passes to a call. `scope` has the frame offset of each slot so far.
+pub(super) fn written(
+    body: &Block,
+    plan: &Plan,
+    scope: &mut Vec<Option<i32>>,
+    words: &mut BTreeSet<i32>,
+    low: &mut i32,
+) {
+    let outer = scope.len();
+    let exact = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
+    for &op in &body.ops {
         if let Op::Store { address, .. } = op
-            && let Some(at) = offset(*address)
+            && let Some(at) = frame_offset(&exact, scope, address)
         {
             words.extend(at - 3..at + 4);
+        }
+        if op.produces_value() {
+            let at = Known::moved(op, |v| match v {
+                Value::Slot(i) => Known {
+                    at: scope[i],
+                    ..Known::new(None)
+                },
+                Value::Literal(_, n) => Known::literal(n as u32),
+            });
+            scope.push(exact(Value::Slot(scope.len())).or(at));
         }
     }
     match &body.exit {
         Exit::Call { arguments, .. } | Exit::CallMany { arguments, .. } => {
-            let at = arguments.get(4).and_then(|&v| offset(v));
+            let at = arguments
+                .get(4)
+                .and_then(|&v| frame_offset(&exact, scope, v));
             *low = (*low).max(at.unwrap_or(i32::MAX));
         }
         _ => {}
     }
-    let children: Vec<&Block> = match &body.exit {
-        Exit::Branch { yes, no, .. } => vec![yes, no],
-        Exit::Join { yes, no, next, .. } => vec![yes, no, next],
+    let slots = body.exit.child_slots();
+    let children: Vec<(&Block, usize)> = match &body.exit {
+        Exit::Branch { yes, no, .. } => vec![(yes, 0), (no, 0)],
+        Exit::Join { yes, no, next, .. } => vec![(yes, 0), (no, 0), (next, slots)],
         Exit::Loop { body: next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
-            vec![next]
+            vec![(next, slots)]
         }
         _ => vec![],
     };
-    for (child, plan) in children.into_iter().zip(&plan.children) {
-        written(child, plan, words, low);
+    let inner = scope.len();
+    for ((child, slots), plan) in children.into_iter().zip(&plan.children) {
+        scope.resize(inner + slots, None);
+        written(child, plan, scope, words, low);
+        scope.truncate(inner);
     }
+    scope.truncate(outer);
+}
+
+fn frame_offset(
+    exact: &impl Fn(Value) -> Option<i32>,
+    scope: &[Option<i32>],
+    v: Value,
+) -> Option<i32> {
+    exact(v).or_else(|| match v {
+        Value::Slot(i) => scope[i],
+        Value::Literal(..) => None,
+    })
 }
 
 /// A type, and whether a declaration or a use shows it directly.

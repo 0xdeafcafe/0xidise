@@ -199,7 +199,10 @@ impl Evidence {
                     _ => {}
                 }
             }
-            let offset = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
+            let offset = |v| {
+                let exact = plan.frame.as_ref().and_then(|f| f.offset(v));
+                exact.or_else(|| known(&scope, v).at)
+            };
             if let Some(flow) = &mut self.flow {
                 let access = match op {
                     Op::Load { address, ty } => Some((address, ty.bits() / 8, false)),
@@ -291,12 +294,17 @@ impl Evidence {
                 }
                 _ => None,
             };
-            let value = match &mut self.flow {
+            let mut value = match &mut self.flow {
                 Some(flow) if value.is_none() => {
                     flow.arithmetic(op, |v| known(&scope, v), scope.len())
                 }
                 _ => Known::new(value),
             };
+            if self.flow.is_some() {
+                let slot = Value::Slot(scope.len());
+                let exact = plan.frame.as_ref().and_then(|f| f.offset(slot));
+                value.at = exact.or_else(|| Known::moved(op, |v| known(&scope, v)));
+            }
             scope.push(value);
         }
         if let Exit::Return(Value::Slot(slot))
@@ -346,8 +354,11 @@ impl Evidence {
         let list = |scope: &[Known], values: &[Value]| -> Vec<Known> {
             values.iter().map(|&v| known(scope, v)).collect()
         };
-        let stack =
-            |plan: &Plan, arguments: &[Value]| plan.frame.as_ref()?.offset(*arguments.get(4)?);
+        let stack = |scope: &[Known], plan: &Plan, arguments: &[Value]| {
+            let at = *arguments.get(4)?;
+            let exact = plan.frame.as_ref().and_then(|f| f.offset(at));
+            exact.or_else(|| known(scope, at).at)
+        };
         macro_rules! flow {
             () => {
                 self.flow.as_mut().unwrap()
@@ -383,7 +394,8 @@ impl Evidence {
                 let start = list(&scope, initial);
                 scope.extend(flow!().start(start, outer));
                 let (mut words, mut low) = (BTreeSet::new(), i32::MIN);
-                flow::written(body, &plan.children[0], &mut words, &mut low);
+                let mut held: Vec<_> = scope.iter().map(|k| k.at).collect();
+                flow::written(body, &plan.children[0], &mut held, &mut words, &mut low);
                 spills.retain(|at, _| *at > low && !words.contains(at));
                 self.scan(
                     body,
@@ -408,7 +420,7 @@ impl Evidence {
                 ..
             } => {
                 let count = body.exit.child_slots();
-                let at = stack(plan, arguments);
+                let at = stack(&scope, plan, arguments);
                 let get = |v| known(&scope, v);
                 let results = flow!().call(*target, arguments, count, at, get, &mut spills, outer);
                 scope.extend(results);
@@ -425,7 +437,7 @@ impl Evidence {
             Exit::TailCall {
                 target, arguments, ..
             } => {
-                let at = stack(plan, arguments);
+                let at = stack(&scope, plan, arguments);
                 let get = |v| known(&scope, v);
                 let count = plan.outputs.len();
                 let results = flow!().call(*target, arguments, count, at, get, &mut spills, outer);
