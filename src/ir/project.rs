@@ -419,6 +419,7 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             readme.push('\n');
         }
         let mut incoming = BTreeMap::<&str, BTreeMap<u32, IncomingCalls>>::new();
+        let mut spread = BTreeMap::<&str, BTreeSet<&str>>::new();
         let mut crates = String::new();
         crates.push_str("| Crate | Functions | Views | Direct imports |\n|---|---:|---:|---:|\n");
         for (name, unit) in &units {
@@ -426,6 +427,9 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             writeln!(exports, "pub use ::ox_{name}::*;").unwrap();
             let mut imports = BTreeMap::new();
             for (&caller, f) in &unit.functions {
+                if let Some((topic, _)) = f.symbol.split_once("::") {
+                    spread.entry(topic).or_default().insert(name);
+                }
                 for &target in &f.linked_targets {
                     if !unit.functions.contains_key(&target) {
                         let owner = owners[&target];
@@ -450,6 +454,15 @@ EAX result. It leaves output buffers untouched. Use `unbind_guest` to remove it.
             )
             .unwrap();
             unit.write(name, imports, self, &type_homes, &layout, &mut files);
+        }
+        // Two crates can hold parts of one topic. Name both here, or the
+        // exports above would leave the topic ambiguous.
+        for (topic, owners) in spread.iter().filter(|(_, owners)| owners.len() > 1) {
+            writeln!(exports, "pub mod {topic} {{").unwrap();
+            for owner in owners {
+                writeln!(exports, "    pub use ::ox_{owner}::{topic}::*;").unwrap();
+            }
+            exports.push_str("}\n");
         }
         if let Some(shared_uses) = incoming.get("shared") {
             let mut ranked: Vec<_> = shared_uses.iter().collect();
@@ -818,9 +831,26 @@ impl Unit<'_> {
         }
         let mut deps = types;
         let mut paths = BTreeSet::new();
+        let mut sources = BTreeMap::<&str, BTreeSet<&str>>::new();
+        let local = self.functions.values().map(|f| (name, f.symbol.as_str()));
+        for (owner, symbol) in local.chain(imports.values().copied()) {
+            if let Some((topic, _)) = symbol.split_once("::") {
+                sources.entry(topic).or_default().insert(owner);
+            }
+        }
+        // A topic spread over crates needs one module that joins its parts.
+        let mut joined = BTreeMap::<&str, BTreeSet<String>>::new();
         for &(owner, symbol) in imports.values() {
             deps.insert(owner);
-            paths.insert((owner, symbol.split("::").next().unwrap()));
+            let item = symbol.split("::").next().unwrap();
+            if sources.get(item).is_some_and(|owners| owners.len() > 1) {
+                let uses = joined.entry(item).or_default();
+                if linked(owner) {
+                    uses.insert(format!("    pub(crate) use ::ox_{owner}::{symbol};\n"));
+                }
+            } else {
+                paths.insert((owner, item));
+            }
         }
         for dep in deps.into_iter().filter(|dep| linked(dep)) {
             writeln!(manifest, "ox_{dep} = {{ path = \"../{dep}\" }}").unwrap();
@@ -914,7 +944,7 @@ impl Unit<'_> {
                     } else {
                         format!("{area}/")
                     };
-                    if start == 0 && end == functions.len() {
+                    if start == 0 && end == functions.len() && !joined.contains_key(topic) {
                         let file = format!("{area}{topic}.rs");
                         if !area.is_empty() {
                             writeln!(lib, "#[path = {file:?}]").unwrap();
@@ -1046,12 +1076,18 @@ impl Unit<'_> {
                 for page in pages {
                     writeln!(lib, "    pub use super::{page}::*;").unwrap();
                 }
+                lib.extend(joined.remove(topic).into_iter().flatten());
                 lib.push_str("}\n");
             } else {
                 for page in pages {
                     writeln!(lib, "pub use {page}::*;").unwrap();
                 }
             }
+        }
+        for (topic, uses) in joined {
+            writeln!(lib, "mod {topic} {{").unwrap();
+            lib.extend(uses);
+            lib.push_str("}\n");
         }
         typed::write(self, name, graph, type_homes, &mut lib, files);
         files.add(&format!("{dir}/src/lib.rs"), lib);

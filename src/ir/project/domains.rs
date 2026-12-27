@@ -740,23 +740,18 @@ pub(super) fn arrange<'a>(
         }
     }
 
+    let budget = graph.crate_lines.unwrap_or(CRATE_LINES);
     let mut apart = BTreeSet::new();
     let links = loop {
         let links = connect(graph, &owner, &views, &apart, proposed.keys());
         if !graph.homes.is_empty() {
             break links;
         }
-        if dissolve(
-            &links.edges,
-            &mut proposed,
-            &mut owner,
-            &mut loose,
-            CRATE_LINES,
-        ) {
+        if dissolve(&links.edges, &mut proposed, &mut owner, &mut loose, budget) {
             continue;
         }
         let size = |n: &str| lines(&proposed[n]);
-        let more = joints(&links, graph, &owner, &views, size, CRATE_LINES);
+        let more = joints(&links, graph, &owner, &views, size, budget);
         let before = apart.len();
         apart.extend(more);
         if apart.len() == before {
@@ -783,13 +778,7 @@ pub(super) fn arrange<'a>(
     let mut taken = edges.keys().cloned().collect::<BTreeSet<_>>();
     let groups = components(&edges);
     let ranks = levels(&groups, &edges, &loose);
-    let cut = parts(
-        &groups,
-        &ranks,
-        &loose,
-        |n| lines(&proposed[n]),
-        CRATE_LINES,
-    );
+    let cut = parts(&groups, &ranks, &loose, |n| lines(&proposed[n]), budget);
     let named = (!graph.homes.is_empty()).then(|| crates(&groups, &edges, &loose));
     for parts in groups {
         let mut part = None;

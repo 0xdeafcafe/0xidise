@@ -187,6 +187,36 @@ pub(super) fn verify<'a>(
         }
         links.insert(owner, (lib, cargo));
     }
+    // Rust takes a name only once per module, and reports a name that two
+    // exports share only where it is used.
+    let mut topics = BTreeMap::<&str, usize>::new();
+    for (owner, (lib, _)) in &links {
+        let lib: &str = lib;
+        let mut names = BTreeSet::new();
+        for line in lib.lines() {
+            let import = line
+                .strip_prefix("use ::")
+                .and_then(|l| l.strip_suffix(';'))
+                .and_then(|l| l.rsplit("::").next());
+            let public = line.strip_prefix("pub mod ");
+            let module = public
+                .or_else(|| line.strip_prefix("mod "))
+                .map(|l| l.trim_end_matches([';', ' ', '{']));
+            if let Some(name) = import.or(module)
+                && !names.insert(name)
+            {
+                return Err(invalid(format!("ox_{owner} defines {name} twice")));
+            }
+            if public.is_some() {
+                *topics.entry(module.unwrap()).or_default() += 1;
+            }
+        }
+    }
+    for (topic, _) in topics.iter().filter(|(_, n)| **n > 1) {
+        if !root.contains(format!("pub mod {topic} {{").as_str()) {
+            return Err(invalid(format!("{topic} is ambiguous in the root crate")));
+        }
+    }
     let mut checked = Wiring::default();
     let mut imports = BTreeSet::new();
     for (file, mut names) in pages {
@@ -268,7 +298,7 @@ pub(super) fn verify<'a>(
                     return Err(invalid(format!("{pc} missing import for {addr} in {file}")));
                 }
                 if caller.owner != target.owner {
-                    imports.insert((caller.owner, target.owner, item));
+                    imports.insert((caller.owner, target.owner, target.symbol));
                     checked.cross_crate += 1;
                 }
             }
@@ -304,14 +334,24 @@ pub(super) fn verify<'a>(
             Some((fields.next()?, fields.next()?))
         })
         .collect();
-    for (owner, dep, item) in imports {
+    for (owner, dep, symbol) in imports {
         if omitted.contains(&(owner, dep)) {
             continue;
         }
         let (lib, cargo) = &links[owner];
+        let item = symbol.split("::").next().unwrap();
         let import = format!("use ::ox_{dep}::{item};");
+        // The module of a topic spread over crates names each function.
+        let joined = lib
+            .split_once(&format!("mod {item} {{\n"))
+            .and_then(|(_, s)| s.split_once("\n}"))
+            .is_some_and(|(body, _)| {
+                let import = format!("pub(crate) use ::ox_{dep}::{symbol};");
+                body.lines().any(|l| l.trim_start() == import)
+            });
         let dependency = format!("ox_{dep} = {{ path = \"../{dep}\" }}");
-        if !lib.lines().any(|l| l == import) || !cargo.lines().any(|l| l == dependency) {
+        if !(joined || lib.lines().any(|l| l == import)) || !cargo.lines().any(|l| l == dependency)
+        {
             return Err(invalid(format!(
                 "missing import ox_{dep}::{item} in ox_{owner}"
             )));

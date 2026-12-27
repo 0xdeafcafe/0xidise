@@ -450,6 +450,80 @@ fn main() {
 }
 
 #[test]
+fn a_topic_spread_over_crates_keeps_one_name() {
+    use std::{fs, process::Command};
+    let mut symbols = oxidise::ir::Symbols::default();
+    for (id, topic, name) in [
+        (1, "queue", "push"),
+        (2, "queue", "next"),
+        (3, "pool", "take"),
+        (4, "pool", "give"),
+    ] {
+        let name = (topic.into(), name.into());
+        symbols.functions.insert(id, name);
+    }
+    // push calls give and take calls next, so the topics need each other.
+    let mut graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named([1, 2, 3, 4], |id| {
+            let f = match id {
+                1 => edge(4),
+                3 => edge(2),
+                _ => node(
+                    vec![Op::Binary(Add, Slot(0), id.into())],
+                    Exit::Return(Slot(1)),
+                ),
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    let write = |graph: &oxidise::ir::LinkedGraph, name: &str| {
+        let dir = std::env::temp_dir().join(format!("oxidise-{name}-{}", std::process::id()));
+        {
+            let index = oxidise::ir::StringIndex::default();
+            (graph.write_project_with_index(&dir, &index).unwrap(), dir)
+        }
+    };
+    let (whole, dir) = write(&graph, "topics-whole");
+    assert_eq!(whole.crates, 1);
+    fs::remove_dir_all(dir).unwrap();
+
+    let lines = |id: u32| graph.functions[&id].source.lines().count();
+    graph.crate_lines = Some((1..=4).map(lines).sum::<usize>() - 1);
+    let (cut, dir) = write(&graph, "topics-cut");
+    assert_eq!((cut.crates, cut.functions), (2, 4));
+    let parts = fs::read_to_string(dir.join("crate-parts.tsv")).unwrap();
+    assert_eq!(parts.lines().count(), 2, "{parts}");
+    fs::create_dir(dir.join("examples")).unwrap();
+    fs::write(
+        dir.join("examples/check.rs"),
+        r#"
+fn main() {
+    assert_eq!(oxidised::queue::push(40), 44);
+    assert_eq!(oxidised::queue::next(40), 42);
+    assert_eq!(oxidised::pool::take(40), 42);
+    assert_eq!(oxidised::pool::give(40), 44);
+}"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new(env!("CARGO"))
+            .args(["run", "--quiet", "--offline", "--example", "check"])
+            .env("CARGO_TARGET_DIR", dir.join("target"))
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(oxidise::ir::check_project(&dir).unwrap().functions, 4);
+    let root = fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    let (before, _) = root.split_once("pub mod ").unwrap();
+    fs::write(dir.join("src/lib.rs"), before).unwrap();
+    assert!(oxidise::ir::check_project(&dir).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn large_sets_of_independent_functions_roll_over_between_crates() {
     let graph = Linker::default()
         .link_from(1..=1025, |_| {
