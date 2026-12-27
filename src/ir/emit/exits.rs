@@ -263,7 +263,8 @@ fn steps(node: Node, label: &str, out: &mut Vec<Node>) -> Option<()> {
     // The shorter arm answers first.
     let weight = |nodes: &[Node]| (height(nodes), size(nodes));
     let first = weight(&yes) <= weight(&no);
-    let (mut guard, mut other) = if first { (yes, no) } else { (no, yes) };
+    let (guard, mut other) = if first { (yes, no) } else { (no, yes) };
+    let mut guard = opened(guard, label);
     finish(&mut guard, &|v| format!("break {label} {v};"))?;
     out.push(If {
         condition,
@@ -283,6 +284,20 @@ fn steps(node: Node, label: &str, out: &mut Vec<Node>) -> Option<()> {
             out.extend(other);
             plain.then_some(())
         }
+    }
+}
+
+/// An arm that ends in branches of its own, with those answered in steps too.
+fn opened(nodes: Vec<Node>, label: &str) -> Vec<Node> {
+    let branches = matches!(nodes.last(), Some(If { .. })) && !left(&nodes);
+    if !branches {
+        return nodes;
+    }
+    let mut out = nodes.clone();
+    let Some(last) = out.pop() else { return nodes };
+    match steps(last, label, &mut out) {
+        Some(()) => out,
+        None => nodes,
     }
 }
 
@@ -515,6 +530,43 @@ h(b);
 h(b)
 "
         );
+    }
+
+    #[test]
+    fn an_arm_with_steps_of_its_own_is_opened_too() {
+        let text = lowered(
+            "\
+let b = if a == 7u32 {
+    let c = g(a);
+    if c == 0u32 {
+        1u32
+    } else {
+        let d = g(c);
+        if d == 0u32 {
+            d
+        } else {
+            h(d)
+        }
+    }
+} else {
+    let c = g(a);
+    if c == 0u32 {
+        2u32
+    } else {
+        let d = h(c);
+        let e = h(d);
+        if e == 0u32 {
+            e
+        } else {
+            g(e)
+        }
+    }
+};
+Ok(b)",
+        );
+        assert!(text.contains("let b = 'value: {"), "{text}");
+        assert!(!text.contains("else"), "{text}");
+        assert_eq!(text.matches("break 'value").count(), 5, "{text}");
     }
 
     #[test]
