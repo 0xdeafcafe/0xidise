@@ -382,7 +382,7 @@ If those equations still disagree, the lifter counts each group again. This time
 
 `cleanup.tsv` records `zero` for the default, `return` or `loop` for one site, `paths` for a joint solution and `pushes` when push groups were needed. The [tests](tests/binary/bridge.rs) check argument order, separate cleanup sizes, early returns and faults.
 
-A recursive call, a call over the configured depth limit or a call with an unavailable XMM argument can go to the host even when other calls to the same address link to Rust. Check `bridges.tsv` for the reason. The caller sends the XMM words it knows if the target reads them, or if the caller reads them after the return. A linked callee returns the XMM words its callers read.
+A recursive call, a call over the configured depth limit or a call with an unavailable XMM argument can go to the host even when other calls to the same address link to Rust. Check `bridges.tsv` for the reason. The caller sends the XMM words it knows, and its own incoming ones if the target reads them or if the answer is used after the return. A linked callee returns the XMM words its callers read.
 
 A `jmp r/m32` without a recovered table hands the rest of the function to the host as a tail transfer. It gets the whole register state, not a new continuation.
 
@@ -406,9 +406,9 @@ More than twelve arguments carry floating-point state. Arguments 10 and 11 are t
 | `[12]` | Live x87 values on entry (bits 0 to 7) and on return (8 to 15). Bit 16 marks XMM words and bit 17 a tail transfer. |
 | `[13]` | Address of the return address that ends the transfer |
 | Next 3 per x87 value | From ST(0) down: significand low, significand high, sign and exponent |
-| Next 33 with bit 16 | A mask of the XMM words the caller knows, then XMM0 to XMM7, low word first. Fail if the target reads a word outside the mask. |
+| Next 33 with bit 16 | A mask of the XMM words the caller passes, then XMM0 to XMM7, low word first. Fail if the target reads a word outside the mask. |
 
-The results add the x87 values left on the stack, then all 32 XMM words. A tail transfer has continuation 0 and cleanup 0xffff, and ESP is the stack pointer at the jump. Run until the function returns through argument 13.
+The results add the x87 values left on the stack, then all 32 XMM words. They replace every XMM word of the caller. If the target leaves a word alone, answer with the word that came in. The caller passes each word whose value it holds, its own incoming ones included, or else never uses the answer for it. So a word outside the mask is unknown to the callee, and its answer counts only if the target wrote it. A tail transfer has continuation 0 and cleanup 0xffff, and ESP is the stack pointer at the jump. Run until the function returns through argument 13.
 
 The host must reject a different continuation, a final ESP other than `input_esp + 4 + cleanup` modulo 2³², backward direction, an unbalanced x87 stack or incompatible floating-point controls. The generated caller trusts the host. With `--hooks`, handlers replace a call at a fixed cleanup size. They return seven registers. The adapter checks the saved continuation after the handler succeeds and the caller advances ESP. It does not emulate a service or execute a guest routine.
 

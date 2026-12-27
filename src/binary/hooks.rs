@@ -206,9 +206,10 @@ pub struct GuestState {
 /// XMM0 through XMM7, low word first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestVectors {
-    /// Bit 4 * register + lane is set if the caller knows this word. An unset
+    /// Bit 4 * register + lane is set if the caller passes this word. An unset
     /// word is zero here, but its guest value is unknown. Reject the call if
-    /// the function would read it.
+    /// the function would read it. Leave a word that the function does not
+    /// write as it came. The caller uses an unset word only if it was written.
     pub present: u32,
     pub words: [[u32; 4]; 8],
 }

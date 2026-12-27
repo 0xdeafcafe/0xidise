@@ -522,7 +522,7 @@ impl Op {
         )
     }
 
-    fn has_effect(self) -> bool {
+    pub(crate) fn has_effect(self) -> bool {
         if let Self::Intrinsic(op, _) = self {
             return !matches!(op, Intrinsic::X87Status | Intrinsic::Cpuid(_));
         }

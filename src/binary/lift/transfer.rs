@@ -79,16 +79,19 @@ impl Builder {
             arguments.extend(words);
         }
         if site.xmm {
-            // The host learns which lanes this function can vouch for. Do not
-            // demand the caller's unchanged lanes unless the target reads them.
+            // The host learns which lanes this function can vouch for. One
+            // that still has its incoming value is listed outside the mask,
+            // unless the target reads it. [vouch::settle] decides on those.
             let entry = |n: usize| Some(Value::Slot(INPUTS.len() + n));
             let mut present = 0;
             let mut lanes = [0u32.into(); 32];
             for (n, lane) in self.state.xmm.into_iter().flatten().take(32).enumerate() {
                 let needed = site.needs & (1 << n) != 0;
                 match lane {
-                    Some(value) if needed || lane != entry(n) => {
-                        present |= 1 << n;
+                    Some(value) => {
+                        if needed || lane != entry(n) {
+                            present |= 1 << n;
+                        }
                         lanes[n] = value;
                     }
                     None if needed && !site.partial => return Err("unknown XMM input"),
@@ -193,6 +196,7 @@ impl Builder {
             partial: false,
             x87: cx.fp_contract.1 as i8 - self.state.fp.depth() as i8,
         };
+        cx.can_carry(site)?;
         let mut arguments = self.state.regs.to_vec();
         arguments.push(0u32.into());
         arguments.push(u32::from(OPEN_CLEANUP).into());

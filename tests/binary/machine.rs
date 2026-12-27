@@ -279,14 +279,15 @@ fn main(){
     h.memory.data.insert(0x40,2f32.to_bits());
     h.bind_guest_state(0x4455,0,|_,call,state|{
         let xmm=state.xmm.as_mut().unwrap();
-        // MOVSS defines all four words of XMM1. Nothing defined XMM0.
-        assert_eq!(xmm.present,0xf0);
+        // MOVSS defines all four words of XMM1. The answer for the low word
+        // of XMM0 is used, so the incoming one goes along.
+        assert_eq!(xmm.present,0xf1);
         assert_eq!(xmm.words[1],[2f32.to_bits(),0,0,0]);
         xmm.words[0]=[5f32.to_bits(),0,0,0];
         xmm.words[1][0]=3f32.to_bits();
         Ok(call.registers)
     });
-    ROOT(1,0x40,0x4455,4,0x100,6,0x80,8,&mut h).unwrap();
+    ROOT(1,0x40,0x4455,4,0x100,6,0x80,8,0,&mut h).unwrap();
     assert_eq!(h.memory.data[&0x80],8f32.to_bits());
 }"#
     .replace("ROOT", &t.graph.functions[&0x1000].symbol);
@@ -547,4 +548,71 @@ fn a_class_test_picks_from_a_table() {
     assert!(events.ends_with("fnstsw r40/1"),"{events}");
 }"#,
     );
+}
+
+#[test]
+fn a_lane_of_the_caller_survives_a_host_call_that_leaves_it_alone() {
+    use oxidise::binary::{Profile, translate_with_profile};
+    // 1000: test eax,eax; je done; call 1020; done: ret. 1020: call 1040; ret.
+    // 1040: rdpmc; xorps xmm2,xmm2; ret. RDPMC has no translation. Tables name
+    // the first two, so they return the lanes that 1040 can write.
+    let code = [0x85, 0xc0, 0x74, 5, 0xe8, 23, 0, 0, 0, 0xc3];
+    let mut image = fixture(&[0x1000, 0x1020]);
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x120..0x126].copy_from_slice(&[0xe8, 27, 0, 0, 0, 0xc3]);
+    image[0x140..0x146].copy_from_slice(&[0x0f, 0x33, 0x0f, 0x57, 0xd2, 0xc3]);
+    let t = translate_with_profile(&image, &Profile::from_toml(BRIDGED).unwrap()).unwrap();
+    for id in [0x1000, 0x1020] {
+        let names = &t.extra_registers[&id];
+        let lanes: Vec<_> = (names.iter().enumerate())
+            .filter(|(_, name)| name.starts_with("xmm"))
+            .collect();
+        let want = ["xmm2_0", "xmm2_1", "xmm2_2", "xmm2_3"];
+        assert!(lanes.iter().map(|(_, name)| **name).eq(want), "{names:?}");
+        // The host leaves the lanes alone the first time, then writes one.
+        let mut main = String::from(
+            r#"
+fn main(){
+    let mut h=Hooks::with_log(Ram::default(),Vec::new());
+    let mut calls=0;
+    h.bind_guest_state(0x1040,0,move |_,call,state|{
+        let xmm=state.xmm.as_mut().unwrap();
+        assert_eq!((xmm.present,xmm.words[2]),(0xf00,[21,22,23,24]));
+        calls+=1;
+        if calls>1 { xmm.words[2][0]=7; }
+        Ok(call.registers)
+    });
+"#,
+        );
+        for (eax, first) in [(0, 21), (1, if id == 0x1000 { 21 } else { 7 }), (1, 7)] {
+            // Without the test at 1000 the first call already reaches the host.
+            let first = if id == 0x1020 && eax == 0 { 21 } else { first };
+            main += &format!("let out=ROOT({eax},2,3,4,0x100,6,7,8,21,22,23,24,&mut h).unwrap();");
+            for (&(at, _), word) in lanes.iter().zip([first, 22, 23, 24]) {
+                main += &format!("assert_eq!(out.{},{word});", at + 1);
+            }
+        }
+        let main = main.replace("ROOT", &t.graph.functions[&id].symbol) + "}";
+        common::compile_and_run("lane-around-host", &(t.source_with_hooks() + RAM + &main));
+    }
+}
+
+#[test]
+fn a_lane_that_nobody_uses_after_a_host_call_is_no_input() {
+    // call [esi]; movss [edi],xmm1; ret. The answer for XMM1 is used, so the
+    // host gets the incoming word. The other lanes stay out of the signature.
+    let t = profiled(BRIDGED, &[0xff, 0x16, 0xf3, 0x0f, 0x11, 0x0f, 0xc3], &[]);
+    let main = r#"
+fn main(){
+    let mut h=Hooks::with_log(Ram::default(),Vec::new());
+    h.memory.data.insert(0x40,0x4455);
+    h.bind_guest_state(0x4455,0,|_,call,state|{
+        assert_eq!(state.xmm.as_ref().unwrap().present,0x10);
+        Ok(call.registers)
+    });
+    ROOT(1,2,3,4,0x100,6,0x40,0x80,9,&mut h).unwrap();
+    assert_eq!(h.memory.data[&0x80],9);
+}"#
+    .replace("ROOT", &t.graph.functions[&0x1000].symbol);
+    common::compile_and_run("used-lane", &(t.source_with_hooks() + RAM + &main));
 }

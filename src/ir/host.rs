@@ -37,9 +37,15 @@ pub trait Host: Memory {
 /// the transfer. Three words follow for each x87 value from ST(0) down:
 /// significand low and high, then sign and exponent. The XMM words come last.
 /// First a mask with bit `4 * register + lane` set for each word the caller
-/// knows, then XMM0 to XMM7 with the low word first. Fail if the target would
+/// passes, then XMM0 to XMM7 with the low word first. Fail if the target would
 /// read a word outside the mask. The seven results are followed by the x87
 /// values left on the stack, then all 32 XMM words, in the same layout.
+///
+/// The 32 answers replace every XMM word of the caller. If the target leaves
+/// a word alone, answer with the word that came in. The caller passes each
+/// word whose value it holds, its own incoming ones included, or else never
+/// uses the answer for it. So a word outside the mask is unknown to the
+/// callee, and its answer counts only if the target wrote it.
 ///
 /// A tail transfer is a jump. ESP is the current stack pointer, no
 /// continuation was pushed, argument 8 is zero and the cleanup is 0xffff,

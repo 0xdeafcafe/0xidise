@@ -19,6 +19,7 @@ mod scalar;
 mod stack_helper;
 mod thunk;
 pub(super) mod transfer;
+mod vouch;
 mod x87;
 pub(super) mod xmm_input;
 use super::profile::{self, ControlChange, Direction, Profile, Target};
@@ -539,6 +540,15 @@ fn with_inputs(
 }
 
 impl Context<'_> {
+    /// A host call that carries vector lanes gives away the incoming ones as
+    /// well. Only the extended signature can tell those from unknown lanes.
+    fn can_carry(&self, site: transfer::Site) -> Result<()> {
+        if site.xmm && self.abi.extra_inputs.is_none() && self.profile.analysis.xmm_inputs {
+            return Err("unknown XMM input");
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) {
         let leaf_outputs = self.abi.leaf_outputs;
         *self = Context {
@@ -696,7 +706,9 @@ fn lower(
         return Err("live MMX state at boundary");
     }
     cx.abi.xmm_preserved = xmm_input::preserved(entry, code, cx);
-    Ok(Function { inputs, body })
+    let mut f = Function { inputs, body };
+    vouch::settle(&mut f);
+    Ok(f)
 }
 
 /// Registers that a POP reachable from `entry` writes.
@@ -1181,6 +1193,7 @@ impl State {
                     if !indirect && !cx.settled {
                         cx.sites.insert(pc, state);
                     }
+                    cx.can_carry(state)?;
                     // The host gets the actual register file at callee entry,
                     // the continuation and the checked stack delta. It must
                     // reject a different return address, stack or control mode.
