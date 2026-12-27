@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 /// Every rule, strongest first.
-pub const RULES: [&str; 17] = [
+pub const RULES: [&str; 19] = [
     "field",
     "parameter",
     "callee",
@@ -25,6 +25,8 @@ pub const RULES: [&str; 17] = [
     "address",
     "vector lane",
     "changed register",
+    "stack slot",
+    "sum",
 ];
 
 #[derive(Clone, Copy)]
@@ -46,6 +48,8 @@ enum Rule {
     Address,
     Lane,
     Register,
+    Slot,
+    Sum,
 }
 
 /// The words a host call takes and returns, in order.
@@ -53,6 +57,7 @@ const GIVEN: [&str; 8] = ["eax", "ecx", "edx", "ebx", "stack", "ebp", "esi", "ed
 const RETURNED: [&str; 7] = ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"];
 const SAVED: [&str; 4] = ["ebx", "ebp", "esi", "edi"];
 const LANES: usize = 32;
+const SUMS: [&str; 2] = ["_plus_", "_less_"];
 
 /// What the rest of the export says.
 #[derive(Default)]
@@ -74,12 +79,15 @@ enum Origin {
     /// Read this far from another binding.
     Offset(usize, u32),
     Address(usize, u32),
+    /// Read this far below another binding.
+    Below(usize, u32),
+    BelowAddress(usize, u32),
     SlotAddress(u32),
     /// Words above the entry stack pointer, where the return address is first.
     Argument(u32),
     ArgumentAddress(u32),
-    /// Read from the stack, with the value last written there.
-    Slot(Option<usize>),
+    /// Read from the stack at a depth, with the value last written there.
+    Slot(u32, Option<usize>),
     Call {
         callee: String,
         position: usize,
@@ -258,6 +266,9 @@ impl<'f, 'a> Body<'f, 'a> {
                     _ => None,
                 };
             }
+            if method == "wrapping_sub" {
+                return Some(Origin::BelowAddress(base?, amount));
+            }
             if method != "wrapping_add" {
                 return None;
             }
@@ -283,7 +294,8 @@ impl<'f, 'a> Body<'f, 'a> {
             return (address >= 0x10000).then_some(Origin::Global(address));
         }
         match self.place(address)? {
-            Origin::SlotAddress(depth) => Some(Origin::Slot(self.stored(at, depth))),
+            Origin::SlotAddress(depth) => Some(Origin::Slot(depth, self.stored(at, depth))),
+            Origin::BelowAddress(base, offset) => Some(Origin::Below(base, offset)),
             Origin::ArgumentAddress(above) => Some(Origin::Argument(above)),
             Origin::Address(base, offset) => Some(Origin::Offset(base, offset)),
             _ => None,
@@ -398,6 +410,10 @@ impl<'f, 'a> Body<'f, 'a> {
                 continue;
             }
             let name = plain(bases[source?].as_deref()?);
+            // A sum names one value, and a variable goes on to hold others.
+            if SUMS.iter().any(|s| name.contains(s)) {
+                return None;
+            }
             if *shared.get_or_insert_with(|| name.clone()) != name {
                 return None;
             }
@@ -457,7 +473,7 @@ impl<'f, 'a> Body<'f, 'a> {
             if let Some(depth) = self.literal(depth).filter(|_| self.is_stack(stack)) {
                 for (n, name) in names.iter().enumerate() {
                     if let (Some(name), Some(depth)) = (name, depth.checked_sub(4 * n as u32)) {
-                        self.origins[*name] = Some(Origin::Slot(self.stored(from, depth)));
+                        self.origins[*name] = Some(Origin::Slot(depth, self.stored(from, depth)));
                     }
                 }
             }
@@ -487,7 +503,7 @@ impl<'f, 'a> Body<'f, 'a> {
                 ("read", [address, _]) => self.read(from, address),
                 ("read_local", [stack, depth]) if self.is_stack(stack) => self
                     .literal(depth)
-                    .map(|depth| Origin::Slot(self.stored(from, depth))),
+                    .map(|depth| Origin::Slot(depth, self.stored(from, depth))),
                 ("read_arg", [stack, n]) if self.is_stack(stack) => {
                     let n = self.literal(n).and_then(|n| n.checked_mul(4));
                     n.map(Origin::Argument)
@@ -714,7 +730,7 @@ impl<'f, 'a> Body<'f, 'a> {
                 }
             } else {
                 match self.origins[n].as_ref()? {
-                    Origin::Slot(Some(source)) => next.push(*source),
+                    Origin::Slot(_, Some(source)) => next.push(*source),
                     Origin::Call {
                         callee,
                         position,
@@ -1078,7 +1094,7 @@ fn pick(
     }
     let own = match origin {
         Some(Origin::Count(name)) => Some(((*name).to_owned(), Rule::Induction)),
-        Some(Origin::Slot(source)) => source
+        Some(Origin::Slot(_, source)) => source
             .as_ref()
             .and_then(from)
             .map(|name| (name, Rule::Stored)),
@@ -1124,8 +1140,33 @@ fn pick(
             _ => None,
         })
     };
+    // Words below the frame pointer are the caller's or callee's own locals.
+    let below = |base: usize, offset: u32| match bases[base].as_deref() {
+        Some("ebp") => format!("frame_{offset}"),
+        _ => format!("field_minus_{offset:02x}"),
+    };
+    // One sum says where a value comes from. A sum of sums is only long.
+    let sum = |base: usize, sign: &str, offset: u32| {
+        let name = bases[base].as_deref()?;
+        let long = name.contains("_addr") || SUMS.iter().any(|s| name.contains(s));
+        (!long && offset != 0 && offset < 0x10000)
+            .then(|| (format!("{name}_{sign}_{offset}"), Rule::Sum))
+    };
     let place = || match origin? {
-        Origin::View(field) => Some((field.clone(), Rule::View)),
+        Origin::View(field) => {
+            let name = match field.strip_prefix("float_bits_") {
+                Some(offset) => format!("field_{offset}_bits"),
+                None => field.clone(),
+            };
+            Some((name, Rule::View))
+        }
+        Origin::Slot(depth, _) => Some((format!("local_{depth}"), Rule::Slot)),
+        Origin::Below(base, offset) if *offset < 0x10000 => {
+            Some((below(*base, *offset), Rule::Offset))
+        }
+        Origin::BelowAddress(base, offset) if *offset < 0x10000 && body.addresses(n).all(|a| a) => {
+            Some((format!("{}_addr", below(*base, *offset)), Rule::Address))
+        }
         Origin::Offset(_, offset) if *offset < 0x10000 => {
             Some((format!("field_{offset:02x}"), Rule::Offset))
         }
@@ -1134,6 +1175,8 @@ fn pick(
         {
             Some((format!("field_{offset:02x}_addr"), Rule::Address))
         }
+        Origin::Address(base, offset) => sum(*base, "plus", *offset),
+        Origin::BelowAddress(base, offset) => sum(*base, "less", *offset),
         Origin::SlotAddress(depth) => Some((format!("local_{depth}_addr"), Rule::Address)),
         Origin::ArgumentAddress(above) if above.is_multiple_of(4) && *above < 0x400 => {
             Some((format!("arg_{}_addr", above / 4), Rule::Address))
@@ -1253,6 +1296,44 @@ pub fn sub_3<E>(stack: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, 
             "{new}"
         );
         assert!(new.contains("Ok(ebx.wrapping_add(game_time))"), "{new}");
+    }
+
+    #[test]
+    fn a_value_with_no_other_name_says_where_it_was() {
+        let text = named(
+            "\
+pub fn sub_7<E>(stack: u32, ebp: u32, esi: u32, host: &mut impl WordHost<Error = E>) -> Result<u32, E> {
+    let float_bits_2 = host.read_local(stack, 12)?;
+    let word_2 = host.read(ebp.wrapping_sub(8), 4)?;
+    let word_3 = host.read(esi.wrapping_sub(8), 4)?;
+    let value_2 = esi.wrapping_add(20);
+    let value_3 = value_2.wrapping_mul(value_2);
+    let mut state_2 = 0u32;
+    if word_2 == 0 {
+        state_2 = value_2;
+    }
+    Ok(Float32::add(float_bits_2, word_3 ^ value_3 ^ state_2))
+}
+",
+            &[],
+        );
+        assert!(
+            text.contains("let local_12 = host.read_local(stack, 12)?;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("let frame_8 = host.read(ebp.wrapping_sub(8), 4)?;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("let field_minus_08 = host.read(esi"),
+            "{text}"
+        );
+        assert!(
+            text.contains("let esi_plus_20 = esi.wrapping_add(20);"),
+            "{text}"
+        );
+        assert!(text.contains("state_2 = esi_plus_20;"), "{text}");
     }
 
     #[test]

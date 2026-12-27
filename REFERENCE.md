@@ -723,12 +723,14 @@ The workspace writer then [names locals](src/ir/project/locals.rs) after the fie
 | Value | Name |
 | --- | --- |
 | Word at a fixed address | Its field in `globals.tsv`, else `global_4e0300` |
-| Read at an offset | The view's field, else `field_44` |
-| Stack slot | Whatever was last stored there on every path |
+| Read at an offset | The view's field, else `field_44`, or `field_minus_08` below the base |
+| Read below `ebp` | `frame_8` |
+| Stack slot | Whatever was last stored there on every path, else `local_12` for its depth |
 | Register that the callee provably returns unchanged | The value that went in |
 | Variable with one constant step | `index`, `cursor`, `offset` or `remaining` |
 | Cast, or the result of a branch or loop | The name that all its sources share |
 | Vector lane returned by a call | `xmm3_1` |
+| Named value plus or minus a constant | `esi_plus_20`, `esi_less_20` |
 
 A value that is stored to one field and passed as another parameter gets neither name. An inner name can hide an outer one that is no longer read there. Otherwise a repeated name gets a number. A name is a hint: it proves nothing about the type of a value. After the export, the command prints how many names each rule gave.
 
