@@ -1,5 +1,6 @@
 //! Offline 32-bit x86 analysis. No execution, project symbols or plugins.
 //! Functions project EAX and ordered data memory accesses. See [Translation].
+mod abi;
 mod calls;
 pub mod clean;
 mod coverage;
@@ -109,6 +110,7 @@ pub struct Translation {
     /// The lanes that each function can read and write, as written to
     /// `lane-access.tsv`.
     pub lane_access: String,
+    interface: abi::Entries,
     /// Input to the linker, if the profile asked to keep it.
     lifted: calls::replay::World,
 }
@@ -150,6 +152,8 @@ impl Translation {
             (hooks && !self.graph.boundaries.is_empty()).then(|| externals::workspace(self));
         let mut reports = vec![
             ("entries.tsv", self.report()),
+            ("abi.tsv", self.abi_report()),
+            ("abi-calls.tsv", self.abi_calls_report()),
             ("candidates.tsv", self.candidate_report()),
             ("boundaries.tsv", self.boundary_report()),
             ("coverage.tsv", self.coverage_report()),
@@ -771,19 +775,36 @@ fn translate_impl(
         skipped,
         extra_registers,
         stack_results,
-        outside: _,
+        outside,
+        cleanups: removed,
         results,
         lanes,
         lane_access,
     } = calls::lower(&discovery, profile, &slots, &image)?;
     let covered = regions::covered(&image, &discovery, &functions, &skipped);
-    let regions = regions::measure(
+    let mut regions = regions::measure(
         &image,
         &functions,
         &skipped,
         &discovery.code,
         profile.analysis.access_sites.then_some(instructions),
     );
+    let mut sites = BTreeMap::new();
+    for i in discovery.code.values() {
+        if matches!(
+            i.flow_control(),
+            iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall
+        ) {
+            let found = sites.entry(i.next_ip32()).or_insert(Some(i.ip32()));
+            *found = found.filter(|&pc| pc == i.ip32());
+        }
+    }
+    let interface = abi::Entries {
+        cleanups: removed,
+        outside,
+        arguments: std::mem::take(&mut regions.arguments),
+        sites,
+    };
     let controls = discovery
         .code
         .iter()
@@ -925,6 +946,7 @@ fn translate_impl(
         results,
         lanes,
         lane_access,
+        interface,
         lifted,
     })
 }

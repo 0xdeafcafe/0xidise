@@ -95,6 +95,7 @@ struct Site {
 struct Summary {
     /// What each result holds, in terms of the callee's inputs.
     results: Vec<Known>,
+    arguments: Arguments,
 }
 
 struct Walk<'a> {
@@ -104,6 +105,7 @@ struct Walk<'a> {
     row: Row,
     counting: bool,
     sites: Option<Vec<Site>>,
+    arguments: Arguments,
     /// Types of the slots in scope. Siblings overwrite each other's tail.
     types: Vec<Type>,
     /// Types a join arm just yielded.
@@ -122,6 +124,11 @@ fn meet(a: &mut Slots, b: &Slots) {
             true
         })
     });
+}
+
+/// May point at the arguments of this function.
+fn above(at: Known) -> bool {
+    matches!(at, Frame(None)) || matches!(at, Frame(Some(at)) if at >= 4)
 }
 
 fn value(v: Value, known: &[Known]) -> Known {
@@ -191,6 +198,15 @@ impl Walk<'_> {
             Other => 11,
         };
         self.row[region] += 1;
+        match at {
+            Frame(Some(at)) if stored.is_none() && at + width as i32 > 4 => {
+                self.arguments.reads.insert((at, width));
+            }
+            Frame(None) if stored.is_none() => self.arguments.open = true,
+            _ => {}
+        }
+        // Whoever finds this pointer can read through it.
+        self.arguments.open |= matches!(stored, Some(at) if above(at));
         if let Some(sites) = &mut self.sites {
             sites.push(Site {
                 region: region as u8,
@@ -427,7 +443,7 @@ impl Walk<'_> {
     }
 
     fn call(
-        &self,
+        &mut self,
         target: Value,
         arguments: &[Value],
         count: usize,
@@ -435,6 +451,11 @@ impl Walk<'_> {
         slots: &mut Slots,
     ) -> Vec<Known> {
         let argument = |i: usize| arguments.get(i).map_or(Pointer, |&v| value(v, known));
+        if self.counting {
+            // An argument slot of a host call can hold any register.
+            let others = (0..arguments.len()).filter(|&i| i != 4 && i != 13);
+            self.arguments.open |= others.map(argument).any(above);
+        }
         if let Frame(Some(sp)) = argument(4) {
             // The callee owns everything below its entry stack pointer.
             slots.retain(|&at, _| at >= sp);
@@ -444,6 +465,18 @@ impl Walk<'_> {
             && f.inputs.len() == arguments.len()
             && let Some(summary) = self.done.get(&(id as u32))
         {
+            if self.counting {
+                match argument(4) {
+                    Frame(Some(sp)) => {
+                        let reads = summary.arguments.reads.iter();
+                        let mine = reads.map(|&(at, width)| (at.wrapping_add(sp), width));
+                        let mine = mine.filter(|&(at, width)| at.wrapping_add(width as i32) > 4);
+                        self.arguments.reads.extend(mine);
+                        self.arguments.open |= summary.arguments.open && sp >= 0;
+                    }
+                    _ => self.arguments.open = true,
+                }
+            }
             return (0..count)
                 .map(|n| match summary.results.get(n) {
                     Some(&Entry(i)) => argument(i),
@@ -451,6 +484,10 @@ impl Walk<'_> {
                     _ => Pointer,
                 })
                 .collect();
+        }
+        // Only a jump leaves our own arguments in place for the target.
+        if self.counting {
+            self.arguments.open |= !matches!(argument(4), Frame(Some(sp)) if sp < 0);
         }
         // A host call returns all seven registers. Calling conventions keep
         // the last four, and later stack checks verify the frame.
@@ -532,6 +569,17 @@ pub struct Regions {
     functions: BTreeMap<u32, Row>,
     globals: BTreeMap<u32, Global>,
     sites: BTreeMap<u32, Vec<Site>>,
+    /// What each function reads above its own return address.
+    pub(super) arguments: BTreeMap<u32, Arguments>,
+}
+
+/// Stack arguments that a function or a linked tail of it can read.
+#[derive(Clone, Default)]
+pub(super) struct Arguments {
+    /// Distance from the entry stack pointer and width.
+    pub reads: BTreeSet<(i32, u32)>,
+    /// Some read or some other code can reach them at an unknown distance.
+    pub open: bool,
 }
 
 pub(super) fn measure(
@@ -555,6 +603,7 @@ pub(super) fn measure(
             returns: None,
             solved: BTreeMap::new(),
             sites: instructions.is_some().then(Vec::new),
+            arguments: Arguments::default(),
             types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
             yielded: Vec::new(),
         };
@@ -575,7 +624,9 @@ pub(super) fn measure(
         }
         result.functions.insert(id, walk.row);
         let results = walk.returns.unwrap_or_default();
-        done.insert(id, Summary { results });
+        result.arguments.insert(id, walk.arguments.clone());
+        let arguments = walk.arguments;
+        done.insert(id, Summary { results, arguments });
     }
     result.globals = globals(image, functions, skipped, code);
     result

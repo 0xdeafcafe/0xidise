@@ -73,6 +73,8 @@ pub struct LinkedGraph {
     /// Caller and site of each surviving call with the reserved word ABI.
     /// The final literal argument identifies the site even if the target folded.
     pub host_sites: BTreeSet<(u32, u32)>,
+    /// What each of `boundaries` passes and how many words come back.
+    pub(crate) transfers: Vec<Passed>,
     /// Emit these address views once in the same module as the functions.
     pub structs: Vec<RecoveredStruct>,
     /// Memory accesses of each function in body order, if requested.
@@ -116,8 +118,16 @@ pub enum HostTarget {
     Explicit(u32),
 }
 
-#[derive(Clone, Copy)]
+/// The words of one transfer to the host, as emitted.
+#[derive(Clone, Debug)]
+pub(crate) struct Passed {
+    pub arguments: Vec<Value>,
+    pub results: usize,
+}
+
+#[derive(Clone)]
 struct Edge {
+    passed: Passed,
     kind: Transfer,
     target: Value,
     arity: usize,
@@ -180,7 +190,15 @@ fn transfers(block: &Block, out: &mut Vec<Edge>) {
             next,
             ..
         } => {
+            let results = match &block.exit {
+                Exit::CallMany { results, .. } => results.len(),
+                _ => 1,
+            };
             out.push(Edge {
+                passed: Passed {
+                    arguments: arguments.clone(),
+                    results,
+                },
                 kind: Transfer::Call,
                 target: *target,
                 arity: arguments.len(),
@@ -196,6 +214,10 @@ fn transfers(block: &Block, out: &mut Vec<Edge>) {
         Exit::TailCall {
             target, arguments, ..
         } => out.push(Edge {
+            passed: Passed {
+                arguments: arguments.clone(),
+                results: 1,
+            },
             kind: Transfer::Tail,
             target: *target,
             arity: arguments.len(),
@@ -436,6 +458,7 @@ impl Linker {
                     // At postorder emission every direct target has been visited.
                     // An available but unfinished definition is an ancestor.
                     for Edge {
+                        passed,
                         kind,
                         target: v,
                         arity,
@@ -480,6 +503,7 @@ impl Linker {
                                 }
                             }
                         };
+                        graph.transfers.push(passed);
                         graph.boundaries.push(HostBoundary {
                             caller: id,
                             kind,

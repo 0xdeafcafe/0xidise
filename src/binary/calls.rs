@@ -21,7 +21,7 @@ use crate::ir::{self, Function, Linker};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[rustfmt::skip]
-const XMM_LANES: [&str; 32] = ["xmm0_0", "xmm0_1", "xmm0_2", "xmm0_3", "xmm1_0", "xmm1_1", "xmm1_2", "xmm1_3", "xmm2_0", "xmm2_1", "xmm2_2", "xmm2_3", "xmm3_0", "xmm3_1", "xmm3_2", "xmm3_3", "xmm4_0", "xmm4_1", "xmm4_2", "xmm4_3", "xmm5_0", "xmm5_1", "xmm5_2", "xmm5_3", "xmm6_0", "xmm6_1", "xmm6_2", "xmm6_3", "xmm7_0", "xmm7_1", "xmm7_2", "xmm7_3"];
+pub(super) const XMM_LANES: [&str; 32] = ["xmm0_0", "xmm0_1", "xmm0_2", "xmm0_3", "xmm1_0", "xmm1_1", "xmm1_2", "xmm1_3", "xmm2_0", "xmm2_1", "xmm2_2", "xmm2_3", "xmm3_0", "xmm3_1", "xmm3_2", "xmm3_3", "xmm4_0", "xmm4_1", "xmm4_2", "xmm4_3", "xmm5_0", "xmm5_1", "xmm5_2", "xmm5_3", "xmm6_0", "xmm6_1", "xmm6_2", "xmm6_3", "xmm7_0", "xmm7_1", "xmm7_2", "xmm7_3"];
 
 #[derive(Default)]
 pub(super) struct Batch {
@@ -42,6 +42,8 @@ pub(super) struct Batch {
     /// Functions reached from code that is not converted. It may read any
     /// register they leave behind.
     pub outside: BTreeSet<u32>,
+    /// Argument bytes that every return of a function removes.
+    pub cleanups: BTreeMap<u32, Option<u16>>,
     /// What each register holds after a call, as a table with its proofs.
     pub results: String,
     /// The same for each vector lane.
@@ -994,6 +996,7 @@ pub(super) fn lower(
         image_byte(image, at)
     });
     batch.bridges.extend(bridges);
+    batch.cleanups = bodies.iter().map(|(&id, b)| (id, b.cleanup)).collect();
     let none = BTreeSet::new();
     if !profile.analysis.bridge_calls {
         batch.outside = outside(d, &batch, None);
