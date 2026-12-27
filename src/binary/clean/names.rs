@@ -92,6 +92,8 @@ struct Find<'a> {
     answers: &'a BTreeMap<u32, String>,
     from: BTreeMap<String, String>,
     to: BTreeMap<String, String>,
+    /// What the object is called whose field a variable goes to.
+    within: BTreeMap<String, String>,
     passed: Vec<(String, (u32, usize))>,
     /// Variables that take a part of a function's result.
     taken: Vec<(String, (u32, usize))>,
@@ -141,6 +143,11 @@ impl<'a> Visit<'a> for Find<'_> {
             value = bare(&c.expr);
         }
         if let (Some(x), Some(f)) = (path_name(value), field(&a.left)) {
+            if let Expr::Field(at) = bare(&a.left)
+                && let Some(object) = field(&at.base)
+            {
+                self.within.entry(x.clone()).or_insert(object);
+            }
             self.to.entry(x).or_insert(f);
         }
     }
@@ -189,6 +196,7 @@ pub(super) fn choose(
             answers,
             from: BTreeMap::new(),
             to: BTreeMap::new(),
+            within: BTreeMap::new(),
             passed: Vec::new(),
             taken: Vec::new(),
             given: BTreeMap::new(),
@@ -292,8 +300,15 @@ pub(super) fn choose(
             stems.insert(name.clone(), new);
             name
         };
+        let count = f.inputs.len();
         for (n, (name, _)) in f.inputs.iter_mut().enumerate() {
-            let new = free(names.get(&(id, n)).map_or(&*name, |s| s));
+            let new = names.get(&(id, n)).map_or(&*name, |s| s);
+            // Of two that go to fields of one name, tell what has the field.
+            let twice = (0..count).any(|m| m != n && names.get(&(id, m)) == Some(new));
+            let new = match find.within.get(name) {
+                Some(object) if twice => free(&format!("{object}_{new}")),
+                _ => free(new),
+            };
             map.insert(std::mem::replace(name, new.clone()), new);
         }
         let mut bound = Bound(Vec::new());

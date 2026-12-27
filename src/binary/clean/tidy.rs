@@ -33,7 +33,7 @@ pub(super) fn settle(f: &mut Owned) {
     count.visit_block_mut(&mut f.block);
 }
 
-/// `if x.f != 0 { x.f = 0; }` as `x.f = 0;`.
+/// `if x.f != 0 { x.f = 0; }` as `x.f = 0;`, and `if x.f { x.f = false; }`.
 struct Clear;
 
 impl VisitMut for Clear {
@@ -42,8 +42,8 @@ impl VisitMut for Clear {
         let Stmt::Expr(Expr::If(i), _) = &*s else {
             return;
         };
-        let ([Stmt::Expr(set @ Expr::Assign(a), Some(_))], None, Expr::Binary(test)) =
-            (&i.then_branch.stmts[..], &i.else_branch, bare(&i.cond))
+        let ([Stmt::Expr(set @ Expr::Assign(a), Some(_))], None) =
+            (&i.then_branch.stmts[..], &i.else_branch)
         else {
             return;
         };
@@ -53,12 +53,14 @@ impl VisitMut for Clear {
             }
             path_name(e).is_some()
         };
-        let same = text(bare(&test.left)) == text(&a.left) && text(&test.right) == text(&a.right);
-        if same
-            && matches!(test.op, BinOp::Ne(_))
-            && plain(&a.left)
-            && matches!(&*a.right, Expr::Lit(_))
-        {
+        let place = text(&a.left);
+        let same = match bare(&i.cond) {
+            Expr::Binary(test) if matches!(test.op, BinOp::Ne(_)) => {
+                text(bare(&test.left)) == place && text(&test.right) == text(&a.right)
+            }
+            e => text(e) == place && text(&a.right) == "false",
+        };
+        if same && plain(&a.left) && matches!(&*a.right, Expr::Lit(_)) {
             *s = parse_quote!(#set;);
         }
     }
@@ -381,4 +383,48 @@ pub(super) fn groups(group: &mut BTreeMap<u32, Owned>, codes: &BTreeMap<u32, Str
         out += &format!("pub const {name}: u32 = u32::from_be_bytes(*b{text:?});\n");
     }
     out + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::own::example;
+
+    fn settled(source: &str) -> String {
+        let mut f = example(source, &[(".count", "i32"), (".limit", "i32")]);
+        super::settle(&mut f);
+        super::text(&f.block).replace(' ', "")
+    }
+
+    #[test]
+    fn the_short_side_leaves_first_and_the_count_is_bounded() {
+        let out = settled(
+            "fn f(list: &mut List) { let n = list.count; if n < 8 { list.count = n.wrapping_add(1); list.last = n; Some(n) } else { None } }",
+        );
+        assert!(out.contains("ifn>=8{returnNone;}"), "{out}");
+        assert!(out.contains("list.count=n+1;"), "{out}");
+    }
+
+    #[test]
+    fn a_count_without_a_bound_or_with_a_changed_owner_still_wraps() {
+        let out = settled("fn f(n: i32) { list.count = n.wrapping_add(1); }");
+        assert!(out.contains("wrapping_add"), "{out}");
+        let out = settled(
+            "fn f(list: &mut List) { if list.count < list.limit { fill(list); list.count = list.count.wrapping_add(1); } }",
+        );
+        assert!(out.contains("wrapping_add"), "{out}");
+        // One below it is something else.
+        let out = settled("fn f(n: i32) { if n < 8 { g(n.wrapping_sub(1)); } }");
+        assert!(out.contains("wrapping_sub"), "{out}");
+    }
+
+    #[test]
+    fn float_tests_are_not_turned_around() {
+        let mut f = example(
+            "fn f(x: f32) { if x < 1.0 { a(); b(); c(); Some(x) } else { None } }",
+            &[],
+        );
+        super::settle(&mut f);
+        let out = super::text(&f.block).replace(' ', "");
+        assert!(out.contains("if!(x<1.0)"), "{out}");
+    }
 }

@@ -307,3 +307,41 @@ pub(super) fn settle(
     }
     counts
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::own::example;
+    use super::*;
+
+    fn settled(source: &str) -> (String, usize) {
+        let mut group = BTreeMap::from([(1, example(source, &[]))]);
+        let fields = BTreeSet::from(["depth".to_owned(), "at".to_owned()]);
+        let counts = settle(&mut group, &BTreeMap::new(), &fields);
+        let out = super::super::flow::text(&group[&1].block).replace(' ', "");
+        (out, counts.get(&1).copied().unwrap_or(0))
+    }
+
+    #[test]
+    fn a_stored_sum_is_done_as_sse_does_it() {
+        let (out, count) = settled(
+            "fn f(node: &mut Node, x: f32, y: f32) { let d = (x - node.at[0]) * y; node.depth = 0.0 - d; }",
+        );
+        assert!(out.contains("letd=(SseFloat(x)-node.at[0])*y;"), "{out}");
+        assert!(out.contains("node.depth=(0.0-d).0;"), "{out}");
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn a_sum_that_is_only_compared_stays_plain() {
+        let (out, count) = settled("fn f(x: f32, y: f32) { let d = x * y; if d < 1.0 { g(); } }");
+        assert_eq!((out.contains("SseFloat"), count), (false, 0), "{out}");
+    }
+
+    #[test]
+    fn a_name_used_both_ways_is_read_out_to_compare() {
+        let (out, _) = settled(
+            "fn f(node: &mut Node, x: f32) { let d = x * x; if d < 1.0 { node.depth = d; } }",
+        );
+        assert!(out.contains("ifd.0<1.0{node.depth=d.0;}"), "{out}");
+    }
+}

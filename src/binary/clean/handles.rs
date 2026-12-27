@@ -84,7 +84,7 @@ fn name(element: &str) -> String {
 }
 
 /// The values an expression can end with.
-fn leaves<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub(super) fn leaves<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     let last = |b: &'a Block, out: &mut Vec<&'a Expr>| {
         if let Some(Stmt::Expr(e, None)) = b.stmts.last() {
             leaves(e, out);
@@ -103,16 +103,17 @@ fn leaves<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
 }
 
 /// What a function calls a place that can hold a handle.
-struct Places<'a> {
+pub(super) struct Places<'a> {
     id: u32,
     /// Inputs, and variables bound once with `let`.
-    names: BTreeSet<String>,
+    pub names: BTreeSet<String>,
     /// Fields that are a plain word wherever they occur.
     words: &'a BTreeSet<String>,
 }
 
 impl<'a> Places<'a> {
-    fn new(id: u32, f: &Owned, words: &'a BTreeSet<String>) -> Self {
+    /// Places of type `ty`.
+    pub fn new(id: u32, f: &Owned, words: &'a BTreeSet<String>, ty: &str) -> Self {
         #[derive(Default)]
         struct Bound(BTreeMap<String, usize>, BTreeSet<String>);
         impl<'a> Visit<'a> for Bound {
@@ -136,7 +137,7 @@ impl<'a> Places<'a> {
         let names = bound
             .1
             .into_iter()
-            .filter(|n| bound.0[n] == 1 && types.get(n).is_some_and(|t| t == "u32"));
+            .filter(|n| bound.0[n] == 1 && types.get(n).is_some_and(|t| t == ty));
         Self {
             id,
             names: names.collect(),
@@ -144,13 +145,13 @@ impl<'a> Places<'a> {
         }
     }
 
-    fn local(&self, name: &str) -> Option<String> {
+    pub fn local(&self, name: &str) -> Option<String> {
         self.names
             .contains(name)
             .then(|| format!("{:08x} {name}", self.id))
     }
 
-    fn of(&self, e: &Expr) -> Option<String> {
+    pub fn of(&self, e: &Expr) -> Option<String> {
         match bare(e) {
             Expr::Path(_) => self.local(&path_name(e)?),
             Expr::Field(f) => {
@@ -167,10 +168,10 @@ impl<'a> Places<'a> {
 
 /// Places that hold the same kind of value.
 #[derive(Default)]
-struct Classes(BTreeMap<String, String>);
+pub(super) struct Classes(BTreeMap<String, String>);
 
 impl Classes {
-    fn find(&self, key: &str) -> String {
+    pub fn find(&self, key: &str) -> String {
         let mut key = key.to_owned();
         while let Some(up) = self.0.get(&key) {
             key.clone_from(up);
@@ -178,7 +179,7 @@ impl Classes {
         key
     }
 
-    fn join(&mut self, a: &str, b: &str) {
+    pub fn join(&mut self, a: &str, b: &str) {
         let (a, b) = (self.find(a), self.find(b));
         if a != b {
             self.0.insert(a, b);
@@ -411,7 +412,7 @@ pub(super) fn settle(
     let inputs: BTreeMap<u32, Vec<_>> = group
         .iter()
         .map(|(&id, f)| {
-            let places = Places::new(id, f, words);
+            let places = Places::new(id, f, words, "u32");
             let names = f.inputs.iter().map(|(n, _)| places.local(n));
             (id, names.collect())
         })
@@ -419,7 +420,7 @@ pub(super) fn settle(
     let (mut classes, mut seeds) = (Classes::default(), Vec::new());
     for (&id, f) in &*group {
         Learn {
-            places: Places::new(id, f, words),
+            places: Places::new(id, f, words, "u32"),
             inputs: &inputs,
             methods: &methods,
             symbols,
@@ -436,7 +437,7 @@ pub(super) fn settle(
     }
     let fields = words.iter().map(|w| format!(".{w}"));
     let all = group.iter().flat_map(|(&id, f)| {
-        let places = Places::new(id, f, words);
+        let places = Places::new(id, f, words, "u32");
         let names = places.names.iter().filter_map(|n| places.local(n));
         names.collect::<Vec<_>>()
     });
@@ -448,7 +449,7 @@ pub(super) fn settle(
         })
         .collect();
     for (&id, f) in &mut *group {
-        let places = Places::new(id, f, words);
+        let places = Places::new(id, f, words, "u32");
         Put {
             places,
             inputs: &inputs,

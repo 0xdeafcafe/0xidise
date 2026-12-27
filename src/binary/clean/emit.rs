@@ -25,6 +25,8 @@ pub(super) struct Emit<'a> {
     pub known: &'a Known,
     pub shared: Option<&'a super::context::Context>,
     pub handles: Option<&'a super::handles::Handles>,
+    /// Byte fields that are a `bool`.
+    pub flags: Option<&'a BTreeSet<String>>,
 }
 
 fn sized(width: u32) -> String {
@@ -69,6 +71,11 @@ impl Emit<'_> {
     /// The fields of a type in order, gaps included.
     fn fields(&self, ty: &str) -> Vec<Field> {
         let mut out = self.plain_fields(ty);
+        for f in out.iter_mut().filter(|f| f.rust == "u8") {
+            if self.flags.is_some_and(|flags| flags.contains(&f.name)) {
+                "bool".clone_into(&mut f.rust);
+            }
+        }
         for f in out.iter_mut().filter(|f| f.rust == "u32") {
             if let Some(handle) = self.handles.and_then(|h| h.fields.get(&f.name)) {
                 f.rust.clone_from(handle);
@@ -104,14 +111,14 @@ impl Emit<'_> {
             .collect()
     }
 
-    /// Fields that are a plain word in every type that has them.
-    pub fn words(&self) -> BTreeSet<String> {
+    /// Fields that have this type in every type that has them.
+    pub fn words(&self, rust: &str) -> BTreeSet<String> {
         let types = self.types();
         let types = types
             .iter()
             .filter(|ty| !self.tables.variants.contains_key(*ty));
         let all: Vec<_> = types.flat_map(|ty| self.fields(ty)).collect();
-        let (words, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| f.rust == "u32");
+        let (words, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| f.rust == rust);
         let others: BTreeSet<_> = others.into_iter().map(|f| f.name).collect();
         let words = words.into_iter().map(|f| f.name);
         words.filter(|name| !others.contains(name)).collect()
@@ -567,7 +574,7 @@ impl Emit<'_> {
                     };
                     _ = writeln!(
                         out,
-                        "let to = m.take({most}); m.put({at}, 4, to); self.{name}.store(m, to);"
+                        "let to = m.take({most}); m.link({at}, to); self.{name}.store(m, to);"
                     );
                 } else {
                     _ = writeln!(out, "self.{name}.store(m, {at});");
@@ -665,7 +672,10 @@ impl Emit<'_> {
                 "f32" => format!("f32::from_bits({raw_name})"),
                 "bool" => format!("{raw_name} as u8 != 0"),
                 ty if self.is_handle(ty) => {
-                    high.push(raw_name.clone());
+                    let lists = &self.handles.unwrap().lists;
+                    if lists.values().any(|t| t == ty) {
+                        high.push(raw_name.clone());
+                    }
                     format!("{ty}({raw_name})")
                 }
                 ty => format!("{raw_name} as {ty}"),
@@ -779,7 +789,7 @@ impl Emit<'_> {
         // compare with.
         let stop = match f.stops {
             true => {
-                "let own = match own { Ok(own) => own, Err(why) => return stopped(why, raw.is_none()) };"
+                "let own = match own { Ok(own) => own, Err(why) => return stopped(why, raw.is_none(), a) };"
             }
             false => "",
         };

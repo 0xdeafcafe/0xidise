@@ -2,8 +2,8 @@
 //! it against the lifted code.
 
 use super::{
-    Binding, Clean, Export, absent, context, emit, floats, flow, handles, kinds, own, surface,
-    tidy, total,
+    Binding, Clean, Export, absent, context, emit, flags, floats, flow, handles, kinds, own,
+    surface, tidy, total,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -67,6 +67,7 @@ pub(super) fn group(
         known: &known,
         shared: None,
         handles: None,
+        flags: None,
     };
     total::settle(&mut good, &symbols, &emit.lengths(), &emit.kinds());
     let readers = kinds::settle(&mut good, &emit.kinds(), |kind, field| {
@@ -79,10 +80,14 @@ pub(super) fn group(
         &mut good,
         &symbols,
         &found,
-        &emit.words(),
+        &emit.words("u32"),
         program,
         |owner, field| emit.element(owner, field),
     );
+    let mut bytes = emit.words("u8");
+    // These are read by kind, as a number.
+    bytes.retain(|name| !readers.contains_key(name));
+    let flags = flags::settle(&mut good, &symbols, &bytes);
     let sums = floats::settle(&mut good, &symbols, &emit.floats());
     let shared = context::settle(&mut good, &symbols);
     good.values_mut().for_each(context::once);
@@ -91,6 +96,7 @@ pub(super) fn group(
     let emit = emit::Emit {
         shared: shared.as_ref(),
         handles: Some(&handles),
+        flags: Some(&flags),
         ..emit
     };
     let mut owners = emit.owners(good.values().any(|f| f.stops));

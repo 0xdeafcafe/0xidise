@@ -1958,3 +1958,26 @@ pub(super) fn group(
     }
     (known, out)
 }
+
+/// A bound function for the tests of the passes that come after this one.
+#[cfg(test)]
+pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
+    let f: syn::ItemFn = syn::parse_str(source).unwrap();
+    let inputs = f.sig.inputs.iter().map(|i| match i {
+        syn::FnArg::Typed(t) => (text(&t.pat), text(&t.ty).replace(' ', "")),
+        syn::FnArg::Receiver(_) => unreachable!(),
+    });
+    Owned {
+        inputs: inputs.collect(),
+        block: *f.block,
+        owners: 0,
+        answer: Answer::Unit,
+        results: Vec::new(),
+        stops: false,
+        context: false,
+        types: types
+            .iter()
+            .map(|(k, t)| ((*k).into(), (*t).into()))
+            .collect(),
+    }
+}
