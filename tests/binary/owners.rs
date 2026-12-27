@@ -446,3 +446,55 @@ fn an_array_in_a_global_gives_its_element_to_what_an_index_reaches() {
     let text = t.unwrap().graph.owners.unwrap().accesses_tsv();
     assert!(text.contains("\tItem\t8\t4\tr\telement\n"), "{text}");
 }
+
+#[test]
+fn a_helper_that_takes_any_array_does_not_mix_their_elements() {
+    let mut image = caller(
+        &[
+            0x56, // push esi
+            0x8b, 0x35, 0, 0x20, 0x40, 0, // mov esi,[402000]
+            0xe8, 0x74, 0, 0, 0, // call 1080
+            0x25, 0xff, 0xff, 0, 0, // and eax,ffff
+            0xc1, 0xe0, 4, // shl eax,4
+            0x03, 0x46, 68, // add eax,[esi+68]
+            0x8b, 0x40, 8,    // mov eax,[eax+8]
+            0x5e, // pop esi
+            0xe8, 0x20, 0, 0, 0,    // call 1040
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let other = [
+        0x56, // push esi
+        0x8b, 0x35, 4, 0x20, 0x40, 0, // mov esi,[402004]
+        0xe8, 0x34, 0, 0, 0, // call 1080
+        0x25, 0xff, 0xff, 0, 0, // and eax,ffff
+        0x6b, 0xc0, 24, // imul eax,eax,24
+        0x03, 0x46, 68, // add eax,[esi+68]
+        0x8b, 0x40, 8,    // mov eax,[eax+8]
+        0x5e, // pop esi
+        0xc3, // ret
+    ];
+    image[0x140..0x140 + other.len()].copy_from_slice(&other);
+    // mov eax,[esi+4]; ret
+    image[0x180..0x184].copy_from_slice(&[0x8b, 0x46, 4, 0xc3]);
+    let owners = format!("{OWNERS}DataArray\t\t76\tshop\tshared\ttest\n");
+    let fields = format!("{FIELDS}DataArray\tdata\t68\t4\tu32\t\ttest\n");
+    let mut owners = owners::Table::from_tsv(&owners, &fields).unwrap();
+    let arrays = "address\tstride\ttype\n00402000\t16\tItem\n00402004\t24\tCrate\n";
+    owners.add_arrays(arrays).unwrap();
+    let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+    let (profile, external) = (Profile::default(), Externals::default());
+    let known = Facts::default();
+    let t = translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known);
+    let t = t.unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let text = t.graph.owners.unwrap().accesses_tsv();
+    for row in [
+        "00001000\tItem\t8\t4\tr\telement",
+        "00001040\tCrate\t8\t4\tr\telement",
+        "00001080\tDataArray\t4\t4\tr\t",
+    ] {
+        assert!(text.lines().any(|l| l.starts_with(row)), "{row}\n{text}");
+    }
+}

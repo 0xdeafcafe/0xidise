@@ -463,6 +463,13 @@ impl Table {
         &self.arrays
     }
 
+    /// Globals that hold an array header and have no declared type.
+    pub(crate) fn array_headers(&self) -> impl Iterator<Item = u32> {
+        let declared: BTreeSet<u32> = self.global_pointers().map(|(at, _)| at).collect();
+        let known = self.types.contains_key("DataArray");
+        (self.arrays.keys().copied()).filter(move |at| known && !declared.contains(at))
+    }
+
     /// Offset of the pointer to the elements in the header of an array.
     pub fn array_data(&self) -> Option<u32> {
         let fields = &self.types.get("DataArray")?.fields;

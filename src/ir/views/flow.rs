@@ -1307,54 +1307,103 @@ impl Solver<'_> {
     }
 }
 
+/// What constant propagation knows of a word.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    /// Nothing has arrived yet.
+    Nothing,
+    /// The header of the array in a global.
+    Header(u32),
+    /// The first element of the array in a global.
+    Elements(u32),
+    Other,
+}
+
+impl Held {
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Held::Nothing, one) | (one, Held::Nothing) => one,
+            (a, b) if a == b => a,
+            _ => Held::Other,
+        }
+    }
+}
+
 /// Words that point to the elements of an array in a known global, with the
-/// global. Only a value that can be nothing else counts.
-fn elements(table: &Table, rules: &[Dense], nodes: &[Node]) -> BTreeMap<u32, u32> {
-    let Some(data) = table.array_data() else {
+/// global. Only a value that can be nothing else counts. This reads the words
+/// before recovery puts the ones that share a callee together, since a helper
+/// that takes any array would mix them all.
+fn elements(table: &Table, rules: &[Rule]) -> BTreeMap<Base, u32> {
+    let Some(data) = table.array_data().filter(|_| !table.arrays().is_empty()) else {
         return BTreeMap::new();
     };
-    // The array a node holds the header of, or the elements of.
-    let mut held: Vec<Option<(u32, bool)>> = (nodes.iter())
-        .map(|node| match node {
-            Node::Global(at) if table.arrays().contains_key(at) => Some((*at, false)),
-            _ => None,
-        })
+    let target = |rule: &Rule| match rule {
+        Rule::All(to, _) => Some(*to),
+        Rule::Same(_, to) | Rule::Field(.., to) | Rule::Element(.., to) | Rule::Indexed(.., to) => {
+            Some(Node::Base(*to))
+        }
+        Rule::Use(..) | Rule::Chosen(..) => None,
+    };
+    let known = |node: &Node| match node {
+        Node::Global(at) if table.arrays().contains_key(at) => Some(Held::Header(*at)),
+        _ => None,
+    };
+    let mut held: HashMap<Node, Held> = (rules.iter().filter_map(target))
+        .map(|node| (node, known(&node).unwrap_or(Held::Nothing)))
         .collect();
-    let mut mixed = vec![false; nodes.len()];
+    // A word that no rule gives a value can be anything.
+    let get = |held: &HashMap<Node, Held>, node: Node| {
+        let found = held.get(&node).copied().or_else(|| known(&node));
+        found.unwrap_or(Held::Other)
+    };
     loop {
         let mut changed = false;
         for rule in rules {
-            let (to, found) = match rule {
-                Dense::Same(from, to) => (*to, held[*from as usize]),
-                Dense::All(to, from) => {
-                    let first = from.first().copied().flatten();
-                    let first =
-                        first.and_then(|(n, offset)| held[n as usize].filter(|_| offset == 0));
-                    let same = |s: &Option<(u32, u32)>| {
-                        s.is_some_and(|(n, offset)| offset == 0 && held[n as usize] == first)
-                    };
-                    (*to, first.filter(|_| from.iter().all(same)))
-                }
-                Dense::Field(from, offset, to) if *offset == data => {
-                    let header = held[*from as usize].filter(|h| !h.1);
-                    (*to, header.map(|(at, _)| (at, true)))
-                }
-                _ => continue,
+            let Some(to) = target(rule).filter(|to| known(to).is_none()) else {
+                continue;
             };
-            let at = to as usize;
-            if found.is_none() || held[at] == found || mixed[at] {
+            let old = held[&to];
+            if old == Held::Other {
                 continue;
             }
-            mixed[at] = held[at].is_some();
-            held[at] = found.filter(|_| !mixed[at]);
-            changed = true;
+            let found = match rule {
+                Rule::Same(from, _) => get(&held, *from),
+                Rule::All(_, from) => {
+                    let mut from = from.iter().filter(|s| **s != Source::Null).peekable();
+                    match from.peek() {
+                        None => Held::Other,
+                        Some(_) => from.fold(Held::Nothing, |all, source| {
+                            all.meet(match source {
+                                Source::At(b, 0) => get(&held, Node::Base(*b)),
+                                _ => Held::Other,
+                            })
+                        }),
+                    }
+                }
+                Rule::Field(from, offset, _) if *offset == data => {
+                    match get(&held, Node::Base(*from)) {
+                        Held::Header(at) => Held::Elements(at),
+                        Held::Nothing => Held::Nothing,
+                        _ => Held::Other,
+                    }
+                }
+                _ => Held::Other,
+            };
+            let new = old.meet(found);
+            if new != old {
+                held.insert(to, new);
+                changed = true;
+            }
         }
         if !changed {
             break;
         }
     }
-    (held.into_iter().enumerate())
-        .filter_map(|(n, h)| h.filter(|h| h.1).map(|(at, _)| (n as u32, at)))
+    (held.into_iter())
+        .filter_map(|(node, held)| match (node, held) {
+            (Node::Base(base), Held::Elements(at)) => Some((base, at)),
+            _ => None,
+        })
         .collect()
 }
 
@@ -1373,6 +1422,17 @@ impl Flow {
                 self.link(node, Base(id, i));
             }
         }
+        // Words that recovery put together must agree on the element.
+        let mut elements = BTreeMap::<Base, Option<&str>>::new();
+        for (base, at) in self::elements(table, &self.rules) {
+            let ty = table.arrays()[&at].as_str();
+            (elements.entry(root(base)))
+                .and_modify(|t| *t = t.filter(|t| *t == ty))
+                .or_insert(Some(ty));
+        }
+        let elements: BTreeMap<_, _> = (elements.into_iter())
+            .filter_map(|(base, ty)| Some((base, ty?)))
+            .collect();
         let mut index = HashMap::<Node, u32>::new();
         let mut nodes = Vec::new();
         let mut dense = |node: Node| {
@@ -1431,16 +1491,16 @@ impl Flow {
                     .global_pointers()
                     .map(|(at, ty)| (Node::Global(at), ty)),
             )
+            .chain(
+                table
+                    .array_headers()
+                    .map(|at| (Node::Global(at), "DataArray")),
+            )
+            .chain(elements.iter().map(|(b, ty)| (Node::Base(*b), *ty)))
             .chain([(Node::Base(FRAME), FRAME_TYPE)])
             .map(|(node, ty)| (dense(node), ty))
             .collect();
         let accessed = accessed.iter().map(|b| dense(Node::Base(*b))).collect();
-        let mut seeds = seeds;
-        let elements = elements(table, &rules, &nodes);
-        let found = elements
-            .iter()
-            .map(|(node, at)| (*node, table.arrays()[at].as_str()));
-        seeds.extend(found);
         let count = nodes.len();
         let mut solver = Solver {
             table,
@@ -1531,10 +1591,8 @@ impl Flow {
             }
         }
         let mut trace = solver.trace(&rules, &nodes, accessed);
-        for node in elements.keys() {
-            if let Node::Base(base) = nodes[*node as usize] {
-                trace.rules.insert(base, "array");
-            }
+        for base in elements.keys() {
+            trace.rules.insert(*base, "array");
         }
         let types = nodes
             .iter()
