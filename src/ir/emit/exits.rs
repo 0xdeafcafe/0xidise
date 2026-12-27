@@ -27,7 +27,7 @@ pub(super) fn apply(source: &str) -> Option<(String, Exits)> {
     // Moving code out of one loop can put it at the end of another.
     for _ in 0..16 {
         let before = count;
-        let mut nodes = tree(&mut text.lines().peekable(), 0)?;
+        let mut nodes = unchained(tree(&mut text.lines().peekable(), 0)?);
         let Some(Opaque(parts, _)) = nodes.last_mut() else {
             return None;
         };
@@ -46,6 +46,62 @@ pub(super) fn apply(source: &str) -> Option<(String, Exits)> {
         text = flat_text(&new)?;
     }
     (count != Exits::default()).then_some((text, count))
+}
+
+/// Read `if a {} else if b {} else {}` as the nested branches it stands for.
+/// Printing writes the chain again.
+fn unchained(nodes: Vec<Node>) -> Vec<Node> {
+    let one = |node| match node {
+        If {
+            condition,
+            inverted,
+            yes,
+            no,
+        } => If {
+            condition,
+            inverted,
+            yes: unchained(yes),
+            no: unchained(no),
+        },
+        Opaque(parts, close) => {
+            let mut parts: Vec<_> = (parts.into_iter())
+                .map(|(head, body)| (head, unchained(body)))
+                .collect();
+            let test = |head: &str, lead: &str| {
+                let test = head.strip_prefix(lead)?.strip_suffix(" {")?;
+                Some(test.to_owned())
+            };
+            let chain = close == "}"
+                && parts.len() > 2
+                && test(&parts[0].0, "if ").is_some()
+                && parts[1..].iter().enumerate().all(|(n, (head, _))| {
+                    test(head, "} else if ").is_some() || n + 2 == parts.len() && head == "} else {"
+                });
+            if !chain {
+                return Opaque(parts, close);
+            }
+            let mut no = Vec::new();
+            if parts.last().is_some_and(|p| p.0 == "} else {") {
+                no = parts.pop().unwrap().1;
+            }
+            while let Some((head, yes)) = parts.pop() {
+                let lead = if parts.is_empty() {
+                    "if "
+                } else {
+                    "} else if "
+                };
+                no = vec![If {
+                    condition: test(&head, lead).unwrap(),
+                    inverted: false,
+                    yes,
+                    no,
+                }];
+            }
+            no.pop().unwrap()
+        }
+        node => node,
+    };
+    nodes.into_iter().map(one).collect()
 }
 
 /// Rewrite one block.
@@ -567,6 +623,62 @@ Ok(b)",
         assert!(text.contains("let b = 'value: {"), "{text}");
         assert!(!text.contains("else"), "{text}");
         assert_eq!(text.matches("break 'value").count(), 5, "{text}");
+    }
+
+    #[test]
+    fn a_chain_inside_a_value_is_opened_like_nested_branches() {
+        let new = lowered(
+            "\
+let b = if a == 0u32 {
+    g(a);
+    1u32
+} else {
+    let c = h(a);
+    if c == 1u32 {
+        k(c);
+        2u32
+    } else if c == 2u32 {
+        m(c);
+        3u32
+    } else {
+        let d = h(c);
+        if d == 0u32 {
+            n(d);
+            4u32
+        } else {
+            d
+        }
+    }
+};
+b",
+        );
+        assert_eq!(
+            new,
+            "\
+let b = 'value: {
+    if a == 0u32 {
+        g(a);
+        break 'value 1u32;
+    }
+    let c = h(a);
+    if c == 1u32 {
+        k(c);
+        break 'value 2u32;
+    }
+    if c == 2u32 {
+        m(c);
+        break 'value 3u32;
+    }
+    let d = h(c);
+    if d != 0u32 {
+        break 'value d;
+    }
+    n(d);
+    4u32
+};
+b
+"
+        );
     }
 
     #[test]
