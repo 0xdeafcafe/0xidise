@@ -229,3 +229,119 @@ pub(super) fn branched(
     b.state = state;
     Some(Arms { condition, yes, no })
 }
+
+/// A short helper being followed on the caller's own path. Each of its
+/// returns goes on after the call, with flags and x87 values as they are.
+#[derive(Clone, Copy)]
+pub(super) struct Followed {
+    target: u32,
+    next: u32,
+    /// ESP before the call and after it pushed the return address.
+    outside: Value,
+    inside: Value,
+}
+
+/// The whole helper, if it makes no calls and never jumps back.
+fn body(code: &BTreeMap<u32, Instruction>, target: u32) -> Option<BTreeSet<u32>> {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![target];
+    while let Some(pc) = work.pop() {
+        let i = code.get(&pc)?;
+        if !seen.insert(pc) {
+            continue;
+        }
+        if seen.len() > 32 {
+            return None;
+        }
+        use iced_x86::FlowControl as F;
+        match i.flow_control() {
+            F::Return => continue,
+            F::Next | F::ConditionalBranch | F::UnconditionalBranch => {}
+            _ => return None,
+        }
+        if direct_branch(i) {
+            if i.near_branch32() <= pc {
+                return None;
+            }
+            work.push(i.near_branch32());
+        }
+        if i.flow_control() != F::UnconditionalBranch {
+            work.push(i.next_ip32());
+        }
+    }
+    Some(seen)
+}
+
+/// Whether the code after a call reads flags that only the callee can set.
+fn wants_flags(code: &BTreeMap<u32, Instruction>, mut pc: u32) -> bool {
+    for _ in 0..16 {
+        let Some(i) = code.get(&pc) else { return false };
+        if reads_flags(i) {
+            return true;
+        }
+        if changes_flags(i) || i.flow_control() != iced_x86::FlowControl::Next {
+            return false;
+        }
+        pc = i.next_ip32();
+    }
+    false
+}
+
+/// Continue inside a helper whose flags the caller tests. Says where.
+pub(super) fn follow(
+    b: &mut Builder,
+    call: &Instruction,
+    code: &BTreeMap<u32, Instruction>,
+    path: &BTreeSet<u32>,
+    cx: &mut Context<'_>,
+) -> Option<u32> {
+    if cx.blocks
+        || call.code() != Code::Call_rel32_32
+        || cx.profile.analysis.max_call_depth == 0
+        || b.state.region.is_some()
+        || b.state.volatile != 0
+        || b.state.followed.is_some()
+        || !wants_flags(code, call.next_ip32())
+    {
+        return None;
+    }
+    let target = call.near_branch32();
+    if !body(code, target)?.is_disjoint(path) {
+        return None;
+    }
+    let (outside, inside) = b.push_continuation(call);
+    b.state.regs[4] = inside;
+    b.state.followed = Some(Followed {
+        target,
+        next: call.next_ip32(),
+        outside,
+        inside,
+    });
+    cx.abi.depth = cx.abi.depth.max(1);
+    Some(target)
+}
+
+/// Leave the helper at one of its returns. Says where the caller continues.
+pub(super) fn leave(
+    b: &mut Builder,
+    helper: Followed,
+    cleanup: u16,
+    code: &BTreeMap<u32, Instruction>,
+    path: &mut BTreeSet<u32>,
+) -> Result<u32> {
+    b.restore_stack_slot(helper.inside);
+    if b.state.regs[4] != helper.inside {
+        return Err("unknown condition flags");
+    }
+    b.state.regs[4] = if cleanup == 0 {
+        helper.outside
+    } else {
+        b.bin(B::Add, helper.outside, u32::from(cleanup).into())
+    };
+    b.state.followed = None;
+    // The caller can call it again.
+    for pc in body(code, helper.target).into_iter().flatten() {
+        path.remove(&pc);
+    }
+    Ok(helper.next)
+}

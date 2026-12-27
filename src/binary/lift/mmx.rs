@@ -25,6 +25,51 @@ fn place(reg: Register) -> Result<(usize, usize)> {
     Ok((8 + reg.number() / 2, 2 * (reg.number() % 2)))
 }
 
+/// No instruction reachable from `target` can notice the state MMX leaves, or
+/// change an MMX register. Any exit that nobody can follow says no.
+fn quiet(target: u32, code: &BTreeMap<u32, Instruction>, cx: &Context<'_>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![target];
+    let mut fuel = cx.profile.analysis.max_expanded_instructions;
+    while let Some(pc) = work.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        let Some(i) = cx.fetch(code, pc) else {
+            return false;
+        };
+        let Some(left) = fuel.checked_sub(1) else {
+            return false;
+        };
+        fuel = left;
+        if uses(&i)
+            || i.mnemonic() == M::Wait
+            || i.fpu_stack_increment_info().writes_top()
+            || i.cpuid_features().iter().any(|f| {
+                use iced_x86::CpuidFeature as F;
+                matches!(f, F::FPU | F::FPU287 | F::FPU387 | F::MMX | F::FXSR)
+            })
+        {
+            return false;
+        }
+        match i.flow_control() {
+            FlowControl::Return => {}
+            FlowControl::Next => work.push(i.next_ip32()),
+            FlowControl::Call if i.code() == Code::Call_rel32_32 => {
+                work.extend([i.near_branch32(), i.next_ip32()]);
+            }
+            _ if direct_branch(&i) => {
+                work.push(i.near_branch32());
+                if !i.is_jmp_short_or_near() {
+                    work.push(i.next_ip32());
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub(super) fn uses(i: &Instruction) -> bool {
     i.mnemonic() == M::Emms || (0..i.op_count()).any(|n| i.op_register(n).is_mm())
 }
@@ -55,6 +100,10 @@ pub(super) fn clean(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Context<
             flow,
             FlowControl::Next | FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
         );
+        if after && i.code() == Code::Call_rel32_32 && quiet(i.near_branch32(), code, cx) {
+            work.push((i.next_ip32(), true));
+            continue;
+        }
         if after && (!edge || i.is_loop() || i.fpu_stack_increment_info().writes_top()) {
             return false;
         }
@@ -86,6 +135,83 @@ pub(super) fn clean(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Context<
 }
 
 impl Builder {
+    /// Unpacking into an undefined register leaves its old fields in the low
+    /// half of each result. If the next use shifts them out, they never matter.
+    pub(super) fn discarded_fields(
+        &mut self,
+        i: &Instruction,
+        code: &BTreeMap<u32, Instruction>,
+        cx: &Context<'_>,
+    ) -> Result<()> {
+        let width = match i.mnemonic() {
+            M::Punpcklbw | M::Punpckhbw => 8,
+            M::Punpcklwd | M::Punpckhwd => 16,
+            _ => return Ok(()),
+        };
+        let to = i.op0_register();
+        if !to.is_mm() || self.mm(to).is_ok() || i.op1_register() == to {
+            return Ok(());
+        }
+        let mut pc = i.next_ip32();
+        for _ in 0..8 {
+            let Some(next) = cx.fetch(code, pc) else {
+                break;
+            };
+            if next.flow_control() != FlowControl::Next || next.mnemonic() == M::Emms {
+                break;
+            }
+            if (0..next.op_count()).any(|n| next.op_register(n) == to) {
+                let shifts = match next.mnemonic() {
+                    M::Psraw | M::Psrlw => width == 8,
+                    M::Psrad | M::Psrld => width == 16,
+                    _ => false,
+                };
+                if shifts
+                    && next.op0_register() == to
+                    && next.op1_kind() == OpKind::Immediate8
+                    && next.immediate8() >= width
+                {
+                    self.set_mm(to, [0u32.into(); 2])?;
+                }
+                break;
+            }
+            pc = next.next_ip32();
+        }
+        Ok(())
+    }
+
+    /// Conversions between the low half of a vector and an MMX register.
+    fn mm_convert(&mut self, i: &Instruction, mode: profile::Sse) -> Result<()> {
+        if mode.rounding != profile::Rounding::NearestEven
+            || mode.exceptions != profile::Exceptions::Masked
+        {
+            return Err("unsupported SSE conversion mode");
+        }
+        let op = match i.mnemonic() {
+            M::Cvtpi2ps => {
+                let words = self.mm_source(i, 1)?;
+                for (lane, word) in words.into_iter().enumerate() {
+                    let value = self.emit(Op::Unary(Unary::I32ToF32, word));
+                    self.state.xmm[i.op0_register().number()][lane] = Some(value);
+                }
+                return Ok(());
+            }
+            M::Cvtps2pi => Unary::F32RoundToI32,
+            _ => Unary::F32TruncToI32,
+        };
+        let words = if i.op1_kind() == OpKind::Memory {
+            self.mm_source(i, 1)?
+        } else {
+            let row = self.state.xmm[i.op1_register().number()];
+            [
+                row[0].ok_or("unknown XMM input")?,
+                row[1].ok_or("unknown XMM input")?,
+            ]
+        };
+        let words = words.map(|word| self.emit(Op::Unary(op, word)));
+        self.set_mm(i.op0_register(), words)
+    }
+
     fn mm(&self, reg: Register) -> Result<Word> {
         let (row, lane) = place(reg)?;
         let words = &self.state.xmm[row][lane..lane + 2];
@@ -276,7 +402,7 @@ impl Builder {
         }
     }
 
-    pub(super) fn mmx(&mut self, i: &Instruction) -> Result<()> {
+    pub(super) fn mmx(&mut self, i: &Instruction, mode: profile::Sse) -> Result<()> {
         use M::*;
         let m = i.mnemonic();
         if m == Emms {
@@ -291,6 +417,7 @@ impl Builder {
         }
         let to = i.op0_register();
         match m {
+            Cvtpi2ps | Cvtps2pi | Cvttps2pi => return self.mm_convert(i, mode),
             Movd if !to.is_mm() => {
                 let place = self.place(i, 0)?;
                 let [low, _] = self.mm(i.op1_register())?;

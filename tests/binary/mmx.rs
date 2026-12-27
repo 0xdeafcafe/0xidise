@@ -266,3 +266,40 @@ fn state_that_other_code_could_notice_is_refused() {
     let input = reason(&[0x0f, 0x7f, 0x01, 0x0f, 0x77, 0xc3]);
     assert!(input.contains("unknown MMX input"), "{input}");
 }
+
+#[test]
+fn vectors_convert_and_a_call_in_between_keeps_the_registers() {
+    // movlps xmm0,[ecx]; cvtps2pi mm0,xmm0; call F; movq [ecx],mm0
+    // movq mm3,[ecx]; punpcklwd mm1,mm3; psrad mm1,16; movq [ecx+8],mm1
+    // cvtpi2ps xmm1,mm1; movlps [ecx+16],xmm1; emms; ret; F: inc edx; ret
+    let mut code = vec![
+        0x0f, 0x12, 0x01, 0x0f, 0x2d, 0xc0, 0xe8, 0x1d, 0, 0, 0, 0x0f, 0x7f, 0x01, 0x0f, 0x6f,
+        0x19, 0x0f, 0x61, 0xcb, 0x0f, 0x72, 0xe1, 0x10, 0x0f, 0x7f, 0x49, 0x08, 0x0f, 0x2a, 0xc9,
+        0x0f, 0x13, 0x49, 0x10, 0x0f, 0x77, 0xc3, 0xcc, 0xcc, 0x42, 0xc3,
+    ];
+    let t = lift(&code, &Profile::default());
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let f = &t.graph.functions[&0x1000];
+    let args: Vec<_> = f
+        .used_inputs
+        .iter()
+        .map(|&n| ["3", "0x100", "0x55", "0", "0x8000", "0", "0", "0"][n])
+        .collect();
+    let main = format!(
+        "fn main() {{ let mut m = Ram::default(); \
+         m.data.insert(0x100, 2.5f32.to_bits()); m.data.insert(0x104, (-3.5f32).to_bits()); \
+         {}({}, &mut m).unwrap(); \
+         let all: Vec<_> = (0x100..0x118).step_by(4).map(|a| m.data[&a]).collect(); \
+         assert_eq!(all, [2, -4i32 as u32, 2, 0, 2f32.to_bits(), 0]); }}",
+        f.symbol,
+        args.join(", ")
+    );
+    common::compile_and_run("mmx-convert", &(t.source() + RAM + &main));
+
+    // A shift by fewer bits would show the undefined register.
+    code[23] = 15;
+    assert_eq!(
+        lift(&code, &Profile::default()).skipped[&0x1000],
+        "unknown MMX input"
+    );
+}

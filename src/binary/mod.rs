@@ -95,6 +95,8 @@ pub struct Translation {
     pub facts: Facts,
     /// Functions that already exist in handwritten Rust.
     pub native: crate::native::Native,
+    /// Refused addresses inside exported functions, and which ones.
+    pub covered: BTreeMap<u32, Vec<u32>>,
     /// Input to the linker, if the profile asked to keep it.
     lifted: BTreeMap<u32, crate::ir::Function>,
 }
@@ -145,6 +147,14 @@ impl Translation {
             ("globals.tsv", self.regions.global_report()),
             ("profile.txt", format!("{:#?}\n", self.profile)),
         ];
+        if !self.covered.is_empty() {
+            let mut rows = String::from("entry\treason\tfunctions\n");
+            for (id, functions) in &self.covered {
+                let list: Vec<_> = functions.iter().map(|f| format!("{f:08x}")).collect();
+                writeln!(rows, "{id:08x}\t{}\t{}", self.skipped[id], list.join(",")).unwrap();
+            }
+            reports.push(("covered.tsv", rows));
+        }
         if self.profile.analysis.access_sites {
             let rows = self.regions.site_report(&self.graph, &self.entries);
             reports.push(("region_sites.tsv", rows));
@@ -717,6 +727,7 @@ fn translate_impl(
         stack_results,
         outside: _,
     } = calls::lower(&discovery, profile, &slots, &image)?;
+    let covered = regions::covered(&image, &discovery, &functions, &skipped);
     let regions = regions::measure(
         &image,
         &functions,
@@ -851,6 +862,7 @@ fn translate_impl(
         signatures,
         facts,
         native: Default::default(),
+        covered,
         lifted,
     })
 }

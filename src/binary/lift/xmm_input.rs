@@ -48,7 +48,7 @@ fn writes(i: &Instruction, info: &mut InstructionInfoFactory) -> u32 {
             | M::Maxss
             | M::Cmpss
             | M::Cvtsi2ss => 1,
-            M::Movhlps | M::Movlps => 0b0011,
+            M::Movhlps | M::Movlps | M::Cvtpi2ps => 0b0011,
             M::Movlhps | M::Movhps => 0b1100,
             _ => 0b1111,
         };

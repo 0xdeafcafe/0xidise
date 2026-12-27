@@ -274,6 +274,15 @@ impl ControlChange {
         })
     }
 
+    /// Whether the instruction became an ordered operation on the host,
+    /// which refuses a mode that differs from the profile.
+    pub(super) fn hosted(m: Mnemonic) -> bool {
+        matches!(
+            m,
+            Mnemonic::Ldmxcsr | Mnemonic::Fldcw | Mnemonic::Fnsave | Mnemonic::Frstor
+        )
+    }
+
     pub(super) fn blocker(self) -> Option<&'static str> {
         match self {
             Self::Direction(_) => None,

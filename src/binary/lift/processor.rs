@@ -156,6 +156,61 @@ impl Builder {
         self.state.regs[2] = self.emit(Op::Cast(Cast::Truncate, high, Type::U32));
     }
 
+    /// The answer never changes, so ask for one register at a time.
+    pub(super) fn identify(&mut self) {
+        let operands = [self.state.regs[0], self.state.regs[1]];
+        let answer = [0, 1, 2, 3].map(|n| self.intrinsic(Intrinsic::Cpuid(n), &operands));
+        for (register, value) in [0, 3, 1, 2].into_iter().zip(answer) {
+            self.state.regs[register] = value;
+        }
+    }
+
+    /// The flags register. Whoever answers supplies the bits that arithmetic
+    /// leaves alone, but only this code knows the others.
+    pub(super) fn flags_register(&mut self) -> Result<Value> {
+        let adjust = match self.state.flags {
+            Some(Flags::Integer(f) | Flags::Increment(f, _)) if matches!(f.op, B::Add | B::Sub) => {
+                let carries = self.bin(B::Xor, f.left, f.right);
+                let carries = self.bin(B::Xor, carries, f.result);
+                let bit = self.bin(B::And, carries, Value::Literal(f.ty, 0x10));
+                self.bin(B::Ne, bit, Value::Literal(f.ty, 0))
+            }
+            Some(Flags::Word(word)) => {
+                let bit = self.bin(B::And, word, 0x10u32.into());
+                self.bin(B::Ne, bit, 0u32.into())
+            }
+            _ => return Err("unknown condition flags"),
+        };
+        let mut bits = vec![(adjust, 0x10)];
+        for (cc, mask) in ARITHMETIC {
+            bits.push((self.condition(cc)?, mask));
+        }
+        let mut word = 0u32.into();
+        for (condition, mask) in bits {
+            let bit = self.emit(Op::Select {
+                condition,
+                yes: mask.into(),
+                no: 0u32.into(),
+            });
+            word = self.bin(B::Or, word, bit);
+        }
+        Ok(self.intrinsic(Intrinsic::ReadFlags, &[word]))
+    }
+
+    /// SGDT stores a two-byte limit and then a four-byte base.
+    pub(super) fn descriptor_table(&mut self, i: &Instruction) -> Result<()> {
+        let address = self.address(i)?;
+        let table = self.intrinsic(Intrinsic::DescriptorTable, &[]);
+        let limit = self.emit(Op::Cast(Cast::Truncate, table, Type::U16));
+        let base = self.bin(B::Shr, table, 16u32.into());
+        let base = self.emit(Op::Cast(Cast::Truncate, base, Type::U32));
+        let above = self.bin(B::Add, address, 2u32.into());
+        for (address, ty, value) in [(address, Type::U16, limit), (above, Type::U32, base)] {
+            self.write(Place::Mem { address, ty }, value);
+        }
+        Ok(())
+    }
+
     pub(super) fn port(&mut self, i: &Instruction) -> Result<()> {
         let read = i.mnemonic() == M::In;
         let (data, port) = if read { (0, 1) } else { (1, 0) };

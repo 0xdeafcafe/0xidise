@@ -64,6 +64,9 @@ pub(super) struct Abi {
     cleanup: Option<u16>,
     direction: Direction,
     depth: usize,
+    /// Some return may follow a comparison in generated code, or a call to
+    /// unknown code. The processor's status word misses such a comparison.
+    compared: bool,
 }
 
 pub(super) struct Context<'a> {
@@ -123,6 +126,20 @@ pub(super) struct Context<'a> {
     pub headers: Option<&'a BTreeMap<u32, u32>>,
     pub abi: Abi,
     pub inlined_leave: bool,
+    /// End a path at a call that never returns. The bytes after it belong to
+    /// something else.
+    pub stops: bool,
+    /// Such a call was lowered as if it returned.
+    pub passed_stop: bool,
+    /// Count arguments by [Self::carried] instead of [Self::pushed].
+    pub regroup: bool,
+    /// Registers that some POP in the function restores.
+    pops: u8,
+    /// Bytes pushed before each call on every path to it, not only in its own
+    /// straight-line fragment.
+    pub carried: BTreeMap<u32, u16>,
+    /// Bytes pushed before an indirect call that the next direct callee removes.
+    pub owed: BTreeMap<u32, u16>,
     saw_return: bool,
     budget: usize,
 }
@@ -230,6 +247,12 @@ impl<'a> Context<'a> {
             },
             inlined_leave: false,
             saw_return: false,
+            stops: false,
+            passed_stop: false,
+            regroup: false,
+            pops: 0,
+            carried: BTreeMap::new(),
+            owed: BTreeMap::new(),
             budget: profile.analysis.max_expanded_instructions,
         }
     }
@@ -306,6 +329,15 @@ impl<'a> Context<'a> {
             .or_else(|| self.is_open(target).then_some(0))
     }
 
+    /// Argument bytes that a direct callee removes.
+    pub(super) fn known_cleanup(&self, pc: u32, target: u32) -> Option<u16> {
+        if self.is_open(target) {
+            return None;
+        }
+        self.bridge(pc, target)
+            .or_else(|| self.callees.get(&target)?.cleanup)
+    }
+
     // No cleanup means an exit through a target that nobody has inspected.
     fn finish(&mut self, state: State, cleanup: Option<u16>, fp: Vec<Value>) -> Result<Exit> {
         self.abi.volatile |= state.volatile;
@@ -320,6 +352,7 @@ impl<'a> Context<'a> {
             state.direction
         };
         self.saw_return = true;
+        self.abi.compared |= !state.fp.native;
         let mut values = Vec::new();
         for (i, reg) in RESULTS.into_iter().enumerate() {
             let value = state.regs[reg];
@@ -448,6 +481,8 @@ pub(super) fn check_proposal(
         next.indirect = cx.indirect;
         next.host_sites = cx.host_sites;
         next.blocks = cx.blocks;
+        next.stops = cx.stops;
+        next.regroup = cx.regroup;
         let result = lift(entry, code, &mut next);
         (result, next)
     };
@@ -529,6 +564,8 @@ impl Context<'_> {
             blocks: self.blocks,
             explicit_stack: self.explicit_stack,
             mark: self.mark,
+            stops: self.stops,
+            regroup: self.regroup,
             ..Context::new(self.callees, self.abi.outputs, self.profile)
         };
         self.abi.leaf_outputs = leaf_outputs;
@@ -604,7 +641,8 @@ fn lower(
     }
     cx.abi.fp_contract = cx.fp_contract;
     cx.abi.xmm_outputs = cx.xmm_outputs;
-    let fp = x87::Stack::entry(inputs.len(), cx.fp_contract.0)?;
+    let mut fp = x87::Stack::entry(inputs.len(), cx.fp_contract.0)?;
+    fp.native = true;
     for n in 0..cx.fp_contract.0 {
         inputs.push((format!("st{n}"), Type::F80));
     }
@@ -615,11 +653,15 @@ fn lower(
         direction: cx.profile.target.direction,
         xmm,
         lost: [Loss::default(); 8],
+        waiting: 0,
+        called: 0,
+        saved: 0,
         fp,
         fp_peak: cx.fp_contract.0,
         fp_call: 0,
         status_ax: None,
         region: None,
+        followed: None,
         next: inputs.len(),
         flags: None,
     };
@@ -639,6 +681,9 @@ fn lower(
     if cx.frame_bytes != 0 {
         ops.push(Op::Binary(B::Sub, Value::Slot(4), cx.frame_bytes.into()));
     }
+    if cx.regroup {
+        cx.pops = popped(entry, code, cx);
+    }
     let body = if cx.blocks {
         let types: Vec<_> = inputs.iter().map(|(_, ty)| *ty).collect();
         machine::lower(state, ops, &types, entry, code, cx)?
@@ -652,6 +697,64 @@ fn lower(
     }
     cx.abi.xmm_preserved = xmm_input::preserved(entry, code, cx);
     Ok(Function { inputs, body })
+}
+
+/// Registers that a POP reachable from `entry` writes.
+fn popped(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Context<'_>) -> u8 {
+    use iced_x86::FlowControl as Flow;
+    let (mut mask, mut seen, mut work) = (0, BTreeSet::new(), vec![entry]);
+    while let Some(pc) = work.pop() {
+        if seen.len() > cx.profile.analysis.max_expanded_instructions || !seen.insert(pc) {
+            continue;
+        }
+        let Some(i) = cx.fetch(code, pc) else {
+            continue;
+        };
+        if i.code() == Code::Pop_r32 {
+            mask |= index(i.op0_register()).map_or(0, |r| 1 << r);
+        }
+        if direct_branch(&i) {
+            work.push(i.near_branch32());
+        }
+        if matches!(
+            i.flow_control(),
+            Flow::Next | Flow::Call | Flow::IndirectCall | Flow::ConditionalBranch
+        ) {
+            work.push(i.next_ip32());
+        }
+    }
+    mask
+}
+
+/// FNSTSW AX, and then an AND that clears C0, C2 and C3.
+fn discards_conditions(
+    i: &Instruction,
+    code: &BTreeMap<u32, Instruction>,
+    cx: &Context<'_>,
+) -> bool {
+    i.code() == Code::Fnstsw_AX
+        && cx.fetch(code, i.next_ip32()).is_some_and(|next| {
+            next.mnemonic() == M::And
+                && next.op0_register() == Register::AX
+                && next.op1_kind() != OpKind::Register
+                && next.op1_kind() != OpKind::Memory
+                && next.immediate(1) & 0x4500 == 0
+        })
+}
+
+/// The arithmetic flags. The decoder also counts the x87 condition bits, which
+/// most x87 instructions change, as flags.
+const FLAGS_MASK: u32 = {
+    use iced_x86::RflagsBits as R;
+    R::OF | R::SF | R::ZF | R::AF | R::CF | R::PF
+};
+
+fn reads_flags(i: &Instruction) -> bool {
+    i.rflags_read() & FLAGS_MASK != 0
+}
+
+fn changes_flags(i: &Instruction) -> bool {
+    i.rflags_modified() & FLAGS_MASK != 0
 }
 
 /// Rows of four words in the vector state.
@@ -668,6 +771,12 @@ struct State {
     xmm: [[Option<Value>; 4]; VECTORS],
     // How each register became undefined.
     lost: [Loss; 8],
+    // Bytes pushed since the last call. The maximum means unknown.
+    waiting: u16,
+    // The last call in this block, if it was indirect.
+    called: u32,
+    // Nonvolatile registers that this path has pushed and not yet popped.
+    saved: u8,
     fp: x87::Stack,
     fp_peak: u8,
     fp_call: u32,
@@ -675,6 +784,7 @@ struct State {
     // word, but a direct test needs none of the host-supplied bits.
     status_ax: Option<(Value, Value)>,
     region: Option<loops::Region>,
+    followed: Option<float_call::Followed>,
     next: usize,
     flags: Option<Flags>,
 }
@@ -719,6 +829,26 @@ pub(super) fn direct_branch(i: &Instruction) -> bool {
 impl Abi {}
 
 impl State {
+    /// The first push of a nonvolatile register that the function pops again
+    /// keeps the caller's value. Later ones pass arguments.
+    fn saves(&mut self, i: &Instruction, pops: u8) -> bool {
+        let Ok(r) = index(i.op0_register()) else {
+            return false;
+        };
+        let bit = 1u8 << r;
+        match i.code() {
+            Code::Push_r32 if matches!(r, 3 | 5 | 6 | 7) && pops & bit & !self.saved != 0 => {
+                self.saved |= bit;
+                true
+            }
+            Code::Pop_r32 => {
+                self.saved &= !bit;
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn missing(&self) -> Lost {
         let mut lost = Lost {
             lanes: 0,
@@ -882,7 +1012,7 @@ impl State {
                     return Err("unavailable callee");
                 }
             }
-            if i.mnemonic() != M::Ldmxcsr
+            if !ControlChange::hosted(i.mnemonic())
                 && let Some(reason) =
                     ControlChange::detect(i.mnemonic()).and_then(ControlChange::blocker)
             {
@@ -923,6 +1053,11 @@ impl State {
                 if cleanup != 0 && cx.profile.target.abi == profile::Abi::Cdecl {
                     return Err("callee cleanup conflicts with cdecl");
                 }
+                if let Some(helper) = b.state.followed {
+                    pc = float_call::leave(&mut b, helper, cleanup, code, &mut path)?;
+                    pushed = 0;
+                    continue;
+                }
                 let fp = b.state.fp.results(cx.fp_contract.1)?;
                 if b.state.volatile & 4 != 0
                     && cx.profile.target.result == profile::ResultRegisters::EaxEdx
@@ -932,6 +1067,26 @@ impl State {
                 break cx.finish(b.state, Some(cleanup), fp)?;
             }
             if i.mnemonic() == M::Call {
+                let waiting = std::mem::take(&mut b.state.waiting);
+                cx.carried
+                    .entry(pc)
+                    .and_modify(|n| {
+                        if *n != waiting {
+                            *n = u16::MAX;
+                        }
+                    })
+                    .or_insert(waiting);
+                let earlier = std::mem::take(&mut b.state.called);
+                if i.code() == Code::Call_rm32 {
+                    b.state.called = pc;
+                } else if earlier != 0
+                    && let Some(more) = cx
+                        .known_cleanup(pc, i.near_branch32())
+                        .and_then(|n| n.checked_sub(waiting))
+                    && more != 0
+                {
+                    cx.owed.insert(earlier, more);
+                }
                 // EAX already holds the complete word. Its known condition
                 // bits do not describe whatever the callee returns.
                 b.state.status_ax = None;
@@ -940,6 +1095,12 @@ impl State {
                     pc = i.next_ip32();
                     continue;
                 }
+                if let Some(target) = float_call::follow(&mut b, i, code, &path, cx) {
+                    pushed = 0;
+                    pc = target;
+                    continue;
+                }
+                let native = std::mem::replace(&mut b.state.fp.native, false);
                 if let Some(arms) = float_call::branched(&mut b, i, code, cx) {
                     let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
                     break arms.join(next);
@@ -1189,9 +1350,15 @@ impl State {
                 }
                 stack.extend(&live[usize::from(incoming)..]);
                 b.state.fp = x87::Stack::holding(&stack)?;
+                b.state.fp.native = native && !callee.compared;
                 b.state.fp_peak = b.state.fp_peak.max(kept + callee.fp_peak.max(outgoing));
                 b.state.fp_call = pc;
-                let next = Box::new(b.state.continuation(code, i.next_ip32(), path, depth, cx)?);
+                cx.passed_stop |= callee.diverges && !cx.stops;
+                let next = Box::new(if callee.diverges && cx.stops {
+                    Block::stop()
+                } else {
+                    b.state.continuation(code, i.next_ip32(), path, depth, cx)?
+                });
                 let target = target.into();
                 break if results.len() == 1 {
                     Exit::Call {
@@ -1212,6 +1379,14 @@ impl State {
                 && i.op0_kind() != OpKind::NearBranch32
             {
                 return Err("unsupported branch width");
+            }
+            // Code reloads CS with a far jump. The kernel's code segment is flat.
+            if i.code() == Code::Jmp_ptr1632 && i.far_branch_selector() == 8 {
+                pushed = 0;
+                pc = i.far_branch32();
+                // The walk that found this code stops at a far jump.
+                cx.in_case = true;
+                continue;
             }
             if direct_branch(i) {
                 pushed = 0;
@@ -1285,7 +1460,13 @@ impl State {
             }
             let before = b.state.regs[4];
             cx.mmx |= mmx::uses(i);
+            b.discarded_fields(i, code, cx)?;
+            let native = b.state.fp.native;
+            b.state.fp.native |= discards_conditions(i, code, cx);
             b.instruction(i, &cx.profile.target)?;
+            if i.code() == Code::Fnstsw_AX {
+                b.state.fp.native = native;
+            }
             b.state.trace_move(i);
             // Only a debugger continues past the last decoded instruction.
             // Give the host the next address instead of guessing.
@@ -1302,6 +1483,13 @@ impl State {
                 && i.op0_register() == Register::ECX
                 && matches!(i.op1_kind(), OpKind::Register | OpKind::Memory))
             .then(|| i.next_ip32());
+            if b.state.saves(i, cx.pops) {
+                b.state.waiting = 0;
+            } else if i.mnemonic() == M::Push {
+                b.state.waiting = b.state.waiting.saturating_add(4);
+            } else if b.state.regs[4] != before {
+                b.state.waiting = 0;
+            }
             if cx.blocks && machine::saves_register(i, &b.state) {
                 pushed = 0;
             } else if i.mnemonic() == M::Push {
@@ -1320,6 +1508,15 @@ impl State {
                 break b.dispatch(table, code, path, depth, cx)?;
             }
             pc = i.next_ip32();
+            // The kernel resumes after the INT3 that follows INT 2Dh. The walk that
+            // found this code stopped there.
+            if i.mnemonic() == M::Int
+                && i.immediate8() == 0x2d
+                && let Some(trap) = cx.fetch(code, pc).filter(|i| i.mnemonic() == M::Int3)
+            {
+                pc = trap.next_ip32();
+                cx.in_case = true;
+            }
         };
         cx.leave_level();
         Ok(Block { ops: b.ops, exit })
@@ -1406,7 +1603,18 @@ enum Flags {
     Low(Value),
     /// CF, PF, ZF, SF and OF as separate values. None is undefined.
     Bits([Option<Value>; 5]),
+    /// The whole register, from POPFD.
+    Word(Value),
 }
+
+/// The arithmetic flags of the flags register, without AF.
+const ARITHMETIC: [(C, u32); 5] = [
+    (C::b, 0x1),
+    (C::p, 0x4),
+    (C::e, 0x40),
+    (C::s, 0x80),
+    (C::o, 0x800),
+];
 
 #[derive(Clone, Copy)]
 struct IntegerFlags {
@@ -1582,6 +1790,13 @@ impl Builder {
             Flags::Float(a, b) => return self.float_condition(cc, a, b),
             Flags::Computed(f) => return f.condition(self, cc),
             Flags::Bits(f) => return self.bits_condition(f, cc),
+            Flags::Word(word) => {
+                let bits = ARITHMETIC.map(|(_, mask)| {
+                    let bit = self.bin(B::And, word, mask.into());
+                    Some(self.bin(B::Ne, bit, 0u32.into()))
+                });
+                return self.bits_condition(bits, cc);
+            }
             Flags::X87Status(a, b) => {
                 // SAHF copies C0, C2 and C3 into CF, PF and ZF. SF and
                 // the previous OF are outside the status projection.
@@ -1721,6 +1936,43 @@ impl Builder {
             M::Rdtsc => self.timestamp(),
             M::Int3 => self.effect(crate::ir::Intrinsic::Breakpoint, &[i.ip32().into()]),
             M::In | M::Out => self.port(i)?,
+            M::Sti | M::Cli => {
+                self.effect(crate::ir::Intrinsic::SetInterrupts(m == M::Sti), &[]);
+            }
+            M::Wbinvd => self.effect(crate::ir::Intrinsic::FlushCaches, &[]),
+            M::Cpuid => self.identify(),
+            M::Pushfd => {
+                let word = self.flags_register()?;
+                self.push_word(word);
+            }
+            M::Popfd => {
+                if self.state.direction != Direction::Forward {
+                    return Err("unsupported instruction");
+                }
+                let word = self.pop(self.state.regs[4]);
+                self.effect(crate::ir::Intrinsic::WriteFlags, &[word]);
+                self.state.flags = Some(Flags::Word(word));
+            }
+            M::Xlatb if !i.has_segment_prefix() => {
+                let al = Place::Reg {
+                    index: 0,
+                    ty: Type::U8,
+                    shift: 0,
+                };
+                let offset = self.read(al);
+                let offset = self.emit(Op::Cast(Cast::ZeroExtend, offset, Type::U32));
+                let address = self.bin(B::Add, self.state.regs[3], offset);
+                let ty = Type::U8;
+                let value = self.emit(Op::Load { address, ty });
+                self.write(al, value);
+            }
+            M::Sgdt => self.descriptor_table(i)?,
+            M::Int => {
+                let operands = [0, 1, 2].map(|r| self.state.regs[r]);
+                let kind = crate::ir::Intrinsic::Interrupt(i.immediate8());
+                self.state.regs[0] = self.intrinsic(kind, &operands);
+                self.state.flags = None;
+            }
             M::Bsf | M::Bsr => self.bit_scan(i)?,
             M::Bt | M::Bts | M::Btr | M::Btc => self.bit_test(i)?,
             M::Stmxcsr | M::Ldmxcsr => {
@@ -1767,7 +2019,7 @@ impl Builder {
             M::Cld => self.state.direction = Direction::Forward,
             M::Std => self.state.direction = Direction::Backward,
             M::Movmskps => self.movmskps(i)?,
-            _ if mmx::uses(i) => self.mmx(i)?,
+            _ if mmx::uses(i) => self.mmx(i, target.sse)?,
             M::Movaps
             | M::Movups
             | M::Movhps

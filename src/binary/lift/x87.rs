@@ -22,6 +22,9 @@ struct Slot {
 pub(super) struct Stack {
     slots: [Option<Slot>; 8],
     pub(super) comparison: Option<(Value, Value)>,
+    /// No comparison in generated code set the condition bits, so the
+    /// processor's own word is complete. A call ends this.
+    pub(super) native: bool,
 }
 
 // C0, C2 and C3 appear in AH bits 0, 2 and 6. TOP, exception flags and
@@ -124,6 +127,7 @@ impl Stack {
                 })
             }),
             comparison: None,
+            native: self.native,
         }
     }
 
@@ -137,6 +141,7 @@ impl Stack {
                 _ => return Err("live x87 stack at boundary"),
             }
         }
+        out.native &= other.native;
         Ok(out)
     }
 
@@ -332,6 +337,8 @@ impl Builder {
             Fnstsw_AX
                 | Fnstsw_m2byte
                 | Fnstcw_m2byte
+                | Fldcw_m2byte
+                | Fnclex
                 | Wait
                 | Fld_m32fp
                 | Fld_m64fp
@@ -351,9 +358,37 @@ impl Builder {
                 | Fstp_sti
                 | Fxch_st0_sti
         ) {
+            // Arithmetic leaves C0, C2 and C3 undefined. These define them.
+            stack.native &= !matches!(i.mnemonic(), M::Fprem | M::Fprem1 | M::Fxam);
             stack.comparison = None;
         }
         match i.code() {
+            Fnstsw_AX | Fnstsw_m2byte if stack.comparison.is_none() && stack.native => {
+                let word = self.intrinsic(crate::ir::Intrinsic::ReadX87Status, &[]);
+                let dst = self.place(i, 0)?;
+                self.write(dst, word);
+                if i.code() == Fnstsw_AX {
+                    self.state.status_ax = None;
+                }
+            }
+            Fnclex => self.effect(crate::ir::Intrinsic::ClearX87Exceptions, &[]),
+            Fnsave_m108byte | Frstor_m108byte => {
+                // The image would show the registers, so only an empty stack fits.
+                stack.balanced()?;
+                let address = self.address(i)?;
+                let kind = if i.code() == Fnsave_m108byte {
+                    crate::ir::Intrinsic::SaveX87
+                } else {
+                    crate::ir::Intrinsic::RestoreX87
+                };
+                self.effect(kind, &[address]);
+                stack.native = true;
+            }
+            Fldcw_m2byte => {
+                let place = self.place(i, 0)?;
+                let value = self.read(place);
+                self.effect(crate::ir::Intrinsic::WriteX87Control, &[value]);
+            }
             Fnstsw_AX | Fnstsw_m2byte => {
                 let (a, b) = stack.comparison.ok_or("unknown x87 comparison")?;
                 let dst = self.place(i, 0)?;
@@ -404,6 +439,7 @@ impl Builder {
                 let zero = self.emit(Op::Unary(Unary::I32ToF80, 0u32.into()));
                 let order = self.bin(B::F80Relation, stack.get(0)?, zero);
                 stack.comparison = Some((order, 0u32.into()));
+                stack.native = false;
             }
             Wait if mode.exceptions == profile::Exceptions::Masked => {}
             Fldpi | Fldl2e | Fldl2t | Fldlg2 | Fldln2 => {
@@ -430,7 +466,25 @@ impl Builder {
                     format: Format::Extended,
                 })?;
             }
-            Fsin | Fcos | Fptan | F2xm1 | Frndint | Fpatan | Fyl2x | Fyl2xp1 | Fscale => {
+            Fxtract => {
+                if mode.exceptions != profile::Exceptions::Masked {
+                    return Err("unsupported x87 exception mode");
+                }
+                let value = stack.get(0)?;
+                let format = Format::Extended;
+                let exponent = self.x87_function(X87Function::Exponent, &[value]);
+                let significand = self.x87_function(X87Function::Significand, &[value]);
+                stack.slots[0] = Some(Slot {
+                    value: exponent,
+                    format,
+                });
+                stack.push(Slot {
+                    value: significand,
+                    format,
+                })?;
+            }
+            Fsin | Fcos | Fptan | F2xm1 | Frndint | Fpatan | Fyl2x | Fyl2xp1 | Fscale | Fprem
+            | Fxam => {
                 if mode.exceptions != profile::Exceptions::Masked {
                     return Err("unsupported x87 exception mode");
                 }
@@ -443,20 +497,26 @@ impl Builder {
                     Fpatan => (X87Function::Arctangent, true, true),
                     Fyl2x => (X87Function::ScaledLog2, true, true),
                     Fyl2xp1 => (X87Function::ScaledLog2Plus1, true, true),
+                    Fprem => (X87Function::PartialRemainder, true, false),
+                    Fxam => (X87Function::Examine, false, false),
                     _ => (X87Function::Scale, true, false),
                 };
                 let mut operands = vec![stack.get(0)?];
                 if two {
                     operands.push(stack.get(1)?);
                 }
+                let format = if i.code() == Fxam {
+                    stack.slot(0)?.format
+                } else {
+                    Format::Extended
+                };
                 let value = self.x87_function(function, &operands);
                 if pops {
                     stack.pop();
                 }
-                stack.slots[0] = Some(Slot {
-                    value,
-                    format: Format::Extended,
-                });
+                stack.slots[0] = Some(Slot { value, format });
+                // The processor that ran these still has their condition bits.
+                stack.native |= matches!(i.code(), Fprem | Fxam);
                 if i.code() == Fptan {
                     let one = self.emit(Op::Unary(Unary::I32ToF80, 1u32.into()));
                     stack.push(Slot {
@@ -477,6 +537,7 @@ impl Builder {
                     _ => stack.get(i.op1_register().number())?,
                 };
                 stack.comparison = Some((self.bin(B::F80Relation, a, b), 0u32.into()));
+                stack.native = false;
                 if matches!(i.mnemonic(), M::Fcomp | M::Fucomp | M::Fcompp | M::Fucompp) {
                     stack.pop();
                 }
@@ -520,6 +581,28 @@ impl Builder {
                 if matches!(i.code(), Fcomip_st0_sti | Fucomip_st0_sti) {
                     stack.pop();
                 }
+            }
+            Fcmovb_st0_sti | Fcmove_st0_sti | Fcmovbe_st0_sti | Fcmovu_st0_sti
+            | Fcmovnb_st0_sti | Fcmovne_st0_sti | Fcmovnbe_st0_sti | Fcmovnu_st0_sti => {
+                let (old, new) = (stack.slot(0)?, stack.slot(i.op1_register().number())?);
+                let condition = self.condition(match i.code() {
+                    Fcmovb_st0_sti => C::b,
+                    Fcmove_st0_sti => C::e,
+                    Fcmovbe_st0_sti => C::be,
+                    Fcmovu_st0_sti => C::p,
+                    Fcmovnb_st0_sti => C::ae,
+                    Fcmovne_st0_sti => C::ne,
+                    Fcmovnbe_st0_sti => C::a,
+                    _ => C::np,
+                })?;
+                stack.slots[0] = Some(Slot {
+                    value: self.emit(Op::Select {
+                        condition,
+                        yes: new.value,
+                        no: old.value,
+                    }),
+                    format: old.format.max(new.format),
+                });
             }
             Fxch_st0_sti => {
                 let n = i.op1_register().number();

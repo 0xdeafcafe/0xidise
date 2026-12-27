@@ -516,7 +516,7 @@ fn exported_stubs_are_live_and_keep_runtime_checks() {
     ]
     .concat();
     code.resize(32, 0xcc);
-    code.extend_from_slice(&[0x0f, 0xa2, 0xc3]); // cpuid, ret
+    code.extend_from_slice(&[0x0f, 0x33, 0xc3]); // rdpmc, ret
     let mut profile = Profile::default();
     profile.analysis.bridge_calls = true;
     let t = translate_with_externals(&pe(&code), &profile, &Externals::from_toml(CONFIG).unwrap())

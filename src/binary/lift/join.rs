@@ -63,10 +63,10 @@ fn trace(code: &CodeMap, mut pc: u32, path: &BTreeSet<u32>, cx: &Context<'_>) ->
 fn flags_dead(code: &CodeMap, mut pc: u32) -> bool {
     for _ in 0..16 {
         let Some(i) = code.get(&pc) else { return false };
-        if i.rflags_read() != 0 {
+        if reads_flags(i) {
             return false;
         }
-        if i.rflags_modified() != 0
+        if changes_flags(i)
             || matches!(
                 i.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
@@ -222,7 +222,7 @@ impl State {
                 return None;
             }
         }
-        if visited.iter().any(|at| code[at].rflags_modified() != 0) {
+        if visited.iter().any(|at| changes_flags(&code[at])) {
             if !flags_dead(code, pc) {
                 return None;
             }
@@ -309,9 +309,10 @@ fn allowed(i: &Instruction, pc: u32) -> bool {
         || i.ip32() != pc
         || compare::decode(i).is_some()
         || loops::string_op(i).is_some()
-        || ControlChange::detect(i.mnemonic())
-            .and_then(ControlChange::blocker)
-            .is_some())
+        || !ControlChange::hosted(i.mnemonic())
+            && ControlChange::detect(i.mnemonic())
+                .and_then(ControlChange::blocker)
+                .is_some())
 }
 
 // A bounded postdominator search. A frontier node contributes only itself:

@@ -10,7 +10,7 @@ fn rejected_dependency_is_explicit_and_never_returns_a_default() {
         &[0xe8, 27, 0, 0, 0, 0x01, 0xd0, 0xc3],
         &[0x6a, 42, 0xe8, 25, 0, 0, 0, 0x01, 0xf0, 0xc3],
     );
-    image[0x140..0x145].copy_from_slice(&[0x0f, 0xa2, 0xc2, 4, 0]);
+    image[0x140..0x145].copy_from_slice(&[0x0f, 0x33, 0xc2, 4, 0]);
     let strict = translate(&image).unwrap();
     assert_eq!(strict.skipped[&0x1000], "unsupported callee");
     let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
@@ -69,9 +69,9 @@ fn main(){
 fn no_bridge_for_unknown_or_inconsistent_cleanup() {
     let code = [0xe8, 27, 0, 0, 0, 0xc3];
     for rejected in [
-        &[0x0f, 0xa2, 0xff, 0xe0][..],
-        &[0x0f, 0xa2, 0x74, 1, 0xc3, 0xc2, 4, 0],
-        &[0x0f, 0xa2, 0xeb, 0xfe],
+        &[0x0f, 0x33, 0xff, 0xe0][..],
+        &[0x0f, 0x33, 0x74, 1, 0xc3, 0xc2, 4, 0],
+        &[0x0f, 0x33, 0xeb, 0xfe],
     ] {
         let t = profiled(OPT_IN, &code, rejected);
         assert!(!t.graph.functions.contains_key(&0x1000));
@@ -80,7 +80,7 @@ fn no_bridge_for_unknown_or_inconsistent_cleanup() {
     let t = profiled(
         "[target]\nabi='cdecl'\n[analysis]\nbridge_calls=true",
         &code,
-        &[0x0f, 0xa2, 0xc2, 4, 0],
+        &[0x0f, 0x33, 0xc2, 4, 0],
     );
     assert!(t.skipped.contains_key(&0x1000));
 }
@@ -94,7 +94,7 @@ fn shared_and_repeated_dependencies_count_once_but_mixed_callers_do_not() {
         &[0xe8, 27, 0, 0, 0, 0xe8, 22, 0, 0, 0, 0xc3],
     );
     for at in [0x140, 0x160] {
-        image[at..at + 3].copy_from_slice(&[0x0f, 0xa2, 0xc3]);
+        image[at..at + 3].copy_from_slice(&[0x0f, 0x33, 0xc3]);
     }
     let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
     let report = t.bridge_target_report();
@@ -250,7 +250,7 @@ fn guarded_switch_checks_each_case_without_seeding_case_functions() {
     put(&mut image, 0x180, 0x1040);
     put(&mut image, 0x184, 0x1050);
     // Keep the first arm host-only even with bounded dispatch enabled.
-    image[0x140..0x143].copy_from_slice(&[0x0f, 0xa2, 0xc3]); // cpuid; ret
+    image[0x140..0x143].copy_from_slice(&[0x0f, 0x33, 0xc3]); // rdpmc; ret
     let p = Profile::from_toml(OPT_IN).unwrap();
     let t = translate_with_profile(&image, &p).unwrap();
     assert_eq!(t.bridges.get(&0x1020), Some(&0));

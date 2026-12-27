@@ -81,6 +81,14 @@ impl Builder {
                 }
                 let mut out = [None; 4];
                 for n in 0..4 {
+                    // Nothing survives a zero, not even an undefined value.
+                    let zero = Some(Value::from(0u32));
+                    if right[n] == zero && matches!(m, Andps | Andnps)
+                        || left[n] == zero && m == Andps
+                    {
+                        out[n] = zero;
+                        continue;
+                    }
                     let Some(b) = right[n] else { continue };
                     if m == Sqrtps {
                         out[n] = Some(self.emit(Op::Unary(Unary::F32QuietSqrt, b)));

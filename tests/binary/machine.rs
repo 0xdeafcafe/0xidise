@@ -34,6 +34,18 @@ impl Machine for Ram {
     fn x87_status(&mut self,c:u16)->Result<u16,usize>{self.event(format!("sw{c:x}"))?;Ok(c|0x3800)}
     fn reciprocal(&mut self,root:bool,v:u32)->Result<u32,usize>{self.event(format!("rcp{root}{v:x}"))?;Ok(v+1)}
     fn x87_control(&mut self)->Result<u16,usize>{self.event("fnstcw".into())?;Ok(0x27f)}
+    fn cpuid(&mut self,a:u32,c:u32)->Result<[u32;4],usize>{self.event(format!("cpuid{a:x}/{c:x}"))?;Ok([10,20,30,40])}
+    fn interrupt(&mut self,n:u8,r:[u32;3])->Result<u32,usize>{self.event(format!("int{n:x}{r:x?}"))?;Ok(r[0]+r[1])}
+    fn set_interrupts(&mut self,on:bool)->Result<(),usize>{self.event(if on {"sti"} else {"cli"}.into())}
+    fn flags_word(&mut self,a:u32)->Result<u32,usize>{self.event(format!("pushf{a:x}"))?;Ok(a|0x202)}
+    fn set_flags_word(&mut self,v:u32)->Result<(),usize>{self.event(format!("popf{v:x}"))}
+    fn descriptor_table(&mut self)->Result<u64,usize>{self.event("sgdt".into())?;Ok(0x1234_5678_03ff)}
+    fn flush_caches(&mut self)->Result<(),usize>{self.event("wbinvd".into())}
+    fn set_x87_control(&mut self,v:u16)->Result<(),usize>{self.event(format!("fldcw{v:x}"))}
+    fn clear_x87_exceptions(&mut self)->Result<(),usize>{self.event("fnclex".into())}
+    fn save_x87(&mut self,a:u32)->Result<(),usize>{self.event(format!("fnsave{a:x}"))}
+    fn restore_x87(&mut self,a:u32)->Result<(),usize>{self.event(format!("frstor{a:x}"))}
+    fn x87_status_word(&mut self)->Result<u16,usize>{self.event("fnstsw".into())?;Ok(0x3821)}
     fn mxcsr(&mut self)->Result<u32,usize>{self.event("stmxcsr".into())?;Ok(0x1f80)}
     fn set_mxcsr(&mut self,v:u32)->Result<(),usize>{self.event(format!("ldmxcsr{v:x}"))}
     fn port_read(&mut self,p:u16,w:u8)->Result<u32,usize>{self.event(format!("in{p:x}/{w}"))?;Ok(5)}
@@ -360,4 +372,179 @@ fn a_linked_callee_takes_x87_arguments_from_its_caller() {
         f.symbol
     );
     common::compile_and_run("linked-x87-argument", &(t.source() + RAM + &main));
+}
+
+#[test]
+fn x87_control_and_status_go_to_the_processor_in_order() {
+    // sub esp,4; fnstsw [esp]; fnclex; fldcw [ecx]; pop eax; ret
+    let code = [
+        0x83, 0xec, 4, 0xdd, 0x3c, 0x24, 0xdb, 0xe2, 0xd9, 0x29, 0x58, 0xc3,
+    ];
+    let t = translate(&caller(&code, &[])).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let source = &t.graph.functions[&0x1000].source;
+    let at = |s: &str| source.find(s).unwrap_or_else(|| panic!("{s} in {source}"));
+    assert!(at("x87_status_word()") < at("clear_x87_exceptions()"));
+    assert!(at("clear_x87_exceptions()") < at("set_x87_control("));
+
+    // call 1020; fnstsw ax; ret. The helper compares, and nothing tells the
+    // processor about it. fldz; ftst; fstp st0; push/pop past the inline limit.
+    let helper = [
+        &[0xd9, 0xee, 0xd9, 0xe4, 0xdd, 0xd8][..],
+        &[0x90; 90],
+        &[0xc3],
+    ]
+    .concat();
+    let t = translate(&caller(&[0xe8, 27, 0, 0, 0, 0xdf, 0xe0, 0xc3], &helper)).unwrap();
+    assert_eq!(t.skipped[&0x1000], "unknown x87 comparison");
+    // call 1020; fnstsw ax; and ax,20h; ret. No comparison sets that bit.
+    let code = [0xe8, 27, 0, 0, 0, 0xdf, 0xe0, 0x66, 0x83, 0xe0, 0x20, 0xc3];
+    let t = translate(&caller(&code, &helper)).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+}
+
+#[test]
+fn processor_services_are_ordered_calls() {
+    // cli; mov [ecx],eax; sti; wbinvd; cpuid; add eax,ebx; add eax,edx; ret
+    leaf(
+        "services",
+        &[
+            0xfa, 0x89, 0x01, 0xfb, 0x0f, 0x09, 0x0f, 0xa2, 0x01, 0xd8, 0x01, 0xd0, 0xc3,
+        ],
+        true,
+        r#"fn main(){
+    let mut ram=Ram::default();
+    assert_eq!(ROOT(1,64,&mut ram),Ok(70));
+    let events=ram.log.join(" ");
+    let order=["cli","sti","wbinvd","cpuid1/40"].map(|s|events.find(s).expect(s));
+    assert!(order.is_sorted(),"{events}");
+}"#,
+    );
+}
+
+#[test]
+fn the_flags_register_goes_through_the_stack() {
+    // sgdt [ecx]; cmp eax,5; pushfd; pop eax; or eax,200000h; push eax; popfd
+    // pushfd; pop eax; jmp 8:1018; je +1; ret; inc eax; ret
+    leaf(
+        "flags-register",
+        &[
+            0x0f, 0x01, 0x01, 0x83, 0xf8, 5, 0x9c, 0x58, 0x0d, 0, 0, 0x20, 0, 0x50, 0x9d, 0x9c,
+            0x58, 0xea, 0x18, 0x10, 0, 0, 8, 0, 0x74, 1, 0xc3, 0x40, 0xc3,
+        ],
+        true,
+        r#"fn main(){
+    for (eax,want) in [(5u32,0x247u32),(6,0x202),(0,0x293)] {
+        let mut ram=Ram::default();
+        assert_eq!(ROOT(eax,64,0x1000,&mut ram),Ok(want));
+        let events=ram.log.join(" ");
+        let order=["sgdt","pushf","popf"].map(|s|events.find(s).expect(s));
+        assert!(order.is_sorted(),"{events}");
+    }
+}"#,
+    );
+}
+
+#[test]
+fn a_caller_can_test_the_flags_its_helper_leaves() {
+    // call 1020; je +3; mov al,1; ret; mov al,2; ret
+    let code = [0xe8, 27, 0, 0, 0, 0x74, 3, 0xb0, 1, 0xc3, 0xb0, 2, 0xc3];
+    // cmp eax,5; je +1; ret; mov edx,[ecx]; test edx,edx; ret
+    let helper = [0x83, 0xf8, 5, 0x74, 1, 0xc3, 0x8b, 0x11, 0x85, 0xd2, 0xc3];
+    let t = translate(&caller(&code, &helper)).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let main = r#"fn main(){
+    for (eax,at,want) in [(6u32,64u32,1u32),(5,64,2),(5,65,1)] {
+        let mut ram=Ram::default();
+        ram.data.insert(65,9);
+        assert_eq!(ROOT(eax,at,0x1000,&mut ram).unwrap() & 0xff,want);
+    }
+}"#
+    .replace("ROOT", &t.graph.functions[&0x1000].symbol);
+    common::compile_and_run("helper-flags", &(t.source() + RAM + &main));
+}
+
+#[test]
+fn a_floating_maximum_and_a_remainder_loop() {
+    // fld [ecx]; fld [ecx+4]; fcomi st1; fcmovbe st0,st1; fstp st1; fstp [ecx]; ret
+    let code = [
+        0xd9, 0x01, 0xd9, 0x41, 4, 0xdb, 0xf1, 0xda, 0xd1, 0xdd, 0xd9, 0xd9, 0x19, 0xc3,
+    ];
+    let main = r#"fn main(){
+    for (a,b) in [(1f32,2f32),(2.,1.),(-1.,-3.)] {
+        let mut ram=Ram::default();
+        ram.data.insert(64,a.to_bits()); ram.data.insert(68,b.to_bits());
+        ROOT(0,64,&mut ram).unwrap();
+        assert_eq!(f32::from_bits(ram.data[&64]),a.max(b));
+    }
+}"#;
+    leaf("fcmov", &code, false, main);
+
+    // fld [ecx]; fld [ecx+4]; L: fprem; fnstsw ax; sahf; jp L; fstp st1; fstp [ecx]; ret
+    let code = [
+        0xd9, 0x01, 0xd9, 0x41, 4, 0xd9, 0xf8, 0xdf, 0xe0, 0x9e, 0x7a, 0xf9, 0xdd, 0xd9, 0xd9,
+        0x19, 0xc3,
+    ];
+    let mut profile = oxidise::binary::Profile::default();
+    profile.analysis.block_loops = true;
+    let t = oxidise::binary::translate_with_profile(&caller(&code, &[]), &profile).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let source = &t.graph.functions[&0x1000].source;
+    let at = |s: &str| source.find(s).unwrap_or_else(|| panic!("{s} in {source}"));
+    assert!(at("loop") < at("PartialRemainder"));
+    assert!(at("PartialRemainder") < at("x87_status_word()"));
+}
+
+#[test]
+fn a_debug_service_resumes_after_its_breakpoint() {
+    // mov eax,1; int 2dh; int3; inc eax; ret
+    leaf(
+        "debug-service",
+        &[0xb8, 1, 0, 0, 0, 0xcd, 0x2d, 0xcc, 0x40, 0xc3],
+        true,
+        r#"fn main(){
+    let mut ram=Ram::default();
+    assert_eq!(ROOT(2,3,&mut ram),Ok(4));
+    assert_eq!(ram.log,["int2d[1, 2, 3]"]);
+}"#,
+    );
+}
+
+#[test]
+fn saving_the_x87_state_needs_an_empty_stack() {
+    // fnsave [ecx]; inc eax; frstor [ecx]; ret
+    leaf(
+        "x87-state",
+        &[0xdd, 0x31, 0x40, 0xdd, 0x21, 0xc3],
+        true,
+        r#"fn main(){
+    let mut ram=Ram::default();
+    assert_eq!(ROOT(2,64,&mut ram),Ok(3));
+    assert_eq!(ram.log,["fnsave40","frstor40"]);
+}"#,
+    );
+    // fldz; fnsave [ecx]; ret
+    let t = translate(&caller(&[0xd9, 0xee, 0xdd, 0x31, 0xc3], &[])).unwrap();
+    assert_eq!(t.skipped[&0x1000], "live x87 stack at boundary");
+}
+
+#[test]
+fn a_class_test_picks_from_a_table() {
+    // fldz; fxam; fnstsw ax; fstp st0; movzx eax,ah; and al,7; xchg ebx,ecx; xlat; ret
+    leaf(
+        "class-table",
+        &[
+            0xd9, 0xee, 0xd9, 0xe5, 0xdf, 0xe0, 0xdd, 0xd8, 0x0f, 0xb6, 0xc4, 0x24, 7, 0x87, 0xd9,
+            0xd7, 0x87, 0xd9, 0xc3,
+        ],
+        true,
+        r#"fn main(){
+    let mut ram=Ram::default();
+    ram.data.insert(64,9);
+    assert_eq!(ROOT(0,64,&mut ram),Ok(9));
+    let events=ram.log.join(" ");
+    assert!(events.starts_with("Examine"),"{events}");
+    assert!(events.ends_with("fnstsw r40/1"),"{events}");
+}"#,
+    );
 }

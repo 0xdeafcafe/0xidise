@@ -50,7 +50,7 @@ fn separate_disconnected_calls_and_keep_excluded_starts_in_the_totals() {
 fn attribute_the_first_blocker_to_the_callers_own_tier() {
     // Both 1000 -> 1020 -> 1040 and 1060 -> 1040 hit CPUID.
     let mut image = caller(&[0xe8, 27, 0, 0, 0, 0xc3], &[0xe8, 27, 0, 0, 0, 0xc3]);
-    image[0x140..0x143].copy_from_slice(&[0x0f, 0xa2, 0xc3]);
+    image[0x140..0x143].copy_from_slice(&[0x0f, 0x33, 0xc3]);
     image[0x160..0x165].copy_from_slice(&[0xe8, 0xdb, 0xff, 0xff, 0xff]);
     put(&mut image, 0x200, 0x1060);
     put(&mut image, 0x204, 0x1070);
@@ -175,4 +175,14 @@ fn isolated_data_requires_padding_or_a_frame_and_preserves_the_original_slot() {
     assert!(t.candidate_report().contains("00001040\tfalse\t00004000\t"));
     assert!(t.boundary(0x1060).is_none());
     assert!(t.boundary(0x1070).is_none());
+}
+
+#[test]
+fn a_refused_fragment_names_the_function_that_contains_it() {
+    // test eax,eax; 1002: je +1; ret; inc eax; ret
+    let mut image = fixture(&[0x1002]);
+    image[0x100..0x107].copy_from_slice(&[0x85, 0xc0, 0x74, 1, 0xc3, 0x40, 0xc3]);
+    let t = translate(&image).unwrap();
+    assert_eq!(t.skipped[&0x1002], "unknown condition flags");
+    assert_eq!(t.covered[&0x1002], [0x1000]);
 }

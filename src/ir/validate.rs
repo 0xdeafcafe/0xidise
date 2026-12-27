@@ -197,13 +197,24 @@ fn intrinsic(
             matches!(t, U8 | U16 | U32) && used[0] == U32 && used[1..].iter().all(|&u| u == t),
             Some(t),
         ),
-        Intrinsic::Timestamp => (true, Some(U64)),
-        Intrinsic::Breakpoint | Intrinsic::WriteMxcsr => (used == [U32], None),
+        Intrinsic::Timestamp | Intrinsic::DescriptorTable => (true, Some(U64)),
+        Intrinsic::ReadFlags => (used == [U32], Some(U32)),
+        Intrinsic::Breakpoint
+        | Intrinsic::WriteMxcsr
+        | Intrinsic::WriteFlags
+        | Intrinsic::SaveX87
+        | Intrinsic::RestoreX87 => (used == [U32], None),
         Intrinsic::X87(_) => (used.iter().all(|&t| t == F80), Some(F80)),
         Intrinsic::X87Status => (used == [U16], Some(U16)),
         Intrinsic::Reciprocal { .. } => (used == [U32], Some(U32)),
         Intrinsic::ReadMxcsr => (true, Some(U32)),
-        Intrinsic::ReadX87Control => (true, Some(U16)),
+        Intrinsic::ReadX87Control | Intrinsic::ReadX87Status => (true, Some(U16)),
+        Intrinsic::WriteX87Control => (used == [U16], None),
+        Intrinsic::ClearX87Exceptions | Intrinsic::SetInterrupts(_) | Intrinsic::FlushCaches => {
+            (true, None)
+        }
+        Intrinsic::Cpuid(n) => (n < 4 && used == [U32; 2], Some(U32)),
+        Intrinsic::Interrupt(_) => (used == [U32; 3], Some(U32)),
         Intrinsic::PortRead(t) => (used == [U16] && matches!(t, U8 | U16 | U32), Some(t)),
         Intrinsic::PortWrite => (used[0] == U16 && matches!(used[1], U8 | U16 | U32), None),
     };

@@ -70,7 +70,7 @@ fn no_proposal_can_erase_a_bad_exit_or_invent_an_operand() {
         &[0xd9, 0xe8, 0x85, 0xc0, 0x74, 2, 0xd9, 0xee, 0xc3],
         &[0xd9, 0xcf, 0xc3],       // fxch st(7) exceeds the proposed input range
         &[0xd9, 0xe8, 0x51, 0xc3], // fld1; push ecx; ret leaves ESP unbalanced
-        &[0xd9, 0xe8, 0x0f, 0xa2, 0xc3], // fld1; cpuid; ret
+        &[0xd9, 0xe8, 0x0f, 0x33, 0xc3], // fld1; rdpmc; ret
         &[0xd9, 0xe8].repeat(9),   // even an empty stack would overflow
     ] {
         let t = profiled(ON, code, &[]);

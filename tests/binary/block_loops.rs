@@ -198,8 +198,8 @@ fn main() {
 #[test]
 fn a_bridge_takes_its_cleanup_from_a_return_beside_a_tail_jump() {
     let code = [0x53, 0xe8, 26, 0, 0, 0, 0xc3]; // push ebx; call 1020; ret
-    // cpuid; je 1026; jmp eax; 1026: ret 4
-    let callee = [0x0f, 0xa2, 0x74, 2, 0xff, 0xe0, 0xc2, 4, 0];
+    // rdpmc; je 1026; jmp eax; 1026: ret 4
+    let callee = [0x0f, 0x33, 0x74, 2, 0xff, 0xe0, 0xc2, 4, 0];
     let strict = profiled("[analysis]\nbridge_calls=true", &code, &callee);
     assert!(strict.skipped.contains_key(&0x1000));
     let t = profiled(
@@ -248,7 +248,7 @@ const PARTIAL: &str = "[analysis]\nbridge_calls=true\npartial_cleanup=true";
 fn a_bridge_reads_a_table_that_stands_right_before_its_cases() {
     let code = [0x53, 0xe8, 26, 0, 0, 0, 0xc3]; // push ebx; call 1020; ret
     let callee = [
-        0x0f, 0xa2, // cpuid
+        0x0f, 0x33, // rdpmc
         0xff, 0x24, 0x85, 0x2c, 0x10, 0, 0, // jmp [eax*4+102c]
         0xcc, 0xcc, 0xcc, //
         0x34, 0x10, 0, 0, 0x38, 0x10, 0, 0, // the table: 1034, 1038
@@ -262,8 +262,8 @@ fn a_bridge_reads_a_table_that_stands_right_before_its_cases() {
 fn a_callee_that_only_jumps_away_gets_its_cleanup_at_each_call() {
     // push ebx; call 1020; ret
     let code = [0x53, 0xe8, 26, 0, 0, 0, 0xc3];
-    // cpuid; jmp eax
-    let t = profiled(PARTIAL, &code, &[0x0f, 0xa2, 0xff, 0xe0]);
+    // rdpmc; jmp eax
+    let t = profiled(PARTIAL, &code, &[0x0f, 0x33, 0xff, 0xe0]);
     assert!(!t.bridges.contains_key(&0x1020));
     assert_eq!(t.indirect_sites.get(&(0x1000, 0x1001)), Some(&4));
     assert!(t.graph.functions[&0x1000].calls_word_host);
@@ -271,7 +271,7 @@ fn a_callee_that_only_jumps_away_gets_its_cleanup_at_each_call() {
     let t = profiled(
         PARTIAL,
         &[0xe8, 27, 0, 0, 0, 0xc3],
-        &[0x0f, 0xa2, 0xff, 0xe0],
+        &[0x0f, 0x33, 0xff, 0xe0],
     );
     assert_eq!(t.indirect_sites.get(&(0x1000, 0x1000)), Some(&0));
 }
@@ -279,7 +279,7 @@ fn a_callee_that_only_jumps_away_gets_its_cleanup_at_each_call() {
 #[test]
 fn a_callee_that_never_returns_needs_no_cleanup() {
     let code = [0x53, 0xe8, 26, 0, 0, 0, 0x5b, 0xc3]; // push ebx; call 1020; pop ebx; ret
-    let t = profiled(PARTIAL, &code, &[0x0f, 0xa2, 0xcc]); // cpuid; int3
+    let t = profiled(PARTIAL, &code, &[0x0f, 0x33, 0xcc]); // rdpmc; int3
     assert_eq!(t.bridges.get(&0x1020), Some(&0));
     assert!(t.graph.functions.contains_key(&0x1000));
 }
@@ -292,7 +292,45 @@ fn a_call_that_combines_two_floats_leaves_one() {
     let code = [
         0x85, 0xc0, 0x74, 0x0c, 0xd9, 0x01, 0xd9, 0x01, 0xe8, 19, 0, 0, 0, 0xd9, 0x19, 0x90, 0xc3,
     ];
-    let t = profiled(RECOVER, &code, &[0x0f, 0xa2, 0xc3]); // cpuid; ret
+    let t = profiled(RECOVER, &code, &[0x0f, 0x33, 0xc3]); // rdpmc; ret
     let f = t.graph.functions.get(&0x1000);
     assert!(f.is_some_and(|f| f.calls_word_host), "{:?}", t.skipped);
+}
+
+#[test]
+fn arguments_can_belong_to_a_later_call_or_to_the_caller() {
+    let config = "[analysis]\nbridge_calls=true\nblock_loops=true";
+    // L: push 1; push 2; push 3; call [esi]; call 1020; push 5; call [esi]
+    //    dec edi; jnz L; ret.  1020: ret 8
+    let split = [
+        0x6a, 1, 0x6a, 2, 0x6a, 3, 0xff, 0x16, 0xe8, 0x13, 0, 0, 0, 0x6a, 5, 0xff, 0x16, 0x4f,
+        0x75, 0xec, 0xc3,
+    ];
+    // L: push 1; call [esi]; push 2; call 1020; add esp,8; push 3; call [esi]
+    //    dec edi; jnz L; ret.  1020: ret
+    let shared = [
+        0x6a, 1, 0xff, 0x16, 0x6a, 2, 0xe8, 0x15, 0, 0, 0, 0x83, 0xc4, 8, 0x6a, 3, 0xff, 0x16,
+        0x4f, 0x75, 0xeb, 0xc3,
+    ];
+    for (code, callee, want) in [
+        (&split[..], &[0xc2, 8, 0][..], [(0x1006, 4), (0x100f, 4)]),
+        (&shared, &[0xc3], [(0x1002, 0), (0x1010, 4)]),
+    ] {
+        let t = profiled(config, code, callee);
+        assert!(!t.skipped.contains_key(&0x1000), "{:?}", t.skipped);
+        for (site, bytes) in want {
+            assert_eq!(t.indirect_sites[&(0x1000, site)], bytes, "{site:x}");
+        }
+    }
+}
+
+#[test]
+fn nothing_follows_a_call_that_never_returns() {
+    // test eax,eax; je +3; ret 8; push 1; call 1020; ret.  1020: jmp 1020
+    // The last RET belongs to another function, so its frame does not matter.
+    let code = [
+        0x85, 0xc0, 0x74, 3, 0xc2, 8, 0, 0x6a, 1, 0xe8, 0x12, 0, 0, 0, 0xc3,
+    ];
+    let t = profiled("[analysis]\nblock_loops=true", &code, &[0xeb, 0xfe]);
+    assert!(!t.skipped.contains_key(&0x1000), "{:?}", t.skipped);
 }

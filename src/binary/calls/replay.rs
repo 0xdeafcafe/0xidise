@@ -288,7 +288,7 @@ impl<'a> Machine<'a> {
                 }
                 // Every effect returns something new, as an atomic would.
                 let mut name = format!("{kind:?}");
-                if kind != I::X87Status {
+                if !matches!(kind, I::X87Status | I::Cpuid(_)) {
                     let bits = operands.iter().map(|w| w.bits).collect();
                     self.trace.push(Event::Intrinsic(kind, bits));
                     name += &self.trace.len().to_string();
@@ -298,9 +298,9 @@ impl<'a> Machine<'a> {
                 }
                 let ty = match kind {
                     I::Atomic(_, ty) | I::PortRead(ty) => ty,
-                    I::Timestamp => Type::U64,
+                    I::Timestamp | I::DescriptorTable => Type::U64,
                     I::X87(_) => Type::F80,
-                    I::X87Status | I::ReadX87Control => Type::U16,
+                    I::X87Status | I::ReadX87Control | I::ReadX87Status => Type::U16,
                     _ => Type::U32,
                 };
                 symbolic(ty, name, operands)
@@ -483,16 +483,16 @@ impl<'a> Machine<'a> {
             .fold(self.seed, |h, b| mix(h ^ u64::from(b)));
         x = bits.iter().fold(x, |h, b| mix(h ^ b));
         // Nothing changes the condition bits, so reading them leaves no trace.
-        if kind != I::X87Status {
+        if !matches!(kind, I::X87Status | I::Cpuid(_)) {
             self.trace.push(Event::Intrinsic(kind, bits));
             x = mix(x ^ self.trace.len() as u64);
         }
         let ty = match kind {
             _ if !kind.produces_value() => return None,
             I::PortRead(ty) => ty,
-            I::Timestamp => Type::U64,
+            I::Timestamp | I::DescriptorTable => Type::U64,
             I::X87(_) => Type::F80,
-            I::X87Status | I::ReadX87Control => Type::U16,
+            I::X87Status | I::ReadX87Control | I::ReadX87Status => Type::U16,
             _ => Type::U32,
         };
         Some(self.made_up(ty, x))

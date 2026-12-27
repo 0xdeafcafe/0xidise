@@ -1,6 +1,7 @@
 //! Say which part of guest memory each access reaches. Counts only: nothing
 //! here changes the generated Rust.
 use super::calls::switch;
+use super::discover::Discovery;
 use super::image::Image;
 use super::lift::{self, RESULTS};
 use crate::ir::{Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value, infer};
@@ -649,6 +650,31 @@ pub(super) fn reach(
         }
     }
     seen
+}
+
+/// Refused addresses that no call reaches but whose code is part of exported
+/// functions, with up to four of those.
+pub(super) fn covered(
+    image: &Image<'_>,
+    d: &Discovery,
+    functions: &BTreeMap<u32, Function>,
+    skipped: &BTreeMap<u32, &'static str>,
+) -> BTreeMap<u32, Vec<u32>> {
+    let mut out = BTreeMap::<u32, Vec<u32>>::new();
+    let open = |id: &u32| (d.evidence.get(id)).is_none_or(|e| e.call_site.is_none());
+    let wanted: BTreeSet<u32> = skipped.keys().copied().filter(open).collect();
+    if wanted.is_empty() {
+        return out;
+    }
+    for &id in functions.keys() {
+        for at in reach(image, &d.code, vec![id]).intersection(&wanted) {
+            let list = out.entry(*at).or_default();
+            if list.len() < 4 {
+                list.push(id);
+            }
+        }
+    }
+    out
 }
 
 fn globals(

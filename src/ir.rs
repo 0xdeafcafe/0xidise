@@ -319,6 +319,30 @@ pub enum Intrinsic {
     ReadX87Control,
     /// The new word. Produces no slot.
     WriteMxcsr,
+    /// The new x87 control word as u16. Produces no slot.
+    WriteX87Control,
+    /// FNCLEX. Produces no slot.
+    ClearX87Exceptions,
+    /// FNSAVE and FRSTOR at this address. Produce no slot.
+    SaveX87,
+    RestoreX87,
+    /// The complete status word as u16, where no known comparison set it.
+    ReadX87Status,
+    /// EAX and ECX. Returns EAX, EBX, ECX or EDX by this number. The answer
+    /// never changes, so a dead one disappears.
+    Cpuid(u8),
+    /// INT with this vector. EAX, ECX and EDX go in and EAX comes back.
+    Interrupt(u8),
+    /// STI or CLI. Produces no slot.
+    SetInterrupts(bool),
+    /// WBINVD. Produces no slot.
+    FlushCaches,
+    /// PUSHFD, from the arithmetic flags in their usual bits. Returns u32.
+    ReadFlags,
+    /// POPFD. Produces no slot.
+    WriteFlags,
+    /// SGDT. The limit in the low sixteen bits, then the base, as u64.
+    DescriptorTable,
     /// The port as u16. Returns this width.
     PortRead(Type),
     /// The port as u16, then the value. Produces no slot.
@@ -338,21 +362,42 @@ pub enum AtomicKind {
 impl Intrinsic {
     pub(crate) fn operands(self) -> usize {
         match self {
-            Self::Atomic(AtomicKind::CompareExchange, _) => 3,
+            Self::Atomic(AtomicKind::CompareExchange, _) | Self::Interrupt(_) => 3,
+            Self::Cpuid(_) => 2,
             Self::Atomic(..) | Self::PortWrite => 2,
             Self::X87(
                 X87Function::Arctangent
                 | X87Function::ScaledLog2
                 | X87Function::ScaledLog2Plus1
-                | X87Function::Scale,
+                | X87Function::Scale
+                | X87Function::PartialRemainder,
             ) => 2,
-            Self::Timestamp | Self::ReadMxcsr | Self::ReadX87Control => 0,
+            Self::Timestamp
+            | Self::ReadMxcsr
+            | Self::ReadX87Control
+            | Self::ReadX87Status
+            | Self::ClearX87Exceptions
+            | Self::SetInterrupts(_)
+            | Self::DescriptorTable
+            | Self::FlushCaches => 0,
             _ => 1,
         }
     }
 
     pub(crate) fn produces_value(self) -> bool {
-        !matches!(self, Self::Breakpoint | Self::WriteMxcsr | Self::PortWrite)
+        !matches!(
+            self,
+            Self::Breakpoint
+                | Self::WriteMxcsr
+                | Self::PortWrite
+                | Self::WriteX87Control
+                | Self::ClearX87Exceptions
+                | Self::SaveX87
+                | Self::RestoreX87
+                | Self::SetInterrupts(_)
+                | Self::WriteFlags
+                | Self::FlushCaches
+        )
     }
 
     pub(crate) fn uses_machine(self) -> bool {
@@ -478,7 +523,7 @@ impl Op {
 
     fn has_effect(self) -> bool {
         if let Self::Intrinsic(op, _) = self {
-            return op != Intrinsic::X87Status;
+            return !matches!(op, Intrinsic::X87Status | Intrinsic::Cpuid(_));
         }
         matches!(
             self,
@@ -618,6 +663,20 @@ impl Block {
         Self {
             ops: vec![],
             exit: Exit::Return(value),
+        }
+    }
+
+    /// Never go on. It follows a call that is known not to return.
+    pub(crate) fn stop() -> Self {
+        Self {
+            ops: vec![],
+            exit: Exit::Loop {
+                initial: vec![],
+                body: Box::new(Self {
+                    ops: vec![],
+                    exit: Exit::Continue(vec![]),
+                }),
+            },
         }
     }
 }

@@ -517,6 +517,10 @@ impl<'r, 'm> Run<'r, 'm> {
                         F::Exp2Minus1,
                         F::Scale,
                         F::RoundToInteger,
+                        F::Exponent,
+                        F::Significand,
+                        F::PartialRemainder,
+                        F::Examine,
                     ];
                     let found = all.into_iter().find(|f| format!("{f:?}") == item);
                     return found.map_or(unknown(name), |f| Ok(Value::Function(f)));
@@ -878,6 +882,49 @@ impl<'r, 'm> Run<'r, 'm> {
                 let value = Word::new(Type::U32, n(0)?.into());
                 self.effect(Intrinsic::WriteMxcsr, &[value])
             }
+            "cpuid" => {
+                let words = [n(0)?, n(1)?].map(|w| Word::new(Type::U32, w.into()));
+                let answer = [0, 1, 2, 3].map(|r| self.effect(Intrinsic::Cpuid(r), &words));
+                Value::List(answer.to_vec().into())
+            }
+            "interrupt" => {
+                let Some(Value::Int(_, vector)) = arguments.first() else {
+                    return unknown("interrupt");
+                };
+                let vector = *vector as u8;
+                let mut words = Vec::new();
+                for v in items(1)?.iter() {
+                    let Value::Int(_, w) = v else {
+                        return unknown("interrupt");
+                    };
+                    words.push(Word::new(Type::U32, *w as u64));
+                }
+                self.effect(Intrinsic::Interrupt(vector), &words)
+            }
+            "set_interrupts" => {
+                let Some(Value::Bool(on)) = arguments.first() else {
+                    return unknown("set_interrupts");
+                };
+                self.effect(Intrinsic::SetInterrupts(*on), &[])
+            }
+            "flags_word" | "set_flags_word" | "save_x87" | "restore_x87" => {
+                let value = Word::new(Type::U32, n(0)?.into());
+                let kind = match name {
+                    "flags_word" => Intrinsic::ReadFlags,
+                    "set_flags_word" => Intrinsic::WriteFlags,
+                    "save_x87" => Intrinsic::SaveX87,
+                    _ => Intrinsic::RestoreX87,
+                };
+                self.effect(kind, &[value])
+            }
+            "descriptor_table" => self.effect(Intrinsic::DescriptorTable, &[]),
+            "flush_caches" => self.effect(Intrinsic::FlushCaches, &[]),
+            "set_x87_control" => {
+                let value = Word::new(Type::U16, n(0)?.into());
+                self.effect(Intrinsic::WriteX87Control, &[value])
+            }
+            "clear_x87_exceptions" => self.effect(Intrinsic::ClearX87Exceptions, &[]),
+            "x87_status_word" => self.effect(Intrinsic::ReadX87Status, &[]),
             "x87_control" => self.effect(Intrinsic::ReadX87Control, &[]),
             "port_read" | "port_write" => {
                 let ty = match n(1)? {

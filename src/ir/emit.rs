@@ -194,6 +194,25 @@ fn intrinsic(
         }
         Intrinsic::ReadMxcsr => format!("{host}.mxcsr()?"),
         Intrinsic::ReadX87Control => format!("{host}.x87_control()?"),
+        Intrinsic::Cpuid(n) => format!("{host}.cpuid({}, {})?[{n}]", word(0), word(1)),
+        Intrinsic::Interrupt(vector) => format!(
+            "{host}.interrupt({vector:#x}, [{}, {}, {}])?",
+            word(0),
+            word(1),
+            word(2)
+        ),
+        Intrinsic::SetInterrupts(on) => format!("{host}.set_interrupts({on})?"),
+        Intrinsic::FlushCaches => format!("{host}.flush_caches()?"),
+        Intrinsic::ReadFlags => format!("{host}.flags_word({})?", word(0)),
+        Intrinsic::WriteFlags => format!("{host}.set_flags_word({})?", word(0)),
+        Intrinsic::DescriptorTable => format!("{host}.descriptor_table()?"),
+        Intrinsic::ReadX87Status => format!("{host}.x87_status_word()?"),
+        Intrinsic::SaveX87 => format!("{host}.save_x87({})?", word(0)),
+        Intrinsic::RestoreX87 => format!("{host}.restore_x87({})?", word(0)),
+        Intrinsic::ClearX87Exceptions => format!("{host}.clear_x87_exceptions()?"),
+        Intrinsic::WriteX87Control => {
+            format!("{host}.set_x87_control({})?", get(operands[0]).text)
+        }
         Intrinsic::WriteMxcsr => format!("{host}.set_mxcsr({})?", word(0)),
         Intrinsic::PortRead(ty) => narrow(
             format!(

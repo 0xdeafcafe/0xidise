@@ -110,7 +110,12 @@ pub(super) fn lower(
     // Functions lowered as a loop over basic blocks, for want of a structured
     // form. The ones in `split` have one, but it repeats too much code.
     let mut blocks = BTreeSet::new();
+    // Functions that end at a call which never returns, for want of a form
+    // that goes on after it.
+    let mut stops = BTreeSet::new();
     let mut split = BTreeSet::new();
+    // Functions whose pushes need telling apart from register saves.
+    let mut regroup = BTreeSet::new();
     // A longer search can choose different loop headers. Keep successful
     // short walks, and replay the same limits during signature compaction.
     let mut small = *profile;
@@ -132,6 +137,8 @@ pub(super) fn lower(
     let mut abis = BTreeMap::<u32, Abi>::new();
     let mut order = Vec::new();
     let mut explicit_outputs = BTreeMap::new();
+    // x87 values that functions returning their stack pointer take and leave.
+    let mut explicit_fp = BTreeMap::<u32, (u8, u8)>::new();
     // Freeze the complete graph first. Exploring a previously blocked path
     // earlier can change which loop callees are available during discovery.
     for bridge in [false, true] {
@@ -173,6 +180,8 @@ pub(super) fn lower(
                         [true; 7],
                         settings(host_frames.contains(&id), expanded.contains(&id)),
                     );
+                    cx.stops = stops.contains(&id);
+                    cx.regroup = regroup.contains(&id);
                     cx.image = Some(image);
                     cx.states = states.as_ref();
                     cx.vectors = Some(&vectors);
@@ -282,6 +291,12 @@ pub(super) fn lower(
                         retry = cx
                             .loop_cleanup
                             .map(|(pc, n)| (BTreeMap::from([(pc, n)]), "loop"));
+                    }
+                    // The code after a call that never returns can belong to
+                    // another function, with another frame.
+                    if result.is_err() && cx.passed_stop && cx.missing.is_none() && stops.insert(id)
+                    {
+                        continue;
                     }
                     if result.is_err() && retry.is_none() && !cx.site_cleanups.is_empty() {
                         retry = Some((std::mem::take(&mut cx.site_cleanups), "paths"));
@@ -471,6 +486,8 @@ pub(super) fn lower(
                             [true; 7],
                             settings(host_frames.contains(&id), true),
                         );
+                        other.stops = cx.stops;
+                        other.regroup = cx.regroup;
                         other.image = cx.image;
                         other.states = cx.states;
                         other.vectors = cx.vectors;
@@ -498,6 +515,17 @@ pub(super) fn lower(
                             cx = other;
                             result = Ok(g);
                         }
+                    }
+                    if result.as_ref().is_err_and(|reason| unbalanced(reason))
+                        && !cx.indirect_sites.is_empty()
+                        && cx.missing.is_none()
+                        && blocks.contains(&id)
+                        && regroup.insert(id)
+                    {
+                        // Some of the pushes were register saves. Count again.
+                        let row = sites.entry(id).or_default();
+                        row.retain(|&pc, _| batch.cleanup_sources.remove(&(id, pc)).is_none());
+                        continue;
                     }
                     match result {
                         Ok(f) => {
@@ -607,10 +635,13 @@ pub(super) fn lower(
             expanded.insert(id);
             host_frames.remove(&id);
             let mut local = BTreeMap::new();
+            let mut fresh = false;
             // Each retry resolves at least one more call.
             for _ in 0..64 {
                 let states = recovery.states.get(&id).cloned();
                 let mut cx = Context::new(&abis, [true; 7], profile);
+                cx.stops = stops.contains(&id);
+                cx.regroup = regroup.contains(&id);
                 cx.states = states.as_ref();
                 cx.image = Some(image);
                 cx.host_sites = Some(&local);
@@ -622,6 +653,7 @@ pub(super) fn lower(
                 cx.vectors = Some(&vectors);
                 cx.blocks = true;
                 cx.explicit_stack = true;
+                cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
                 let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
                     ir::checked_inputs(&f, None)
                         .map(|_| f)
@@ -637,6 +669,7 @@ pub(super) fn lower(
                         outputs[0] = true;
                         batch.functions.insert(id, f);
                         batch.stack_results.insert(id);
+                        explicit_fp.insert(id, cx.fp_contract);
                         batch.skipped.remove(&id);
                         batch.blocked_at.remove(&id);
                         batch.cleanup_sources.retain(|(caller, _), _| *caller != id);
@@ -652,9 +685,18 @@ pub(super) fn lower(
                         order.push(id);
                         sites.insert(id, local);
                     }
+                    Err(_) if cx.passed_stop && stops.insert(id) => continue,
                     Err(_) if !cx.site_cleanups.is_empty() => {
                         let found = std::mem::take(&mut cx.site_cleanups);
                         local.extend(found);
+                        continue;
+                    }
+                    Err(reason)
+                        if unbalanced(reason)
+                            && !cx.indirect_sites.is_empty()
+                            && regroup.insert(id) =>
+                    {
+                        local.clear();
                         continue;
                     }
                     Err(reason) => {
@@ -682,6 +724,12 @@ pub(super) fn lower(
                                 continue;
                             }
                             _ => {}
+                        }
+                        // The x87 contracts tried before belong to another form.
+                        if reason.contains("x87") && !std::mem::replace(&mut fresh, true) {
+                            recovery.restart(id);
+                            local.clear();
+                            continue;
                         }
                         batch.skipped.insert(id, reason);
                     }
@@ -750,6 +798,9 @@ pub(super) fn lower(
             );
             extra.extend_from_slice(&["st0", "st1"][..usize::from(abi.fp_contract.1)]);
         }
+        if let Some(&(_, count)) = explicit_fp.get(&id) {
+            extra.extend_from_slice(&["st0", "st1"][..usize::from(count)]);
+        }
         if explicit_outputs.contains_key(&id) {
             extra.push("esp");
         }
@@ -764,9 +815,13 @@ pub(super) fn lower(
                 needed[id],
                 settings(host_frames.contains(id), expanded.contains(id)),
             );
+            cx.stops = stops.contains(id);
             cx.blocks = blocks.contains(id);
             cx.explicit_stack = explicit_outputs.contains_key(id);
             cx.host_sites = sites.get(id);
+            if let Some(&contract) = explicit_fp.get(id) {
+                cx.fp_contract = contract;
+            }
             if let Some(abi) = abis.get(id) {
                 cx.fp_contract = abi.fp_contract;
                 cx.xmm_outputs = abi.xmm_outputs;
@@ -799,6 +854,7 @@ pub(super) fn lower(
         if (!blocks.contains(id) || split.contains(id)) && replay::TALLY.lock().unwrap().is_some() {
             // Give the block form the same contracts, then compare the two.
             let mut other = Context::new(&abis, needed[id], profile);
+            other.stops = cx.stops;
             other.host_sites = cx.host_sites;
             other.fp_contract = cx.fp_contract;
             other.xmm_outputs = cx.xmm_outputs;
@@ -1010,6 +1066,16 @@ fn check_stack(f: &mut Function, abis: &BTreeMap<u32, Abi>, profile: &Profile) -
     Err(e)
 }
 
+// Refusals that a different argument count at some call could cure.
+fn unbalanced(reason: &str) -> bool {
+    matches!(
+        reason,
+        "cannot establish entry stack pointer at return"
+            | "ambiguous indirect cleanup"
+            | "inconsistent callee cleanup"
+    )
+}
+
 // Refusals that depend on how paths are split, not on what they execute.
 fn structural(reason: &str) -> bool {
     matches!(
@@ -1198,6 +1264,16 @@ fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Op
             {
                 return None;
             }
+        } else if i.code() == Code::Int_imm8 && i.immediate8() == 0x2d {
+            // The kernel resumes after the INT3 that follows.
+            let trap = switch::decode(image, i.next_ip32())?;
+            let skip = trap.code() == Code::Int3;
+            work.push(if skip { trap.next_ip32() } else { trap.ip32() });
+        } else if profile.analysis.partial_cleanup
+            && i.code() == Code::Int3
+            && (d.entries.contains(&i.next_ip32()) || !d.code.contains_key(&i.next_ip32()))
+        {
+            // Another function starts here, or nothing does. No path goes on.
         } else if matches!(
             i.flow_control(),
             FlowControl::Next
@@ -1207,8 +1283,7 @@ fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Op
         ) {
             work.push(i.next_ip32());
         } else if profile.analysis.partial_cleanup
-            && (i.flow_control() == FlowControl::Exception
-                || matches!(i.code(), Code::Int3 | Code::Hlt))
+            && (i.flow_control() == FlowControl::Exception || i.code() == Code::Hlt)
         {
             // This path never returns, so it needs no cleanup.
         } else if i.code() == Code::Jmp_ptr1632 {

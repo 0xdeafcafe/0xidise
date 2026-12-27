@@ -76,6 +76,8 @@ struct Facts {
     cleanup: Cleanup,
     /// Calls that may have discarded each XMM register, and the last call.
     lost: [Loss; 8],
+    waiting: u16,
+    saved: u8,
     fp_call: u32,
 }
 
@@ -118,10 +120,10 @@ fn reads_flags(cx: &Context<'_>, code: &BTreeMap<u32, Instruction>, mut pc: u32)
             pc = i.next_ip32();
             continue;
         }
-        if i.rflags_read() & !iced_x86::RflagsBits::DF != 0 {
+        if super::reads_flags(&i) {
             return true;
         }
-        if i.rflags_modified() != 0
+        if changes_flags(&i)
             || matches!(
                 i.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
@@ -548,6 +550,8 @@ impl Analysis<'_> {
         state.direction = facts.direction;
         state.volatile = facts.volatile;
         state.lost = facts.lost;
+        state.waiting = facts.waiting;
+        state.saved = facts.saved;
         state.fp_call = facts.fp_call;
         state.fp = facts.fp.carried(slots.fp);
         let mut b = Builder { state, ops: vec![] };
@@ -676,6 +680,8 @@ impl Analysis<'_> {
                 pointer: Some(pointer),
                 ..
             } => self.returned(*pointer, &scope, cx),
+            // Control stays here for ever.
+            Exit::Loop { initial, .. } if initial.is_empty() => Ok(()),
             _ => Err("cycle"),
         }
     }
@@ -727,6 +733,8 @@ impl Analysis<'_> {
             volatile: state.volatile,
             cleanup: scope.cleanup,
             lost: state.lost,
+            waiting: state.waiting,
+            saved: state.saved,
             fp_call: state.fp_call,
         }
     }
@@ -769,16 +777,71 @@ fn propose(cx: &mut Context<'_>, cleanup: Cleanup, deficit: Option<i32>) -> bool
     if cleanup == Cleanup::Known {
         return false;
     }
-    let sites: Vec<_> = cx
-        .pushed
-        .iter()
-        .filter(|&(&pc, &n)| {
-            n != 0 && n != u16::MAX && unresolved(cx, pc) && !caller_cleans(cx, pc)
-        })
-        .map(|(&pc, &n)| (pc, n))
+    let groups: Vec<_> = (cx.indirect_sites.keys())
+        .filter(|&&pc| unresolved(cx, pc) && !caller_cleans(cx, pc))
+        .map(|&pc| (pc, grouped(cx, pc)))
         .collect();
+    if cx.regroup && groups.iter().any(|(_, n)| n.is_none()) {
+        // One unknown group leaves the others a guess.
+        return false;
+    }
+    let sites = (groups.into_iter()).filter_map(|(pc, n)| Some((pc, n.filter(|&n| n != 0)?)));
     cx.site_cleanups.extend(sites);
     !cx.site_cleanups.is_empty()
+}
+
+/// Bytes of arguments at a call, if every path to it agrees.
+fn grouped(cx: &Context<'_>, pc: u32) -> Option<u16> {
+    if !cx.regroup {
+        return cx.pushed.get(&pc).copied().filter(|&n| n != u16::MAX);
+    }
+    let n = cx.carried.get(&pc).copied().filter(|&n| n != u16::MAX)?;
+    if n == 0 {
+        // Arguments can also have been pushed long before. A method call
+        // passes its object in ECX, so an empty group is plausible there.
+        let call = switch::decode(cx.image?, pc)?;
+        return (call.op0_kind() == OpKind::Memory && call.memory_base() != Register::None)
+            .then_some(0);
+    }
+    if discards(cx, pc, n) {
+        return Some(0);
+    }
+    n.checked_sub(cx.owed.get(&pc).copied().unwrap_or(0))
+}
+
+/// The caller removes exactly these arguments a few instructions after the
+/// call, perhaps together
+/// with those of the next direct calls. Directly before a return it would be
+/// the end of the frame instead.
+fn discards(cx: &Context<'_>, pc: u32, bytes: u16) -> bool {
+    let next = |at| switch::decode(cx.image?, at);
+    let Some(call) = next(pc) else { return false };
+    let mut at = call.next_ip32();
+    let mut waiting = u32::from(bytes);
+    for _ in 0..12 {
+        let Some(i) = next(at) else { return false };
+        at = i.next_ip32();
+        if i.mnemonic() == M::Add && i.op0_register() == Register::ESP {
+            return i.op1_kind() != OpKind::Register
+                && i.immediate(1) == u64::from(waiting)
+                && next(at).is_some_and(|i| {
+                    i.mnemonic() != M::Pop && i.flow_control() != FlowControl::Return
+                });
+        }
+        if i.code() == Code::Call_rel32_32 {
+            let left = (cx.known_cleanup(i.ip32(), i.near_branch32()))
+                .and_then(|n| waiting.checked_sub(n.into()));
+            let Some(left) = left else { return false };
+            waiting = left;
+        } else if i.flow_control() != FlowControl::Next {
+            return false;
+        } else if i.mnemonic() == M::Push && i.stack_pointer_increment() == -4 {
+            waiting += 4;
+        } else if i.stack_pointer_increment() != 0 {
+            return false;
+        }
+    }
+    false
 }
 
 impl Facts {
@@ -801,6 +864,16 @@ impl Facts {
         for (a, &b) in self.regs.iter_mut().zip(&other.regs) {
             *a = a.meet(b);
         }
+        // Any one of the calls that lost a value will do. The next lift checks
+        // every path.
+        let gone = |f: &Self, r: usize| f.lanes[4 * r..][..4].contains(&Lane::Unknown);
+        for r in 0..8 {
+            self.lost[r] = match (gone(self, r), gone(other, r)) {
+                (true, false) => self.lost[r],
+                (false, true) => other.lost[r],
+                _ => self.lost[r].max(other.lost[r]),
+            };
+        }
         for (a, &b) in self.lanes.iter_mut().zip(&other.lanes) {
             *a = a.meet(b);
         }
@@ -812,11 +885,11 @@ impl Facts {
             self.direction = Direction::Unknown;
         }
         self.volatile |= other.volatile;
-        // Any one of the calls will do. The next lift checks every path.
-        for (a, &b) in self.lost.iter_mut().zip(&other.lost) {
-            *a = (*a).max(b);
-        }
         self.fp_call = self.fp_call.max(other.fp_call);
+        if self.waiting != other.waiting {
+            self.waiting = u16::MAX;
+        }
+        self.saved &= other.saved;
         if self.cleanup != other.cleanup {
             self.cleanup = Cleanup::Ambiguous;
         }
@@ -995,6 +1068,8 @@ pub(super) fn lower(
             // Only the final block set decides how arguments were grouped.
             cx.pushed.clear();
             cx.push_starts.clear();
+            cx.carried.clear();
+            cx.owed.clear();
             continue;
         };
         let edges = analysis.edges(head, cx)?;
@@ -1025,10 +1100,10 @@ pub(super) fn lower(
             if !unresolved(cx, pc) || caller_cleans(cx, pc) {
                 continue;
             }
-            match cx.pushed.get(&pc) {
+            match grouped(cx, pc) {
                 Some(0) => {}
-                Some(&n) if n != u16::MAX => found.push((pc, n)),
-                _ => return Err("ambiguous indirect cleanup"),
+                Some(n) => found.push((pc, n)),
+                None => return Err("ambiguous indirect cleanup"),
             }
         }
         if !found.is_empty() {

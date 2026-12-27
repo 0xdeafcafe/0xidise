@@ -20,6 +20,15 @@ pub enum X87Function {
     Scale,
     /// FRNDINT, using the current rounding control.
     RoundToInteger,
+    /// The two results of FXTRACT: the unbiased exponent as a number, and the
+    /// operand scaled into [1, 2). Zero gives minus infinity and zero.
+    Exponent,
+    Significand,
+    /// One FPREM step on ST(0) and ST(1). The next status word reports the
+    /// condition bits it sets.
+    PartialRemainder,
+    /// FXAM. Returns the operand. The next status word reports its class.
+    Examine,
 }
 
 /// Processor operations that guest memory and registers don't determine.
@@ -51,12 +60,60 @@ pub trait Machine: Memory {
     /// FNSTCW.
     fn x87_control(&mut self) -> Result<u16, Self::Error>;
 
+    /// FLDCW. Generated arithmetic assumes the exported x87 profile, so return
+    /// an error if this value selects another precision, rounding or mask.
+    fn set_x87_control(&mut self, value: u16) -> Result<(), Self::Error>;
+
+    /// FNCLEX.
+    fn clear_x87_exceptions(&mut self) -> Result<(), Self::Error>;
+
+    /// FNSAVE. Write the 108-byte state at this address, then initialise the
+    /// x87 state. Generated code keeps the register stack itself and only asks
+    /// while the function has nothing on it.
+    fn save_x87(&mut self, address: u32) -> Result<(), Self::Error>;
+
+    /// FRSTOR. Read the 108-byte state at this address. Return an error if it
+    /// selects a different mode or fills the register stack.
+    fn restore_x87(&mut self, address: u32) -> Result<(), Self::Error>;
+
+    /// The word FNSTSW would store when no comparison in this function set
+    /// C0, C2 and C3. Generated code doesn't report its own comparisons. Right
+    /// after [X87Function::PartialRemainder] or [X87Function::Examine] they are the
+    /// ones that operation set.
+    fn x87_status_word(&mut self) -> Result<u16, Self::Error>;
+
     /// STMXCSR.
     fn mxcsr(&mut self) -> Result<u32, Self::Error>;
 
     /// LDMXCSR. Generated arithmetic assumes the exported SSE profile.
     /// Return an error if this value selects a different mode.
     fn set_mxcsr(&mut self, value: u32) -> Result<(), Self::Error>;
+
+    /// CPUID with EAX and ECX. Returns EAX, EBX, ECX and EDX. Generated code
+    /// asks once for each register, so the answer must not change.
+    fn cpuid(&mut self, leaf: u32, subleaf: u32) -> Result<[u32; 4], Self::Error>;
+
+    /// INT with this vector. Takes EAX, ECX and EDX and returns EAX. The
+    /// service must keep the other registers. Execution resumes after the
+    /// instruction, or for 2Dh after the INT3 that follows it.
+    fn interrupt(&mut self, vector: u8, registers: [u32; 3]) -> Result<u32, Self::Error>;
+
+    /// STI and CLI.
+    fn set_interrupts(&mut self, enabled: bool) -> Result<(), Self::Error>;
+
+    /// WBINVD.
+    fn flush_caches(&mut self) -> Result<(), Self::Error>;
+
+    /// The word PUSHFD stores. `arithmetic` holds CF, PF, AF, ZF, SF and OF in
+    /// their usual bits. Every other bit belongs to the processor.
+    fn flags_word(&mut self, arithmetic: u32) -> Result<u32, Self::Error>;
+
+    /// POPFD. The caller tracks the arithmetic flags itself. Return an error
+    /// if this value sets the direction flag, or a mode it cannot run in.
+    fn set_flags_word(&mut self, value: u32) -> Result<(), Self::Error>;
+
+    /// SGDT. The limit is in the low sixteen bits and the base above it.
+    fn descriptor_table(&mut self) -> Result<u64, Self::Error>;
 
     /// IN and OUT. Width is 1, 2 or 4 bytes.
     fn port_read(&mut self, port: u16, width: u8) -> Result<u32, Self::Error>;
