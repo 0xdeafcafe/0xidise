@@ -1,5 +1,8 @@
 //! Close the direct call graph before handing it to the IR linker.
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
+mod demand;
+mod refused;
+mod unreached;
 mod depths;
 mod equations;
 mod recover;
@@ -92,6 +95,14 @@ pub(super) fn lower(
             // Ordered by address, so the final insertion is the last possible latch.
             headers.insert(i.near_branch32(), i.ip32());
         }
+    }
+    if let Ok(path) = std::env::var("OX_UNREACHED") {
+        let read = |name: &str| -> BTreeSet<u32> {
+            let text = std::fs::read_to_string(std::env::var(name).unwrap()).unwrap();
+            text.lines().map(|l| u32::from_str_radix(l, 16).unwrap()).collect()
+        };
+        unreached::report(d, image, &read("OX_ONLY"), &read("OX_WANTED"), &path);
+        std::process::exit(0);
     }
     let vectors = lift::xmm_input::consumed(&d.entries, &d.code);
     let mut batch = Batch::default();
@@ -1006,6 +1017,21 @@ pub(super) fn lower(
     let pinned = if trim { &none } else { &every };
     // A register that comes back unchanged is no result, whoever calls.
     same.retain(|id, _| batch.outside.contains(id));
+    if std::env::var("OX_DEMAND").is_ok() {
+        let mut uses = BTreeMap::new();
+        let mut work: Vec<u32> = batch.skipped.iter().filter(|(_, why)| **why != INTERIOR).map(|(&id, _)| id).collect();
+        for f in batch.functions.values() {
+            refused::targets(&f.body, &mut work);
+        }
+        while let Some(id) = work.pop() {
+            if batch.functions.contains_key(&id) || uses.contains_key(&id) { continue }
+            let u = refused::uses(d, image, id);
+            work.extend(u.calls.iter().filter_map(|c| c.0));
+            uses.insert(id, u);
+        }
+        demand::report(&batch, &uses);
+        std::process::exit(0);
+    }
     drop_results(&mut batch, profile, pinned, false, &same)?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
