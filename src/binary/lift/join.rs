@@ -58,15 +58,16 @@ fn trace(code: &CodeMap, mut pc: u32, path: &BTreeSet<u32>, cx: &Context<'_>) ->
     trace
 }
 
-// If either arm clobbers flags, discard them only where the next consumer
+// If either arm clobbers conditions, discard them only where the next consumer
 // cannot observe the old condition. Ordinary lowering still checks each use.
-fn flags_dead(code: &CodeMap, mut pc: u32) -> bool {
+fn conditions_dead(code: &CodeMap, mut pc: u32, mut open: Conditions) -> bool {
     for _ in 0..16 {
         let Some(i) = code.get(&pc) else { return false };
-        if reads_flags(i) {
+        if open.read_by(i) {
             return false;
         }
-        if changes_flags(i)
+        open = open.after(i);
+        if open == Conditions::NONE
             || matches!(
                 i.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
@@ -222,10 +223,15 @@ impl State {
                 return None;
             }
         }
-        if visited.iter().any(|at| changes_flags(&code[at])) {
-            if !flags_dead(code, pc) {
-                return None;
-            }
+        let changed = visited.iter().map(|at| Conditions::changed(&code[at]));
+        let changed = changed.fold(Conditions::NONE, |a, b| Conditions {
+            flags: a.flags || b.flags,
+            status: a.status || b.status,
+        });
+        if changed != Conditions::NONE && !conditions_dead(code, pc, changed) {
+            return None;
+        }
+        if changed.flags {
             self.flags = None;
         }
         let outer = self.next;

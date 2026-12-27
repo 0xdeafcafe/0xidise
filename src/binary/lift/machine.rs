@@ -114,6 +114,7 @@ pub(super) struct Machine {
 }
 
 fn reads_flags(cx: &Context<'_>, code: &BTreeMap<u32, Instruction>, mut pc: u32) -> bool {
+    let mut open = Conditions::BOTH;
     for _ in 0..32 {
         let Some(i) = fetch(cx, code, pc) else {
             return false;
@@ -123,10 +124,11 @@ fn reads_flags(cx: &Context<'_>, code: &BTreeMap<u32, Instruction>, mut pc: u32)
             pc = i.next_ip32();
             continue;
         }
-        if super::reads_flags(&i) {
+        if open.read_by(&i) {
             return true;
         }
-        if changes_flags(&i)
+        open = open.after(&i);
+        if open == Conditions::NONE
             || matches!(
                 i.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return
@@ -830,11 +832,12 @@ fn grouped(cx: &Context<'_>, pc: u32) -> Option<u16> {
     }
     let n = cx.carried.get(&pc).copied().filter(|&n| n != u16::MAX)?;
     if n == 0 {
-        // Arguments can also have been pushed long before. A method call
-        // passes its object in ECX, so an empty group is plausible there.
+        // Arguments can also have been pushed long before. An empty group is
+        // plausible for a method call, which passes its object in ECX, and
+        // for a direct call, but not for a bare function pointer.
         let call = switch::decode(cx.image?, pc)?;
-        return (call.op0_kind() == OpKind::Memory && call.memory_base() != Register::None)
-            .then_some(0);
+        let method = call.op0_kind() == OpKind::Memory && call.memory_base() != Register::None;
+        return (method || call.code() == Code::Call_rel32_32).then_some(0);
     }
     if discards(cx, pc, n) {
         return Some(0);
