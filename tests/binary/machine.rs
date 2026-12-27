@@ -741,3 +741,46 @@ fn main(){
         &(t.source_with_hooks() + RAM + &main),
     );
 }
+
+#[test]
+fn a_function_entered_by_address_keeps_a_lane_that_no_target_writes() {
+    use oxidise::binary::{Profile, translate_with_profile};
+    // test ecx,ecx; jne calls; xorps xmm0,xmm0; ret
+    // calls: call [esi]; test eax,eax; jne over; call [esi]; over: call [esi]; ret
+    // A table names it and its own code writes XMM0, so it returns that lane.
+    let code = [
+        0x85, 0xc9, 0x75, 4, 0x0f, 0x57, 0xc0, 0xc3, //
+        0xff, 0x16, 0x85, 0xc0, 0x75, 2, 0xff, 0x16, 0xff, 0x16, 0xc3,
+    ];
+    let mut image = fixture(&[0x1000]);
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    let t = translate_with_profile(&image, &Profile::from_toml(BRIDGED).unwrap()).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    let names = &t.extra_registers[&0x1000];
+    let at = 1 + names.iter().position(|name| *name == "xmm0_0").unwrap();
+    let main = r#"
+fn main(){
+    for answer in [0u32,1] {
+        let mut h=Hooks::with_log(Ram::default(),Vec::new());
+        h.memory.data.insert(0x60,0x4455);
+        h.bind_guest_state(0x4455,0,move |_,call,state|{
+            let xmm=state.xmm.as_ref().unwrap();
+            assert_eq!((xmm.present&1,xmm.words[0][0]),(1,40));
+            let mut registers=call.registers;
+            registers.eax=answer;
+            Ok(registers)
+        });
+        assert_eq!(ROOT(1,2,3,4,0x100,6,0x60,8,LANES,&mut h).unwrap().AT,40);
+    }
+}"#
+    .replace("ROOT", &t.graph.functions[&0x1000].symbol)
+    .replace(
+        "LANES",
+        &(40..72)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+    .replace("AT", &at.to_string());
+    common::compile_and_run("lane-by-address", &(t.source_with_hooks() + RAM + &main));
+}
