@@ -1007,7 +1007,12 @@ pub(super) fn lower(
         }
         return Ok(batch);
     }
-    let same = restored(&batch);
+    let mut same = restored(&batch);
+    let exposed = match profile.analysis.return_saved {
+        true => exposed(&batch),
+        false => BTreeSet::new(),
+    };
+    same.retain(|id, _| !exposed.contains(id));
     saves::reuse(&mut batch.functions, &same);
     let same: Restored = (same.into_iter())
         .map(|(id, same)| {
@@ -1025,7 +1030,7 @@ pub(super) fn lower(
     let pinned = if trim { &none } else { &every };
     // A register that comes back unchanged is no result, whoever calls.
     drop_results(&mut batch, profile, pinned, false, &same)?;
-    batch.results = results::report(d, image, &batch, &bodies, &same);
+    batch.results = results::report(d, image, &batch, &bodies, &same, &exposed);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch, &traffic));
     batch.lane_access = lanes::report(&traffic);
     Ok(batch)
@@ -1096,6 +1101,21 @@ fn restored(batch: &Batch) -> saves::Same {
         }
     }
     out.retain(|id, _| batch.extra_registers.contains_key(id));
+    out
+}
+
+/// Functions that code outside this graph can enter, and everything they call.
+/// A caller's own word for a saved register would rest on the proof of a callee.
+fn exposed(batch: &Batch) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    let mut work: Vec<u32> = batch.outside.iter().copied().collect();
+    while let Some(id) = work.pop() {
+        if let Some(f) = batch.functions.get(&id)
+            && out.insert(id)
+        {
+            super::regions::callees(&f.body, &batch.functions, &mut work);
+        }
+    }
     out
 }
 

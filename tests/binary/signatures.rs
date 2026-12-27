@@ -54,8 +54,8 @@ fn translate_with(rows: &str) -> Translation {
     .unwrap()
 }
 
-const PLAIN: u64 = 0xb37d_40e7_5ad6_8aad;
-const LEARNED: u64 = 0xeae5_69aa_16ab_d3ed;
+const PLAIN: u64 = 0xbedd_7c06_1377_00a8;
+const LEARNED: u64 = 0x8609_d27a_936e_6ae8;
 
 const BUS: &str = r#"
 #[derive(Default, Clone, PartialEq, Debug)]
@@ -250,7 +250,7 @@ fn digest(dir: &std::path::Path, root: &std::path::Path, hash: &mut u64) {
 fn without_signatures_an_export_is_unchanged() {
     // Digests of the exports written without signatures. Update
     // them only with a deliberate change to the tool's own recovery.
-    // Last updated for abi.tsv, abi-calls.tsv, their lines in README.md and narrow_lanes.
+    // Last updated for abi.tsv, abi-calls.tsv, their lines in README.md, narrow_lanes and return_saved.
     for (config, expected) in [
         ("", PLAIN),
         ("[analysis]\nstructural_recovery=true", LEARNED),

@@ -88,6 +88,9 @@ pub struct Analysis {
     /// Pass and take back only the XMM lanes that a directly called function
     /// can read and write, if everything it reaches is known.
     pub narrow_lanes: bool,
+    /// Return the saved registers of functions that unknown code can call, read
+    /// from their stack slots, instead of proving that they come back unchanged.
+    pub return_saved: bool,
     /// Group related functions using the bundled island classifier.
     pub learned_islands: bool,
     /// Recover bounded indirect branches with a runtime destination check.
@@ -135,6 +138,7 @@ impl Default for Analysis {
             early_exits: false,
             name_by_rule: false,
             narrow_lanes: false,
+            return_saved: false,
             learned_islands: true,
             jump_tables: true,
             stack_helpers: true,

@@ -120,6 +120,7 @@ pub(super) fn report(
     batch: &Batch,
     bodies: &BTreeMap<u32, Body>,
     restored: &BTreeMap<u32, BTreeSet<&'static str>>,
+    exposed: &BTreeSet<u32>,
 ) -> String {
     let callers = callers(batch);
     let open: BTreeSet<u32> = (batch.indirect_sites.iter())
@@ -135,7 +136,11 @@ pub(super) fn report(
             let same = restored.get(&id).is_some_and(|r| r.contains(name));
             let (status, count) = if name == "eax" || names.contains(&name) {
                 ("returned", None)
-            } else if !body.changed.contains(name) && !written.contains(name) {
+            } else if !body.changed.contains(name)
+                && (!written.contains(name) || exposed.contains(&id))
+            {
+                // An exposed function has no proof that rests on a stack slot,
+                // so the lifted code itself hands the entry value back.
                 ("unchanged", None)
             } else if !body.changed.contains(name) || same {
                 ("restored", None)

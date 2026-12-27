@@ -966,3 +966,45 @@ fn the_abi_tables_describe_the_emitted_signatures_and_calls() {
     assert_eq!((row[9], row[10]), ("00000000", "00010000"));
     assert_eq!((row[11], row[12]), ("yes", "1"));
 }
+
+#[test]
+fn a_function_entered_by_address_can_return_its_saved_registers() {
+    // 1000: call 1020; ret. 1020: push esi; mov esi,1; call [eax]; pop esi; ret
+    let mut image = fixture(&[0x1000, 0x1020]);
+    image[0x100..0x106].copy_from_slice(&[0xe8, 27, 0, 0, 0, 0xc3]);
+    let method = [0x56, 0xbe, 1, 0, 0, 0, 0xff, 0x10, 0x5e, 0xc3];
+    image[0x120..0x120 + method.len()].copy_from_slice(&method);
+    let key = "return_saved=true";
+    let profile = Profile::from_toml(&format!("{OPT_IN}\n{key}")).unwrap();
+    let t = translate_with_profile(&image, &profile).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert!(!t.results.contains("restored\t\t\n"), "{}", t.results);
+    // The host changes the saved word, and both functions report it.
+    for id in [0x1000, 0x1020] {
+        let names = &t.extra_registers[&id];
+        let at = 1 + names.iter().position(|name| *name == "esi").unwrap();
+        let f = &t.graph.functions[&id];
+        let values = ["0x40", "2", "3", "4", "0x100", "6", "7", "8"];
+        let args: Vec<_> = f.used_inputs.iter().map(|&n| values[n]).collect();
+        let slot = if id == 0x1000 { "0xf8" } else { "0xfc" };
+        let main = r#"
+fn main(){
+    let mut h=Hooks::with_log(machine::Ram::default(),Vec::new());
+    h.memory.data.insert(0x40,0x4455);
+    h.bind_guest(0x4455,0,|memory,call|{
+        memory.data.insert(SLOT,99);
+        Ok(call.registers)
+    });
+    assert_eq!(ROOT(ARGS,&mut h).unwrap().AT,99);
+}"#
+        .replace("machine::", "")
+        .replace("ROOT", &f.symbol)
+        .replace("ARGS", &args.join(","))
+        .replace("SLOT", slot)
+        .replace("AT", &at.to_string());
+        common::compile_and_run(
+            "saved-by-address",
+            &(t.source_with_hooks() + machine::RAM + &main),
+        );
+    }
+}

@@ -96,14 +96,17 @@ pub(super) fn report(batch: &Batch, written: &BTreeMap<u32, Written>) -> String 
     for (id, w) in written {
         let names = (batch.extra_registers.get(id)).map_or(&[][..], Vec::as_slice);
         for (n, name) in XMM_LANES.iter().enumerate() {
-            let changed = w.lanes & (1 << n) != 0;
+            let own = w.lanes & (1 << n) != 0;
             let (status, count) = if names.contains(name) {
                 ("returned", String::new())
-            } else if !changed && !w.host {
+            } else if !own && !w.host {
                 ("unchanged", String::new())
             } else if !batch.outside.contains(id) {
                 let count = callers.get(id).copied().unwrap_or(0);
                 ("dropped_all_callers_known", count.to_string())
+            } else if !own {
+                // Nothing on this side touches it, so the host has it.
+                ("host", String::new())
             } else {
                 ("unproven", String::new())
             };
