@@ -4,6 +4,7 @@ mod exits;
 mod flat;
 mod nest;
 mod plain;
+mod settle;
 mod structured;
 use super::{validate::Plan, *};
 use std::collections::BTreeMap;
@@ -2497,6 +2498,12 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     if plan.early_exits
         && !plan.nested
         && let Some((text, _)) = exits::apply(&source)
+    {
+        source = text;
+    }
+    if plan.early_exits
+        && !plan.nested
+        && let Some(text) = settle::apply(&source)
     {
         source = text;
     }
