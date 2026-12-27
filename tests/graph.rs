@@ -830,3 +830,47 @@ fn the_export_checks_same_signature_miswires_and_repeated_calls() {
     assert!(!broken.exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Both arms end in the same call. It is written once, listed once and linked.
+#[test]
+fn a_call_that_two_arms_end_in_is_listed_once() {
+    let store = |value: u32| Op::Store {
+        address: Slot(0),
+        value: value.into(),
+    };
+    let ending = |ops: Vec<Op>| Block {
+        ops,
+        exit: tail(2u32),
+    };
+    let build = |mut linker: Linker| {
+        linker
+            .link_from([1], |id| {
+                let f = match id {
+                    1 => node(
+                        vec![Op::Binary(Eq, Slot(0), 7u32.into())],
+                        Exit::Branch {
+                            condition: Slot(1),
+                            yes: Box::new(ending(vec![store(1)])),
+                            no: Box::new(ending(vec![store(2), store(3)])),
+                        },
+                    ),
+                    _ => node(
+                        vec![store(4), Op::Binary(Add, Slot(0), 1u32.into())],
+                        Exit::Return(Slot(1)),
+                    ),
+                };
+                Ok(Some((f, None)))
+            })
+            .unwrap()
+    };
+    let plain = build(Linker::default());
+    assert_eq!(plain.functions[&1].linked_targets, [2, 2]);
+    let graph = build(Linker::default().with_early_exits());
+    let f = &graph.functions[&1];
+    assert_eq!(f.linked_targets, [2], "{}", f.source);
+    assert_eq!(f.source.matches("::sub_").count(), 1, "{}", f.source);
+    let dir = std::env::temp_dir().join(format!("oxidise-one-call-{}", std::process::id()));
+    graph.write_project(&dir).unwrap();
+    assert_eq!(oxidise::ir::check_project(&dir).unwrap().functions, 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}

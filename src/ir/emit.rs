@@ -1,9 +1,11 @@
+mod ends;
 mod epilogue;
 mod exits;
 mod flat;
 mod nest;
 mod structured;
 use super::{validate::Plan, *};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 impl Type {
@@ -778,11 +780,11 @@ fn join(
 // Keep any address that is still live outside the group, including child arms.
 #[derive(Default)]
 struct Compact {
-    clears: std::collections::BTreeMap<usize, Option<(Value, usize, usize)>>,
+    clears: BTreeMap<usize, Option<(Value, usize, usize)>>,
     hidden: std::collections::BTreeSet<usize>,
     handles: std::collections::BTreeSet<usize>,
-    table_slots: std::collections::BTreeMap<usize, Option<String>>,
-    locals: std::collections::BTreeMap<usize, (usize, u32)>,
+    table_slots: BTreeMap<usize, Option<String>>,
+    locals: BTreeMap<usize, (usize, u32)>,
 }
 
 impl Compact {
@@ -852,7 +854,7 @@ fn compact(
     body: &Block,
     plan: &Plan,
     outer: usize,
-    indices: &std::collections::BTreeMap<usize, handles::Action>,
+    indices: &BTreeMap<usize, handles::Action>,
 ) -> Compact {
     let mut result = Compact::default();
     if !plan.structure {
@@ -1075,7 +1077,7 @@ fn block(
         let n = plan.frame.as_ref()?.argument(address, ty.bits() / 8)?;
         plan.contract.as_ref()?.stack_word(n)
     };
-    let addresses: std::collections::BTreeMap<_, _> = plan
+    let addresses: BTreeMap<_, _> = plan
         .labels
         .iter()
         .filter_map(|(index, label)| {
@@ -2470,6 +2472,15 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             contracts::tidy(source, &bindings)
         );
     }
+    let mut merged = None;
+    if plan.early_exits
+        && !plan.nested
+        && let Some((text, _)) = ends::apply(&source)
+    {
+        merged = Some(std::mem::replace(&mut source, text));
+    }
+    // Only the calls that this step wrote once leave the list below.
+    let written = merged.is_some().then(|| source.clone());
     if !plan.nested
         && let Some((text, _)) = flat::apply(&source)
     {
@@ -2481,21 +2492,29 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     {
         source = text;
     }
-    fn collect(plan: &Plan, targets: &mut Vec<u32>) {
+    fn collect(plan: &Plan, targets: &mut Vec<u32>, paths: &mut BTreeMap<u32, String>) {
         if let Some(link) = &plan.link {
-            targets.push(link.target)
+            targets.push(link.target);
+            let from = if link.from_module { "super" } else { "self" };
+            (paths.entry(link.target)).or_insert_with(|| format!("{from}::{}(", link.name()));
         }
         for child in &plan.children {
-            collect(child, targets)
+            collect(child, targets, paths)
         }
     }
     let mut linked_targets = Vec::new();
-    collect(plan, &mut linked_targets);
-    fn collect_tables(
-        plan: &Plan,
-        source: &str,
-        out: &mut std::collections::BTreeMap<String, RecoveredTable>,
-    ) {
+    let mut paths = BTreeMap::new();
+    collect(plan, &mut linked_targets, &mut paths);
+    if let (Some(before), Some(written)) = (&merged, &written) {
+        for (target, path) in paths {
+            let count = |text: &str| text.matches(&path).count();
+            for _ in count(written)..count(before) {
+                let at = linked_targets.iter().rposition(|t| *t == target);
+                linked_targets.remove(at.expect("a merged call is listed"));
+            }
+        }
+    }
+    fn collect_tables(plan: &Plan, source: &str, out: &mut BTreeMap<String, RecoveredTable>) {
         for (&i, l) in &plan.lookups {
             if plan.transfer.as_ref().is_some_and(|t| t.lookup == Some(i))
                 || source.contains(&format!("{}.lookup", l.name))

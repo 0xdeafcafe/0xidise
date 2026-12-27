@@ -96,7 +96,7 @@ pub(super) fn left(nodes: &[Node]) -> bool {
 }
 
 /// A complete value on a line of its own.
-fn value(line: &str) -> bool {
+pub(super) fn value(line: &str) -> bool {
     let depth = |open, close| line.matches(open).count() == line.matches(close).count();
     !line.ends_with([';', ',', '{', '}'])
         && !line.starts_with([' ', '/', ')', ']', '}', '.', '#'])
