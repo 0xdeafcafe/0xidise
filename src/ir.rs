@@ -71,7 +71,7 @@ pub(crate) fn checked_inputs(
 }
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
-pub(crate) use link::{reserved_arity, state_arity};
+pub(crate) use link::{Passed, reserved_arity, state_arity};
 pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};
@@ -713,8 +713,24 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+/// An emitted signature as data, so that nobody has to read it back from Rust.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Declaration {
+    /// Original parameter name and Rust type of each argument, in order.
+    pub arguments: Vec<(String, String)>,
+    /// How the last parameter reaches memory and the host, if there is one.
+    pub context: Option<&'static str>,
+    pub machine: bool,
+    /// The function returns a `Result`.
+    pub fallible: bool,
+    /// What the caller's error type must convert from. An equals sign marks
+    /// the error type itself.
+    pub errors: Vec<&'static str>,
+}
+
 #[derive(Debug)]
 pub struct RustFunction {
+    pub declaration: Declaration,
     /// Global table descriptors required by the emitted function.
     pub tables: std::collections::BTreeMap<String, RecoveredTable>,
     /// Path from the generated root module. See [LinkedGraph::source].

@@ -725,3 +725,48 @@ fn a_start_inside_an_instruction_calls_nobody() {
     let row = "00001020\tecx\tdropped_all_callers_known\t1\t\n";
     assert!(t.results.contains(row), "{}", t.results);
 }
+
+#[test]
+fn the_abi_tables_describe_the_emitted_signatures_and_calls() {
+    // 1000: movss xmm1,[ecx]; mov eax,[esp+4]; push eax; call 1020; movss [esi],xmm0; ret 8
+    // 1020: rdpmc; ret 4. The host runs it.
+    let code = [
+        0xf3, 0x0f, 0x10, 0x09, 0x8b, 0x44, 0x24, 4, 0x50, 0xe8, 18, 0, 0, 0, 0xf3, 0x0f, 0x11,
+        0x06, 0xc2, 8, 0,
+    ];
+    let image = caller(&code, &[0x0f, 0x33, 0xc2, 4, 0]);
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    let table = t.abi_report();
+    let mut rows = table.lines().map(|row| row.split('\t').collect::<Vec<_>>());
+    let header = rows.next().unwrap();
+    let rows: Vec<_> = rows.collect();
+    assert!(rows.iter().all(|row| row.len() == header.len()));
+    let of = |name: &str| rows[0][header.iter().position(|h| *h == name).unwrap()];
+    let f = &t.graph.functions[&0x1000];
+    assert_eq!((of("entry"), of("form")), ("00001000", "bridged"));
+    assert_eq!(of("reason"), "00001020:not converted");
+    assert_eq!(of("symbol"), f.symbol);
+    assert_eq!(of("context"), "word_host");
+    assert_eq!((of("convention"), of("cleanup")), ("stdcall", "8"));
+    assert_eq!(of("stack_arguments"), "4:4");
+    assert!(of("arguments").contains("stack:esp:u32"));
+    let arguments = of("arguments").split(',').count();
+    assert_eq!(arguments, f.used_inputs.len());
+    assert_eq!(of("context_position"), arguments.to_string());
+    assert_eq!((of("results"), of("lanes_out")), ("eax:u32", "00000000"));
+    assert_eq!((of("fallible"), of("by_address")), ("yes", "no"));
+
+    let calls = t.abi_calls_report();
+    let row: Vec<_> = calls.lines().nth(1).unwrap().split('\t').collect();
+    assert_eq!(calls.lines().count(), 2);
+    assert_eq!(
+        row[..7],
+        [
+            "00001000", "00001009", "00001020", "call", "47", "39", "wide"
+        ]
+    );
+    // RET 4, xmm1 and the lanes of xmm0 that the caller goes on with.
+    assert_eq!((row[7], row[8]), ("4", "000000f1"));
+    assert_eq!((row[9], row[10]), ("00000000", "00010000"));
+    assert_eq!((row[11], row[12]), ("yes", "1"));
+}

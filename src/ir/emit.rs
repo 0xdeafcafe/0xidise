@@ -7,7 +7,7 @@ use super::{validate::Plan, *};
 use std::fmt::Write;
 
 impl Type {
-    pub(super) fn rust(self) -> &'static str {
+    pub(crate) fn rust(self) -> &'static str {
         match self {
             Self::Bool => "bool",
             Self::U8 => "u8",
@@ -2271,6 +2271,7 @@ fn block(
 pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     let looping = flow::loops(plan);
     let mut used_inputs = Vec::new();
+    let mut declaration = Declaration::default();
     let mut args = Vec::new();
     let mut scope = Vec::new();
     let mut handle = plan
@@ -2313,10 +2314,10 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             if let Some(shared) = shared {
                 bindings.insert(name.to_owned(), shared.clone());
             }
-            args.push(format!(
-                "{mutable}{name}: {}",
-                shared.map_or(ty.rust(), String::as_str)
-            ));
+            let ty = shared.map_or(ty.rust(), String::as_str);
+            args.push(format!("{mutable}{name}: {ty}"));
+            let input = f.inputs[i].0.clone();
+            declaration.arguments.push((input, ty.to_owned()));
         }
         let shared = plan.nominal.get(&i).filter(|_| plan.uses[i] > 0);
         scope.push(Some(Expr {
@@ -2360,6 +2361,15 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         } else {
             ("memory", if plan.wide { "WideMemory" } else { "Memory" })
         };
+        declaration.context = Some(match (plan.word_calls, plan.calls, plan.wide) {
+            (true, _, true) => "word_host_wide_memory",
+            (true, _, false) => "word_host",
+            (_, true, true) => "host_wide_memory",
+            (_, true, false) => "host",
+            (_, _, true) => "wide_memory",
+            _ => "memory",
+        });
+        declaration.machine = plan.machine;
         let mut name = prefix.to_owned();
         while plan.transform.is_none() && f.inputs.iter().any(|(param, _)| param == &name) {
             name.push('_');
@@ -2378,6 +2388,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         }
         Access::Memory(name)
     } else if plan.reads {
+        declaration.context = Some("read_closure");
         args.push("mut read: impl FnMut(u32, u8) -> Result<u32, E>".into());
         Access::Reader
     } else if plan.divides {
@@ -2386,7 +2397,9 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         Access::Pure
     };
     let local = symbol.rsplit("::").next().unwrap();
+    declaration.fallible = !matches!(access, Access::Pure);
     let mut source = if matches!(access, Access::Arithmetic) {
+        declaration.errors.push("=DivideError");
         format!(
             "pub fn {local}({}) -> Result<{ret}, DivideError> {{\n",
             args.join(", ")
@@ -2401,6 +2414,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
             if required {
                 error.push_str(if error.len() == 1 { ": " } else { " + " });
                 error.push_str(bound);
+                declaration.errors.push(&bound[5..bound.len() - 1]);
             }
         }
         format!(
@@ -2511,6 +2525,7 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
     let mut tables = Default::default();
     collect_tables(plan, &source, &mut tables);
     RustFunction {
+        declaration,
         tables,
         symbol: symbol.to_owned(),
         source,
