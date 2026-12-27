@@ -14,7 +14,7 @@ pub(super) struct World<'a> {
     pub homes: &'a BTreeMap<u32, (String, String)>,
 }
 
-fn bare(e: &Expr) -> &Expr {
+pub(super) fn bare(e: &Expr) -> &Expr {
     match e {
         Expr::Paren(p) => bare(&p.expr),
         Expr::Group(g) => bare(&g.expr),
@@ -22,11 +22,11 @@ fn bare(e: &Expr) -> &Expr {
     }
 }
 
-fn ident(name: &str) -> syn::Ident {
+pub(super) fn ident(name: &str) -> syn::Ident {
     syn::Ident::new(name, proc_macro2::Span::call_site())
 }
 
-fn path_name(e: &Expr) -> Option<String> {
+pub(super) fn path_name(e: &Expr) -> Option<String> {
     match bare(e) {
         Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(ToString::to_string),
         _ => None,
@@ -34,7 +34,7 @@ fn path_name(e: &Expr) -> Option<String> {
 }
 
 /// An integer literal or `u32::MAX`, with its value.
-fn number(e: &Expr) -> Option<u64> {
+pub(super) fn number(e: &Expr) -> Option<u64> {
     match bare(e) {
         Expr::Lit(l) => match &l.lit {
             Lit::Int(n) => n.base10_parse().ok(),

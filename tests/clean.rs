@@ -1,6 +1,6 @@
 //! Functions that only compute, exported as ordinary Rust.
 use oxidise::binary::Profile;
-use oxidise::binary::clean::{Export, clean};
+use oxidise::binary::clean::{Binding, Export, clean};
 use oxidise::binary::oracle::{Options, Verdict, replay};
 use oxidise::signatures::Table;
 use std::collections::BTreeMap;
@@ -60,7 +60,12 @@ const ESCAPES: &[u8] = &[
     0x58, // pop eax
     0xc3,
 ];
-const WRITER: &[u8] = &[0x8b, 0x44, 0x24, 4, 0xc7, 0, 7, 0, 0, 0, 0xc2, 4, 0];
+const WRITER: &[u8] = &[
+    0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+    0xc7, 0, 7, 0, 0, 0, // mov dword [eax],7
+    0x33, 0xc0, // xor eax,eax
+    0xc2, 4, 0, // ret 4
+];
 
 const SYMBOLS: &str = "entry\tmodule\tmangled\tsignature
 00001000\tmaths\t?add@@YGHHH@Z\tint __stdcall add(int, int)
@@ -77,7 +82,7 @@ fn export(symbols: bool) -> (Vec<u8>, Export) {
     ]);
     let entries = [0x1000, 0x1020, 0x1040, 0x1060].into();
     let table = symbols.then(|| Table::from_tsv(SYMBOLS).unwrap());
-    let export = clean(&image, &entries, &profile(), table, &BTreeMap::new()).unwrap();
+    let export = clean(&image, &entries, &profile(), table, &BTreeMap::new(), None).unwrap();
     (image, export)
 }
 
@@ -179,4 +184,31 @@ fn exported_functions_replay_equal_with_and_without_symbols() {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// A callee that writes through a pointer to its caller's local returns the
+/// value instead once every caller is known.
+#[test]
+fn a_pointer_only_written_through_becomes_a_result() {
+    let (image, plain) = export(false);
+    assert!(plain.refused.contains_key(&0x1060));
+    let binding = Binding {
+        owners: Default::default(),
+        globals: Vec::new(),
+        methods: Default::default(),
+    };
+    let export = clean(
+        &image,
+        &[0x1060].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&binding),
+    )
+    .unwrap();
+    let entries: Vec<_> = export.functions.iter().map(|f| f.entry).collect();
+    assert!(entries.contains(&0x1060), "{:?}", export.refused);
+    let caller = export.functions.iter().find(|f| f.entry == 0x1060).unwrap();
+    let body = caller.source.replace(char::is_whitespace, "");
+    assert!(!body.contains("memory"), "{body}");
 }

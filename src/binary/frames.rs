@@ -1636,9 +1636,9 @@ mod tests {
         let before = world(batch);
         let none = BTreeSet::new();
         if std::env::var_os("OXIDISE_RESULTS").is_some() {
-            calls::drop_results(batch, profile, &none).unwrap();
+            calls::drop_results(batch, profile, &none, false).unwrap();
         } else {
-            calls::recover_frames(batch, profile, &none).unwrap();
+            calls::recover_frames(batch, profile, &none, false).unwrap();
         }
         [before, world(batch)]
     }

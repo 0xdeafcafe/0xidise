@@ -827,12 +827,19 @@ fn replay() -> Result<(), String> {
 fn clean() -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
-    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--profile FILE]";
+    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR] [--profile FILE]";
     let mut args = std::env::args().skip(2);
     let image = args.next().filter(|a| !a.starts_with("--")).ok_or(usage)?;
     let mut flags = BTreeMap::new();
     while let Some(flag) = args.next() {
-        let known = ["--out", "--entries", "--signatures", "--names", "--profile"];
+        let known = [
+            "--out",
+            "--entries",
+            "--signatures",
+            "--names",
+            "--owners",
+            "--profile",
+        ];
         if !known.contains(&flag.as_str()) {
             return Err(usage.into());
         }
@@ -869,7 +876,18 @@ fn clean() -> Result<(), String> {
         })
         .collect();
     let bytes = std::fs::read(&image).map_err(|e| format!("{image}: {e}"))?;
-    let export = oxidise::binary::clean::clean(&bytes, &entries, &profile, signatures, &names)?;
+    let binding = flags
+        .get("--owners")
+        .map(|dir| oxidise::binary::clean::Binding::load(Path::new(dir)))
+        .transpose()?;
+    let export = oxidise::binary::clean::clean(
+        &bytes,
+        &entries,
+        &profile,
+        signatures,
+        &names,
+        binding.as_ref(),
+    )?;
     let out = Path::new(flags.get("--out").ok_or(usage)?);
     let write = |path: &Path, text: &str| {
         let dir = path.parent().unwrap();

@@ -412,8 +412,9 @@ impl Evidence {
             } => {
                 let at = stack(plan, arguments);
                 let get = |v| known(&scope, v);
-                flow!().call(*target, arguments, 0, at, get, &mut spills, outer);
-                flow!().returned([Known::new(None)].into_iter());
+                let count = plan.outputs.len();
+                let results = flow!().call(*target, arguments, count, at, get, &mut spills, outer);
+                flow!().returned(results.into_iter());
             }
             Exit::Return(value) | Exit::ReturnWithStack { value, .. } => {
                 flow!().returned([known(&scope, *value)].into_iter());
@@ -459,7 +460,13 @@ impl Evidence {
         }
         let mut flow = self.flow.take().unwrap();
         let visits = std::mem::take(&mut flow.visits);
-        let (found, mut trace) = flow.solve(table, &types, |b| self.root(b));
+        let accessed = (visits.values().flat_map(|v| &v.accesses))
+            .filter_map(|(spot, ..)| match spot {
+                flow::Spot::At(base, _) => Some(*base),
+                _ => None,
+            })
+            .collect();
+        let (found, mut trace) = flow.solve(table, &types, &accessed, |b| self.root(b));
         report.conflicts = std::mem::take(&mut trace.conflicts);
         for (base, ty) in found {
             types.entry(base).or_insert(ty);
@@ -547,7 +554,7 @@ impl Evidence {
                         Ok(_) => "field",
                         Err(Reject::Undeclared) => "undeclared field",
                         Err(Reject::Width) => "other width",
-                        Err(Reject::OutsideOwner) => "outside the record",
+                        Err(Reject::OutsideOwner) => "past base: derived or interior",
                         Err(Reject::Ambiguous | Reject::Union) => "undecided union",
                     }
                 } else if let Some((name, start)) = inner {

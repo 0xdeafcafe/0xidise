@@ -1,10 +1,11 @@
 //! Export functions whose whole call tree only computes: ordinary parameters,
 //! one result, no guest memory, host or stack pointer. Anything else is
 //! refused with a reason.
+pub mod bind;
 mod surface;
 use super::image::Image;
 use super::lift::INPUTS;
-use super::{Externals, Profile, STACK, calls, frames, regions};
+use super::{Externals, Profile, STACK, calls, frames, methods, regions, shape};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Symbols, Type, Value};
 use crate::signatures::{Contract, Place, Shape, Table};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,13 @@ pub struct Clean {
     pub source: String,
     /// Places the parameters for [super::replay] if there is no symbol to do it.
     pub adapter: Option<String>,
+}
+
+/// What the guest's own objects are, so accesses to them become fields.
+pub struct Binding {
+    pub owners: crate::owners::Table,
+    pub globals: Vec<bind::Global>,
+    pub methods: methods::Methods,
 }
 
 #[derive(Default)]
@@ -147,11 +155,13 @@ fn obstacle(
     f: &Function,
     known: &BTreeMap<u32, Function>,
     refused: &BTreeMap<u32, String>,
+    bound: bool,
 ) -> Option<String> {
     let mut work = vec![&f.body];
     while let Some(b) = work.pop() {
         for op in &b.ops {
             match op {
+                Op::Load { .. } | Op::Store { .. } if bound => {}
                 Op::Load { .. } | Op::Store { .. } | Op::Wide { .. } => {
                     return Some("reads or writes memory".into());
                 }
@@ -407,19 +417,47 @@ fn plain_name(name: &str, entry: u32) -> String {
         .to_owned()
 }
 
+/// The wanted entries and every entry their code names, directly or not. An
+/// entry's code runs up to the next entry, and may jump to a later one.
+fn reached(d: &super::discover::Discovery, wanted: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let mut seen = BTreeSet::new();
+    let mut work: Vec<_> = wanted.iter().copied().collect();
+    while let Some(id) = work.pop() {
+        if !d.entries.contains(&id) || !seen.insert(id) {
+            continue;
+        }
+        let end = d
+            .entries
+            .range(id + 1..)
+            .next()
+            .copied()
+            .unwrap_or(u32::MAX);
+        for i in d.code.range(id..end).map(|(_, i)| i) {
+            if i.near_branch_target() != 0 {
+                work.push(i.near_branch_target() as u32);
+            }
+        }
+    }
+    seen
+}
+
 pub fn clean(
     bytes: &[u8],
     entries: &BTreeSet<u32>,
     profile: &Profile,
     signatures: Option<Table>,
     names: &BTreeMap<u32, String>,
+    binding: Option<&Binding>,
 ) -> Result<Export, String> {
     let mut image = Image::parse(bytes)?;
     for &id in entries {
         image.seed(id);
     }
     let slots = Externals::default().resolve(&image, profile)?;
-    let discovery = image.discover(&profile.analysis)?;
+    let mut discovery = image.discover(&profile.analysis)?;
+    if binding.is_some() {
+        discovery.entries = reached(&discovery, entries);
+    }
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
     let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
@@ -482,7 +520,67 @@ pub fn clean(
             .flatten()
             .is_some_and(|result| result.words() == 2)
     }));
-    calls::recover_frames(&mut batch, profile, &pinned)?;
+    let mut outs = methods::Outs::new();
+    if let Some(binding) = binding {
+        // Callers outside the tree would still expect today's interface.
+        batch.functions.retain(|id, _| tree.contains(id));
+        let directs: methods::Directs = batch
+            .functions
+            .iter()
+            .filter(|(id, _)| !shared.contains(id) && !blocks.contains(id))
+            .filter_map(|(&id, f)| {
+                let extra = batch.extra_registers.get(&id);
+                let mut names = extra.cloned().unwrap_or_default();
+                if pinned.contains(&id) {
+                    names
+                        .iter_mut()
+                        .filter(|n| **n == "edx")
+                        .for_each(|n| *n = "");
+                }
+                Some((id, methods::Direct::new(f, &names)?))
+            })
+            .collect();
+        // The linker needs callees first, so a cycle stays with the host.
+        let cyclic: BTreeSet<_> = batch
+            .host_reasons
+            .iter()
+            .filter(|(_, why)| **why == "recursive call")
+            .map(|((from, _), _)| *from)
+            .collect();
+        let none = methods::Directs::new();
+        let rewrite = |batch: &mut calls::Batch, outs: &methods::Outs| {
+            for (id, f) in &mut batch.functions {
+                let known = if cyclic.contains(id) { &none } else { &directs };
+                methods::rewrite(f, &binding.methods, outs, known);
+                shape::unroll(f);
+            }
+        };
+        batch.instructions.clear();
+        batch
+            .functions
+            .values_mut()
+            .for_each(|f| methods::clear(&mut f.body));
+        // What a function only writes through shows once the frames are gone.
+        // Start again from the original bodies with that knowledge.
+        let original = (batch.functions.clone(), batch.extra_registers.clone());
+        rewrite(&mut batch, &outs);
+        calls::recover_frames(&mut batch, profile, &pinned, true)?;
+        for (&id, f) in &batch.functions {
+            let found = methods::outputs(f);
+            if !found.is_empty() && !cyclic.contains(&id) {
+                outs.insert(id, found);
+            }
+        }
+        (batch.functions, batch.extra_registers) = original;
+        for (id, found) in &outs {
+            let names = batch.extra_registers.entry(*id).or_default();
+            methods::return_outputs(batch.functions.get_mut(id).unwrap(), names, found);
+        }
+        rewrite(&mut batch, &outs);
+        // Shows which registers come back unchanged. The one below uses it.
+        calls::recover_frames(&mut batch, profile, &pinned, true)?;
+    }
+    calls::recover_frames(&mut batch, profile, &pinned, binding.is_some())?;
     let mut helpers = helpers;
 
     let mut order = regions::callee_first(&batch.functions);
@@ -507,7 +605,7 @@ pub fn clean(
                 return Err("returns a floating-point value or a record".into());
             }
             forget_pointer(&mut f.body);
-            if let Some(why) = obstacle(&f, &done, &export.refused) {
+            if let Some(why) = obstacle(&f, &done, &export.refused, binding.is_some()) {
                 return Err(why);
             }
             // Results the interface leaves out must not matter to a caller.
@@ -521,6 +619,7 @@ pub fn clean(
                 let flags: Vec<_> = (0..all)
                     .map(|n| {
                         n == 0
+                            || extra[n - 1].starts_with("out_")
                             || match wide {
                                 Some(words) => words == 2 && extra[n - 1] == "edx",
                                 None => extra[n - 1] == "edx" && all == 2,
@@ -533,6 +632,9 @@ pub fn clean(
                 if wide == Some(2) && flags.iter().filter(|f| **f).count() != 2 {
                     return Err("never sets the high half of its result".into());
                 }
+                keep.insert(id, flags);
+                frames::drop_results(&mut probe, id, &keep);
+                f = probe;
                 let mut lost = None;
                 calls_read(&f, &mut |callee, index| {
                     if keep
@@ -545,11 +647,14 @@ pub fn clean(
                 if let Some(callee) = lost {
                     return Err(format!("reads another register from {callee:08x}"));
                 }
-                keep.insert(id, flags);
-                frames::drop_results(&mut probe, id, &keep);
-                f = probe;
                 let contract = contracts.get(&id).map(|c| &**c);
-                interface(&f, extra, contract, known, returns.flatten())?
+                // What it writes through a pointer comes back beside these.
+                let own: Vec<_> = extra
+                    .iter()
+                    .copied()
+                    .filter(|n| !n.starts_with("out_"))
+                    .collect();
+                interface(&f, &own, contract, known, returns.flatten())?
             };
             if face.result.words() < 2 {
                 narrow_result(&mut f.body, f.inputs.len(), face.result);
@@ -582,11 +687,20 @@ pub fn clean(
 
     // Nothing here needs a frame, so the bodies link as plain functions.
     let mut functions = done.clone();
-    let graph = ir::Linker::default()
-        .link_named(done.keys().copied(), |id| {
-            Ok(functions.remove(&id).map(|f| (f, None)))
-        })
-        .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
+    let mut resolve = |id| Ok(functions.remove(&id).map(|f| (f, None)));
+    let mut linker = ir::Linker::default();
+    let graph = if binding.is_some() {
+        linker.link_from(done.keys().copied(), &mut resolve)
+    } else {
+        linker.link_named(done.keys().copied(), &mut resolve)
+    }
+    .map_err(|(id, e)| format!("link at {id:#x}: {e}"))?;
+    for (&id, f) in &graph.functions {
+        if f.source.contains(&format!("{:#x}", methods::CLOBBERED)) {
+            let why = "reads a register that a call left undefined";
+            export.refused.insert(id, why.into());
+        }
+    }
     let mut taken = BTreeSet::new();
     let mut homes = BTreeMap::new();
     for &id in done.keys() {
