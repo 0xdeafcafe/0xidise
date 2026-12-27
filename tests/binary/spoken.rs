@@ -20,7 +20,7 @@ fn report_with(
     more: &[(&str, &str)],
 ) -> (Report, String) {
     let bytes = caller(code, &[0xc3]);
-    let config = "[analysis]\nblock_loops=true\nstructural_recovery=true\nreplay_text=true";
+    let config = "[analysis]\nblock_loops=true\nbridge_calls=true\nstructural_recovery=true\nreplay_text=true";
     let profile = Profile::from_toml(config).unwrap();
     let t = translate_with_profile(&bytes, &profile).unwrap();
     let dir = std::env::temp_dir().join(format!("oxidise-text-{name}-{}", std::process::id()));
@@ -343,4 +343,15 @@ fn a_search_leads_a_pointer_away_from_constants() {
     let (report, text) = report("steer", &code, str::to_owned);
     assert_eq!(report.verdicts[&0x1000], Verdict::Equal, "{text}");
     assert!(report.machine[&0x1000].equal > 0);
+}
+
+#[test]
+fn a_block_that_the_lifted_code_leaves_to_the_host_is_undecided() {
+    // int3; call ecx; ret
+    let (report, text) = report("within", &[0xcc, 0xff, 0xd1, 0xc3], str::to_owned);
+    assert_eq!(report.verdicts[&0x1000], Verdict::Equal, "{text}");
+    let machine = &report.machine[&0x1000];
+    assert_eq!(machine.equal, 0, "{text}");
+    let why = "ends in code without a lifted form";
+    assert!(machine.undecided.contains_key(why), "{machine:?}\n{text}");
 }

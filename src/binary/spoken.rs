@@ -476,8 +476,14 @@ impl<'a> Bench<'a> {
         wide.sort_by(|a, b| b.0.cmp(&a.0));
         run.wide(wide.into_iter().map(|w| w.1).collect());
         run.flags(flags.unwrap_or(0));
-        let end = run.run(self.id, &mut code.decoded, &mut code.visited);
+        let mut visited = BTreeSet::new();
+        let end = run.run(self.id, &mut code.decoded, &mut visited);
+        code.visited.extend(&visited);
         if let Err(Stop::Target(code, lifted)) = end {
+            // The lifted code left at a block that the machine code ran on into.
+            if visited.contains(&lifted) {
+                return Err("ends in code without a lifted form".into());
+            }
             return Ok(Some(Apart::Other(format!(
                 "call: code {code:x} / lifted {lifted:x}"
             ))));
@@ -490,15 +496,15 @@ impl<'a> Bench<'a> {
             Stop::Limit => "machine code never ends".into(),
             stop => format!("machine code: {stop:?}"),
         })?;
+        if answered != m.stubs.len() {
+            return Err("ends in code without a lifted form".into());
+        }
         let own = world.extra.get(&self.id);
         if end.slack != 0 && !own.is_some_and(|names| names.contains(&"esp")) {
             return Ok(Some(Apart::Other(format!(
                 "esp: the code returns {:x} further up",
                 end.slack
             ))));
-        }
-        if answered != m.stubs.len() {
-            return Err("ends in code without a lifted form".into());
         }
         let returned = |name: &str| own.is_some_and(|names| names.contains(&name));
         let changed = |r: &usize| end.registers[*r] != registers[*r];
