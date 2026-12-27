@@ -178,7 +178,7 @@ impl<'a> Context<'a> {
     /// final lift replays the choice, since more callees are known by then.
     fn exchange(&self, pc: u32, target: Option<u32>) -> transfer::Site {
         let mut site = self.site(pc);
-        if !self.settled {
+        if !self.settled && self.profile.analysis.narrow_lanes {
             site.traffic = target.and_then(|t| self.traffic?.get(&t)).copied();
         }
         if !self.settled

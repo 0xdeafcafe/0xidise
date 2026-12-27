@@ -160,6 +160,10 @@ pub(super) fn preserved(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Cont
     if !cx.profile.analysis.xmm_inputs {
         return 0;
     }
+    // The original bytes, followed to the end, say more than the walk below.
+    if let Some(traffic) = cx.traffic.and_then(|t| t.get(&entry)) {
+        return !traffic.writes;
+    }
     // Visit both sides of branches, including loops. A lane must be
     // untouched on every path. Never infer preservation from a single RET.
     let mut info = InstructionInfoFactory::new();

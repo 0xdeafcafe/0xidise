@@ -731,6 +731,25 @@ fn a_host_call_that_loses_several_registers_gives_back_all_of_them() {
 }
 
 #[test]
+fn a_jump_table_without_vector_code_leaves_every_lane_alone() {
+    // 1000: mov ecx,[edx]; add ecx,-2; cmp ecx,1; ja 1014; jmp [ecx*4+1020]
+    // 1011: mov al,1; ret; 1014: ret. Tables name 1000 and the two cases.
+    let code = [
+        0x8b, 0x0a, 0x83, 0xc1, 0xfe, 0x83, 0xf9, 1, 0x77, 10, 0xff, 0x24, 0x8d, 0x20, 0x10, 0, 0,
+        0xb0, 1, 0xc3, 0xc3,
+    ];
+    let mut image = fixture(&[0x1000, 0x1000]);
+    image[0x100..0x100 + code.len()].copy_from_slice(&code);
+    image[0x120..0x124].copy_from_slice(&0x1011u32.to_le_bytes());
+    image[0x124..0x128].copy_from_slice(&0x1014u32.to_le_bytes());
+    let t = translate_with_profile(&image, &Profile::from_toml(OPT_IN).unwrap()).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert_eq!(t.extra_registers[&0x1000], ["ecx"]);
+    assert_eq!(t.lanes.matches("00001000\t").count(), 32);
+    assert_eq!(t.lanes.matches("\tunchanged\t").count(), 32);
+}
+
+#[test]
 fn a_start_inside_an_instruction_calls_nobody() {
     // 1000: mov eax,1ae8h; add bl,al; call 1020; ret. From 1001 the same bytes
     // read call 1020; ret, and a table points there. 1020: inc ecx; ret

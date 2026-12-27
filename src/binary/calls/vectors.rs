@@ -1,5 +1,5 @@
 //! Say for each vector lane what a caller finds in it after the call.
-use super::{Batch, XMM_LANES, results};
+use super::{Batch, XMM_LANES, lanes::Traffic, results};
 use crate::binary::{discover::Discovery, image::Image, lift::xmm_input, regions};
 use iced_x86::{FlowControl, InstructionInfoFactory};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,11 +14,22 @@ pub(super) struct Written {
     pub host: bool,
 }
 
-pub(super) fn written(d: &Discovery, image: &Image<'_>, batch: &Batch) -> BTreeMap<u32, Written> {
+pub(super) fn written(
+    d: &Discovery,
+    image: &Image<'_>,
+    batch: &Batch,
+    traffic: &BTreeMap<u32, Traffic>,
+) -> BTreeMap<u32, Written> {
     let mut info = InstructionInfoFactory::new();
     let mut callers = BTreeMap::<u32, Vec<u32>>::new();
     let mut out = BTreeMap::new();
     for (&id, f) in &batch.functions {
+        if let Some(known) = traffic.get(&id) {
+            // This covers all it can reach, on either side of the host.
+            let lanes = known.writes;
+            out.insert(id, Written { lanes, host: false });
+            continue;
+        }
         let mut callees = Vec::new();
         regions::callees(&f.body, &batch.functions, &mut callees);
         let mut callees: BTreeSet<_> = callees.into_iter().collect();
@@ -31,6 +42,10 @@ pub(super) fn written(d: &Discovery, image: &Image<'_>, batch: &Batch) -> BTreeM
             match i.flow_control() {
                 FlowControl::Call => {
                     let target = i.near_branch32();
+                    if let Some(known) = traffic.get(&target) {
+                        own.lanes |= known.writes;
+                        continue;
+                    }
                     if callees.contains(&target) {
                         continue;
                     }

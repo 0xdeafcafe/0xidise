@@ -98,7 +98,7 @@ pub(super) fn lower(
         }
     }
     let vectors = lift::xmm_input::consumed(&d.entries, &d.code);
-    let traffic = (profile.analysis.narrow_lanes).then(|| lanes::traffic(d, profile, image));
+    let traffic = lanes::traffic(d, profile, image);
     let mut batch = Batch::default();
     if profile.analysis.exclude_instruction_interiors {
         for (&entry, source) in &d.evidence {
@@ -198,7 +198,7 @@ pub(super) fn lower(
                     cx.image = Some(image);
                     cx.states = states.as_ref();
                     cx.vectors = Some(&vectors);
-                    cx.traffic = traffic.as_ref();
+                    cx.traffic = Some(&traffic);
                     cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
                     cx.xmm_outputs = recovery.lanes.get(&id).copied().unwrap_or(0);
                     cx.host_sites = sites.get(&id);
@@ -615,7 +615,7 @@ pub(super) fn lower(
             // Unknown code may read any lane that a function leaves behind.
             // One that only the host changes is already in its register file.
             batch.outside = outside(d, &batch, Some(image));
-            let written = vectors::written(d, image, &batch);
+            let written = vectors::written(d, image, &batch, &traffic);
             let mut asked = false;
             for id in batch.outside.iter().filter(|id| abis.contains_key(id)) {
                 asked |= recovery.vouch(*id, written[id].lanes);
@@ -725,7 +725,7 @@ pub(super) fn lower(
                 cx.open = Some(&open);
                 cx.headers = Some(&headers);
                 cx.vectors = Some(&vectors);
-                cx.traffic = traffic.as_ref();
+                cx.traffic = Some(&traffic);
                 cx.blocks = true;
                 cx.explicit_stack = true;
                 cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
@@ -1023,8 +1023,8 @@ pub(super) fn lower(
     // A register that comes back unchanged is no result, whoever calls.
     drop_results(&mut batch, profile, pinned, false, &same)?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
-    batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
-    batch.lane_access = lanes::report(&lanes::traffic(d, profile, image));
+    batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch, &traffic));
+    batch.lane_access = lanes::report(&traffic);
     Ok(batch)
 }
 
