@@ -727,3 +727,21 @@ fn a_start_inside_an_instruction_calls_nobody() {
     let row = "00001020\tecx\tdropped_all_callers_known\t1\t\n";
     assert!(t.results.contains(row), "{}", t.results);
 }
+
+#[test]
+fn a_known_lane_reaches_a_host_call_whose_answer_replaces_it() {
+    // 1000: test eax,eax; je done; call [esi]; done: ret. The table names 1000.
+    let mut image = fixture(&[0x1000, 0x1000]);
+    image[0x100..0x107].copy_from_slice(&[0x85, 0xc0, 0x74, 0x02, 0xff, 0x16, 0xc3]);
+    let profile = Profile::from_toml(OPT_IN).unwrap();
+    let t = translate_with_profile(&image, &profile).unwrap();
+    // The call may change any lane, so the function returns all of them. On the
+    // way around the call these are the lanes it was given.
+    assert_eq!(t.extra_registers[&0x1000].iter().filter(|n| n.starts_with("xmm")).count(), 32);
+    let text = t.source();
+    let call = text.split("dispatch_words").nth(1).unwrap();
+    let words: Vec<_> = call.split("&[").nth(1).unwrap().split(']').next().unwrap().split(',').collect();
+    // The mask is word 14. An empty one tells the host that no lane is known,
+    // and the host cannot give back what it never got.
+    assert!(!matches!(words[14].trim(), "0" | "0u32"), "{call}");
+}
