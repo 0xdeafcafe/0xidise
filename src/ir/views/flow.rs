@@ -910,12 +910,29 @@ pub(super) struct Trace {
     pub conflicts: Vec<([String; 3], bool)>,
     /// Bases that point into a record, where no field has a type to name.
     pub interior: BTreeMap<Base, (String, u32)>,
+    /// Bases that move through a record by a step that nothing at their own
+    /// offset has: the record, the offset and the step.
+    pub strides: BTreeMap<Base, (String, u32, u32)>,
     /// Where each base without a type came from.
     pub origins: BTreeMap<Base, Origin>,
     /// The nearest place whose type would give the base one.
     pub roots: BTreeMap<Base, String>,
     /// Bases that point into the stack frame of a function.
     pub frames: BTreeSet<Base>,
+}
+
+impl Trace {
+    /// Record and offset of an access at a base without a type of its own. An
+    /// address that moves by a step is resolved here, since only the access
+    /// says which array of the record it is in.
+    pub fn inner(&self, table: &Table, base: Base, offset: u32) -> Option<(&String, u32)> {
+        if let Some((ty, start)) = self.interior.get(&base) {
+            return Some((ty, start.wrapping_add(offset)));
+        }
+        let (ty, start, step) = self.strides.get(&base)?;
+        let at = start.wrapping_add(offset);
+        table.stepped(ty, at, *step).map(|_| (ty, at))
+    }
 }
 
 /// What an untyped address was made from, past any plain moves.
@@ -978,6 +995,9 @@ struct Solver<'a> {
     names: Vec<String>,
     /// Record and offset of a name that stands for a place inside it.
     interior: HashMap<u32, (u32, u32)>,
+    /// Record, offset and step of nodes that have no type, because no array
+    /// starts at the offset. They never meet the types of other nodes.
+    strides: HashMap<u32, (u32, u32, u32)>,
     ids: HashMap<String, u32>,
     facts: Vec<Fact>,
     fixed: Vec<bool>,
@@ -1050,6 +1070,35 @@ impl Solver<'_> {
         Some(ty)
     }
 
+    /// Type that a source gives, `offset` bytes on.
+    fn moved(&mut self, node: u32, offset: u32) -> Option<u32> {
+        if let Some((ty, _)) = self.facts[node as usize] {
+            return self.at(ty, offset, 0);
+        }
+        let &(record, start, step) = self.strides.get(&node)?;
+        let name = &self.names[record as usize];
+        let (element, rest) = (self.table).stepped(name, start.wrapping_add(offset), step)?;
+        let element = element?.to_owned();
+        let element = self.name(&element);
+        self.at(element, rest, 0)
+    }
+
+    /// Note where a step goes if no type can say it yet. Tells if that is new.
+    fn stride(&mut self, rule: &Dense) -> bool {
+        let &Dense::Element(parent, offset, step, to) = rule else {
+            return false;
+        };
+        let Some((ty, _)) = self.facts[parent as usize] else {
+            return false;
+        };
+        if private(&self.names[ty as usize]) || self.at(ty, offset, step).is_some() {
+            return false;
+        }
+        let (record, start) = self.place(ty);
+        let place = (record, start.wrapping_add(offset), step);
+        self.strides.insert(to, place) != Some(place)
+    }
+
     fn eval(&mut self, rule: &Dense) -> Option<(u32, Fact)> {
         let fact = |s: &Self, n: u32| s.facts[n as usize];
         Some(match *rule {
@@ -1057,10 +1106,11 @@ impl Solver<'_> {
                 // Assume the missing ones agree. The check comes later.
                 let mut found: Option<u32> = None;
                 for &(node, offset) in from.iter().flatten() {
-                    let Some((ty, _)) = fact(self, node) else {
-                        continue;
+                    let ty = match (fact(self, node), self.moved(node, offset)) {
+                        (_, Some(ty)) => ty,
+                        (Some(_), None) => return None,
+                        (None, None) => continue,
                     };
-                    let ty = self.at(ty, offset, 0)?;
                     if found.is_some_and(|f| f != ty) {
                         return None;
                     }
@@ -1078,8 +1128,19 @@ impl Solver<'_> {
             }
             Dense::Same(from, to) => (to, Some((fact(self, from)?.0, false))),
             Dense::Field(parent, offset, to) => {
-                let (ty, direct) = fact(self, parent)?;
-                let (record, start) = self.place(ty);
+                let (record, start, direct) = match fact(self, parent) {
+                    Some((ty, direct)) => {
+                        let (record, start) = self.place(ty);
+                        (record, start, direct)
+                    }
+                    None => {
+                        let &(record, start, step) = self.strides.get(&parent)?;
+                        let name = &self.names[record as usize];
+                        let at = start.wrapping_add(offset);
+                        self.table.stepped(name, at, step)?;
+                        (record, start, false)
+                    }
+                };
                 let offset = start.wrapping_add(offset);
                 let record = &self.names[record as usize];
                 let Some(pointee) = self.table.pointee(record, offset) else {
@@ -1118,6 +1179,15 @@ impl Solver<'_> {
         let mut queued = vec![true; rules.len()];
         while let Some(n) = work.pop() {
             queued[n as usize] = false;
+            if let Dense::Element(.., to) = rules[n as usize]
+                && self.stride(&rules[n as usize])
+            {
+                for &d in &self.dependents[to as usize] {
+                    if !std::mem::replace(&mut queued[d as usize], true) {
+                        work.push(d);
+                    }
+                }
+            }
             let Some((to, Some((ty, direct)))) = self.eval(&rules[n as usize]) else {
                 continue;
             };
@@ -1157,14 +1227,10 @@ impl Solver<'_> {
     fn given(&mut self, rule: &Dense) -> Vec<(u32, u32)> {
         match *rule {
             Dense::All(_, ref from) => {
-                let known: Vec<_> = from
-                    .iter()
-                    .flatten()
-                    .filter_map(|&(node, offset)| Some((node, offset, self.facts[node as usize]?)))
-                    .collect();
+                let known: Vec<_> = from.iter().flatten().copied().collect();
                 known
                     .into_iter()
-                    .filter_map(|(node, offset, (ty, _))| Some((node, self.at(ty, offset, 0)?)))
+                    .filter_map(|(node, offset)| Some((node, self.moved(node, offset)?)))
                     .collect()
             }
             Dense::Use(from, _)
@@ -1463,9 +1529,14 @@ impl Solver<'_> {
         }
         trace.conflicts.sort();
         for (at, node) in nodes.iter().enumerate() {
-            let (Node::Base(base), Some(_)) = (node, self.facts[at]) else {
+            let Node::Base(base) = node else { continue };
+            if self.facts[at].is_none() {
+                if let Some(&(record, offset, step)) = self.strides.get(&(at as u32)) {
+                    let record = self.names[record as usize].clone();
+                    trace.strides.insert(*base, (record, offset, step));
+                }
                 continue;
-            };
+            }
             let rule = match self.why[at].map(|n| &rules[n as usize]) {
                 None => "declared",
                 Some(Dense::All(..)) => "join",
@@ -1706,6 +1777,7 @@ impl Flow {
             table,
             names: Vec::new(),
             interior: HashMap::new(),
+            strides: HashMap::new(),
             ids: HashMap::new(),
             facts: Vec::new(),
             fixed: vec![false; count],
@@ -1755,6 +1827,7 @@ impl Flow {
             let before = solver.blocked.iter().filter(|b| **b).count();
             solver.facts.clone_from(&start);
             solver.why.fill(None);
+            solver.strides.clear();
             solver.propagate(&rules, &nodes);
             for rule in &rules {
                 let Dense::All(to, from) = rule else { continue };
@@ -1767,8 +1840,9 @@ impl Flow {
                 }
                 let agrees = from.iter().all(|s| {
                     let fact = s.and_then(|(node, _)| solver.facts[node as usize]);
-                    match s.zip(fact) {
-                        Some(((_, offset), (held, _))) => solver.at(held, offset, 0) == Some(ty),
+                    let held = s.and_then(|(node, offset)| solver.moved(node, offset));
+                    match held.or(fact.map(|_| u32::MAX)) {
+                        Some(held) => held == ty,
                         // Callers without a type do not speak against one.
                         None => {
                             solver.open[at]

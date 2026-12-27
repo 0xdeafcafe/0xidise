@@ -517,7 +517,7 @@ impl Evidence {
             report.visits.insert(id, visits);
         }
         if !table.extended.is_empty() {
-            report.extended = self.extended(table, bodies, visits, &trace.interior);
+            report.extended = self.extended(table, bodies, visits, &trace);
         }
         for (&id, &n) in &self.unknown {
             report.sites.entry(id).or_default().unknown += n;
@@ -527,16 +527,18 @@ impl Evidence {
             let root = self.root(site.base);
             let row = report.sites.entry(site.base.0).or_default();
             let ty = self.types.get(&root);
-            let inner = trace.interior.get(&root).filter(|_| ty.is_none());
+            let inner = trace.inner(table, root, site.offset);
+            let inner = inner.filter(|_| ty.is_none());
             report.accesses.push(crate::owners::Access {
                 function: site.base.0,
-                ty: ty.or(inner.map(|i| &i.0)).cloned(),
-                offset: inner.map_or(0, |i| i.1).wrapping_add(site.offset),
+                ty: ty.or(inner.map(|i| i.0)).cloned(),
+                offset: inner.map_or(site.offset, |i| i.1),
                 width: access.bits() / 8,
                 store,
                 rule: match (trace.rules.get(&root), ty) {
                     (Some(rule), _) => rule,
                     (None, Some(_)) => "declared",
+                    (None, None) if inner.is_some() => "element",
                     (None, None) if trace.clashes.contains(&root) => "conflict",
                     (None, None) => "none",
                 },
@@ -674,7 +676,7 @@ impl Evidence {
             flow::Spot::Unknown => "computed",
             flow::Spot::At(base, offset) => {
                 let root = self.root(base);
-                let inner = trace.interior.get(&root);
+                let inner = trace.inner(table, root, offset);
                 at = offset;
                 rule = trace.rules.get(&root).copied().unwrap_or("declared");
                 if let Some(name) = self.types.get(&root) {
@@ -697,9 +699,12 @@ impl Evidence {
                         Err(Reject::OutsideOwner) => "past base: derived or interior",
                         Err(Reject::Ambiguous | Reject::Union) => "undecided union",
                     }
-                } else if let Some((name, start)) = inner {
+                } else if let Some((name, inside)) = inner {
                     ty = Some(name.clone());
-                    at = start.wrapping_add(offset);
+                    at = inside;
+                    if trace.strides.contains_key(&root) {
+                        rule = "element";
+                    }
                     "inside a record"
                 } else if trace.frames.contains(&root) {
                     "stack"
@@ -727,7 +732,7 @@ impl Evidence {
         table: &crate::owners::Table,
         bodies: &[(u32, Function, Plan)],
         visits: BTreeMap<u32, flow::Visits>,
-        interior: &BTreeMap<Base, (String, u32)>,
+        trace: &flow::Trace,
     ) -> widen::Widened {
         let types: BTreeMap<_, _> = (table.types.keys())
             .enumerate()
@@ -739,11 +744,10 @@ impl Evidence {
             flow::Spot::Unknown => widen::Place::Unknown,
             flow::Spot::At(base, offset) => {
                 let root = self.root(base);
-                let (ty, start) = match interior.get(&root) {
-                    Some((ty, start)) => (Some(ty), *start),
-                    None => (self.types.get(&root), 0),
+                let (ty, offset) = match trace.inner(table, root, offset) {
+                    Some((ty, at)) => (Some(ty), at),
+                    None => (self.types.get(&root), offset),
                 };
-                let offset = start.wrapping_add(offset);
                 match ty.and_then(|ty| Some((*types.get(ty.as_str())?, table.types[ty].size))) {
                     // An index known in advance moves by whole records.
                     Some((ty, Some(size))) => {

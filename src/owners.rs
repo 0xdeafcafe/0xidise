@@ -1161,6 +1161,31 @@ impl Table {
         found
     }
 
+    /// Array element at `offset` of the first one, for an address that moves
+    /// by `step`. Gives the element's record, if it is one, and the offset in
+    /// the element. Two arrays that share the bytes decide nothing.
+    pub(crate) fn stepped(&self, ty: &str, offset: u32, step: u32) -> Option<(Option<&str>, u32)> {
+        let mut found = None;
+        for f in &self.types.get(ty)?.fields {
+            let Kind::Array(element, count) = &f.kind else {
+                continue;
+            };
+            let stride = f.width / count;
+            if offset < f.offset || offset - f.offset >= f.width || !step.is_multiple_of(stride) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let element = match &**element {
+                Kind::Owner(name) => Some(name.as_str()),
+                _ => None,
+            };
+            found = Some((element, (offset - f.offset) % stride));
+        }
+        found
+    }
+
     fn within(&self, owner: &Owner, offset: u32, width: u32) -> Result<Place, Reject> {
         let mut found = Err(Reject::Undeclared);
         for f in owner

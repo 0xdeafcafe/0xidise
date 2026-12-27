@@ -661,3 +661,43 @@ fn a_saved_word_reused_after_a_loop_still_comes_back() {
     let row = "00001000\tCart\t4\t4\tr\t";
     assert!(text.lines().any(|l| l.starts_with(row)), "{text}");
 }
+
+#[test]
+fn a_step_waits_for_the_offset_that_says_which_array_it_is_in() {
+    let image = caller(
+        &[
+            0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+            0x8b, 0x4c, 0x24, 8, // mov ecx,[esp+8]
+            0xc1, 0xe1, 4, // shl ecx,4
+            0x01, 0xc1, // add ecx,eax
+            0x8b, 0x51, 40, // mov edx,[ecx+40]
+            0x8b, 0x41, 32, // mov eax,[ecx+32]
+            0x03, 0x50, 8, // add edx,[eax+8]
+            0x03, 0x51, 4, // add edx,[ecx+4]
+            0x89, 0xd0, // mov eax,edx
+            0xc3, // ret
+        ],
+        &[0xc3],
+    );
+    let fields = format!("{FIELDS}Cart\titems\t32\t32\t[Item; 2]\t\ttest\n");
+    let accesses = |fields: &str| {
+        let owners = owners::Table::from_tsv(OWNERS, fields).unwrap();
+        let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv()
+    };
+    let text = accesses(&fields);
+    assert!(text.contains("\tCart\t40\t4\tr\telement\n"), "{text}");
+    assert!(text.contains("\tCart\t32\t4\tr\telement\n"), "{text}");
+    assert!(text.contains("\tItem\t8\t4\tr\t"), "{text}");
+    // No array covers the first fields, whatever the step is.
+    assert!(!text.contains("\tCart\t4\t"), "{text}");
+    // Without the array, nothing moves by this step.
+    assert!(!accesses(FIELDS).contains("\tCart\t"), "{text}");
+}
