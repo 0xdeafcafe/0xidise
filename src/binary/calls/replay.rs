@@ -4,6 +4,8 @@
 //! operands give an equal, arbitrary result, so a wrong operand or operation
 //! still changes the trace. With a [World] the arithmetic and callees are real,
 //! which is how [super::super::oracle] checks a rewrite.
+use super::super::original::model::{self, Processor};
+use super::trail::{Change, Leaf, Trail};
 use crate::ir::{AtomicKind, Binary as B, Block, Cast, Exit, Extended, Float32, Function, Op};
 use crate::ir::{Type, Unary, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(in crate::binary) struct Word {
     pub ty: Type,
     pub bits: u64,
+    /// Position in the [Trail], or zero for a word that no input decides.
+    pub from: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,7 +29,7 @@ pub(in crate::binary) enum Event {
     Target(u32),
     Divide,
     /// Processor state that a case cannot hold.
-    Unmodelled,
+    Unmodelled(String),
     Return(Vec<u64>),
 }
 
@@ -36,6 +40,16 @@ pub(in crate::binary) struct World {
     /// Result registers after EAX, by name.
     pub extra: BTreeMap<u32, Vec<&'static str>>,
 }
+
+/// Callees to run for real where the exported text calls them directly.
+pub(in crate::binary) struct Links<'a> {
+    pub functions: &'a BTreeMap<u32, Function>,
+    /// Direct callees of each exported function.
+    pub targets: BTreeMap<u32, BTreeSet<u32>>,
+}
+
+/// Linked calls inside each other. Deeper ones get made-up answers.
+pub(in crate::binary) const LINKS: usize = 6;
 
 /// One call that left the lifted code.
 #[derive(Clone, Debug)]
@@ -60,6 +74,8 @@ pub(in crate::binary) struct Machine<'a> {
     pub image: &'a dyn Fn(u32) -> Option<u8>,
     pub trace: Vec<Event>,
     pub fuel: usize,
+    /// Operations run so far.
+    pub steps: usize,
     calls: u64,
     /// Callees to run, and real arithmetic. None keeps both symbolic.
     pub world: Option<&'a World>,
@@ -80,10 +96,31 @@ pub(in crate::binary) struct Machine<'a> {
     /// With a world, record every call and answer it as if nothing were lifted.
     /// Arithmetic stays real, so one body can be checked alone.
     pub isolated: bool,
+    /// Set to answer processor state as the run of the
+    /// machine code does.
+    pub processor: Option<Processor>,
+    /// A call left out a register that its target reads, and zero stood in.
+    pub guessed: Option<String>,
+    /// Bytes of arguments that each of `stubs` takes off the stack, if the call
+    /// says so.
+    pub cleanups: Vec<Option<u32>>,
+    /// What ECX and EDX hold after a call by address whose callee does not return
+    /// them. None keeps what they held before it.
+    pub stale: Option<u32>,
     /// Numbers that the function compares or uses. Making some of them up
     /// reaches branches that random words never would.
     pub palette: Vec<u32>,
+    /// Answers of calls to give instead of made-up ones.
+    pub forced: Change,
+    pub links: Option<&'a Links<'a>>,
+    /// The function running now, for `links`.
+    pub here: u32,
+    /// Where every word came from, for a search for other inputs.
+    pub trail: Option<Trail>,
 }
+
+/// Operations before a run counts as endless.
+const FUEL: usize = 200_000;
 
 pub(in crate::binary) fn mix(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -113,6 +150,51 @@ pub(in crate::binary) fn plausible(x: u64) -> u32 {
     }
 }
 
+enum Answer {
+    None,
+    Word(Type, u64),
+    Wide(Extended),
+}
+
+/// What an operation outside registers and memory gives, if it is modelled.
+fn processor(
+    kind: crate::ir::Intrinsic,
+    operands: &[Word],
+    extended: &[Extended],
+    state: &mut Processor,
+) -> Option<Answer> {
+    use crate::ir::Intrinsic as I;
+    let bits = operands.first().map_or(0, |w| w.bits);
+    let wide = |n: usize| {
+        let word = operands.get(n).or(operands.first());
+        word.map(|w| extended[w.bits as usize])
+    };
+    Some(match kind {
+        I::Timestamp => {
+            state.clock += 1;
+            Answer::Word(Type::U64, model::timestamp(state.clock - 1))
+        }
+        I::Breakpoint => Answer::None,
+        I::X87(f) => Answer::Wide(model::function(f, wide(0)?, wide(1)?)?),
+        I::X87Status => Answer::Word(Type::U16, bits),
+        I::Reciprocal { square_root } => {
+            let x = model::reciprocal(bits as u32, square_root);
+            Answer::Word(Type::U32, x.into())
+        }
+        I::ReadX87Control => Answer::Word(Type::U16, state.control.into()),
+        I::ReadMxcsr => Answer::Word(Type::U32, state.mxcsr.into()),
+        I::WriteX87Control => {
+            state.control = bits as u16;
+            Answer::None
+        }
+        I::WriteMxcsr => {
+            state.mxcsr = bits as u32;
+            Answer::None
+        }
+        _ => return None,
+    })
+}
+
 enum Step<'b> {
     Next(&'b Block),
     Continue(Vec<Word>),
@@ -120,10 +202,16 @@ enum Step<'b> {
     Stop,
 }
 
+impl Default for Word {
+    fn default() -> Self {
+        Self::new(Type::U32, 0)
+    }
+}
+
 impl Word {
     pub fn new(ty: Type, bits: u64) -> Self {
         let bits = mask(ty, bits);
-        Self { ty, bits }
+        Self { ty, bits, from: 0 }
     }
 }
 
@@ -134,7 +222,8 @@ impl<'a> Machine<'a> {
             memory: BTreeMap::new(),
             image,
             trace: Vec::new(),
-            fuel: 200_000,
+            fuel: FUEL,
+            steps: 0,
             calls: 0,
             world: None,
             given: BTreeMap::new(),
@@ -146,7 +235,15 @@ impl<'a> Machine<'a> {
             depth: 0,
             clears_frames: false,
             isolated: false,
+            processor: None,
+            stale: None,
+            guessed: None,
+            cleanups: Vec::new(),
             palette: Vec::new(),
+            forced: Change::new(),
+            links: None,
+            here: 0,
+            trail: None,
         }
     }
 
@@ -175,6 +272,17 @@ impl<'a> Machine<'a> {
     }
 
     pub fn read(&mut self, at: u32, bytes: u32) -> u64 {
+        if !self.forced.is_empty() {
+            let when = self.trace.len();
+            let range = Leaf::Later(when, 0, 0)..=Leaf::Later(when, u32::MAX, u32::MAX);
+            for (leaf, bits) in self.forced.range(range) {
+                if let Leaf::Later(_, at, bytes) = *leaf {
+                    let bytes = bits.to_le_bytes().into_iter().take(bytes as usize);
+                    let at = (0u32..).map(|k| at.wrapping_add(k));
+                    self.memory.extend(at.zip(bytes));
+                }
+            }
+        }
         self.trace.push(Event::Read(at, bytes));
         if self.world.is_some() {
             for at in (0..bytes).map(|n| at.wrapping_add(n)) {
@@ -213,10 +321,117 @@ impl<'a> Machine<'a> {
             AtomicKind::CompareExchange => old,
         };
         self.write(at, bytes, mask(ty, new));
-        Word { ty, bits: old }
+        Word::new(ty, old)
     }
 
+    /// Run an operation and note where its result came from.
     fn op(&mut self, op: Op, slots: &mut Vec<Word>) -> Option<()> {
+        if self.trail.is_none() {
+            return self.compute(op, slots);
+        }
+        let (mut parts, mut n) = ([Word::default(); 3], 0);
+        let mut shape = op;
+        shape.map_values(&mut |v| {
+            parts[n] = match v {
+                Value::Slot(i) => slots[i],
+                Value::Literal(ty, bits) => Word { ty, bits, from: 0 },
+            };
+            n += 1;
+            Value::Slot(n - 1)
+        });
+        let [a, b, c] = parts;
+        // Written memory no longer shows an input.
+        let written = match op {
+            Op::Load { ty, .. } => self.written(a.bits as u32, ty.bits() / 8),
+            Op::Wide { lane, .. } => {
+                self.written((a.bits as u32).wrapping_add(4 * u32::from(lane)), 4)
+            }
+            _ => false,
+        };
+        let when = self.trace.len();
+        let trail = self.trail.as_mut()?;
+        match op {
+            Op::CheckFrame { .. } => trail.test(a.bits == b.bits, a, Some(b)),
+            Op::CheckTarget { expected, .. } => {
+                let to = Word::new(Type::U32, expected.into());
+                trail.test(a.bits == to.bits, a, Some(to));
+            }
+            Op::Divide { .. } => trail.test(c.bits != 0, c, None),
+            Op::Select { .. } => trail.test(a.bits != 0, a, None),
+            Op::Store { .. } => trail.store(a.bits as u32, b, when),
+            Op::Wide {
+                lane,
+                store: Some(_),
+                ..
+            } => trail.store((a.bits as u32).wrapping_add(4 * u32::from(lane)), b, when),
+            _ => {}
+        }
+        let before = slots.len();
+        self.compute(op, slots)?;
+        if let [word] = &mut slots[before..] {
+            word.from = 0;
+            if !matches!(op, Op::Intrinsic(..)) {
+                self.trail
+                    .as_mut()?
+                    .result(shape, parts, written, when, word);
+            }
+        }
+        Some(())
+    }
+
+    fn written(&self, at: u32, bytes: u32) -> bool {
+        (0..bytes).any(|n| self.memory.contains_key(&at.wrapping_add(n)))
+    }
+
+    /// What an operation would give for other operands, with some leaves
+    /// changed. Loads see the memory as it is now.
+    pub fn compute_quietly(
+        &mut self,
+        op: Op,
+        mut slots: Vec<Word>,
+        change: &Change,
+    ) -> Option<Word> {
+        let (at, ty) = match op {
+            Op::Load { ty, .. } => (slots[0].bits as u32, ty),
+            Op::Wide {
+                lane, store: None, ..
+            } => (
+                (slots[0].bits as u32).wrapping_add(4 * u32::from(lane)),
+                Type::U32,
+            ),
+            Op::Intrinsic(..) | Op::Store { .. } | Op::Wide { .. } => return None,
+            _ => {
+                let trace = self.trace.len();
+                let done = self.compute(op, &mut slots);
+                self.trace.truncate(trace);
+                done?;
+                return slots.get(3).map(|w| Word { from: 0, ..*w });
+            }
+        };
+        let byte = |at: u32| {
+            let changed = change.iter().find_map(|(leaf, bits)| match *leaf {
+                Leaf::Memory(base, bytes) if at.wrapping_sub(base) < bytes => {
+                    Some((bits >> (8 * at.wrapping_sub(base))) as u8)
+                }
+                _ => None,
+            });
+            changed.unwrap_or_else(|| self.byte(at))
+        };
+        let bits =
+            (0..ty.bits() / 8).fold(0, |v, n| v | u64::from(byte(at.wrapping_add(n))) << (8 * n));
+        Some(Word::new(ty, bits))
+    }
+
+    /// How many extended values exist, to drop later ones again.
+    pub fn extended_count(&self) -> usize {
+        self.extended.len()
+    }
+
+    pub fn drop_extended(&mut self, count: usize) {
+        self.extended.truncate(count);
+    }
+
+    fn compute(&mut self, op: Op, slots: &mut Vec<Word>) -> Option<()> {
         if self.world.is_some()
             && let Some(word) = self.float(op, slots)
         {
@@ -225,7 +440,7 @@ impl<'a> Machine<'a> {
         }
         let get = |v: Value| match v {
             Value::Slot(i) => slots[i],
-            Value::Literal(ty, bits) => Word { ty, bits },
+            Value::Literal(ty, bits) => Word { ty, bits, from: 0 },
         };
         let symbolic = |ty: Type, name: String, args: &[Word]| {
             let mut x = name.bytes().fold(7u64, |h, b| mix(h ^ u64::from(b)));
@@ -233,6 +448,7 @@ impl<'a> Machine<'a> {
                 x = mix(x ^ a.bits);
             }
             Word {
+                from: 0,
                 ty,
                 bits: mask(ty, x),
             }
@@ -247,6 +463,7 @@ impl<'a> Machine<'a> {
             Op::Load { address, ty } => {
                 let at = get(address).bits as u32;
                 Word {
+                    from: 0,
                     ty,
                     bits: self.read(at, ty.bits() / 8),
                 }
@@ -264,6 +481,7 @@ impl<'a> Machine<'a> {
                     return Some(());
                 }
                 Word {
+                    from: 0,
                     ty: Type::U32,
                     bits: self.read(at, 4),
                 }
@@ -276,10 +494,22 @@ impl<'a> Machine<'a> {
                     return Some(());
                 }
                 if self.world.is_some() {
+                    if let Some(state) = &mut self.processor
+                        && let Some(answer) = processor(kind, operands, &self.extended, state)
+                    {
+                        match answer {
+                            Answer::None => {}
+                            Answer::Word(ty, bits) => slots.push(Word::new(ty, bits)),
+                            Answer::Wide(x) => {
+                                let word = self.wide(x);
+                                slots.push(word);
+                            }
+                        }
+                        return Some(());
+                    }
                     let I::Atomic(kind, ty) = kind else {
                         // Processor state is not part of a case. Leave it out.
-                        self.fuel = 0;
-                        self.trace.push(Event::Unmodelled);
+                        self.unmodelled(format!("uses {kind:?}"));
                         return None;
                     };
                     let word = self.atomic(kind, ty, operands);
@@ -340,6 +570,7 @@ impl<'a> Machine<'a> {
                     return None;
                 };
                 Word {
+                    from: 0,
                     ty: Type::U64,
                     bits,
                 }
@@ -359,6 +590,7 @@ impl<'a> Machine<'a> {
                     v.bits
                 };
                 Word {
+                    from: 0,
                     ty,
                     bits: mask(ty, bits),
                 }
@@ -399,6 +631,7 @@ impl<'a> Machine<'a> {
                     a.ty
                 };
                 Word {
+                    from: 0,
                     ty,
                     bits: mask(ty, bits),
                 }
@@ -407,6 +640,7 @@ impl<'a> Machine<'a> {
                 let (x, y) = (get(a), get(b));
                 let width = u64::from(x.ty.bits());
                 let test = |b: bool| Word {
+                    from: 0,
                     ty: Type::Bool,
                     bits: b.into(),
                 };
@@ -462,6 +696,7 @@ impl<'a> Machine<'a> {
                     }
                 };
                 Word {
+                    from: 0,
                     ty: x.ty,
                     bits: mask(x.ty, bits),
                 }
@@ -501,8 +736,9 @@ impl<'a> Machine<'a> {
     pub fn made_up(&mut self, ty: Type, x: u64) -> Word {
         match ty {
             Type::F80 => self.wide(Extended::from_f32(plausible(x))),
-            Type::U64 => Word { ty, bits: mix(x) },
+            Type::U64 => Word::new(ty, mix(x)),
             _ => Word {
+                from: 0,
                 ty,
                 bits: mask(ty, self.invent(x).into()),
             },
@@ -512,6 +748,7 @@ impl<'a> Machine<'a> {
     pub fn wide(&mut self, x: Extended) -> Word {
         self.extended.push(x);
         Word {
+            from: 0,
             ty: Type::F80,
             bits: self.extended.len() as u64 - 1,
         }
@@ -532,8 +769,23 @@ impl<'a> Machine<'a> {
         self.trace.push(Event::Call(target, words));
         self.calls += 1;
         let seed = self.seed ^ self.calls << 8;
+        if let Some(trail) = &mut self.trail {
+            trail.called = self.trace.len();
+        }
+        let call = self.calls;
         (results.iter().enumerate())
-            .map(|(n, &ty)| self.made_up(ty, mix(seed ^ n as u64)))
+            .map(|(n, &ty)| {
+                let leaf = Leaf::Answer(call, n);
+                let word = match self.forced.get(&leaf) {
+                    Some(&bits) if ty == Type::F80 => self.wide(Extended::from_f64(bits)),
+                    Some(&bits) => Word::new(ty, bits),
+                    None => self.made_up(ty, mix(seed ^ n as u64)),
+                };
+                match &mut self.trail {
+                    Some(trail) => trail.leaf(word, leaf),
+                    None => word,
+                }
+            })
             .collect()
     }
 
@@ -542,13 +794,15 @@ impl<'a> Machine<'a> {
     fn float(&mut self, op: Op, slots: &[Word]) -> Option<Word> {
         let get = |v: Value| match v {
             Value::Slot(i) => slots[i],
-            Value::Literal(ty, bits) => Word { ty, bits },
+            Value::Literal(ty, bits) => Word { ty, bits, from: 0 },
         };
         let word = |bits: u32| Word {
+            from: 0,
             ty: Type::U32,
             bits: bits.into(),
         };
         let wide = |bits| Word {
+            from: 0,
             ty: Type::U64,
             bits,
         };
@@ -615,6 +869,7 @@ impl<'a> Machine<'a> {
         };
         self.extended.push(x);
         Some(Word {
+            from: 0,
             ty: Type::F80,
             bits: self.extended.len() as u64 - 1,
         })
@@ -625,21 +880,33 @@ impl<'a> Machine<'a> {
         if self.world.is_some() {
             self.visited.insert(block);
         }
-        for &op in &block.ops {
+        for (step, &op) in block.ops.iter().enumerate() {
+            if let Some(trail) = &mut self.trail {
+                (trail.block, trail.step) = (std::ptr::from_ref(block).addr(), step);
+            }
             if self.fuel == 0 || self.op(op, slots).is_none() {
                 self.fuel = 0;
                 return Step::Stop;
             }
             self.fuel -= 1;
+            self.steps += 1;
         }
         if self.fuel == 0 {
             return Step::Stop;
         }
         self.fuel -= 1;
+        self.steps += 1;
         let get = |v: &Value| match *v {
             Value::Slot(i) => slots[i],
-            Value::Literal(ty, bits) => Word { ty, bits },
+            Value::Literal(ty, bits) => Word { ty, bits, from: 0 },
         };
+        if let Some(trail) = &mut self.trail
+            && let Exit::Branch { condition, .. } | Exit::Join { condition, .. } = &block.exit
+        {
+            let word = get(condition);
+            (trail.block, trail.step) = (std::ptr::from_ref(block).addr(), block.ops.len());
+            trail.test(word.bits != 0, word, None);
+        }
         match &block.exit {
             Exit::Branch { condition, yes, no } => {
                 Step::Next(if get(condition).bits != 0 { yes } else { no })
@@ -724,6 +991,19 @@ impl<'a> Machine<'a> {
         slots: &mut Vec<Word>,
     ) -> Option<()> {
         if self.isolated {
+            if let Some(links) = self.links
+                && self.depth < LINKS
+                && let Some(f) = links.functions.get(&(target as u32))
+                && f.inputs.len() == words.len()
+                && let Some(known) = links.targets.get(&self.here)
+                && known.contains(&(target as u32))
+            {
+                let here = std::mem::replace(&mut self.here, target as u32);
+                let values = self.enter(f, words);
+                self.here = here;
+                slots.extend(values?);
+                return Some(());
+            }
             slots.extend(self.outside(target, &words, results));
             return Some(());
         }
@@ -735,11 +1015,14 @@ impl<'a> Machine<'a> {
                 slots.extend(self.enter(f, words)?);
                 return Some(());
             }
+            if self.processor.is_some() && words.len() >= 8 {
+                slots.extend(self.guest(target, &words, results)?);
+                return Some(());
+            }
             // The wide form also carries x87 or vector values, which a case
             // cannot record or answer.
             if words.len() > 14 || results.len() > 7 {
-                self.fuel = 0;
-                self.trace.push(Event::Unmodelled);
+                self.unmodelled("calls with x87 or vector values".into());
                 return None;
             }
             let registers = std::array::from_fn(|r| words.get(r).map_or(0, |w| w.bits as u32));
@@ -747,6 +1030,7 @@ impl<'a> Machine<'a> {
             // One word is EAX. Host calls return every register but ESP.
             let order = [0, 1, 2, 3, 5, 6, 7];
             slots.extend(results.iter().zip(order).map(|(&ty, r)| Word {
+                from: 0,
                 ty,
                 bits: after[r].into(),
             }));
@@ -760,11 +1044,126 @@ impl<'a> Machine<'a> {
             // Keep saved registers half the time, so frames can survive.
             let bits = u64::from(word(x));
             slots.push(Word {
+                from: 0,
                 ty,
                 bits: mask(ty, bits),
             });
         }
         Some(())
+    }
+
+    fn unmodelled(&mut self, why: String) {
+        self.fuel = 0;
+        self.trace.push(Event::Unmodelled(why));
+    }
+
+    /// A call by address with every register that [WordHost] passes, answered
+    /// in the same layout.
+    ///
+    /// [WordHost]: crate::ir::WordHost
+    fn guest(&mut self, target: u32, words: &[Word], results: &[Type]) -> Option<Vec<Word>> {
+        let word = |n: usize| words.get(n).map_or(0, |w| w.bits as u32);
+        let mut registers: [u32; 8] = std::array::from_fn(word);
+        let flags = word(12);
+        let depth = (flags & 0xff) as usize;
+        let mut x87: Vec<_> = (0..depth)
+            .map(|n| 14 + 3 * n)
+            .map(|n| {
+                let low = u64::from(word(n)) | u64::from(word(n + 1)) << 32;
+                Extended::from_parts(low, word(n + 2))
+            })
+            .collect();
+        let vectors = flags >> 16 & 1 != 0;
+        let mask = 14 + 3 * depth;
+        let mut xmm: [Option<u32>; 32] = std::array::from_fn(|n| {
+            (vectors && word(mask) >> n & 1 != 0).then(|| word(mask + 1 + n))
+        });
+        let lane = |name: &str| {
+            let (n, lane) = name.strip_prefix("xmm")?.split_once('_')?;
+            Some(4 * n.parse::<usize>().ok()? + lane.parse::<usize>().ok()?)
+        };
+        let world = self.world?;
+        if let Some(f) = world.functions.get(&target) {
+            let mut inputs = Vec::new();
+            let mut taken = 0;
+            for (i, (name, ty)) in f.inputs.iter().enumerate() {
+                let bits = if let Some(&r) = registers.get(i) {
+                    r
+                } else if *ty == Type::F80 {
+                    let n = name.strip_prefix("st").and_then(|n| n.parse().ok());
+                    let Some(&x) = n.and_then(|n: usize| x87.get(n)) else {
+                        self.unmodelled(format!("calls a function that needs {name}"));
+                        return None;
+                    };
+                    taken += 1;
+                    let x = self.wide(x);
+                    inputs.push(x);
+                    continue;
+                } else if let Some(n) = lane(name) {
+                    xmm.get(n).copied().flatten().unwrap_or_else(|| {
+                        self.guessed = Some("an XMM register".into());
+                        0
+                    })
+                } else if name.starts_with("arg_") {
+                    self.argument(name, registers[4])
+                } else {
+                    self.guessed = Some(name.clone());
+                    0
+                };
+                inputs.push(Word::new(*ty, bits.into()));
+            }
+            self.forget_below(registers[4]);
+            let values = self.enter(f, inputs)?;
+            self.forget_below(registers[4].wrapping_add(4));
+            if let Some(stale) = self.stale {
+                (registers[1], registers[2]) = (stale, stale);
+                xmm = [Some(stale); 32];
+            }
+            registers[0] = values[0].bits as u32;
+            let mut left = Vec::new();
+            for (name, v) in world
+                .extra
+                .get(&target)
+                .into_iter()
+                .flatten()
+                .zip(&values[1..])
+            {
+                let inputs = super::super::lift::INPUTS;
+                if matches!(*name, "st0" | "st1") {
+                    left.push(self.extended[v.bits as usize]);
+                } else if let Some(n) = lane(name) {
+                    xmm[n] = Some(v.bits as u32);
+                } else if let Some(r) = inputs.iter().position(|n| n == name) {
+                    registers[r] = v.bits as u32;
+                }
+            }
+            x87.splice(..taken, left);
+        } else {
+            registers = self.dispatch(target, registers)?.registers;
+            // A jump does not know how much its target takes off.
+            let known = words.len() > 9 && word(9) < 0xffff;
+            self.cleanups.resize(self.stubs.len() - 1, None);
+            self.cleanups.push(known.then(|| word(9)));
+        }
+        if x87.len() != (flags >> 8 & 0xff) as usize {
+            self.unmodelled("calls a function that leaves another x87 stack".into());
+            return None;
+        }
+        let order = [0, 1, 2, 3, 5, 6, 7];
+        let mut all: Vec<u32> = order.into_iter().map(|r| registers[r]).collect();
+        for x in x87 {
+            let low = x.significand();
+            all.extend([low as u32, (low >> 32) as u32, x.sign_exponent()]);
+        }
+        if vectors {
+            all.extend(xmm.map(|x| x.unwrap_or(0)));
+        }
+        let answer = results.iter().zip(all);
+        Some(
+            answer
+                .map(|(&ty, bits)| Word::new(ty, bits.into()))
+                .collect(),
+        )
     }
 
     /// Run a callee to its return. None if it stopped anywhere inside.
@@ -795,6 +1194,7 @@ impl<'a> Machine<'a> {
             && f.inputs.iter().all(|(_, ty)| *ty != Type::F80)
         {
             let words = f.inputs.iter().enumerate().map(|(i, (name, ty))| Word {
+                from: 0,
                 ty: *ty,
                 bits: match registers.get(i) {
                     Some(&r) => r.into(),
@@ -808,6 +1208,9 @@ impl<'a> Machine<'a> {
             self.forget_below(registers[4].wrapping_add(4));
             registers[0] = values[0].bits as u32;
             let mut st0 = None;
+            if let Some(stale) = self.stale {
+                (registers[1], registers[2]) = (stale, stale);
+            }
             let names = world.extra.get(&target).into_iter().flatten();
             for (name, v) in names.zip(&values[1..]) {
                 match *name {
@@ -874,6 +1277,7 @@ impl<'a> Machine<'a> {
             .iter()
             .zip(inputs)
             .map(|(&(_, ty), &bits)| Word {
+                from: 0,
                 ty,
                 bits: bits.into(),
             })
