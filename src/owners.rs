@@ -191,6 +191,8 @@ pub(crate) struct Visit {
     pub outcome: &'static str,
     /// Nearest place whose type would give an untyped address one.
     pub source: Option<String>,
+    /// What gave a typed address its type.
+    pub rule: &'static str,
 }
 
 /// What the pass did with each access and each row of the table.

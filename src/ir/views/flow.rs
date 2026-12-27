@@ -1361,7 +1361,10 @@ impl Solver<'_> {
             let rule = match self.why[at].map(|n| &rules[n as usize]) {
                 None => "declared",
                 Some(Dense::All(..)) => "join",
-                Some(Dense::Use(..)) => "use",
+                Some(Dense::Use(from, _)) => match nodes[*from as usize] {
+                    Node::Register(..) | Node::Stack(..) => "parameter",
+                    _ => "use",
+                },
                 Some(Dense::Field(from, ..))
                     if self.chosen.contains_key(from)
                         && self.names[self.facts[at].unwrap().0 as usize] != "TagPayload" =>

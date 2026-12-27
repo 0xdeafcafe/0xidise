@@ -263,21 +263,21 @@ fn each_access_site_says_how_it_fits_or_why_it_has_no_type() {
         let row = row.unwrap_or_else(|| panic!("{at}\n{text}"));
         row.splitn(9, '\t').last().unwrap().to_owned()
     };
-    assert_eq!(outcome("00001000"), "\t\tstack\t");
-    assert_eq!(outcome("00001004"), "Cart\t4\tfield\t");
-    assert_eq!(outcome("00001007"), "Item\t8\tfield\t");
-    assert_eq!(outcome("0000100a"), "Cart\t16\tdeclared from usage\t");
+    assert_eq!(outcome("00001000"), "\t\tstack\t\t");
+    assert_eq!(outcome("00001004"), "Cart\t4\tfield\t\tdeclared");
+    assert_eq!(outcome("00001007"), "Item\t8\tfield\t\tfield");
+    assert_eq!(outcome("0000100a"), "Cart\t16\tdeclared from usage\t\tdeclared");
     assert_eq!(
         outcome("0000100d"),
-        "\t\tfield without a type\tfield Cart+16"
+        "\t\tfield without a type\tfield Cart+16\t"
     );
     assert_eq!(
         outcome("00001013"),
-        "\t\targument without callers\tno caller, 00001000 argument 2"
+        "\t\targument without callers\tno caller, 00001000 argument 2\t"
     );
     assert_eq!(
         outcome("00001016"),
-        "\t\tunknown stride\tstride 8 in Cart+0"
+        "\t\tunknown stride\tstride 8 in Cart+0\t"
     );
 }
 
@@ -365,7 +365,7 @@ fn a_frame_pointer_that_a_call_hands_back_is_no_object() {
     let text = std::fs::read_to_string(dir.join("region_sites.tsv")).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
     let row = text.lines().find(|l| l.contains("\t0000100a\t")).unwrap();
-    assert!(row.ends_with("\t\t\tstack\t"), "{text}");
+    assert!(row.ends_with("\t\t\tstack\t\t"), "{text}");
 }
 
 #[test]

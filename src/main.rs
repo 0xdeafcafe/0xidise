@@ -353,6 +353,14 @@ fn binary() -> Result<(), String> {
             dir.join("rejects.tsv").display()
         );
     }
+    if let Some(report) = &result.graph.owners {
+        let mut rules = std::collections::BTreeMap::<_, usize>::new();
+        for access in report.accesses.iter().filter(|a| a.ty.is_some()) {
+            *rules.entry(access.rule).or_default() += 1;
+        }
+        let rules: Vec<_> = rules.iter().map(|(r, n)| format!("{r} {n}")).collect();
+        eprintln!("typed accesses by rule: {}", rules.join(", "));
+    }
     let count = result.graph.functions.len();
     eprintln!(
         "{} entry {:#x}, {} instructions, {count}/{} candidates emitted, {} views, {} skipped",

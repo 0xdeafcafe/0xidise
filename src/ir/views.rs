@@ -660,6 +660,7 @@ impl Evidence {
     ) -> crate::owners::Visit {
         use crate::owners::Reject;
         let (mut ty, mut at, mut source) = (None, 0, None);
+        let mut rule = "";
         let outcome = match spot {
             flow::Spot::Local(_) => "stack",
             flow::Spot::Global(_) => "global",
@@ -668,6 +669,7 @@ impl Evidence {
                 let root = self.root(base);
                 let inner = trace.interior.get(&root);
                 at = offset;
+                rule = trace.rules.get(&root).copied().unwrap_or("declared");
                 if let Some(name) = self.types.get(&root) {
                     ty = Some(name.clone());
                     match table.resolve_bytes(name, offset, width) {
@@ -708,6 +710,7 @@ impl Evidence {
             offset: at,
             outcome,
             source,
+            rule,
         }
     }
 
