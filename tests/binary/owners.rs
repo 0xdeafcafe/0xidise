@@ -701,3 +701,43 @@ fn a_step_waits_for_the_offset_that_says_which_array_it_is_in() {
     // Without the array, nothing moves by this step.
     assert!(!accesses(FIELDS).contains("\tCart\t"), "{text}");
 }
+
+#[test]
+fn a_step_over_whole_records_stays_at_the_same_place_in_the_record() {
+    let accesses = |shift: u8, owners: &str| {
+        let image = caller(
+            &[
+                0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+                0x8b, 0x4c, 0x24, 8, // mov ecx,[esp+8]
+                0xc1, 0xe1, shift, // shl ecx,shift
+                0x83, 0xc0, 4, // add eax,4
+                0x01, 0xc1, // add ecx,eax
+                0x8b, 0x11, // mov edx,[ecx]
+                0x8b, 0x52, 8, // mov edx,[edx+8]
+                0x03, 0x51, 8, // add edx,[ecx+8]
+                0x89, 0xd0, // mov eax,edx
+                0xc3, // ret
+            ],
+            &[0xc3],
+        );
+        let owners = owners::Table::from_tsv(owners, FIELDS).unwrap();
+        let signatures = Some(signatures::Table::from_tsv(ROWS).unwrap());
+        let (profile, external) = (Profile::default(), Externals::default());
+        let known = Facts::default();
+        translate_with_knowledge(&image, &profile, &external, signatures, Some(owners), known)
+            .unwrap()
+            .graph
+            .owners
+            .unwrap()
+            .accesses_tsv()
+    };
+    let text = accesses(6, OWNERS);
+    assert!(text.contains("\tCart\t4\t4\tr\t"), "{text}");
+    assert!(text.contains("\tCart\t12\t4\tr\t"), "{text}");
+    assert!(text.contains("\tItem\t8\t4\tr\t"), "{text}");
+    // Half a record on is not a record, and an unknown size decides nothing.
+    let half = accesses(5, OWNERS);
+    assert!(!half.contains("\tCart\t"), "{half}");
+    let unsized_cart = accesses(6, &OWNERS.replace("\t64\t", "\t\t"));
+    assert!(!unsized_cart.contains("\tCart\t"), "{unsized_cart}");
+}

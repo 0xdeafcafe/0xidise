@@ -1051,11 +1051,21 @@ impl Solver<'_> {
             return (name == FRAME_TYPE).then_some(ty);
         }
         let (record, start) = self.place(ty);
-        let offset = start.wrapping_add(offset);
+        let mut offset = start.wrapping_add(offset);
+        let mut step = step;
+        let name = &self.names[record as usize];
+        // Whole records on, there is the same place in another one. A pointer
+        // to one of many is enough for that, without an array to hold them.
+        if let Some(size) = self.table.types.get(name).and_then(|t| t.size)
+            && step != 0
+            && step.is_multiple_of(size)
+        {
+            offset = (offset as i32).rem_euclid(size as i32) as u32;
+            step = 0;
+        }
         if offset == 0 && step == 0 {
             return Some(record);
         }
-        let name = &self.names[record as usize];
         if let Some(inner) = self.table.inside(name, offset, step) {
             let inner = inner.to_owned();
             return Some(self.name(&inner));
