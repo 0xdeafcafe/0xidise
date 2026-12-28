@@ -443,7 +443,9 @@ pub(super) fn group(
         if !closed.is_empty() {
             written.extend(closed.fields().map(str::to_owned));
         }
-        written.extend(emit.ways(&good).map(str::to_owned));
+        // Read from the links directly: the tables are being changed here.
+        let ways = known.links.iter().filter(|(id, _)| good.contains_key(*id));
+        written.extend(ways.flat_map(|(_, all)| all.values().map(|link| link.tail.to_string())));
         let written = written.iter().map(String::as_str);
         unnamed::Names::new(&binding.unnamed, &uses, written, |ty| taken(binding, ty))
     };
