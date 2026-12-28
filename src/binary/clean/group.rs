@@ -6,7 +6,7 @@ use super::locals::Local;
 use super::{
     Binding, Clean, Export, absent, callbacks, context, declared, emit, flags, floats, flow,
     handles, hoist, idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
-    unnamed, virtuals,
+    unnamed, virtuals, wide,
 };
 use crate::signatures::{Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +29,8 @@ pub(super) struct Around<'a> {
     pub program: &'a BTreeMap<u32, String>,
     /// The declared integers, and every function that returns a float.
     pub results: &'a BTreeMap<u32, String>,
+    /// Functions with exactly EAX and EDX as integer results.
+    pub edx_eax: &'a BTreeSet<u32>,
     /// What each function passes from its frame.
     pub locals: &'a BTreeMap<u32, Vec<Local>>,
     /// Functions that are only wanted if another one calls them.
@@ -239,6 +241,7 @@ pub(super) fn group(
     let mut raw = BTreeMap::new();
     let mut symbols = BTreeMap::new();
     let mut lifted = String::from(emit::LIFTED);
+    crate::tick("parse");
     for (&id, &(symbol, source)) in sources {
         let mut f: syn::ItemFn = match syn::parse_str(source) {
             Ok(f) => f,
@@ -258,14 +261,16 @@ pub(super) fn group(
         lifted.push('\n');
         raw.insert(id, f);
     }
+    crate::tick("simplify");
     let mut functions = raw.clone();
     functions.values_mut().for_each(flow::simplify);
     let floats = results.iter().filter(|(_, ty)| *ty == "f32");
-    let tables = own::Tables {
+    let mut tables = own::Tables {
         locals: locals.clone(),
         floats: floats.map(|(&id, _)| id).collect(),
         ..tables(binding, closed, around.signatures)?
     };
+    crate::tick("own-group");
     let (mut known, bound) = own::group(&tables, &symbols, &mut functions, results);
     let mut good = BTreeMap::new();
     for (id, result) in bound {
@@ -289,6 +294,7 @@ pub(super) fn group(
     }
     // A caller goes with a callee that cannot be written, and so does what
     // keeps such a function in a field.
+    crate::tick("lost-loop");
     loop {
         let lost = good.iter().find_map(|(&id, f)| {
             let to = emit::callees(&f.block, &symbols);
@@ -305,6 +311,7 @@ pub(super) fn group(
     }
     // Of what came along, only what something calls or keeps after all is
     // written.
+    crate::tick("called");
     let mut called = BTreeSet::new();
     let mut work: Vec<u32> = (good.keys().copied())
         .filter(|id| !around.extra.contains(id))
@@ -334,6 +341,7 @@ pub(super) fn group(
         states: None,
         names: None,
     };
+    crate::tick("settles");
     loops::settle(&mut good, &|owner, field| emit.field_type(owner, field));
     peek("loops", &good);
     total::settle(&mut good, &symbols, &emit.lengths(), &emit.kinds());
@@ -365,22 +373,16 @@ pub(super) fn group(
     declared::settle(&mut good, &symbols, results);
     let sums = floats::settle(&mut good, &symbols, &emit.floats());
     // A view leaves out what nothing uses.
+    crate::tick("roots");
     let roots = emit.roots();
     let mut tree = binding.tree.clone();
     for v in &mut tree.views {
         v.fields.retain(|(_, owner)| roots.contains(owner));
     }
-    // The trait of an owner is named after it, and goes to the same file.
-    for ty in &tables.boxes {
-        if let Some((name, file)) = tree.types.get(ty).cloned() {
-            let new = (own::interface(&name), file);
-            tree.types.entry(own::interface(ty)).or_insert(new);
-        }
-    }
-    let tree = Some(&tree).filter(|t| !t.is_empty());
-    let shared = match tree {
-        Some(_) => None,
-        None => context::settle(&mut good, &symbols),
+    let shared = if tree.is_empty() {
+        context::settle(&mut good, &symbols)
+    } else {
+        None
     };
     peek("floats", &good);
     good.values_mut().for_each(context::once);
@@ -394,6 +396,7 @@ pub(super) fn group(
     let unit =
         |e: &syn::Expr| super::words::callee(e, &symbols).is_some_and(|id| units.contains(&id));
     good.values_mut().for_each(|f| tidy::last(f, &unit));
+    crate::tick("options");
     let options = options::settle(&mut good, &symbols);
     let mut used: BTreeMap<u32, Vec<_>> = (good.iter_mut())
         .map(|(&id, f)| {
@@ -409,13 +412,29 @@ pub(super) fn group(
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
     polish::settle(&mut good, &symbols);
     peek("polish", &good);
+    let mut spoken = spoken(binding, &tables, around, &raw, &good);
+    wide::settle(
+        &mut good,
+        &symbols,
+        &raw,
+        around.edx_eax,
+        &mut spoken.inputs,
+    );
     let handles_declared = handles.declare(&found);
     let find_methods =
         context::methods(&found, &handles, |owner, field| emit.element(owner, field));
     let kind_methods = kinds::methods(&readers, false);
+    virtuals::retain_called(&mut tables.boxes, good.values_mut().map(|f| &mut f.block));
+    // The trait of an owner is named after it, and goes to the same file.
+    for ty in &tables.boxes {
+        if let Some((name, file)) = tree.types.get(ty).cloned() {
+            let new = (own::interface(&name), file);
+            tree.types.entry(own::interface(ty)).or_insert(new);
+        }
+    }
+    let tree = Some(&tree).filter(|t| !t.is_empty());
     // The fields without a name get one from the finished code.
     let fields = {
-        let spoken = spoken(binding, &tables, around, &raw, &good);
         let uses = unnamed::uses(&good, &symbols, &spoken);
         let mut written: Vec<_> = good.values().map(|f| flow::text(&f.block)).collect();
         written.push(handles_declared.source() + &find_methods.source());
@@ -436,7 +455,10 @@ pub(super) fn group(
         })
         .collect();
     let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
+    crate::tick("emit2");
     let emit = emit::Emit {
+        tables: &tables,
+        known: &known,
         placed: placed.as_ref(),
         options: Some(&options),
         states: Some(&states),
@@ -444,7 +466,6 @@ pub(super) fn group(
         handles: Some(&handles),
         flags: Some(&flags),
         names: Some(&fields),
-        ..emit
     };
     let mut owners = emit.owners(good.values().any(|f| f.stops));
     if !sums.is_empty() {
@@ -470,11 +491,13 @@ pub(super) fn group(
     let declared = declared(&owner_source);
     let mut replay = BTreeMap::new();
     let mut functions = BTreeMap::new();
+    let reference_arguments = emit.reference_arguments();
     for (&id, f) in &good {
         let (module, name) = &homes[&id];
         let mut block = f.block.clone();
         let to = emit::call_by_name(&mut block, &symbols, homes);
         let mut plain = block.clone();
+        super::locals::addresses(&mut plain, |_, _, _| Vec::new());
         let filled = binding.callbacks.try_fill(&mut plain, |c, id| {
             let given = |name: &str, ty: &str, word: &str| emit.given(id, name, ty, word);
             let call = |args: &[String]| match &placed {
@@ -519,6 +542,7 @@ pub(super) fn group(
         });
         closed.note(&mut block);
         emit::instrument(id, &mut block);
+        emit.replay_locals(&mut block, &reference_arguments);
         let uses: String = to
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
@@ -597,6 +621,9 @@ pub(super) fn group(
         Some(tree) => tree.rename(&layout),
         None => layout,
     };
+    export
+        .extra
+        .insert(layout_at, ("types-layout.tsv".into(), layout));
     export
         .functions
         .retain(|f| functions.contains_key(&f.entry));
@@ -695,6 +722,7 @@ mod tests {
             homes: &homes,
             program: &BTreeMap::new(),
             results: &BTreeMap::new(),
+            edx_eax: &BTreeSet::new(),
             locals: &BTreeMap::new(),
             extra: &BTreeSet::new(),
         };
@@ -718,5 +746,69 @@ mod tests {
         assert!(export.refused[&2].contains("00000001"));
         assert_eq!(export.functions.len(), 1);
         assert_eq!(export.functions[0].name, "weigh");
+    }
+
+    #[test]
+    fn a_bound_getter_and_setter_keep_one_value_in_the_method_signatures() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource
+Pocket\tpocket\t8\ta\tb\tt
+";
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Pocket\tserial\t0\t8\tu64\t\tt
+";
+        let places = "entry\tfile\towner\tname
+00000001\tpocket\tPocket\tget_serial
+00000002\tpocket\tPocket\tset_serial
+";
+        let binding = Binding {
+            owners: crate::owners::Table::from_tsv(owners, fields).unwrap(),
+            inputs: [(1, "ecx"), (2, "ecx")]
+                .map(|(id, name)| ((id, name.into()), "Pocket".into()))
+                .into(),
+            tree: tree::Tree::from_tsv(places, "", "", "").unwrap(),
+            ..Binding::default()
+        };
+        let getter = "pub fn get_serial<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<(u32, u32), E> {
+            let low = memory.read(ecx, 4u32)?;
+            let high = memory.read(ecx.wrapping_add(4u32), 4u32)?;
+            Ok((low, high))
+        }";
+        let setter = "pub fn set_serial<E>(ecx: u32, arg_1: u32, arg_2: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(ecx, 4u32, arg_1)?;
+            memory.write(ecx.wrapping_add(4u32), 4u32, arg_2)?;
+            Ok(0u32)
+        }";
+        let sources = [(1, ("get_serial", getter)), (2, ("set_serial", setter))].into();
+        let homes = [
+            (1, ("pocket".into(), "get_serial".into())),
+            (2, ("pocket".into(), "set_serial".into())),
+        ]
+        .into();
+        let mut export = Export::default();
+        group(
+            &binding,
+            &Closed::default(),
+            &sources,
+            &Around {
+                signatures: None,
+                homes: &homes,
+                program: &BTreeMap::new(),
+                results: &BTreeMap::new(),
+                edx_eax: &[1].into(),
+                locals: &BTreeMap::new(),
+                extra: &BTreeSet::new(),
+            },
+            &mut export,
+        )
+        .unwrap();
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        assert_eq!(export.functions[0].signature, "fn get_serial(&self) -> u64");
+        assert_eq!(
+            export.functions[1].signature,
+            "fn set_serial(&mut self, serial: u64)"
+        );
+        let source = export.functions[0].source.replace(char::is_whitespace, "");
+        assert!(source.contains("->u64{self.serial}"), "{source}");
+        assert!(source.contains("{self.serial=serial;}"), "{source}");
     }
 }

@@ -19,14 +19,25 @@ use syn::{Block, Expr, Stmt, parse_quote};
 
 /// Hands the declared methods of an object their handles whole.
 pub(super) fn arguments(group: &mut BTreeMap<u32, Owned>, methods: &Methods, known: &Handles) {
-    struct Whole<'a>(BTreeMap<&'a str, &'a [(String, String)]>);
+    struct Whole<'a> {
+        declared: &'a Methods,
+        types: BTreeSet<&'a String>,
+        other: BTreeMap<&'a str, &'a [(String, String)]>,
+    }
     impl VisitMut for Whole<'_> {
         fn visit_expr_method_call_mut(&mut self, m: &mut syn::ExprMethodCall) {
             visit_mut::visit_expr_method_call_mut(self, m);
-            let Some(all) = self.0.get(m.method.to_string().as_str()) else {
+            let all = match super::virtuals::entry(m) {
+                Some(key) => self.declared.get(&key).map(|m| m.parameters.as_slice()),
+                None => self.other.get(m.method.to_string().as_str()).copied(),
+            };
+            let Some(all) = all else {
                 return;
             };
-            for (arg, (_, ty)) in m.args.iter_mut().zip(*all) {
+            for (arg, (_, ty)) in m.args.iter_mut().zip(all) {
+                if !self.types.contains(ty) {
+                    continue;
+                }
                 let inner = match bare(arg) {
                     Expr::Field(f) if matches!(&f.member, syn::Member::Unnamed(i) if i.index == 0) => {
                         Some((*f.base).clone())
@@ -43,7 +54,14 @@ pub(super) fn arguments(group: &mut BTreeMap<u32, Owned>, methods: &Methods, kno
     let types: BTreeSet<_> = known.lists.values().collect();
     let all = methods.values().filter(|m| !m.parameters.is_empty());
     let all = all.filter(|m| m.parameters.iter().all(|(_, ty)| types.contains(ty)));
-    let mut whole = Whole(all.map(|m| (m.name.as_str(), &m.parameters[..])).collect());
+    let other = all
+        .map(|m| (m.name.as_str(), m.parameters.as_slice()))
+        .collect();
+    let mut whole = Whole {
+        declared: methods,
+        types,
+        other,
+    };
     for f in group.values_mut() {
         whole.visit_block_mut(&mut f.block);
     }

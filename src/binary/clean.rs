@@ -41,6 +41,7 @@ pub mod unnamed;
 mod virtuals;
 mod walk;
 pub mod whole;
+mod wide;
 mod words;
 use super::image::Image;
 use super::lift::INPUTS;
@@ -935,6 +936,7 @@ fn run(
     export: &mut Export,
 ) -> Result<(), String> {
     let mut image = Image::parse(bytes)?;
+    crate::tick("start");
     let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
     // Virtual methods that lead to one function each.
     let single = match binding {
@@ -964,6 +966,7 @@ fn run(
     }
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
+    crate::tick("lower");
     let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
     // Code before a loop comes out of it first, or the loop keeps the frame.
     for f in batch.functions.values_mut() {
@@ -1002,6 +1005,7 @@ fn run(
             .filter(|(id, _)| entries.contains(id))
             .collect();
     }
+    crate::tick("export");
     // The functions that a place in a table can lead to. Which type the
     // object has shows only later.
     let mut through = BTreeSet::new();
@@ -1255,6 +1259,7 @@ fn run(
 
     let mut order = regions::callee_first(&batch.functions);
     order.retain(|id| tree.contains(id));
+    crate::tick("done");
     let mut done = BTreeMap::<u32, Function>::new();
     let mut faces = BTreeMap::<u32, Interface>::new();
     let mut keep = BTreeMap::new();
@@ -1418,6 +1423,7 @@ fn run(
     }
 
     // Nothing here needs a frame, so the bodies link as plain functions.
+    crate::tick("graph-loop");
     let graph = if survey.is_some() {
         loop {
             let mut functions = done.clone();
@@ -1516,6 +1522,10 @@ fn run(
         }
         homes.insert(id, (module, name));
     }
+    crate::tick("lifted-all");
+    if std::env::var_os("OXIDISE_TIMES").is_some() {
+        eprintln!("          lowered {}, linked {}, done {}", batch.functions.len(), graph.functions.len(), done.len());
+    }
     if binding.is_some() {
         // Every function in its lifted form, one to a line, also those that
         // are refused: the programs that build owner tables read what the
@@ -1533,6 +1543,7 @@ fn run(
             }
         }
         export.extra.push(("lifted-all.txt".into(), all));
+    crate::tick("group-sources");
     }
     if let Some(binding) = binding {
         let sources = graph.functions.iter().filter(|(id, _)| {
@@ -1548,16 +1559,34 @@ fn run(
             .map(|(id, result)| (id, result.rust()))
             .collect();
         results.extend(singles.keys().map(|&id| (id, Scalar::Float.rust())));
+        let edx_eax = batch
+            .extra_registers
+            .iter()
+            .filter(|(id, extra)| {
+                extra.as_slice() == ["edx"]
+                    && matches!(
+                        declared(id),
+                        None | Some(Some(Scalar::Integer {
+                            bits: 64,
+                            signed: false
+                        }))
+                    )
+            })
+            .map(|(&id, _)| id)
+            .collect();
         let around = group::Around {
             signatures: signatures.as_ref(),
             homes: &homes,
             program: names,
             results: &results,
+            edx_eax: &edx_eax,
             locals: &passed_locals,
             extra: &extra,
         };
+        crate::tick("group");
         let mut written = Export::default();
         let grouped = group::group(binding, &closed, &sources, &around, &mut written);
+        crate::tick("after-group");
         for f in &written.functions {
             export.refused.remove(&f.entry);
         }

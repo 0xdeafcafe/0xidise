@@ -450,23 +450,14 @@ pub(in crate::binary) fn proven(
         return None;
     }
     // The proof reads only the image, so one walk per jump serves every lift.
-    thread_local! {
-        static DONE: std::cell::RefCell<std::collections::HashMap<(usize, usize, bool, u32, u32), Option<(Vec<u32>, usize)>>> =
-            Default::default();
-    }
     // The known function starts are an input, so a new set is a new key.
-    let key = (
-        image as *const Image<'_> as usize,
-        image.seeds.len(),
-        image.calls_known(),
-        entry,
-        jump.ip32(),
-    );
-    let found = match DONE.with(|done| done.borrow().get(&key).cloned()) {
+    let key = (image.seeds.len(), image.calls_known(), entry, jump.ip32());
+    let kept = image.proven.lock().unwrap().get(&key).cloned();
+    let found = match kept {
         Some(found) => found,
         None => {
             let found = prove(image, entry, jump);
-            DONE.with(|done| done.borrow_mut().insert(key, found.clone()));
+            image.proven.lock().unwrap().insert(key, found.clone());
             found
         }
     };

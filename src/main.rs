@@ -1331,7 +1331,9 @@ fn write_clean_sources(
         names.map(|n| format!("pub mod {n};\n")).collect::<String>()
     };
     let mut lib = list(&mut modules.keys().copied());
-    let mut below = BTreeMap::<&str, String>::new();
+    // Every folder lists what is in it, however deep the file is.
+    let mut below = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    let mut top = std::collections::BTreeSet::<String>::new();
     for (path, text) in &export.extra {
         if path == "lifted-all.txt" {
             continue;
@@ -1342,17 +1344,23 @@ fn write_clean_sources(
             continue;
         };
         write(&out.join(path), &oxidise::binary::clean::layout::mark(text))?;
-        match file.split_once('/') {
-            Some((module, name)) => {
-                let list = below.entry(module).or_default();
-                list.push_str(&format!("pub mod {name};\n"));
+        let parts: Vec<&str> = file.split('/').collect();
+        for (n, name) in parts.iter().enumerate() {
+            match n {
+                0 => _ = top.insert((*name).to_owned()),
+                _ => _ = below.entry(parts[..n].join("/")).or_default().insert((*name).to_owned()),
             }
-            None => lib.push_str(&format!("pub mod {file};\n")),
         }
     }
-    for (module, list) in below {
+    for name in top {
+        let line = format!("pub mod {name};\n");
+        if !lib.contains(&line) {
+            lib.push_str(&line);
+        }
+    }
+    for (module, names) in below {
+        let list: String = names.iter().map(|n| format!("pub mod {n};\n")).collect();
         write(&out.join(format!("src/{module}/mod.rs")), &list)?;
-        lib.push_str(&format!("pub mod {module};\n"));
     }
     if !crates {
         write(&out.join("src/lib.rs"), &lib)?;

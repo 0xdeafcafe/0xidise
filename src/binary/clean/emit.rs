@@ -238,8 +238,8 @@ impl Emit<'_> {
         };
         let mut at = 0;
         if self.tables.split.contains(ty) {
-            // The original has the address of its table here. If one function
-            // is known for every method, nothing is left of it.
+            // The original has the address of its table here. Only a call
+            // through the table needs a field here in the written type.
             let held = self.tables.boxes.contains(ty);
             out.push(Field {
                 name: if held { METHODS } else { "" }.into(),
@@ -364,14 +364,115 @@ impl Emit<'_> {
             if let Some(all) = self.tables.variants.get(&ty) {
                 work.extend(all.iter().cloned());
             }
-            for (_, m) in self.open(&ty) {
-                work.extend(m.result.clone().filter(|r| r != "u32"));
+            if let Some(owner) = self.interface(&ty) {
+                for (slot, m) in self.open(owner) {
+                    work.extend(m.result.clone().filter(|r| r != "u32"));
+                    let args = self.arguments(slot, m);
+                    let references = args.iter().filter_map(|(_, ty)| {
+                        super::virtuals::reference(ty).map(|(owner, _)| owner.to_owned())
+                    });
+                    work.extend(references);
+                }
             }
             for f in self.fields(&ty).into_iter().filter(|f| !f.pad) {
                 work.extend(self.inside(&f.rust));
             }
         }
         seen
+    }
+
+    pub fn reference_arguments(&self) -> BTreeSet<&str> {
+        self.references_in(&self.types())
+    }
+
+    fn references_in(&self, types: &BTreeSet<String>) -> BTreeSet<&str> {
+        types
+            .iter()
+            .filter_map(|ty| self.interface(ty))
+            .flat_map(|owner| self.open(owner))
+            .flat_map(|(slot, m)| self.arguments(slot, m))
+            .filter_map(|(_, ty)| super::virtuals::reference(ty).map(|(owner, _)| owner))
+            .collect()
+    }
+
+    pub fn replay_locals(&self, b: &mut syn::Block, references: &BTreeSet<&str>) {
+        super::locals::addresses(b, |name, ty, at| {
+            if references.is_empty() {
+                return Vec::new();
+            }
+            let guards = quote::format_ident!("__oxidise_local_{at}");
+            let kind = Kind::Owner(ty.into());
+            let records = self.local_addresses(
+                &kind,
+                &parse_quote!(#name),
+                &parse_quote!(#at),
+                &guards,
+                references,
+            );
+            if records.is_empty() {
+                return records;
+            }
+            let start: Stmt = parse_quote!(let mut #guards = Vec::new(););
+            std::iter::once(start).chain(records).collect()
+        });
+    }
+
+    fn local_addresses(
+        &self,
+        kind: &Kind,
+        object: &Expr,
+        at: &Expr,
+        guards: &syn::Ident,
+        references: &BTreeSet<&str>,
+    ) -> Vec<Stmt> {
+        match kind {
+            Kind::Owner(ty) => {
+                let mut out = Vec::new();
+                if references.contains(ty.as_str()) {
+                    out.push(parse_quote! {
+                        #guards.push(crate::virtual_arguments::local(&#object, #at));
+                    });
+                }
+                let fields = self
+                    .tables
+                    .owners
+                    .types
+                    .get(ty)
+                    .into_iter()
+                    .flat_map(|o| &o.fields);
+                for f in fields.filter(|f| !f.name.starts_with("pad_") && self.lists(&f.name)) {
+                    let name = ident(&f.name);
+                    let offset = f.offset;
+                    let field = parse_quote!((#object).#name);
+                    let address = parse_quote!(#at + #offset);
+                    out.extend(self.local_addresses(
+                        &f.kind, &field, &address, guards, references,
+                    ));
+                }
+                out
+            }
+            Kind::Array(element, _) => {
+                let records = self.local_addresses(
+                    element,
+                    &parse_quote!(*__oxidise_element),
+                    &parse_quote!(__oxidise_at),
+                    guards,
+                    references,
+                );
+                if records.is_empty() {
+                    return records;
+                }
+                let size = super::own::size_of(self.tables.owners, element)
+                    .expect("an element of a cleared local has a size");
+                vec![parse_quote! {
+                    for (__oxidise_index, __oxidise_element) in (#object).iter().enumerate() {
+                        let __oxidise_at = #at + __oxidise_index as u32 * #size;
+                        #(#records)*
+                    }
+                }]
+            }
+            Kind::Scalar(_) | Kind::Unknown => Vec::new(),
+        }
     }
 
     /// What a list holds.
@@ -710,6 +811,9 @@ impl Emit<'_> {
     ) -> String {
         let kept = |ty: &str| !refused.contains_key(ty);
         let mut out = String::from(HARNESS);
+        out.push_str("\nmod virtual_arguments {\n");
+        out.push_str(include_str!("replay/virtual_arguments.rs"));
+        out.push_str("}\n");
         // The program's memory has to hold every global of the group.
         let (mut low, mut end) = (LOW, LOW + LOW_SIZE);
         for g in self.tables.globals {
@@ -789,6 +893,7 @@ impl Emit<'_> {
             kept,
         ));
         let types = self.types();
+        let references = self.references_in(&types);
         for c in self.held(&types).into_iter().filter(|c| kept(&c.interface)) {
             out.push_str(&c.harness());
         }
@@ -845,6 +950,9 @@ impl Emit<'_> {
                         let value = match ty.as_str() {
                             "u32" => name.clone(),
                             "i32" => format!("{name} as u32"),
+                            ty if super::virtuals::reference(ty).is_some() => {
+                                format!("virtual_arguments::word({name})")
+                            }
                             _ => format!("{name}.0"),
                         };
                         _ = write!(pushes, "self.pass({}, {value}); ", slot * 16 + n as u32);
@@ -919,10 +1027,8 @@ impl Emit<'_> {
                     let case = camel(&variant(v));
                     kinds += &format!("{n} => Self::{case}({v}::random(r)),\n");
                 }
-                _ = writeln!(
-                    out,
-                    "fn store(&self, m: &mut Mem, at: u32) {{ match self {{"
-                );
+                let record = if references.contains(ty.as_str()) { RECORD_ARGUMENT } else { "" };
+                _ = writeln!(out, "fn store(&self, m: &mut Mem, at: u32) {{ {record}match self {{");
                 for v in all {
                     let case = camel(&variant(v));
                     _ = writeln!(out, "Self::{case}(it) => it.store(m, at),");
@@ -991,11 +1097,16 @@ impl Emit<'_> {
                 _ = writeln!(out, "it.{name} = within(it.{name}, it.{buffer}.len());");
             }
             _ = writeln!(out, "it }}\nfn store(&self, m: &mut Mem, at: u32) {{");
+            if references.contains(ty.as_str()) {
+                out.push_str(RECORD_ARGUMENT);
+            }
             if let Some([table, index, to]) = closed.watched(&ty, |f| self.at(&ty, f)) {
                 _ = writeln!(out, "m.watched.push([at + {table}, at + {index}, at + {to}]);");
             }
             if self.tables.split.contains(&ty) {
-                if !self.tables.boxes.contains(&ty) {
+                if !self.tables.boxes.contains(&ty)
+                    && self.tables.direct.keys().any(|(_, owner)| *owner == ty)
+                {
                     _ = writeln!(out, "m.object(at);");
                 }
                 out.push_str(&self.direct(&ty, raw, group));
@@ -1136,7 +1247,15 @@ impl Emit<'_> {
         }
         _ = writeln!(out, "}} }}");
         for (id, f) in group {
-            self.case(out, &names[id], *id, &raw[id], f, available);
+            self.case(
+                out,
+                &names[id],
+                *id,
+                &raw[id],
+                f,
+                !references.is_empty(),
+                available,
+            );
         }
         _ = writeln!(
             out,
@@ -1229,6 +1348,7 @@ impl Emit<'_> {
         id: u32,
         raw: &syn::ItemFn,
         f: &Owned,
+        reference_arguments: bool,
         available: impl Fn(&str) -> bool,
     ) {
         _ = writeln!(
@@ -1266,8 +1386,17 @@ impl Emit<'_> {
                 });
                 continue;
             }
-            // Both list the inputs in the same order.
+            // Both list the inputs in the same order. A u64 consumes two words.
             let raw_name = lifted.next().unwrap();
+            if ty == "u64" {
+                let high = lifted.next().unwrap();
+                _ = writeln!(
+                    out,
+                    "let {raw_name}: u32 = r.word(); let {high}: u32 = r.word();"
+                );
+                args.push(format!("u64::from({raw_name}) | (u64::from({high}) << 32)"));
+                continue;
+            }
             if let Some(inner) = ty.strip_prefix('&') {
                 let inner = inner.trim_start_matches("mut ");
                 let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
@@ -1351,6 +1480,9 @@ impl Emit<'_> {
             out,
             "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
         );
+        if reference_arguments {
+            out.push_str("virtual_arguments::start(&a.placed);\n");
+        }
         let wrap = |body: &str| {
             format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
         };
@@ -1374,6 +1506,9 @@ impl Emit<'_> {
                 )
             }
             Answer::Word if f.results[0] == "f32" => format!("{raw_first} == {first}.to_bits()"),
+            Answer::Word if f.results[0] == "u64" => {
+                format!("raw.0 == {first} as u32 && raw.1 == ({first} >> 32) as u32")
+            }
             // Callers read no more than this type of it.
             Answer::Word => format!("{raw_first} as {} == {first}", f.results[0]),
             Answer::Index {
@@ -1484,7 +1619,7 @@ impl Emit<'_> {
         };
         _ = writeln!(
             out,
-            "let Ok(own) = {call} else {{ return ended() }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
+            "let own = match {call} {{ Ok(own) => own, Err(why) => return ended(why) }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
         );
         _ = writeln!(out, "let mut same = {same}; _ = (&raw, &own);");
         for n in 0..outs {
@@ -1560,6 +1695,9 @@ fn blocks(b: &syn::Block) -> usize {
 }
 
 const HARNESS: &str = include_str!("replay.rs.txt");
+
+const RECORD_ARGUMENT: &str = "m.placed.insert(place(self), at);\n";
+
 /// The memory that the harness has for globals unless some lie outside it.
 const LOW: u32 = 0x45_0000;
 const LOW_SIZE: u32 = 0xc_0000;
@@ -1874,6 +2012,38 @@ Door\t16\tlamp\t0\tLamp
             );
             syn::parse_file(&out).unwrap();
             assert!(out.contains("m.object(at);"), "{out}");
+        });
+    }
+
+    #[test]
+    fn replay_keeps_two_raw_words_for_a_wide_input_and_result() {
+        with(|emit| {
+            let raw = syn::parse_str(
+                "fn lifted_exchange(arg_1: u32, arg_2: u32, arg_3: u32) -> (u32, u32) {
+                    (arg_1, arg_2 ^ arg_3)
+                }",
+            )
+            .unwrap();
+            let mut f = super::super::own::example(
+                "fn exchange(serial: u64, tag: u32) { serial ^ (u64::from(tag) << 32) }",
+                &[],
+            );
+            f.answer = Answer::Word;
+            f.results = vec!["u64".into()];
+            assert_eq!(
+                emit.signature("exchange", &f),
+                "pub fn exchange(serial: u64, tag: u32) -> u64"
+            );
+            let mut out = String::new();
+            emit.case(&mut out, "exchange", 1, &raw, &f, false, |_| false);
+            syn::parse_file(&out).unwrap();
+            for want in [
+                "lifted::lifted_exchange(raw_arg_1, raw_arg_2, raw_arg_3)",
+                "exchange::exchange(u64::from(raw_arg_1) | (u64::from(raw_arg_2) << 32), raw_arg_3)",
+                "raw.0 == own as u32 && raw.1 == (own >> 32) as u32",
+            ] {
+                assert!(out.contains(want), "{want} in {out}");
+            }
         });
     }
 
