@@ -264,7 +264,7 @@ pub(super) fn run(
     externals.seed(&mut image)?;
     let discovery = image.discover(&profile.analysis)?;
     let original_entries = list_plain.then(|| discovery.entries.clone());
-    let mut plain = original_entries
+    let mut listings = original_entries
         .as_ref()
         .map_or_else(BTreeMap::new, |known| {
             super::plain::read(&image, &discovery, known, known)
@@ -332,7 +332,7 @@ pub(super) fn run(
             .copied()
             .collect();
         known.extend(added.iter().copied());
-        plain.extend(super::plain::read(&image, &discovery, &known, &added));
+        listings.extend(super::plain::read(&image, &discovery, &known, &added));
     }
     if !slots.is_empty() || !imports.is_empty() {
         for f in batch.functions.values() {
@@ -472,7 +472,7 @@ pub(super) fn run(
             .collect();
         let symbols = Symbols {
             cleanups,
-            signatures: Some(Arc::new(table.clone())),
+            signatures: Some(Arc::new(crate::signatures::Table::clone(table))),
             ..Symbols::default()
         };
         let mut left = tree.clone();
@@ -654,7 +654,7 @@ pub(super) fn run(
         singles,
         order,
         survey,
-        plain,
+        plain: listings,
         external,
         externals_check: externals_check.clone(),
         dependencies,
