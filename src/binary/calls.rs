@@ -13,6 +13,7 @@ use super::image::Image;
 use super::{
     Profile, STACK,
     discover::Discovery,
+    externals::{Slots, entry_at},
     lift::{self, Abi, Context, PRIMARY},
     profile::ResultRegisters,
     workers,
@@ -91,7 +92,7 @@ pub(super) fn linker(
 pub(super) fn lower(
     d: &Discovery,
     profile: &Profile,
-    slots: &super::externals::Slots,
+    slots: &Slots,
     image: &Image<'_>,
 ) -> Result<Batch, String> {
     let threads = workers::count();
@@ -100,16 +101,26 @@ pub(super) fn lower(
     let mut settled = BTreeMap::<u32, BTreeMap<u32, lift::transfer::Site>>::new();
     let mut headers = BTreeMap::new();
     for i in d.code.values() {
-        if lift::direct_branch(i) && i.near_branch32() <= i.ip32() {
+        if lift::direct_branch(i)
+            && i.near_branch32() <= i.ip32()
+            && entry_at(slots, i.near_branch32()).is_none()
+        {
             // Ordered by address, so the final insertion is the last possible latch.
             headers.insert(i.near_branch32(), i.ip32());
         }
     }
-    let vectors = lift::xmm_input::consumed(&d.entries, &d.code);
+    let roots: BTreeSet<_> = d
+        .entries
+        .iter()
+        .copied()
+        .filter(|&id| entry_at(slots, id).is_none())
+        .collect();
+    let vectors = lift::xmm_input::consumed(&roots, &d.code, slots);
     let mut batch = Batch::default();
     if profile.analysis.exclude_instruction_interiors {
         for (&entry, source) in &d.evidence {
-            if source.call_site.is_none()
+            if entry_at(slots, entry).is_none()
+                && source.call_site.is_none()
                 && source.boundary.kind == super::BoundaryKind::InstructionInterior
             {
                 batch.skipped.insert(entry, INTERIOR);
@@ -184,7 +195,7 @@ pub(super) fn lower(
         for round in 0.. {
             recovery.frozen = round - first >= 32;
             let mut again = false;
-            for &root in &d.entries {
+            for &root in &roots {
                 let mut work = vec![root];
                 let mut active = BTreeSet::new();
                 while let Some(&id) = work.last() {
@@ -410,7 +421,7 @@ pub(super) fn lower(
                     if let Some((target, reason)) = boundary {
                         if !bridge {
                             retry_sites.insert(id);
-                        } else if let Some(n) = return_cleanup(d, target, profile, image) {
+                        } else if let Some(n) = return_cleanup(d, target, profile, image, slots) {
                             let pc = cx.pc;
                             sites.entry(id).or_default().insert(pc, n);
                             batch.host_reasons.insert((id, target), reason);
@@ -425,7 +436,7 @@ pub(super) fn lower(
                         // host checks. The body stays available as an export.
                         if !bridge {
                             retry_sites.insert(id);
-                        } else if let Some(n) = return_cleanup(d, target, profile, image) {
+                        } else if let Some(n) = return_cleanup(d, target, profile, image, slots) {
                             let pc = cx.pc;
                             sites.entry(id).or_default().insert(pc, n);
                             batch
@@ -434,7 +445,7 @@ pub(super) fn lower(
                             batch.bridges.insert(target, n);
                             continue;
                         } else if !open.contains(&target)
-                            && leaves_elsewhere(d, target, profile, image)
+                            && leaves_elsewhere(d, target, profile, image, slots)
                         {
                             open.insert(target);
                             continue;
@@ -449,7 +460,7 @@ pub(super) fn lower(
                     if let Some(target) = cx.missing {
                         if active.contains(&target) {
                             batch.skipped.insert(id, "recursive call");
-                        } else if !d.entries.contains(&target) {
+                        } else if !roots.contains(&target) {
                             // A privately decoded switch arm can call a real
                             // function outside the original discovery walk.
                             // Inspect its exits before offering a checked host
@@ -457,7 +468,7 @@ pub(super) fn lower(
                             if !bridge {
                                 retry_sites.insert(id);
                             } else if checked.insert(target)
-                                && let Some(n) = return_cleanup(d, target, profile, image)
+                                && let Some(n) = return_cleanup(d, target, profile, image, slots)
                             {
                                 bridges.insert(target, n);
                                 continue;
@@ -465,11 +476,11 @@ pub(super) fn lower(
                             batch.skipped.insert(id, "missing call target");
                         } else if batch.skipped.contains_key(&target) {
                             if bridge && checked.insert(target) {
-                                if let Some(n) = return_cleanup(d, target, profile, image) {
+                                if let Some(n) = return_cleanup(d, target, profile, image, slots) {
                                     bridges.insert(target, n);
                                     continue;
                                 }
-                                if leaves_elsewhere(d, target, profile, image) {
+                                if leaves_elsewhere(d, target, profile, image, slots) {
                                     open.insert(target);
                                     continue;
                                 }
@@ -786,7 +797,7 @@ pub(super) fn lower(
                         let target = cx.missing.or(cx.missing_lanes);
                         if profile.analysis.bridge_calls
                             && let Some(target) = target
-                            && let Some(n) = return_cleanup(d, target, profile, image)
+                            && let Some(n) = return_cleanup(d, target, profile, image, slots)
                         {
                             local.insert(pc, n);
                             batch.bridges.insert(target, n);
@@ -1432,16 +1443,23 @@ pub(super) fn return_cleanup(
     target: u32,
     profile: &Profile,
     image: &Image<'_>,
+    slots: &Slots,
 ) -> Option<u16> {
-    match exits(d, target, profile, image)? {
+    match exits(d, target, profile, image, slots)? {
         Exits::Returns(bytes) => Some(bytes),
         Exits::Never => Some(0),
         Exits::Elsewhere => None,
     }
 }
 
-fn leaves_elsewhere(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> bool {
-    matches!(exits(d, target, profile, image), Some(Exits::Elsewhere))
+fn leaves_elsewhere(
+    d: &Discovery,
+    target: u32,
+    profile: &Profile,
+    image: &Image<'_>,
+    slots: &Slots,
+) -> bool {
+    matches!(exits(d, target, profile, image, slots), Some(Exits::Elsewhere))
 }
 
 /// How control leaves a callee that has no validated frame.
@@ -1455,7 +1473,13 @@ enum Exits {
     Elsewhere,
 }
 
-fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<Exits> {
+fn exits(
+    d: &Discovery,
+    target: u32,
+    profile: &Profile,
+    image: &Image<'_>,
+    slots: &Slots,
+) -> Option<Exits> {
     use iced_x86::{Code, FlowControl};
     let mut seen = BTreeSet::new();
     let mut work = vec![target];
@@ -1467,6 +1491,13 @@ fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Op
             continue;
         }
         budget = budget.checked_sub(1)?;
+        if let Some(sig) = entry_at(slots, pc) {
+            let n = sig.cleanup() as u16;
+            if *result.get_or_insert(n) != n {
+                return None;
+            }
+            continue;
+        }
         let decoded;
         let i = match d.code.get(&pc) {
             Some(i) => i,

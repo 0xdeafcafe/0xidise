@@ -787,7 +787,7 @@ fn load(
     let mut contradicted = false;
     if let Some(table) = &options.signatures {
         contradicted = table.contracts.contains_key(&entry);
-        let cleanup = calls::return_cleanup(&d, entry, profile, image);
+        let cleanup = calls::return_cleanup(&d, entry, profile, image, &Default::default());
         let symbols = Symbols {
             cleanups: cleanup.map(|n| (entry, n)).into_iter().collect(),
             signatures: Some(std::sync::Arc::new(table.clone())),

@@ -572,15 +572,24 @@ args = ["u32", "i32"]
 result = "i32"
 ```
 
+For `oxidise clean --owners DIR`, put the declarations in `DIR/externals.toml`.
+A fixed `slot` or an in-image `entry` becomes a method of the `Kernel` trait.
+Use `entry = 0x401040` for the address of a function in file-backed code.
+`library` and `symbol` are optional labels for an entry.
+The exporter skips that body and uses its declared `cdecl`, `stdcall` or
+`fastcall` convention at direct calls and tail jumps. The `Kernel` interface
+takes and returns `u32` words, including pointers. Replay records the calls
+and their argument words and gives both sides the same simulated results.
+
 | Option | What gets emitted |
 |---|---|
 | Neither | An unresolved call blocks its caller. |
-| `--externals api.toml` | `Host::dispatch` with the slot address and argument words. Supply your own implementation. |
+| `--externals api.toml` | `Host::dispatch` with the slot or entry address and argument words. Supply your own implementation. |
 | Add `--hooks` | A typed `Hooks` host with one replaceable handler per declaration when the graph uses external calls. |
 
 Use `Externals::from_toml` and `translate_with_externals(bytes, &profile, &externals)` from Rust. Pass `true` to `translation.write_project(dir, true)?` for hooks. For a string, pick `source()` or `source_with_hooks()`.
 
-The [lifter](src/binary/lift.rs) recognises `call [slot]` and direct calls to `jmp [slot]` thunks. It assumes fixed bindings and forward string direction. It writes the return address, reads up to 32 stack words in argument order, then dispatches. The host preserves callee-saved registers and returns one word in EAX. ECX, EDX, flags and XMM values become unavailable. `stdcall` pops the declared arguments. With `cdecl` the caller cleans up. `u32`, `i32` and `ptr` occupy one word each. `GuestPtr(u32)` is a guest address. Register-based and variadic signatures need a different boundary.
+The [lifter](src/binary/lift.rs) recognises `call [slot]`, direct calls to `jmp [slot]` thunks, and direct transfers to declared entries. It assumes fixed bindings and forward string direction. A call writes the return address, while a tail jump uses the return address already on the stack. The host receives up to 32 argument words and returns one word in EAX. ECX, EDX, flags and XMM values become unavailable. With `cdecl` the caller cleans up. With `stdcall` and `fastcall` the callee cleans up the stack arguments. `fastcall` takes its first two words in ECX and EDX. `u32`, `i32` and `ptr` occupy one word each. `GuestPtr(u32)` is a guest address in the `Hooks` host. Variadic signatures need a different boundary.
 
 Run the [Win32 example](examples/hooks/host.rs) with Rust, clang and lld-link.
 

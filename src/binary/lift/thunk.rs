@@ -15,8 +15,18 @@ fn plain(i: &Instruction) -> bool {
     !i.has_segment_prefix() && !i.has_lock_prefix() && !i.has_rep_prefix() && !i.has_repne_prefix()
 }
 
-pub(super) fn forwarder(code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<Forwarder<'_>> {
-    let first = code.get(&pc)?;
+pub(super) fn forwarder<'a>(
+    code: &'a BTreeMap<u32, Instruction>,
+    pc: u32,
+    cx: &Context<'_>,
+) -> Option<Forwarder<'a>> {
+    let fetch = |at| {
+        if cx.external_entry(at).is_some() {
+            return None;
+        }
+        code.get(&at)
+    };
+    let first = fetch(pc)?;
     let mut adjust = None;
     let mut write_back = None;
     let mut via_jump = false;
@@ -25,7 +35,7 @@ pub(super) fn forwarder(code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<Fo
         && first.op0_register() != Register::ESP
         && plain(first)
     {
-        let mut j = code.get(&first.next_ip32())?;
+        let mut j = fetch(first.next_ip32())?;
         // A thunk can adjust a receiver in a register or chase one
         // pointer before forwarding it. No change to ESP is allowed.
         let mut reg = first.op0_register();
@@ -45,7 +55,7 @@ pub(super) fn forwarder(code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<Fo
         {
             reg = j.op0_register();
             adjust = Some(j);
-            j = code.get(&j.next_ip32())?;
+            j = fetch(j.next_ip32())?;
         }
         // A forwarding wrapper may write its argument back to the same
         // stack slot. Preserve the write (and its fault) even if redundant.
@@ -61,11 +71,11 @@ pub(super) fn forwarder(code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<Fo
             && (4..=i32::MAX as u32).contains(&j.memory_displacement32())
         {
             write_back = Some(j);
-            j = code.get(&j.next_ip32())?;
+            j = fetch(j.next_ip32())?;
         }
         if j.is_jmp_short_or_near() && plain(j) {
             via_jump = true;
-            j = code.get(&j.near_branch32())?;
+            j = fetch(j.near_branch32())?;
         }
         let absolute = j.op0_kind() == OpKind::Memory
             && j.memory_base() == Register::None

@@ -1,4 +1,5 @@
 mod common;
+use oxidise::binary::clean::{Binding, clean};
 use oxidise::binary::{Externals, Profile, Translation, translate, translate_with_externals};
 
 // A PE with one imported function and separate executable and data sections.
@@ -244,6 +245,154 @@ fn import_thunks_work_and_unknown_targets_stay_blocked() {
             .functions
             .contains_key(&0x401000)
     );
+}
+
+#[test]
+fn clean_calls_and_tail_jumps_use_declared_entries() {
+    use std::{fs, process::Command};
+
+    let dir = std::env::temp_dir().join(format!("oxidise-entry-hooks-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for (name, header) in [
+        (
+            "owners.tsv",
+            "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity\n",
+        ),
+        (
+            "fields.tsv",
+            "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam\n",
+        ),
+        (
+            "globals.tsv",
+            "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n",
+        ),
+        (
+            "methods.tsv",
+            "owner\tslot\tname\targuments\tresult\tparameters\n",
+        ),
+    ] {
+        fs::write(dir.join(name), header).unwrap();
+    }
+    fs::write(
+        dir.join("externals.toml"),
+        r#"
+[[external]]
+name = "take_ticket"
+entry = 0x401040
+library = "example.dll"
+symbol = "TakeTicket"
+abi = "fastcall"
+args = [
+    "u32", "i32", "ptr", "u32", "u32", "u32", "u32", "u32",
+    "u32", "u32", "u32", "u32", "u32", "u32", "u32",
+]
+result = "ptr"
+
+[[external]]
+name = "ring_bell"
+entry = 0x401050
+abi = "stdcall"
+args = ["u32"]
+result = "u32"
+"#,
+    )
+    .unwrap();
+    let mut caller = vec![
+        0xb9, 17, 0, 0, 0, // mov ecx,17
+        0xba, 29, 0, 0, 0, // mov edx,29
+    ];
+    for word in (31..=43).rev() {
+        caller.extend([0x6a, word]); // push argument
+    }
+    let displacement = 0x40 - (caller.len() as i32 + 5);
+    caller.push(0xe8); // call take_ticket
+    caller.extend(displacement.to_le_bytes());
+    caller.extend([0x40, 0xc3]); // inc eax; ret
+    let mut code = vec![0xcc; 0x60];
+    code[..caller.len()].copy_from_slice(&caller);
+    code[0x30..0x32].copy_from_slice(&[0xeb, 0x1e]); // jmp ring_bell
+    code[0x40..0x44].copy_from_slice(&[0xef, 0xc2, 52, 0]); // out dx,eax; ret 52
+    code[0x50..0x55].copy_from_slice(&[0x31, 0xc0, 0xc2, 4, 0]); // xor eax,eax; ret 4
+    let binding = Binding::load(&dir).unwrap();
+    let export = clean(
+        &pe(&code),
+        &[0x401000, 0x401030, 0x401040, 0x401050].into(),
+        &Profile::default(),
+        None,
+        &Default::default(),
+        Some(&binding),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    assert!(export.outside.is_empty(), "{:?}", export.outside);
+    let [caller, tail] = &export.functions[..] else {
+        panic!("expected only the two callers");
+    };
+    assert_eq!((caller.entry, tail.entry), (0x401000, 0x401030));
+    assert!(caller.source.contains(".take_ticket("), "{}", caller.source);
+    assert!(tail.source.contains(".ring_bell("), "{}", tail.source);
+    for (path, text) in &export.extra {
+        let out = dir.join(path);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        fs::write(out, text).unwrap();
+    }
+    let main = "replay/src/main.rs";
+    let mut source = fs::read_to_string(dir.join(main)).unwrap();
+    source.push_str(
+        r#"
+#[test]
+fn records_platform_calls() {
+    let (mut original, mut typed) = (Mem::new(), Mem::new());
+    let mut rng = Rng::new(vec![], 1);
+    let verdict = case_00401000(&mut rng, &mut original, &mut typed);
+    assert!(matches!(verdict, Verdict::Same), "{verdict:?}");
+    let expected: Vec<_> = [17, 29].into_iter().chain(31..=43).chain([MADE])
+        .map(|word| (IMPORTS, word)).collect();
+    assert_eq!(original.calls, expected);
+    CALLS.with(|c| assert_eq!(*c.borrow(), original.calls));
+
+    let (mut original, mut typed) = (Mem::new(), Mem::new());
+    let verdict = case_00401030(&mut rng, &mut original, &mut typed);
+    assert!(matches!(verdict, Verdict::Same), "{verdict:?}");
+    assert_eq!(original.calls.len(), 2);
+    assert_eq!(original.calls[0].0, IMPORTS + 1);
+    assert_eq!(original.calls[1], (IMPORTS + 1, MADE));
+    CALLS.with(|c| assert_eq!(*c.borrow(), original.calls));
+}
+"#,
+    );
+    fs::write(dir.join(main), source).unwrap();
+    let rustc = |from: &str, to: &str, args: &[&str]| {
+        let output = Command::new("rustc")
+            .current_dir(&dir)
+            .args(["--edition", "2024"])
+            .args(args)
+            .args([from, "-o", to])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    rustc(
+        "replay/lifted/src/lib.rs",
+        "liblifted.rlib",
+        &["--crate-type", "rlib", "--crate-name", "lifted"],
+    );
+    rustc(
+        main,
+        "replay-test",
+        &["--test", "--extern", "lifted=liblifted.rlib"],
+    );
+    let output = Command::new(dir.join("replay-test")).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

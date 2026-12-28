@@ -2,6 +2,7 @@
 //! Inspect decoded instructions before dead output writes disappear from IR.
 //! A bit covers one 32-bit lane, low word first, in XMM0 through XMM7.
 use super::*;
+use crate::binary::externals::{Slots, entry_at};
 use iced_x86::{FlowControl, InstructionInfoFactory, OpAccess};
 
 pub(super) fn retain(state: &mut State, preserved: u32, sites: [u32; 8]) {
@@ -63,6 +64,7 @@ pub(in crate::binary) fn writes(i: &Instruction, info: &mut InstructionInfoFacto
 pub(in crate::binary) fn consumed(
     entries: &BTreeSet<u32>,
     code: &BTreeMap<u32, Instruction>,
+    slots: &Slots,
 ) -> BTreeMap<u32, u32> {
     let mut known = BTreeMap::new();
     let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
@@ -73,6 +75,9 @@ pub(in crate::binary) fn consumed(
         let mut seen = BTreeMap::<u32, u32>::new();
         while let Some((mut pc, mut written)) = paths.pop() {
             while let Some(i) = code.get(&pc) {
+                if entry_at(slots, pc).is_some() {
+                    break;
+                }
                 match seen.get_mut(&pc) {
                     Some(before) if *before & !written == 0 => break,
                     Some(before) => {
@@ -168,6 +173,9 @@ pub(super) fn preserved(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Cont
     let mut seen = BTreeSet::new();
     while let Some(mut pc) = work.pop() {
         while seen.insert(pc) {
+            if cx.external_entry(pc).is_some() {
+                return 0;
+            }
             if seen.len() > cx.profile.analysis.max_expanded_instructions {
                 return 0;
             }
@@ -176,10 +184,7 @@ pub(super) fn preserved(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Cont
                 FlowControl::Next => mask &= !writes(i, &mut info),
                 FlowControl::Call if i.code() == Code::Call_rel32_32 => {
                     let target = i.near_branch32();
-                    if cx.bridge(pc, target).is_some()
-                        || import_slot(i, code)
-                            .is_some_and(|s| cx.slots.is_some_and(|slots| slots.contains_key(&s)))
-                    {
+                    if cx.bridge(pc, target).is_some() || cx.external_call(i, code).is_some() {
                         return 0;
                     }
                     // Unlinked helpers and opaque calls have no summary.

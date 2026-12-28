@@ -18,10 +18,11 @@ pub struct Externals {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Signature {
-    name: String,
+    pub(super) name: String,
     library: Option<String>,
     symbol: Option<String>,
     slot: Option<u32>,
+    pub(super) entry: Option<u32>,
     abi: Convention,
     args: Vec<Word>,
     result: Word,
@@ -83,12 +84,16 @@ impl Signature {
     fn label(&self) -> String {
         match (&self.library, &self.symbol) {
             (Some(lib), Some(symbol)) => format!("{lib}!{symbol}"),
-            _ => format!("{}@{:#010x}", self.name, self.slot.unwrap()),
+            _ => format!("{}@{:#010x}", self.name, self.entry.or(self.slot).unwrap()),
         }
     }
 }
 
 pub(super) type Slots = BTreeMap<u32, Signature>;
+
+pub(super) fn entry_at(slots: &Slots, addr: u32) -> Option<&Signature> {
+    slots.get(&addr).filter(|sig| sig.entry.is_some())
+}
 
 impl Externals {
     pub fn from_toml(input: &str) -> Result<Self, String> {
@@ -108,15 +113,18 @@ impl Externals {
             if sig.argc() > 32 {
                 return Err(format!("too many arguments for {}", sig.name));
             }
-            match (&sig.library, &sig.symbol, sig.slot) {
-                (Some(l), Some(s), None)
-                    if [l, s].iter().all(|t| {
-                        !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic() && b != b'!')
-                    }) => {}
-                (None, None, Some(1..=0xffff_fffc)) => (),
+            for label in sig.library.iter().chain(&sig.symbol) {
+                if label.is_empty() || !label.bytes().all(|b| b.is_ascii_graphic() && b != b'!') {
+                    return Err(format!("invalid library or symbol for {}", sig.name));
+                }
+            }
+            match (&sig.library, &sig.symbol, sig.slot, sig.entry) {
+                (Some(_), Some(_), None, None)
+                | (None, None, Some(1..=0xffff_fffc), None)
+                | (_, _, None, Some(1..)) => {}
                 _ => {
                     return Err(format!(
-                        "{} needs library and symbol, or an absolute slot",
+                        "{} needs library and symbol, an absolute slot, or an entry",
                         sig.name
                     ));
                 }
@@ -154,7 +162,11 @@ impl Externals {
     }
 
     pub(super) fn resolve(&self, image: &Image<'_>, profile: &Profile) -> Result<Slots, String> {
-        let imports = if self.external.iter().any(|s| s.library.is_some()) {
+        let imports = if self
+            .external
+            .iter()
+            .any(|s| s.entry.is_none() && s.library.is_some())
+        {
             image.imports()?
         } else {
             BTreeMap::new()
@@ -163,6 +175,15 @@ impl Externals {
         for sig in &self.external {
             if sig.cleanup() != 0 && profile.target.abi == profile::Abi::Cdecl {
                 return Err(format!("{} conflicts with cdecl profile", sig.name));
+            }
+            if let Some(entry) = sig.entry {
+                if !image.section(entry).is_some_and(|s| s.code) {
+                    return Err(format!("hook entry {entry:#x} outside file-backed code"));
+                }
+                if slots.insert(entry, sig.clone()).is_some() {
+                    return Err(format!("duplicate hook entry {entry:#x}"));
+                }
+                continue;
             }
             let slot = if let Some(slot) = sig.slot {
                 slot
@@ -303,10 +324,8 @@ fn reload_method(out: &mut String, slots: &Slots) {
 }
 
 impl Externals {
-    /// Slot, name and argument words of every import with a fixed slot.
-    pub(crate) fn fixed(&self) -> Vec<(u32, String, u32)> {
-        let rows = self.external.iter();
-        rows.filter_map(|s| Some((s.slot?, s.name.clone(), s.argc() as u32)))
-            .collect()
+    /// External calls named by an address, in declaration order.
+    pub(super) fn fixed(&self) -> impl Iterator<Item = (u32, &Signature)> {
+        self.external.iter().filter_map(|s| Some((s.entry.or(s.slot)?, s)))
     }
 }

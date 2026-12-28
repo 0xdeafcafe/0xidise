@@ -800,7 +800,12 @@ fn translate_impl(
                 .keys()
                 .filter(|id| table.contracts.contains_key(id))
         })
-        .filter_map(|&id| Some((id, calls::return_cleanup(&discovery, id, profile, &image)?)))
+        .filter_map(|&id| {
+            Some((
+                id,
+                calls::return_cleanup(&discovery, id, profile, &image, &slots)?,
+            ))
+        })
         .collect();
     let words = owners
         .as_ref()
