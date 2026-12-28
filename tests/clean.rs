@@ -996,6 +996,60 @@ fn main() {
 }
 
 #[test]
+fn a_clean_only_recursion_limit_counts_as_a_failed_comparison() {
+    let image = image(&[(0, &[0xb8, 7, 0, 0, 0, 0xc3])]);
+    let names = [(0x1000, "seven".into())].into();
+    let mut export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &names,
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let source = &mut export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/seven.rs")
+        .unwrap()
+        .1;
+    *source = r#"
+pub fn seven() -> u32 {
+    let _call = lifted::replay_limit::enter();
+    std::hint::black_box(seven())
+}
+"#
+    .into();
+
+    let main = &mut export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/main.rs")
+        .unwrap()
+        .1;
+    *main = main.replacen("fn main()", "fn run_all()", 1);
+    main.push_str(
+        r#"
+fn main() {
+    on_replay_stack(|| run(&[], "00001000", 0x1000, 0, case_00001000));
+}
+"#,
+    );
+    let report = compared(&export, "clean-recursion-difference");
+    let summary = report
+        .lines()
+        .find(|line| line.starts_with("00001000\t"))
+        .unwrap();
+    let (equal, total) = summary.split('\t').nth(1).unwrap().split_once('/').unwrap();
+    assert_eq!(equal, "0", "{report}");
+    assert!(total.parse::<usize>().unwrap() > 0, "{report}");
+    assert!(report.contains("LimitDifference(Depth)"), "{report}");
+    assert!(!report.contains("left out at replay limits"), "{report}");
+}
+
+#[test]
 fn unavailable_direct_targets_get_their_own_refusal() {
     let image = image(&[(0, &[0xe8, 0xfb, 0xf, 0, 0, 0xc3])]); // call 2000; ret
     let export = clean(

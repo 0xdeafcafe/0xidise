@@ -1263,7 +1263,7 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "fn main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
+            "fn main() {{ on_replay_stack(replay_main); }}\nfn replay_main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
         );
         for (id, f) in group {
             let blocks = blocks(&f.block);
@@ -1628,7 +1628,7 @@ impl Emit<'_> {
         };
         _ = writeln!(
             out,
-            "let own = match {call} {{ Ok(own) => own, Err(why) => return ended(why) }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
+            "let own = match {call} {{ Ok(own) => own, Err(why) => return ended(why, raw.is_some()) }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
         );
         _ = writeln!(out, "let mut same = {same}; _ = (&raw, &own);");
         for n in 0..outs {

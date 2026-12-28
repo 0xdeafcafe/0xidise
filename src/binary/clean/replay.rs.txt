@@ -35,8 +35,10 @@ fn one<T>(answers: &[T], now: usize) -> &T {
         std::panic::resume_unwind(Box::new(()))
     })
 }
-fn ended(why: Box<dyn std::any::Any + Send>) -> Verdict {
-    if let Some(&limit) = why.downcast_ref::<lifted::replay_limit::Limit>() { Verdict::Limit(limit) }
+fn ended(why: Box<dyn std::any::Any + Send>, original_returned: bool) -> Verdict {
+    if let Some(&limit) = why.downcast_ref::<lifted::replay_limit::Limit>() {
+        if original_returned { Verdict::LimitDifference(limit) } else { Verdict::Skip }
+    }
     else if why.is::<virtual_arguments::UnrecordedArgument>() { Verdict::UnrecordedVirtualArgument }
     else if BEYOND.with(|b| b.get()) { Verdict::Skip }
     else { Verdict::Panic }
@@ -662,7 +664,7 @@ impl<T: Layout> Layout for Vec<T> {
 }
 
 #[derive(Debug)]
-pub enum Verdict { Selects, Error, Same, Skip, Limit(lifted::replay_limit::Limit), Stopped(&'static str), Panic, Result, Calls, UnrecordedVirtualArgument, Memory(u32) }
+pub enum Verdict { Selects, Error, Same, Skip, Limit(lifted::replay_limit::Limit), LimitDifference(lifted::replay_limit::Limit), Stopped(&'static str), Panic, Result, Calls, UnrecordedVirtualArgument, Memory(u32) }
 
 /// The function returned an error instead of a result.
 /// An error is right if the original used something that is no field of the
@@ -703,6 +705,16 @@ fn stopped(why: Outside, both: bool, a: &mut Mem, b: &mut Mem) -> Verdict {
         (Outside::Index, true) => "index, the original faults too",
         (Outside::Tag, true) => "tag, the original faults too",
     })
+}
+
+fn on_replay_stack(run: fn()) {
+    let thread = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(run)
+        .expect("start replay thread");
+    if let Err(why) = thread.join() {
+        std::panic::resume_unwind(why);
+    }
 }
 
 fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &mut Mem, &mut Mem) -> Verdict) {
