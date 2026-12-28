@@ -1145,34 +1145,51 @@ fn lower_batch(
     let mut result_bodies = ResultBodies::default();
     let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
     let groups = links.result_groups(&batch.functions);
-    loop {
-        let mut changed = false;
-        for group in &groups {
-            let mut demands = Vec::new();
-            let (_, errors) = links.track_result_group(
-                group,
-                &batch.functions,
-                &mut result_bodies,
-                |id| (!explicit_outputs.contains_key(&id)).then_some(STACK),
-                |id| needed[&id].as_slice(),
-                batch.clean.is_some(),
-                |_, callee, index| {
-                    if index < lift::RESULTS.len() {
-                        demands.push((callee, index));
-                    }
-                },
-            );
-            if let Some((id, error)) = errors.into_iter().next() {
-                return Err(format!("call analysis at {id:#x}: {error}"));
+    let (positions, callers) = result_callers(&groups, &batch.functions);
+    let layout = |id| (!explicit_outputs.contains_key(&id)).then_some(STACK);
+    if threads > 1 {
+        let ids: Vec<_> = batch.functions.keys().copied().collect();
+        for bodies in workers::chunks(&ids, threads, |chunk| {
+            let mut bodies = ResultBodies::default();
+            for &id in chunk {
+                bodies.prepare(id, &batch.functions[&id], layout(id));
             }
-            for (callee, index) in demands {
-                let slot = &mut needed.get_mut(&callee).unwrap()[index];
-                changed |= !*slot;
+            bodies
+        }) {
+            result_bodies.extend(bodies);
+        }
+    }
+    // Keep callee-first rounds. Within a round a changed signature reaches
+    // its callers immediately, while a demand sent back waits for the next round.
+    let mut work: BTreeSet<_> = (0..groups.len()).map(|i| (0, i)).collect();
+    while let Some((round, i)) = work.pop_first() {
+        let mut demands = Vec::new();
+        let (changed, errors) = links.track_result_group(
+            &groups[i],
+            &batch.functions,
+            &mut result_bodies,
+            layout,
+            |id| needed[&id].as_slice(),
+            batch.clean.is_some(),
+            |_, callee, index| {
+                if index < lift::RESULTS.len() {
+                    demands.push((callee, index));
+                }
+            },
+        );
+        if let Some((id, error)) = errors.into_iter().next() {
+            return Err(format!("call analysis at {id:#x}: {error}"));
+        }
+        for (callee, index) in demands {
+            let slot = &mut needed.get_mut(&callee).unwrap()[index];
+            if !*slot {
                 *slot = true;
+                let j = positions[&callee];
+                work.insert((round + usize::from(j <= i), j));
             }
         }
-        if !changed {
-            break;
+        if changed {
+            work.extend(callers[i].iter().map(|&j| (round, j)));
         }
     }
     drop(result_bodies);
@@ -1586,6 +1603,29 @@ fn blank(batch: &mut Batch, id: u32, result_bodies: &mut ResultBodies) {
     }
 }
 
+fn result_callers(
+    groups: &[ir::ResultGroup],
+    functions: &BTreeMap<u32, Function>,
+) -> (BTreeMap<u32, usize>, Vec<BTreeSet<usize>>) {
+    let positions: BTreeMap<_, _> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(i, group)| group.members.iter().map(move |&id| (id, i)))
+        .collect();
+    let mut callers = vec![BTreeSet::new(); groups.len()];
+    for (&id, f) in functions {
+        let i = positions[&id];
+        for callee in super::regions::targets(&f.body) {
+            if let Some(&j) = positions.get(&callee)
+                && j < i
+            {
+                callers[j].insert(i);
+            }
+        }
+    }
+    (positions, callers)
+}
+
 /// Drop registers that no caller needs back. The `pinned` functions and those
 /// reached from outside keep every result, except those listed as `restored`.
 pub(super) fn drop_results(
@@ -1646,22 +1686,7 @@ pub(super) fn drop_results(
     }
     let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
     let groups = links.result_groups(&batch.functions);
-    let positions: BTreeMap<_, _> = groups
-        .iter()
-        .enumerate()
-        .flat_map(|(i, group)| group.members.iter().map(move |&id| (id, i)))
-        .collect();
-    let mut callers = vec![BTreeSet::new(); groups.len()];
-    for (&id, f) in &batch.functions {
-        let i = positions[&id];
-        for callee in super::regions::targets(&f.body) {
-            if let Some(&j) = positions.get(&callee)
-                && j < i
-            {
-                callers[j].insert(i);
-            }
-        }
-    }
+    let (positions, callers) = result_callers(&groups, &batch.functions);
     // Visit only groups whose output demands or callee signatures changed.
     // The members of a cycle settle together before other callers see them.
     let mut work: BTreeSet<_> = (0..groups.len()).map(|i| (0, i)).collect();

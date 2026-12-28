@@ -74,7 +74,7 @@ pub(crate) fn checked_inputs(
 pub(crate) use components::components;
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
-pub(crate) use link::{ResultBodies, reserved_arity, state_arity};
+pub(crate) use link::{ResultBodies, ResultGroup, reserved_arity, state_arity};
 pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};

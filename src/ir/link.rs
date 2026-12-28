@@ -121,7 +121,8 @@ impl Signature {
 
 pub(crate) struct ResultGroup {
     pub members: Vec<u32>,
-    recursive: bool,
+    /// Within a cycle, each member's callers, indexed in member order.
+    callers: Vec<Vec<usize>>,
 }
 
 #[derive(Default)]
@@ -139,6 +140,10 @@ pub(crate) struct ResultBody<'a> {
 }
 
 impl ResultBodies {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
     /// The caller invalidates an entry when its function is edited or replaced.
     pub(crate) fn prepare<'a>(
         &'a mut self,
@@ -1014,7 +1019,18 @@ impl Linker {
             .into_iter()
             .map(|members| {
                 let recursive = members.len() > 1 || calls[&members[0]].contains(&members[0]);
-                ResultGroup { members, recursive }
+                let mut callers = Vec::new();
+                if recursive {
+                    callers.resize_with(members.len(), Vec::new);
+                    for (i, id) in members.iter().enumerate() {
+                        for callee in &calls[id] {
+                            if let Ok(j) = members.binary_search(callee) {
+                                callers[j].push(i);
+                            }
+                        }
+                    }
+                }
+                ResultGroup { members, callers }
             })
             .collect()
     }
@@ -1033,7 +1049,7 @@ impl Linker {
         settled_demands: bool,
         mut demand: impl FnMut(u32, u32, usize),
     ) -> (bool, Vec<(u32, Error)>) {
-        if !group.recursive {
+        if group.callers.is_empty() {
             let id = group.members[0];
             let body = bodies.prepare(id, &functions[&id], layout(id));
             return match self.track_results(
@@ -1062,18 +1078,30 @@ impl Linker {
                 self.definitions.insert(id, signature);
             }
         }
-        loop {
-            let mut changed = false;
+        // Keep the original sweep order, but only recount members whose
+        // callees changed. A skipped member still contributes its last demands.
+        let mut work: BTreeSet<_> = (0..group.members.len()).map(|i| (0, i)).collect();
+        let mut demands = vec![Vec::new(); group.members.len()];
+        while let Some(&(round, _)) = work.first() {
             let mut errors = Vec::new();
-            let mut demands = Vec::new();
-            for &id in &group.members {
+            while let Some(&(next, i)) = work.first() {
+                if next != round {
+                    break;
+                }
+                work.pop_first();
+                let id = group.members[i];
                 let body = bodies.prepare(id, &functions[&id], layout(id));
                 match self.result_plan(id, body, outputs(id), true, settled_demands, |_| true) {
                     Ok((signature, edges)) => {
-                        changed |= self.definitions.get(&id) != Some(&signature);
-                        self.definitions.insert(id, signature);
-                        demands
-                            .extend(edges.into_iter().map(|(callee, index)| (id, callee, index)));
+                        if self.definitions.get(&id) != Some(&signature) {
+                            self.definitions.insert(id, signature);
+                            work.extend(
+                                group.callers[i]
+                                    .iter()
+                                    .map(|&j| (round + usize::from(j <= i), j)),
+                            );
+                        }
+                        demands[i] = edges;
                     }
                     Err(error) => errors.push((id, error)),
                 }
@@ -1084,18 +1112,18 @@ impl Linker {
                 }
                 return (before.iter().any(Option::is_some), errors);
             }
-            if !changed {
-                for (id, callee, index) in demands {
-                    demand(id, callee, index);
-                }
-                let changed = group
-                    .members
-                    .iter()
-                    .zip(&before)
-                    .any(|(id, old)| self.definitions.get(id) != old.as_ref());
-                return (changed, errors);
+        }
+        for (&id, edges) in group.members.iter().zip(demands) {
+            for (callee, index) in edges {
+                demand(id, callee, index);
             }
         }
+        let changed = group
+            .members
+            .iter()
+            .zip(&before)
+            .any(|(id, old)| self.definitions.get(id) != old.as_ref());
+        (changed, Vec::new())
     }
 
     /// Compile a root against the definitions in this linker without exporting it.
@@ -1336,6 +1364,95 @@ mod tests {
         assert_eq!(linker.definitions[&1].parameters, [(0, Type::U32)]);
         assert_eq!(linker.definitions[&2].parameters, [(0, Type::Bool)]);
         assert!(!track(&mut linker, &mut bodies, &functions));
+    }
+
+    #[test]
+    fn a_cycle_keeps_result_demands_from_members_skipped_in_later_rounds() {
+        let tail = |target: u32, argument| Exit::TailCall {
+            target: target.into(),
+            arguments: vec![argument],
+            pointer: None,
+        };
+        let word = |body| Function {
+            inputs: vec![("word".into(), Type::U32)],
+            body,
+        };
+        let functions = BTreeMap::from([
+            (
+                1,
+                word(Block {
+                    ops: vec![Op::Binary(Binary::Eq, Slot(0), 0u32.into())],
+                    exit: Exit::Branch {
+                        condition: Slot(1),
+                        yes: Box::new(Block::returning(Slot(0))),
+                        no: Box::new(Block {
+                            ops: vec![],
+                            exit: tail(2, 0u32.into()),
+                        }),
+                    },
+                }),
+            ),
+            (
+                2,
+                word(Block {
+                    ops: vec![],
+                    exit: tail(3, Slot(0)),
+                }),
+            ),
+            (
+                3,
+                word(Block {
+                    ops: vec![],
+                    exit: Exit::CallMany {
+                        target: 4u32.into(),
+                        arguments: vec![],
+                        results: vec![Type::U32; 2],
+                        next: Box::new(Block {
+                            ops: vec![Op::Binary(Binary::Add, Slot(0), Slot(2))],
+                            exit: tail(1, Slot(3)),
+                        }),
+                    },
+                }),
+            ),
+            (
+                4,
+                Function {
+                    inputs: vec![],
+                    body: Block {
+                        ops: vec![],
+                        exit: Exit::ReturnMany {
+                            values: vec![1u32.into(), 2u32.into()],
+                            pointer: None,
+                        },
+                    },
+                },
+            ),
+        ]);
+        let mut linker = Linker::default();
+        let groups = linker.result_groups(&functions);
+        let mut bodies = ResultBodies::default();
+        let visits = std::cell::Cell::new(0);
+        let mut demands = Vec::new();
+        for group in &groups {
+            let (_, errors) = linker.track_result_group(
+                group,
+                &functions,
+                &mut bodies,
+                |id| {
+                    if id == 3 {
+                        visits.set(visits.get() + 1);
+                    }
+                    None
+                },
+                |_| &[true],
+                true,
+                |caller, callee, index| demands.push((caller, callee, index)),
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        assert_eq!(linker.definitions[&2].parameters, [(0, Type::U32)]);
+        assert_eq!(demands, [(3, 4, 1)]);
+        assert_eq!(visits.get(), 2); // Provisional signature and one analysis.
     }
 
     #[test]
