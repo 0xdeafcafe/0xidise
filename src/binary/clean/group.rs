@@ -286,6 +286,10 @@ pub(super) fn group(
             format!("use crate::owners::*;\n{uses}\n{function}\n")
         }));
         _ = writeln!(list, "mod {name};");
+        // A function of no owner is called by its name alone.
+        if placed.as_ref().is_some_and(|p| p.placed[&id].place.owner.is_empty()) {
+            _ = writeln!(list, "use {name}::*;");
+        }
         export.functions.push(Clean {
             entry: id,
             name: name.clone(),
