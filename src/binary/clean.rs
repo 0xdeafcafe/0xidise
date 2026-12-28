@@ -1654,7 +1654,7 @@ fn run(
         return Ok(());
     }
     // The simplified body may no longer read everything it was given.
-    let mut declared_inputs = BTreeSet::new();
+    let mut fallback_inputs = BTreeMap::new();
     for (id, face) in &mut faces {
         let inputs = &done[id].inputs;
         let used = graph.functions[id].used_inputs.iter();
@@ -1682,7 +1682,10 @@ fn run(
                 };
             }
         } else {
-            declared_inputs.insert(*id);
+            fallback_inputs.insert(
+                *id,
+                face.parameters.iter().map(|p| p.name.clone()).collect(),
+            );
         }
     }
     let symbols: BTreeMap<String, u32> = graph
@@ -1712,11 +1715,9 @@ fn run(
     }
     // Give unresolved inputs temporary names for the final naming pass after
     // the same type probes as before.
-    for (id, face) in &mut faces {
-        if !declared_inputs.contains(id) {
-            for (n, p) in face.parameters.iter_mut().enumerate() {
-                p.name = format!("argument_{}", n + 1);
-            }
+    for face in faces.values_mut() {
+        for (n, p) in face.parameters.iter_mut().enumerate() {
+            p.name = format!("argument_{}", n + 1);
         }
     }
     let world = surface::World {
@@ -1736,7 +1737,7 @@ fn run(
             }
         }
     }
-    surface::spell(&mut finished, &homes, &declared_inputs);
+    surface::spell(&mut finished, &homes, &fallback_inputs);
     for (id, f) in finished {
         let (module, name) = &homes[&id];
         let (signature, source, idioms) = f.write(module);

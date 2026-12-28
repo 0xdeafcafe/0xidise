@@ -218,9 +218,9 @@ impl<'a> Visit<'a> for Exits {
     }
 }
 
-struct Taken(BTreeSet<String>);
+struct Taken<'a>(BTreeSet<String>, &'a BTreeSet<String>);
 
-impl<'a> Visit<'a> for Taken {
+impl<'a> Visit<'a> for Taken<'_> {
     fn visit_ident(&mut self, i: &'a Ident) {
         self.0.insert(i.to_string().trim_start_matches("r#").into());
     }
@@ -228,17 +228,19 @@ impl<'a> Visit<'a> for Taken {
     fn visit_member(&mut self, _: &'a syn::Member) {}
 }
 
-impl Taken {
+impl Taken<'_> {
     fn fresh(&mut self, stem: &Ident) -> Ident {
-        if self
-            .0
-            .insert(stem.to_string().trim_start_matches("r#").into())
-        {
+        let name = stem.to_string();
+        let key = name.trim_start_matches("r#");
+        if !self.1.contains(key) && self.0.insert(key.into()) {
             return stem.clone();
         }
         (2..)
             .map(|n| format_ident!("{stem}_{n}"))
-            .find(|name| self.0.insert(name.to_string()))
+            .find(|name| {
+                let name = name.to_string();
+                !self.1.contains(&name) && self.0.insert(name)
+            })
             .unwrap()
     }
 }
@@ -403,12 +405,16 @@ fn arguments(
     f: &mut Owned,
     joins: &Joins,
     mut declared: Option<&mut Vec<Option<String>>>,
+    reserved: &BTreeSet<String>,
 ) -> BTreeMap<(String, String), Ident> {
     let mut forwarded = BTreeMap::new();
     if joins.is_empty() {
         return forwarded;
     }
-    let mut taken = Taken(f.inputs.iter().map(|(name, _)| name.clone()).collect());
+    let mut taken = Taken(
+        f.inputs.iter().map(|(name, _)| name.clone()).collect(),
+        reserved,
+    );
     taken.visit_block(&f.block);
     let prefix = prefix(f);
     for (&n, join) in joins.iter().rev() {
@@ -533,6 +539,7 @@ pub(super) fn settle(
     raw: &BTreeMap<u32, syn::ItemFn>,
     edx_eax: &BTreeSet<u32>,
     declared: &mut Inputs,
+    reserved: &BTreeSet<String>,
 ) {
     // A closure in a field has an interface of its own.
     let held: BTreeSet<_> = group
@@ -594,7 +601,7 @@ pub(super) fn settle(
     let mut forwarded = BTreeMap::new();
     for (&id, f) in group.iter_mut() {
         let args = joins.get(&id).map_or_else(BTreeSet::new, |joins| {
-            forwarded.insert(id, arguments(f, joins, declared.get_mut(&id)));
+            forwarded.insert(id, arguments(f, joins, declared.get_mut(&id), reserved));
             joins.keys().copied().collect()
         });
         let result = results.get(&id).copied();
@@ -607,7 +614,10 @@ pub(super) fn settle(
     }
     let empty = BTreeMap::new();
     for (&id, f) in group.iter_mut() {
-        let mut taken = Taken(f.inputs.iter().map(|(name, _)| name.clone()).collect());
+        let mut taken = Taken(
+            f.inputs.iter().map(|(name, _)| name.clone()).collect(),
+            reserved,
+        );
         taken.visit_block(&f.block);
         Calls {
             changes: &changes,
@@ -713,7 +723,7 @@ mod tests {
             let expected = stack == "arg_2" && body == store;
             let joins = stores(&f, &pairs(&f, &raw), &types);
             let args: BTreeSet<_> = joins.keys().copied().collect();
-            arguments(&mut f, &joins, None);
+            arguments(&mut f, &joins, None, &BTreeSet::new());
             assert_eq!(
                 args,
                 if expected {
@@ -766,7 +776,14 @@ mod tests {
             .iter()
             .map(|(&id, f)| (f.sig.ident.to_string(), id))
             .collect();
-        settle(&mut group, &symbols, &raw, &[1].into(), &mut Inputs::new());
+        settle(
+            &mut group,
+            &symbols,
+            &raw,
+            &[1].into(),
+            &mut Inputs::new(),
+            &BTreeSet::new(),
+        );
         assert_eq!(group[&1].results, ["u64"]);
         assert_eq!(group[&4].results, ["u32", "u32"]);
         let caller = written(&group[&3]);
@@ -807,6 +824,7 @@ mod tests {
             &raw,
             &wide.iter().copied().collect(),
             names,
+            &BTreeSet::new(),
         );
     }
 
@@ -829,7 +847,7 @@ mod tests {
             );
             let joins = stores(&f, &pairs(&f, &raw), &super::super::context::locals(&f));
             let mut names = vec![None, Some(lo.into()), Some(hi.into())];
-            arguments(&mut f, &joins, Some(&mut names));
+            arguments(&mut f, &joins, Some(&mut names), &BTreeSet::new());
             assert_eq!(f.inputs[1].0, name);
             assert_eq!(f.wide_inputs[name], ["low", "high"]);
             assert_eq!(names, [None, (name != "serial").then(|| name.to_owned())]);

@@ -1243,17 +1243,13 @@ impl Finished {
 pub(super) fn spell(
     group: &mut BTreeMap<u32, Finished>,
     homes: &BTreeMap<u32, (String, String)>,
-    declared: &BTreeSet<u32>,
+    fallback: &BTreeMap<u32, Vec<String>>,
 ) {
     use super::{names, words::Typed};
     let locations: BTreeMap<_, _> = homes.iter().map(|(&id, home)| (home, id)).collect();
-    let called = homes
-        .iter()
-        .map(|(&id, (_, name))| (id, name.clone()))
-        .collect();
+    let mut spelling = names::Spelling::from_homes(homes);
     let mut typed = BTreeMap::new();
     let mut symbols = BTreeMap::new();
-    let mut given = BTreeMap::new();
     for (&id, f) in group.iter_mut() {
         let mut known = BTreeMap::new();
         for home in f.imports.iter().chain(std::iter::once(&homes[&id])) {
@@ -1272,7 +1268,8 @@ pub(super) fn spell(
             .sig
             .inputs
             .iter()
-            .map(|arg| {
+            .enumerate()
+            .map(|(n, arg)| {
                 let syn::FnArg::Typed(arg) = arg else {
                     unreachable!()
                 };
@@ -1280,8 +1277,21 @@ pub(super) fn spell(
                     unreachable!()
                 };
                 let name = p.ident.to_string();
-                if declared.contains(&id) || name.starts_with('_') {
-                    given.insert((id, name.clone()), name.clone());
+                let default = fallback
+                    .get(&id)
+                    .and_then(|names| names.get(n))
+                    .filter(|n| !n.is_empty());
+                if name.starts_with('_') {
+                    if let Some(default) = default {
+                        spelling.given.insert(
+                            (id, name.clone()),
+                            format!("_{}", default.trim_start_matches('_')),
+                        );
+                    }
+                } else if let Some(default) = default {
+                    spelling
+                        .fallback
+                        .insert((id, name.clone()), default.clone());
                 }
                 (name, super::flow::text(&arg.ty))
             })
@@ -1302,8 +1312,7 @@ pub(super) fn spell(
         &mut typed,
         |id| &symbols[&id],
         &BTreeMap::new(),
-        &given,
-        &called,
+        &spelling,
         &BTreeMap::new(),
     );
     for (id, mut typed) in typed {
@@ -1320,6 +1329,7 @@ pub(super) fn spell(
         names::finish(
             &mut typed.block,
             typed.inputs.iter().map(|(name, _)| name.clone()),
+            &spelling.reserved,
         );
         *f.block = typed.block;
     }
@@ -1614,7 +1624,11 @@ mod tests {
             ),
         ]
         .into();
-        spell(&mut group, &homes, &[2, 3].into());
+        spell(
+            &mut group,
+            &homes,
+            &[(1, vec!["".into(), "flag".into()])].into(),
+        );
         let (head, source, _) = group.remove(&1).unwrap().write("mixer");
         assert_eq!(head, "fn adjust(a: u16, muted: bool)");
         assert!(source.contains("apply (muted)"), "{source}");

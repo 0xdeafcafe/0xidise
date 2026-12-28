@@ -67,19 +67,14 @@ fn field_name(name: &str) -> Option<String> {
 }
 
 fn element(name: &str) -> String {
-    if let Some(stem) = name.strip_suffix("ies").filter(|stem| !stem.is_empty()) {
-        return format!("{stem}y");
-    }
-    if let Some(stem) = name.strip_suffix("es")
-        && ["ch", "sh", "ss", "us", "x", "zz"]
-            .iter()
-            .any(|&end| stem.ends_with(end))
-    {
-        return stem.to_owned();
-    }
     name.strip_suffix('s')
         .filter(|stem| {
-            !stem.is_empty() && !["ss", "us", "is"].iter().any(|&end| name.ends_with(end))
+            !stem.is_empty()
+                && ![
+                    "ss", "us", "is", "ies", "ves", "ches", "shes", "xes", "zzes", "oes",
+                ]
+                .iter()
+                .any(|&end| name.ends_with(end))
         })
         .unwrap_or(name)
         .to_owned()
@@ -206,12 +201,13 @@ struct Find<'a> {
     /// What a function returns: type name for an index or object.
     answers: &'a BTreeMap<u32, String>,
     called: &'a BTreeMap<u32, String>,
-    methods: &'a BTreeMap<(u32, String), Vec<(String, String)>>,
+    methods: &'a BTreeMap<(u32, String), Vec<Option<String>>>,
     copies: BTreeMap<String, String>,
     from: BTreeMap<String, String>,
     to: BTreeMap<String, String>,
-    /// What a variable is compared with or counted with.
+    /// What a variable is counted with.
     like: BTreeMap<String, String>,
+    compared: BTreeMap<String, String>,
     index: BTreeMap<String, String>,
     argument: BTreeMap<String, String>,
     /// What the object is called whose field a variable goes to.
@@ -229,8 +225,8 @@ impl Find<'_> {
         self.to
             .get(name)
             .or_else(|| self.index.get(name))
-            .or_else(|| self.like.get(name))
             .or_else(|| self.argument.get(name))
+            .or_else(|| self.like.get(name))
     }
 
     /// The field a value is, also through a variable that holds it.
@@ -332,16 +328,16 @@ impl<'a> Visit<'a> for Find<'_> {
     }
     fn visit_expr_binary(&mut self, b: &'a syn::ExprBinary) {
         syn::visit::visit_expr_binary(self, b);
-        if !matches!(
-            b.op,
-            BinOp::Eq(_) | BinOp::Ne(_) | BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_)
-        ) {
+        if !matches!(b.op, BinOp::Eq(_) | BinOp::Ne(_)) {
             return;
         }
         // What is compared with a field is one of those.
         for (x, f) in [(&b.left, &b.right), (&b.right, &b.left)] {
-            if let (Some(x), Some(f)) = (path_name(source(x)), self.seen(f)) {
-                self.like.entry(x).or_insert(f);
+            let f = source(f);
+            if matches!(f, Expr::Field(_))
+                && let (Some(x), Some(f)) = (path_name(source(x)), field(f))
+            {
+                self.compared.entry(x).or_insert(f);
             }
         }
     }
@@ -356,8 +352,8 @@ impl<'a> Visit<'a> for Find<'_> {
     fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
         syn::visit::visit_expr_method_call(self, m);
         if let Some(args) = super::virtuals::entry(m).and_then(|key| self.methods.get(&key)) {
-            for (a, (name, _)) in m.args.iter().zip(args) {
-                if !made_up(name)
+            for (a, name) in m.args.iter().zip(args) {
+                if let Some(name) = name
                     && let Some(x) = path_name(argument(a))
                 {
                     self.argument.entry(x).or_insert_with(|| name.clone());
@@ -443,10 +439,14 @@ pub(super) fn position(mut n: usize) -> String {
     }
 }
 
-fn free(stem: &str, taken: &mut BTreeSet<String>) -> String {
+pub(super) fn free(
+    stem: &str,
+    taken: &mut BTreeSet<String>,
+    reserved: &BTreeSet<String>,
+) -> String {
     let mut name = stem.to_owned();
     let mut n = 2;
-    while !taken.insert(name.clone()) {
+    while reserved.contains(&name) || !taken.insert(name.clone()) {
         name = if stem.ends_with('_') {
             format!("{stem}{n}")
         } else {
@@ -457,14 +457,58 @@ fn free(stem: &str, taken: &mut BTreeSet<String>) -> String {
     name
 }
 
+#[derive(Default)]
+pub(super) struct Spelling {
+    pub given: BTreeMap<(u32, String), String>,
+    pub fallback: BTreeMap<(u32, String), String>,
+    pub called: BTreeMap<u32, String>,
+    pub reserved: BTreeSet<String>,
+}
+
+impl Spelling {
+    pub fn from_homes(homes: &BTreeMap<u32, (String, String)>) -> Self {
+        let mut out = Self {
+            reserved: [
+                "owners",
+                "Outside",
+                "Held",
+                "Box",
+                "Vec",
+                "Option",
+                "Some",
+                "None",
+                "Result",
+                "Ok",
+                "Err",
+                "std",
+                "core",
+                "virtual_arguments",
+            ]
+            .map(str::to_owned)
+            .into(),
+            ..Self::default()
+        };
+        for (&id, (module, name)) in homes {
+            out.called.insert(id, name.clone());
+            out.reserved.insert(name.clone());
+            out.reserve(module);
+        }
+        out
+    }
+
+    pub fn reserve(&mut self, text: &str) {
+        self.reserved
+            .extend(super::group::words(text).into_iter().map(str::to_owned));
+    }
+}
+
 /// Rename what the lifter named. `answers` says what each result is called.
 pub(super) fn choose<'a>(
     group: &mut BTreeMap<u32, Typed>,
     symbols: impl Fn(u32) -> &'a BTreeMap<String, u32>,
     answers: &BTreeMap<u32, String>,
-    given: &BTreeMap<(u32, String), String>,
-    called: &BTreeMap<u32, String>,
-    methods: &BTreeMap<(u32, String), Vec<(String, String)>>,
+    spelling: &Spelling,
+    methods: &BTreeMap<(u32, String), Vec<Option<String>>>,
 ) {
     let inputs: BTreeMap<_, _> = group
         .iter()
@@ -475,12 +519,13 @@ pub(super) fn choose<'a>(
         let mut find = Find {
             symbols: symbols(id),
             answers,
-            called,
+            called: &spelling.called,
             methods,
             copies: BTreeMap::new(),
             from: BTreeMap::new(),
             to: BTreeMap::new(),
             like: BTreeMap::new(),
+            compared: BTreeMap::new(),
             index: BTreeMap::new(),
             argument: BTreeMap::new(),
             within: BTreeMap::new(),
@@ -494,6 +539,7 @@ pub(super) fn choose<'a>(
             &mut find.to,
             &mut find.index,
             &mut find.like,
+            &mut find.compared,
             &mut find.argument,
         ] {
             for (copy, original) in &find.copies {
@@ -515,7 +561,7 @@ pub(super) fn choose<'a>(
     let mut names: BTreeMap<(u32, usize), String> = BTreeMap::new();
     for (&id, all) in &inputs {
         for (n, (name, _)) in all.iter().enumerate() {
-            if let Some(new) = given.get(&(id, name.clone())) {
+            if let Some(new) = spelling.given.get(&(id, name.clone())) {
                 names.insert((id, n), new.clone());
             } else if n < group[&id].owners || !made_up(name) {
                 names.insert((id, n), name.clone());
@@ -570,6 +616,14 @@ pub(super) fn choose<'a>(
         }
     }
     propagate(&mut names);
+    for (&id, all) in &inputs {
+        for (n, (name, _)) in all.iter().enumerate() {
+            if let Some(hint) = found[&id].compared.get(name) {
+                names.entry((id, n)).or_insert_with(|| hint.clone());
+            }
+        }
+    }
+    propagate(&mut names);
     // A result is called what its callers do with it.
     let mut heard: BTreeMap<(u32, usize), BTreeSet<String>> = BTreeMap::new();
     for find in found.values() {
@@ -601,12 +655,12 @@ pub(super) fn choose<'a>(
         let find = &*find;
         let mut bound = Bound(Vec::new());
         bound.visit_block(&f.block);
-        let mut taken = reserved(f, &bound, find.symbols, called);
+        let mut taken = reserved(f, &bound);
         taken.extend(f.inputs[..f.owners].iter().map(|(name, _)| name.clone()));
         let mut stems = BTreeMap::new();
         let mut allocate = |new: &str| {
             let stem = stem(new);
-            let name = free(&stem, &mut taken);
+            let name = free(&stem, &mut taken, &spelling.reserved);
             stems.insert(name.clone(), stem);
             name
         };
@@ -618,7 +672,7 @@ pub(super) fn choose<'a>(
         let named = f.inputs.iter().enumerate().skip(f.owners);
         for (n, (name, _)) in named
             .clone()
-            .filter(|(_, (name, _))| given.contains_key(&(id, name.clone())))
+            .filter(|(_, (name, _))| spelling.given.contains_key(&(id, name.clone())))
         {
             map.insert(name.clone(), allocate(&names[&(id, n)]));
         }
@@ -650,7 +704,8 @@ pub(super) fn choose<'a>(
                 position(n)
             };
             if !map.contains_key(name) {
-                map.insert(name.clone(), allocate(&pos));
+                let new = spelling.fallback.get(&(id, name.clone())).unwrap_or(&pos);
+                map.insert(name.clone(), allocate(new));
             }
         }
         for (name, _) in &mut f.inputs {
@@ -667,6 +722,7 @@ pub(super) fn choose<'a>(
                     .get(&x)
                     .or_else(|| find.usage(&x))
                     .or_else(|| names.get(&passed?.1))
+                    .or_else(|| find.compared.get(&x))
                     .or_else(|| find.result.get(&x));
                 new.cloned()
                     .or_else(|| f.types.get(&x).and_then(|ty| type_name(ty)))
@@ -687,14 +743,10 @@ pub(super) fn choose<'a>(
 }
 
 /// Number names again after some have gone.
-pub(super) fn renumber(
-    f: &mut Typed,
-    symbols: &BTreeMap<String, u32>,
-    called: &BTreeMap<u32, String>,
-) {
+pub(super) fn renumber(f: &mut Typed, namespace: &BTreeSet<String>) {
     let mut bound = Bound(Vec::new());
     bound.visit_block(&f.block);
-    let mut taken = reserved(f, &bound, symbols, called);
+    let mut taken = reserved(f, &bound);
     taken.extend(f.inputs.iter().map(|(n, _)| n.clone()));
     let mut map = BTreeMap::new();
     for x in bound.0 {
@@ -702,7 +754,7 @@ pub(super) fn renumber(
             continue;
         }
         let stem = f.stems.get(&x).unwrap_or(&x);
-        let name = free(stem, &mut taken);
+        let name = free(stem, &mut taken, namespace);
         map.insert(x, name);
     }
     Rename(&map).visit_block_mut(&mut f.block);
@@ -712,29 +764,47 @@ pub(super) fn renumber(
         .collect();
 }
 
-fn reserved(
-    f: &Typed,
-    bound: &Bound,
-    symbols: &BTreeMap<String, u32>,
-    called: &BTreeMap<u32, String>,
-) -> BTreeSet<String> {
+fn reserved(f: &Typed, bound: &Bound) -> BTreeSet<String> {
     let bindings: BTreeSet<_> = bound
         .0
         .iter()
         .chain(f.inputs.iter().map(|(name, _)| name))
+        .map(String::as_str)
         .collect();
-    let mut paths = Paths(Vec::new());
-    paths.visit_block(&f.block);
-    let mut taken: BTreeSet<_> = ["context", "self"].map(str::to_owned).into();
-    for name in paths.0 {
-        if let Some(name) = symbols.get(&name).and_then(|id| called.get(id)) {
-            taken.insert(name.clone());
+    namespace(&f.block, &bindings)
+}
+
+/// Path names that a new binding must neither hide nor be mistaken for.
+fn namespace(block: &Block, bindings: &BTreeSet<&str>) -> BTreeSet<String> {
+    struct Names<'a> {
+        bindings: &'a BTreeSet<&'a str>,
+        taken: BTreeSet<String>,
+    }
+    impl<'a> Visit<'a> for Names<'_> {
+        fn visit_expr_path(&mut self, e: &'a syn::ExprPath) {
+            if let Some(name) = e.path.get_ident()
+                && self.bindings.contains(name.to_string().as_str())
+            {
+                return;
+            }
+            syn::visit::visit_expr_path(self, e);
         }
-        if !bindings.contains(&name) {
-            taken.insert(name);
+
+        fn visit_path(&mut self, p: &'a syn::Path) {
+            self.taken.extend(
+                p.segments
+                    .iter()
+                    .map(|s| s.ident.to_string().trim_start_matches("r#").to_owned()),
+            );
+            syn::visit::visit_path(self, p);
         }
     }
-    taken
+    let mut names = Names {
+        bindings,
+        taken: ["context", "self"].map(str::to_owned).into(),
+    };
+    names.visit_block(block);
+    names.taken
 }
 
 /// The first part of a place is a variable, the rest are fields.
@@ -777,7 +847,11 @@ impl VisitMut for Rename<'_> {
 
 /// Give the bindings introduced by loop recovery their names, then let a
 /// numeric cast shadow its source if the old value is dead in that scope.
-pub(super) fn finish(b: &mut Block, inputs: impl IntoIterator<Item = String>) {
+pub(super) fn finish(
+    b: &mut Block,
+    inputs: impl IntoIterator<Item = String>,
+    reserved: &BTreeSet<String>,
+) {
     let inputs: BTreeSet<_> = inputs.into_iter().collect();
     let mut bound = Bound(Vec::new());
     bound.visit_block(b);
@@ -785,12 +859,13 @@ pub(super) fn finish(b: &mut Block, inputs: impl IntoIterator<Item = String>) {
     for name in bound.0.iter().chain(&inputs) {
         *counts.entry(name.clone()).or_default() += 1;
     }
-    let mut paths = Paths(Vec::new());
-    paths.visit_block(b);
-    let taken = paths.0.into_iter().chain(counts.keys().cloned()).collect();
+    let bindings = counts.keys().map(String::as_str).collect();
+    let mut taken = namespace(b, &bindings);
+    taken.extend(counts.keys().cloned());
     let mut counted = Counted {
         counts: &counts,
         taken,
+        reserved,
         names: BTreeMap::new(),
     };
     counted.visit_block(b);
@@ -830,6 +905,7 @@ fn counted(e: &Expr) -> Option<String> {
 struct Counted<'a> {
     counts: &'a BTreeMap<String, usize>,
     taken: BTreeSet<String>,
+    reserved: &'a BTreeSet<String>,
     names: BTreeMap<String, String>,
 }
 
@@ -838,7 +914,7 @@ impl Counted<'_> {
         let Pat::Ident(p) = p else { return };
         let name = p.ident.to_string();
         if self.counts.get(&name) == Some(&1) && made_up(&name) {
-            let new = free(&stem(&new), &mut self.taken);
+            let new = free(&stem(&new), &mut self.taken, self.reserved);
             self.names.insert(name, new);
         }
     }
@@ -1288,13 +1364,19 @@ mod tests {
 
     fn name(group: &mut BTreeMap<u32, Typed>, given: BTreeMap<(u32, String), String>) {
         let called = [(2, "floor_log2".to_owned()), (3, "record".to_owned())].into();
-        let symbols = [("floor_log2".to_owned(), 2), ("record".to_owned(), 3)].into();
+        let symbols: BTreeMap<_, _> =
+            [("floor_log2".to_owned(), 2), ("record".to_owned(), 3)].into();
+        let spelling = Spelling {
+            given,
+            called,
+            reserved: symbols.keys().cloned().collect(),
+            ..Spelling::default()
+        };
         choose(
             group,
             |_| &symbols,
             &BTreeMap::new(),
-            &given,
-            &called,
+            &spelling,
             &BTreeMap::new(),
         );
     }
@@ -1322,14 +1404,7 @@ mod tests {
         name(&mut group, BTreeMap::new());
         assert_eq!(
             inputs(&group[&1]),
-            [
-                "panel",
-                "volume",
-                "limit",
-                "channel_index",
-                "max_bands",
-                "gain"
-            ]
+            ["panel", "volume", "c", "channel_index", "e", "gain"]
         );
         let out = text(&group[&1].block);
         assert!(
@@ -1345,7 +1420,7 @@ mod tests {
                 1,
                 typed(
                     "fn f(eax: bool, ecx: bool, arg_1: bool) {
-                if eax { record(ecx); }
+                if eax && ecx == CONFIG.muted { record(ecx); }
                 if arg_1 != CONFIG.enabled { record(false); }
             }",
                 ),
@@ -1362,6 +1437,78 @@ mod tests {
     }
 
     #[test]
+    fn invented_contract_names_are_fallbacks_and_do_not_spread() {
+        let symbols = [("record".into(), 2)].into();
+        let spelling = Spelling {
+            fallback: [((2, "arg_1".into()), "flag".into())].into(),
+            ..Spelling::default()
+        };
+        for (body, caller, callee) in [
+            ("if arg_1 { observe(); }", "a", "flag"),
+            ("panel.enabled = arg_1;", "enabled", "enabled"),
+        ] {
+            let mut group = [
+                (1, typed("fn f(ecx: bool) { record(ecx); }")),
+                (2, typed(&format!("fn record(arg_1: bool) {{ {body} }}"))),
+            ]
+            .into();
+            choose(
+                &mut group,
+                |_| &symbols,
+                &BTreeMap::new(),
+                &spelling,
+                &BTreeMap::new(),
+            );
+            assert_eq!(inputs(&group[&1]), [caller]);
+            assert_eq!(inputs(&group[&2]), [callee]);
+        }
+    }
+
+    #[test]
+    fn a_binding_cannot_hide_a_later_function_or_a_qualified_path() {
+        let mut group = [(
+            1,
+            typed(
+                "fn f(eax: u32, ecx: u32, arg_1: u32, edx: u32) {
+            panel.adjust = eax;
+            panel.station = ecx;
+            panel.Held = arg_1;
+            panel.Log = edx;
+            keep(Held::Job::Start);
+            station::reset();
+            let log: Log = read();
+        }",
+            ),
+        )]
+        .into();
+        let spelling = Spelling {
+            reserved: ["adjust".to_owned()].into(),
+            ..Spelling::default()
+        };
+        let symbols = BTreeMap::new();
+        choose(
+            &mut group,
+            |_| &symbols,
+            &BTreeMap::new(),
+            &spelling,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            inputs(&group[&1]),
+            ["adjust_2", "station_2", "Held_2", "Log_2"]
+        );
+    }
+
+    #[test]
+    fn singulars_only_drop_a_plain_plural_suffix() {
+        assert_eq!(element("houses"), "house");
+        assert_eq!(element("channels"), "channel");
+        assert_eq!(element("status"), "status");
+        assert_eq!(element("cities"), "cities");
+        assert_eq!(element("classes"), "classes");
+    }
+
+    #[test]
     fn a_virtual_call_uses_its_declared_argument_name() {
         let mut group = [(
             1,
@@ -1372,14 +1519,13 @@ mod tests {
             ),
         )]
         .into();
-        let methods = [((2, "Panel".into()), vec![("muted".into(), "bool".into())])].into();
+        let methods = [((2, "Panel".into()), vec![Some("muted".into())])].into();
         let empty = BTreeMap::new();
         choose(
             &mut group,
             |_| &empty,
             &BTreeMap::new(),
-            &BTreeMap::new(),
-            &BTreeMap::new(),
+            &Spelling::default(),
             &methods,
         );
         assert_eq!(inputs(&group[&1]), ["panel", "muted"]);
@@ -1457,7 +1603,7 @@ mod tests {
             let value_7 = panel.channels.iter().filter(|item| item.enabled).count() as u32;
             value_7
         });
-        finish(&mut b, ["panel".into()]);
+        finish(&mut b, ["panel".into()], &BTreeSet::new());
         let out = text(&b);
         assert!(out.contains("for (channel_index , channel)"), "{out}");
         assert!(out.contains("let channel_count ="), "{out}");
@@ -1477,7 +1623,11 @@ mod tests {
                 read(value_4);
             }
         });
-        finish(&mut b, ["volume", "depth", "rate"].map(str::to_owned));
+        finish(
+            &mut b,
+            ["volume", "depth", "rate"].map(str::to_owned),
+            &BTreeSet::new(),
+        );
         let out = text(&b);
         assert!(
             out.contains("let volume = volume as u16 ; let volume = volume as u32 ; read (volume)"),
