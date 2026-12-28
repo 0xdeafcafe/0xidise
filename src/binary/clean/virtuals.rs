@@ -11,6 +11,8 @@ use crate::binary::methods::held::TABLES_OWNER;
 use crate::binary::methods::{IMPORTS_OWNER, Method};
 use crate::signatures::{Place, Shape, Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
+use syn::visit_mut::{self, VisitMut};
+use syn::{Expr, ExprMethodCall, GenericArgument, parse_quote};
 
 /// Place in the table and owner to the only function there.
 pub(super) type Direct = BTreeMap<(u32, String), u32>;
@@ -19,8 +21,8 @@ pub(super) type Direct = BTreeMap<(u32, String), u32>;
 pub(super) struct Virtuals {
     /// Owners with virtual methods that have fields or functions too.
     pub split: BTreeSet<String>,
-    /// Those that have a method with no single known implementation. Each
-    /// holds these methods as a trait object.
+    /// Candidates for a methods field, with no single implementation for
+    /// at least one method.
     pub boxes: BTreeSet<String>,
     /// Owners that are nothing but their virtual methods.
     pub traits: BTreeSet<String>,
@@ -31,6 +33,60 @@ pub(super) struct Virtuals {
 
 /// The functions of each type, by owner and name.
 type Functions = BTreeMap<(String, String), BTreeSet<u32>>;
+
+/// Keep the resolved table entry on a call until the final bodies are known.
+/// The marker occupies the call's otherwise unused generic arguments.
+pub(super) fn call(receiver: &Expr, m: &Method, slot: u32, args: &[Expr]) -> Expr {
+    let owner = super::surface::ident(&m.owner);
+    let method = super::surface::ident(&m.name);
+    parse_quote!(#receiver.#method::<__oxidise_virtual<#owner, #slot>>(#(#args),*))
+}
+
+pub(super) fn entry(m: &ExprMethodCall) -> Option<(u32, String)> {
+    let GenericArgument::Type(syn::Type::Path(mark)) = m.turbofish.as_ref()?.args.first()? else {
+        return None;
+    };
+    let mark = mark.path.segments.last()?;
+    if mark.ident != "__oxidise_virtual" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(entry) = &mark.arguments else {
+        return None;
+    };
+    let GenericArgument::Type(syn::Type::Path(owner)) = entry.args.first()? else {
+        return None;
+    };
+    let GenericArgument::Const(Expr::Lit(slot)) = entry.args.last()? else {
+        return None;
+    };
+    let syn::Lit::Int(slot) = &slot.lit else {
+        return None;
+    };
+    let owner = owner.path.get_ident()?.to_string();
+    Some((slot.base10_parse().ok()?, owner))
+}
+
+/// Remove the markers and keep boxes only for owners called in these bodies.
+pub(super) fn retain_called<'a>(
+    boxes: &mut BTreeSet<String>,
+    blocks: impl IntoIterator<Item = &'a mut syn::Block>,
+) {
+    struct Calls(BTreeSet<String>);
+    impl VisitMut for Calls {
+        fn visit_expr_method_call_mut(&mut self, m: &mut ExprMethodCall) {
+            if let Some((_, owner)) = entry(m) {
+                self.0.insert(owner);
+                m.turbofish = None;
+            }
+            visit_mut::visit_expr_method_call_mut(self, m);
+        }
+    }
+    let mut calls = Calls(BTreeSet::new());
+    for block in blocks {
+        calls.visit_block_mut(block);
+    }
+    boxes.retain(|owner| calls.0.contains(owner));
+}
 
 fn functions(binding: &Binding, signatures: Option<&Table>) -> Functions {
     let mut out = Functions::new();
@@ -95,10 +151,18 @@ fn arguments(
     binding: &Binding,
     signatures: Option<&Table>,
     functions: &Functions,
+    traits: &BTreeSet<String>,
     m: &Method,
 ) -> Vec<(String, String)> {
     if !m.parameters.is_empty() {
-        return m.parameters.clone();
+        return m
+            .parameters
+            .iter()
+            .map(|(name, ty)| {
+                let ty = parameter_type(binding, traits, ty);
+                (name.clone(), ty)
+            })
+            .collect();
     }
     let name = snake(&m.name);
     let own = functions.get(&(m.owner.clone(), name.clone()));
@@ -132,6 +196,43 @@ fn arguments(
         (free, if signed { "i32" } else { "u32" }.to_owned())
     };
     (1..=m.arguments).map(one).collect()
+}
+
+fn parameter_type(binding: &Binding, traits: &BTreeSet<String>, ty: &str) -> String {
+    let (owner, mutable) = if let Some(owner) = ty.strip_prefix("*mut ") {
+        (owner, true)
+    } else if let Some(owner) = ty.strip_prefix("*const ") {
+        (owner, false)
+    } else if let Some(reference) = reference(ty) {
+        reference
+    } else {
+        let owner = ty.strip_suffix('*').unwrap_or(ty).trim();
+        let owner = owner.strip_prefix("const ").unwrap_or(owner);
+        (owner.strip_suffix(" const").unwrap_or(owner), false)
+    };
+    let owners = &binding.owners;
+    let owner = owner.trim();
+    let owner = if owners.types.contains_key(owner) {
+        owner
+    } else {
+        owners.originals.get(owner).map_or(owner, String::as_str)
+    };
+    if owners.types.contains_key(owner) && !traits.contains(owner) {
+        let by = if mutable { "&mut " } else { "&" };
+        format!("{by}{owner}")
+    } else if ty.is_empty() {
+        "u32".into()
+    } else {
+        ty.into()
+    }
+}
+
+pub(super) fn reference(ty: &str) -> Option<(&str, bool)> {
+    let inner = ty.strip_prefix('&')?;
+    Some(match inner.strip_prefix("mut ") {
+        Some(owner) => (owner, true),
+        None => (inner, false),
+    })
 }
 
 /// Sort out the virtual methods of every owner.
@@ -204,7 +305,7 @@ pub(super) fn settle(binding: &Binding, signatures: Option<&Table>) -> Result<Vi
     }
     for (key, m) in &binding.methods {
         if !out.direct.contains_key(key) {
-            let arguments = arguments(binding, signatures, &functions, m);
+            let arguments = arguments(binding, signatures, &functions, &out.traits, m);
             out.arguments.insert(key.clone(), arguments);
         }
     }
@@ -213,8 +314,12 @@ pub(super) fn settle(binding: &Binding, signatures: Option<&Table>) -> Result<Vi
 
 #[cfg(test)]
 mod tests {
+    use super::super::Export;
+    use super::super::closed::Closed;
+    use super::super::group::{self, Around};
     use super::super::tree::Tree;
     use super::*;
+    use crate::binary::methods::BASE;
 
     const OWNERS: &str = "type\toriginal\tsize\tcrate\tside\tsource\nDoor\tdoor\t8\ta\tb\tt\n";
     const FIELDS: &str =
@@ -230,6 +335,116 @@ mod tests {
             tree: Tree::from_tsv(&places, "", "", "").unwrap(),
             ..Binding::default()
         }
+    }
+
+    fn write(binding: &Binding, sources: &[(u32, &str, String)], extra: &[u32]) -> Export {
+        let homes = sources
+            .iter()
+            .map(|(id, name, _)| (*id, ("hall".into(), (*name).into())));
+        let sources = sources
+            .iter()
+            .map(|(id, _, source)| (*id, source.clone()))
+            .collect();
+        let around = Around {
+            signatures: None,
+            homes: &homes.collect(),
+            program: &BTreeMap::new(),
+            results: &BTreeMap::new(),
+            locals: &BTreeMap::new(),
+            extra: &extra.iter().copied().collect(),
+        };
+        let closed = Closed::default();
+        let export = group::group(binding, &closed, &sources, &around).unwrap();
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        export
+    }
+
+    fn file<'a>(export: &'a Export, path: &str) -> &'a str {
+        let (_, text) = export.extra.iter().find(|(name, _)| name == path).unwrap();
+        text
+    }
+
+    #[test]
+    fn a_plain_call_of_the_same_name_needs_no_methods_field() {
+        let b = binding("");
+        let close = &b.methods[&(8, "Door".into())];
+        let close = call(&parse_quote!(door.methods), close, 8, &[]);
+        let mut block = parse_quote!({ #close; hatch.close(); });
+        let mut boxes = BTreeSet::from(["Door".into(), "Hatch".into()]);
+        retain_called(&mut boxes, [&mut block]);
+        assert_eq!(boxes, BTreeSet::from(["Door".into()]));
+        let expected: syn::Block = parse_quote!({ door.methods.close(); hatch.close(); });
+        assert_eq!(super::super::flow::text(&block), super::super::flow::text(&expected));
+    }
+
+    #[test]
+    fn only_a_written_call_leaves_a_methods_field() {
+        let mut b = binding("");
+        for id in [1, 2] {
+            b.inputs.insert((id, "door".into()), "Door".into());
+        }
+        let state = "pub fn lifted_state<E>(door: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            let state = memory.read(door.wrapping_add(4u32), 4u32)?;
+            Ok(state)
+        }";
+        let mark = BASE + 8 * 16 + 15;
+        let shut = format!("pub fn lifted_shut<E>(door: u32, memory: &mut impl Memory<Error = E>) -> Result<(), E> {{
+            let _ = memory.read(door.wrapping_add({mark}u32), 4u32)?;
+            Ok(())
+        }}");
+        let sources = [(1, "state", state.into()), (2, "shut", shut)];
+        let idle = write(&b, &sources, &[2]);
+        assert_eq!(idle.functions.len(), 1);
+        let owners = file(&idle, "src/owners.rs");
+        assert!(owners.contains("pub struct Door {\npub state: u32,"), "{owners}");
+        for path in ["src/owners.rs", "replay/src/owners.rs", "replay/src/main.rs"] {
+            assert!(!file(&idle, path).contains("DoorMethods"), "{path}");
+        }
+
+        let active = write(&b, &sources, &[]);
+        assert_eq!(active.functions.len(), 2);
+        let owners = file(&active, "src/owners.rs");
+        assert!(owners.contains("pub methods: Box<dyn DoorMethods>"), "{owners}");
+        assert!(owners.contains("fn close(&mut self);"), "{owners}");
+        assert!(owners.contains("fn check(&mut self, argument_1: u32, argument_2: u32) -> u32;"));
+        assert!(file(&active, "replay/src/main.rs").contains("Box::new(MockDoorMethods"));
+        let f = active.functions.iter().find(|f| f.entry == 2).unwrap();
+        let source = f.source.replace(char::is_whitespace, "");
+        assert!(source.contains(".methods.close()"), "{source}");
+        assert!(!source.contains("__oxidise_virtual"), "{source}");
+    }
+
+    #[test]
+    fn an_object_argument_is_borrowed_and_replayed_by_its_address() {
+        let mut b = binding("");
+        let owners = format!("{OWNERS}Latch\tlatch\t4\ta\tb\tt\nSpool\tspool\t4\ta\tb\tt\n");
+        let fields = format!("{FIELDS}Latch\tstate\t0\t4\tu32\t\tt\nSpool\tline\t0\t4\tu32\t\tt\n");
+        b.owners = crate::owners::Table::from_tsv(&owners, &fields).unwrap();
+        let methods = "owner\tslot\tname\targuments\tresult\tparameters
+Door\t4\tcheck\t2\tu32\tlatch: Latch, spool: *mut Spool
+Door\t8\tclose\t0\t\t
+";
+        b.methods = crate::binary::methods::from_tsv(methods).unwrap();
+        b.inputs.insert((1, "door".into()), "Door".into());
+        let mark = BASE + 4 * 16;
+        let source = format!("pub fn lifted_inspect<E>(door: u32, x: u32, y: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {{
+            memory.write(door.wrapping_add({mark}u32), 4u32, x)?;
+            memory.write(door.wrapping_add({}u32), 4u32, y)?;
+            let result = memory.read(door.wrapping_add({}u32), 4u32)?;
+            Ok(result)
+        }}", mark + 1, mark + 15);
+        let export = write(&b, &[(1, "inspect", source)], &[]);
+        let sig = "fn check(&mut self, latch: &Latch, spool: &mut Spool) -> u32";
+        assert!(file(&export, "src/owners.rs").contains(sig));
+        let f = &export.functions[0];
+        assert!(f.signature.contains(": &Latch") && f.signature.contains(": &mut Spool"));
+        assert!(f.source.replace(char::is_whitespace, "").contains(".methods.check("));
+        let replay = file(&export, "replay/src/main.rs");
+        syn::parse_file(replay).unwrap();
+        assert!(replay.contains(sig));
+        assert!(replay.contains("virtual_argument_word(latch)"));
+        assert!(replay.contains("virtual_argument_word(spool)"));
+        assert!(replay.contains("m.placed.insert(place(self), at);"));
     }
 
     #[test]

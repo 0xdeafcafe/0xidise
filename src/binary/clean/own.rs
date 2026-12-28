@@ -56,8 +56,8 @@ pub(super) struct Tables<'a> {
     /// Owners with virtual methods that have fields or functions too. Each is
     /// a struct.
     pub split: BTreeSet<String>,
-    /// Those that hold methods without a single known function as a trait
-    /// object.
+    /// Those with methods that need a trait object. Narrowed to the owners
+    /// called by written functions before emission.
     pub boxes: BTreeSet<String>,
     /// Owners that are nothing but their virtual methods.
     pub traits: BTreeSet<String>,
@@ -1610,13 +1610,12 @@ impl<'a> Walk<'a> {
                     };
                 }
                 let scalar = m.result.as_deref() == Some("u32");
-                let call = ident(&m.name);
                 // The arguments were written before the result is read.
                 let args = std::mem::take(&mut self.pushed);
                 self.touch(&p.root, !args.is_empty() || scalar);
-                let path = &p.path;
+                let call = super::virtuals::call(&p.path, m, slot, &args);
                 if scalar {
-                    return vec![parse_quote!(let #x = #path.#call(#(#args),*);)];
+                    return vec![parse_quote!(let #x = #call;)];
                 }
                 let result = m.result.clone().unwrap_or_default();
                 let pointer = Pointer {
@@ -1627,7 +1626,7 @@ impl<'a> Walk<'a> {
                     held: None,
                 };
                 self.vars.entry(name.into()).or_default().pointer = Some(pointer);
-                return vec![parse_quote!(let #x = #path.#call(#(#args),*);)];
+                return vec![parse_quote!(let #x = #call;)];
             }
             if self.functions(&sum, width) {
                 let pointer = Pointer {
@@ -1857,8 +1856,39 @@ impl<'a> Walk<'a> {
         let args = std::mem::take(&mut self.pushed);
         let pure = m.result.as_deref().is_some_and(|r| r != "u32") && args.is_empty();
         self.touch(&p.root, !pure);
-        let (path, call) = (&p.path, ident(&m.name));
-        Some(parse_quote!(#path.#call(#(#args),*);))
+        let call = super::virtuals::call(&p.path, m, slot, &args);
+        Some(parse_quote!(#call;))
+    }
+
+    fn virtual_argument(&mut self, value: &Expr, ty: Option<&str>) -> Expr {
+        let Some((owner, mutable)) = ty.and_then(super::virtuals::reference) else {
+            let value = self.expr(value.clone());
+            return match ty {
+                Some("i32") => typed(value, "i32"),
+                _ => value,
+            };
+        };
+        let sum = self.linear(value);
+        if sum.constant == 0
+            && let [(1, name, _)] = &sum.terms[..]
+            && self.signatures[&self.id].contains(name)
+        {
+            // The declaration can give an otherwise untyped input its owner.
+            self.next
+                .inputs
+                .entry((self.id, name.clone()))
+                .or_insert_with(|| owner.into());
+        }
+        match self.pointer(sum) {
+            Ok(p) if matches!(&p.to, To::One(ty) if ty == owner) => {
+                self.touch(&p.root, mutable);
+                self.borrow(&p, mutable)
+            }
+            _ => {
+                self.fail(format!("passes no {owner} for a virtual method argument"));
+                parse_quote!(())
+            }
+        }
     }
 
     /// Whether a word is the table of functions of an object.
@@ -2639,28 +2669,27 @@ impl<'a> Walk<'a> {
                 // An import: every argument is written, and this makes the call.
                 let args = std::mem::take(&mut self.pushed);
                 self.touch(&p.root, true);
-                let (path, call) = (&p.path, ident(&m.name));
+                let call = super::virtuals::call(&p.path, m, slot, &args);
                 self.returned = None;
                 if m.result.is_none() {
-                    return vec![parse_quote!(#path.#call(#(#args),*);)];
+                    return vec![parse_quote!(#call;)];
                 }
                 self.calls += 1;
                 let result = ident(&format!("{}_{}", m.name, self.calls));
                 self.returned = Some(result.clone());
-                return vec![parse_quote!(let #result = #path.#call(#(#args),*);)];
+                return vec![parse_quote!(let #result = #call;)];
             }
             let direct = self.direct(&p, slot);
             if direct.is_some() {
                 self.given.push((*value).clone());
             } else {
-                let value = self.expr((*value).clone());
                 let key = (slot, p.to.owner().to_owned());
                 let all = self.tables.arguments.get(&key);
-                let signed = all.and_then(|all| all.get(n as usize));
-                self.pushed.push(match signed {
-                    Some((_, ty)) if ty == "i32" => typed(value, ty),
-                    _ => value,
-                });
+                let ty = all
+                    .and_then(|all| all.get(n as usize))
+                    .map(|(_, ty)| ty.as_str());
+                let arg = self.virtual_argument(value, ty);
+                self.pushed.push(arg);
             }
             if n + 1 < m.arguments || m.result.is_some() || m.owner == TABLES_OWNER {
                 // With a result, the read of it makes the call. A table has a
@@ -2673,8 +2702,8 @@ impl<'a> Walk<'a> {
             }
             let args = std::mem::take(&mut self.pushed);
             self.touch(&p.root, true);
-            let (path, call) = (&p.path, ident(&m.name));
-            return vec![parse_quote!(#path.#call(#(#args),*);)];
+            let call = super::virtuals::call(&p.path, m, slot, &args);
+            return vec![parse_quote!(#call;)];
         }
         let width = number(width).unwrap_or(0) as u32;
         if let Some(Err(why)) = self.open(&sum, width) {
@@ -3224,7 +3253,8 @@ Door\t12\tclose\t0\t
             ..group::tables(binding, &closed, None).unwrap()
         };
         let (_, mut all) = bind(&tables, &symbols, &functions);
-        let out = all.remove(&1).unwrap()?;
+        let mut out = all.remove(&1).unwrap()?;
+        super::super::virtuals::retain_called(&mut BTreeSet::new(), [&mut out.block]);
         Ok(text(&out.block).replace(char::is_whitespace, ""))
     }
 

@@ -237,8 +237,8 @@ impl Emit<'_> {
         };
         let mut at = 0;
         if self.tables.split.contains(ty) {
-            // The original has the address of its table here. If one function
-            // is known for every method, nothing is left of it.
+            // The original has the address of its table here. Only a call
+            // through the table needs a field here in the written type.
             let held = self.tables.boxes.contains(ty);
             out.push(Field {
                 name: if held { METHODS } else { "" }.into(),
@@ -363,8 +363,15 @@ impl Emit<'_> {
             if let Some(all) = self.tables.variants.get(&ty) {
                 work.extend(all.iter().cloned());
             }
-            for (_, m) in self.open(&ty) {
-                work.extend(m.result.clone().filter(|r| r != "u32"));
+            if let Some(owner) = self.interface(&ty) {
+                for (slot, m) in self.open(owner) {
+                    work.extend(m.result.clone().filter(|r| r != "u32"));
+                    let args = self.arguments(slot, m);
+                    let references = args.iter().filter_map(|(_, ty)| {
+                        super::virtuals::reference(ty).map(|(owner, _)| owner.to_owned())
+                    });
+                    work.extend(references);
+                }
             }
             for f in self.fields(&ty).into_iter().filter(|f| !f.pad) {
                 work.extend(self.inside(&f.rust));
@@ -773,6 +780,16 @@ impl Emit<'_> {
             fields.map(|f| (f.name, f.rust)).collect()
         }));
         let types = self.types();
+        let references: BTreeSet<_> = types
+            .iter()
+            .filter_map(|ty| self.interface(ty))
+            .flat_map(|owner| self.open(owner))
+            .flat_map(|(slot, m)| self.arguments(slot, m))
+            .filter_map(|(_, ty)| super::virtuals::reference(ty).map(|(owner, _)| owner))
+            .collect();
+        if !references.is_empty() {
+            out.push_str(VIRTUAL_ARGUMENTS);
+        }
         for c in self.held(&types) {
             out.push_str(&c.harness());
         }
@@ -829,6 +846,9 @@ impl Emit<'_> {
                         let value = match ty.as_str() {
                             "u32" => name.clone(),
                             "i32" => format!("{name} as u32"),
+                            ty if super::virtuals::reference(ty).is_some() => {
+                                format!("virtual_argument_word({name})")
+                            }
                             _ => format!("{name}.0"),
                         };
                         _ = write!(pushes, "self.pass({}, {value}); ", slot * 16 + n as u32);
@@ -903,10 +923,8 @@ impl Emit<'_> {
                     let case = camel(&variant(v));
                     kinds += &format!("{n} => Self::{case}({v}::random(r)),\n");
                 }
-                _ = writeln!(
-                    out,
-                    "fn store(&self, m: &mut Mem, at: u32) {{ match self {{"
-                );
+                let record = if references.contains(ty.as_str()) { RECORD_ARGUMENT } else { "" };
+                _ = writeln!(out, "fn store(&self, m: &mut Mem, at: u32) {{ {record}match self {{");
                 for v in all {
                     let case = camel(&variant(v));
                     _ = writeln!(out, "Self::{case}(it) => it.store(m, at),");
@@ -975,11 +993,16 @@ impl Emit<'_> {
                 _ = writeln!(out, "it.{name} = within(it.{name}, it.{buffer}.len());");
             }
             _ = writeln!(out, "it }}\nfn store(&self, m: &mut Mem, at: u32) {{");
+            if references.contains(ty.as_str()) {
+                out.push_str(RECORD_ARGUMENT);
+            }
             if let Some([table, index, to]) = closed.watched(&ty, |f| self.at(&ty, f)) {
                 _ = writeln!(out, "m.watched.push([at + {table}, at + {index}, at + {to}]);");
             }
             if self.tables.split.contains(&ty) {
-                if !self.tables.boxes.contains(&ty) {
+                if !self.tables.boxes.contains(&ty)
+                    && self.tables.direct.keys().any(|(_, owner)| *owner == ty)
+                {
                     _ = writeln!(out, "m.object(at);");
                 }
                 out.push_str(&self.direct(&ty, raw, group));
@@ -1118,7 +1141,7 @@ impl Emit<'_> {
         }
         _ = writeln!(out, "}} }}");
         for (id, f) in group {
-            self.case(out, &names[id], *id, &raw[id], f);
+            self.case(out, &names[id], *id, &raw[id], f, !references.is_empty());
         }
         _ = writeln!(
             out,
@@ -1204,7 +1227,15 @@ impl Emit<'_> {
         out
     }
 
-    fn case(&self, out: &mut String, name: &str, id: u32, raw: &syn::ItemFn, f: &Owned) {
+    fn case(
+        &self,
+        out: &mut String,
+        name: &str,
+        id: u32,
+        raw: &syn::ItemFn,
+        f: &Owned,
+        reference_arguments: bool,
+    ) {
         _ = writeln!(
             out,
             "fn case_{id:08x}(r: &mut Rng, a: &mut Mem, b: &mut Mem) -> Verdict {{\nlet strict = r.below(2) == 0;\nlet mut w = World::random(r); w.store(a);"
@@ -1325,6 +1356,9 @@ impl Emit<'_> {
             out,
             "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
         );
+        if reference_arguments {
+            out.push_str("VIRTUAL_ARGUMENTS.with(|p| p.borrow_mut().clone_from(&a.placed));\n");
+        }
         let wrap = |body: &str| {
             format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
         };
@@ -1534,6 +1568,22 @@ fn blocks(b: &syn::Block) -> usize {
 }
 
 const HARNESS: &str = include_str!("replay.rs.txt");
+
+const RECORD_ARGUMENT: &str = "m.placed.insert(place(self), at);\n";
+
+const VIRTUAL_ARGUMENTS: &str = "
+thread_local! {
+    static VIRTUAL_ARGUMENTS: RefCell<std::collections::HashMap<(usize, &'static str), u32>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn virtual_argument_word<T>(x: &T) -> u32 {
+    VIRTUAL_ARGUMENTS.with(|p| p.borrow().get(&place(x)).copied()).unwrap_or_else(|| {
+        BEYOND.with(|b| b.set(true));
+        std::panic::resume_unwind(Box::new(()))
+    })
+}
+";
 /// The memory that the harness has for globals unless some lie outside it.
 const LOW: u32 = 0x45_0000;
 const LOW_SIZE: u32 = 0xc_0000;
