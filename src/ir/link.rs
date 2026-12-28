@@ -684,14 +684,12 @@ impl Linker {
         outputs: &[bool],
         mut demand: impl FnMut(u32, usize),
     ) -> Result<(), Error> {
-        fn visit(
-            b: &Block,
-            p: &mut validate::Plan,
-            outputs: &[bool],
-            demand: &mut dyn FnMut(u32, usize),
-        ) {
-            views::children(b, p, |child, plan| visit(child, plan, outputs, demand));
+        fn count(b: &Block, p: &mut validate::Plan, outputs: &[bool]) {
+            views::children(b, p, |child, plan| count(child, plan, outputs));
             p.count_live(b, outputs);
+        }
+
+        fn readers(b: &Block, p: &mut validate::Plan, demand: &mut dyn FnMut(u32, usize)) {
             if let Some(link) = &p.link {
                 for i in 0..b.exit.call_results().len() {
                     if p.children[0].uses[p.types.len() + i] != 0 {
@@ -699,9 +697,12 @@ impl Linker {
                     }
                 }
             }
+            views::children(b, p, |child, plan| readers(child, plan, demand));
         }
         let mut plan = self.register(id, f, layout.into())?;
-        visit(&f.body, &mut plan, outputs, &mut demand);
+        count(&f.body, &mut plan, outputs);
+        // A join or loop can recount its children with a narrower live set.
+        readers(&f.body, &mut plan, &mut demand);
         self.definitions
             .get_mut(&id)
             .unwrap()
@@ -746,6 +747,62 @@ impl Linker {
 mod tests {
     use super::*;
     use Value::Slot;
+
+    #[test]
+    fn a_call_in_a_loop_only_returns_what_the_next_iteration_reads() {
+        let leaf = Function {
+            inputs: vec![],
+            body: Block {
+                ops: vec![],
+                exit: Exit::ReturnMany {
+                    values: vec![1u32.into(), 2u32.into()],
+                    pointer: None,
+                },
+            },
+        };
+        for (result, wanted) in [(0u32.into(), &[][..]), (Slot(1), &[(2, 1)][..])] {
+            let body = Block {
+                ops: vec![],
+                exit: Exit::CallMany {
+                    target: 2u32.into(),
+                    arguments: vec![],
+                    results: vec![Type::U32; 2],
+                    next: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::Branch {
+                            condition: Slot(0),
+                            yes: Box::new(Block {
+                                ops: vec![],
+                                exit: Exit::Continue(vec![Slot(3)]),
+                            }),
+                            no: Box::new(Block::returning(result)),
+                        },
+                    }),
+                },
+            };
+            let caller = Function {
+                inputs: vec![("again".into(), Type::Bool)],
+                body: Block {
+                    ops: vec![],
+                    exit: Exit::Loop {
+                        initial: vec![0u32.into()],
+                        body: Box::new(body),
+                    },
+                },
+            };
+            let mut links = Linker::default();
+            links
+                .track_results(2, &leaf, None, &[true, true], |_, _| {})
+                .unwrap();
+            let mut seen = Vec::new();
+            links
+                .track_results(1, &caller, None, &[true], |callee, index| {
+                    seen.push((callee, index));
+                })
+                .unwrap();
+            assert_eq!(seen.as_slice(), wanted);
+        }
+    }
 
     #[test]
     fn named_link_recovers_both_arms_and_one_call_after_the_join() {

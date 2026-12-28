@@ -2048,7 +2048,7 @@ mod tests {
         if std::env::var_os("OXIDISE_RESULTS").is_some() {
             calls::drop_results(batch, profile, &none, false, &BTreeMap::new()).unwrap();
         } else {
-            calls::recover_frames(batch, profile, &none, false).unwrap();
+            calls::recover_frames(batch, profile, false).unwrap();
         }
         [before, world(batch)]
     }

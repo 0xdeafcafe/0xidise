@@ -766,18 +766,6 @@ fn near(d: &super::discover::Discovery, id: u32) -> BTreeSet<u32> {
     out
 }
 
-/// The wanted entries and every entry their code names, directly or not.
-fn reached(d: &super::discover::Discovery, wanted: &BTreeSet<u32>) -> BTreeSet<u32> {
-    let mut seen = BTreeSet::new();
-    let mut work: Vec<_> = wanted.iter().copied().collect();
-    while let Some(id) = work.pop() {
-        if d.entries.contains(&id) && seen.insert(id) {
-            work.extend(near(d, id));
-        }
-    }
-    seen
-}
-
 pub fn clean(
     bytes: &[u8],
     entries: &BTreeSet<u32>,
@@ -930,15 +918,12 @@ fn run(
         _ => Externals::default(),
     };
     let slots = externals.resolve(&image, profile)?;
-    let mut discovery = image.discover(&profile.analysis)?;
+    let discovery = image.discover(&profile.analysis)?;
     if let Some(survey) = &mut survey {
         survey.calls = direct(&discovery);
         for &id in entries {
             survey.calls.entry(id).or_default();
         }
-    }
-    if binding.is_some() {
-        discovery.entries = reached(&discovery, &entries_and_tables);
     }
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
@@ -948,9 +933,46 @@ fn run(
     for f in batch.functions.values_mut() {
         super::peel::settle(f);
     }
-    // These are written for direct callers in Rust. A register that only a call
-    // by address could read is no result here.
-    batch.outside = calls::outside(&discovery, &batch, None);
+    if !profile.analysis.bridge_calls {
+        batch.outside = calls::outside(&discovery, &batch, Some(&image));
+    }
+    // The helpers and declared results hold even when no caller reads them.
+    let declared = |id: &u32| {
+        if let Some(c) = signatures.as_ref().and_then(|t| t.contracts.get(id)) {
+            return Some(Scalar::new(&c.result));
+        }
+        let bits = *binding?.results.get(id)?;
+        Some(Some(Scalar::Integer {
+            bits,
+            signed: false,
+        }))
+    };
+    let mut helpers: BTreeMap<_, _> = batch
+        .functions
+        .keys()
+        .filter_map(|id| Some((*id, helper(names.get(id)?)?)))
+        .collect();
+    batch.wide_results.extend(helpers.keys().copied());
+    batch
+        .wide_results
+        .extend(batch.functions.keys().copied().filter(|id| {
+            declared(id)
+                .flatten()
+                .is_some_and(|result| result.words() == 2)
+        }));
+    batch.floats.extend(
+        batch
+            .functions
+            .keys()
+            .copied()
+            .filter(|id| declared(id) == Some(Some(Scalar::Float))),
+    );
+    // One function whose results cannot be followed is refused; the rest go on.
+    batch.tolerant = binding.is_some();
+    if binding.is_some() {
+        // The export tree omits callers elsewhere in the image.
+        calls::clean_results(&mut batch, profile)?;
+    }
     if let Some(binding) = binding.filter(|b| !b.imports.is_empty()) {
         for f in batch.functions.values_mut() {
             methods::imports(&mut f.body, &binding.imports);
@@ -966,8 +988,6 @@ fn run(
             batch.extra_registers.insert(id, Vec::new());
         }
     }
-    // One function whose results cannot be followed is refused; the rest go on.
-    batch.tolerant = binding.is_some();
     if let Some(binding) = binding {
         batch.extents = binding.extents();
     }
@@ -1074,37 +1094,18 @@ fn run(
     }
     let shared: BTreeSet<u32> = batch.stack_results.clone();
     let blocks: BTreeSet<u32> = batch.frame_blocks.keys().copied().collect();
-    // The helpers and the symbols say what these return, whoever reads it.
-    let helpers: BTreeMap<_, _> = tree
-        .iter()
-        .filter_map(|id| Some((*id, helper(names.get(id)?)?)))
-        .collect();
-    let declared = |id: &u32| {
-        let table = signatures.as_ref();
-        if let Some(c) = table.and_then(|t| t.contracts.get(id)) {
-            return Some(Scalar::new(&c.result));
-        }
-        // A caller that reads another register after all is refused below.
-        let bits = *binding?.results.get(id)?;
-        let signed = false;
-        Some(Some(Scalar::Integer { bits, signed }))
-    };
-    let mut pinned: BTreeSet<_> = helpers.keys().copied().collect();
-    pinned.extend(tree.iter().filter(|id| {
-        declared(id)
-            .flatten()
-            .is_some_and(|result| result.words() == 2)
-    }));
-    // The one register that tells what such a function returns, also where only
-    // code that is not converted calls it.
-    if binding.is_some() {
-        let floats = tree.iter().copied();
-        let floats = floats.filter(|id| declared(id) == Some(Some(Scalar::Float)));
-        batch.floats = floats.collect();
-    }
     let mut passed = Passed::new();
     if let Some(binding) = binding {
-        // Callers outside the tree would still expect today's interface.
+        // Callers outside the tree still need their registers. Recompute the
+        // needs of callers in the tree as frames and call sites change.
+        batch.external_readers = batch
+            .result_readers
+            .iter()
+            .filter_map(|(&result, callers)| {
+                let caller = callers.iter().find(|id| !tree.contains(*id))?;
+                Some((result, *caller))
+            })
+            .collect();
         batch.functions.retain(|id, _| tree.contains(id));
         let constants = fixed::Fixed::new(&image, &discovery);
         for f in batch.functions.values_mut() {
@@ -1118,7 +1119,7 @@ fn run(
             .filter_map(|(&id, f)| {
                 let extra = batch.extra_registers.get(&id);
                 let mut names = extra.cloned().unwrap_or_default();
-                if pinned.contains(&id) {
+                if batch.wide_results.contains(&id) {
                     names
                         .iter_mut()
                         .filter(|n| **n == "edx")
@@ -1168,7 +1169,7 @@ fn run(
             .collect();
         for _ in 0..ROUNDS {
             rewrite(&mut batch, &passed);
-            calls::recover_frames(&mut batch, profile, &pinned, true)?;
+            calls::recover_frames(&mut batch, profile, true)?;
             let typed = |id: u32, name: &str| binding.inputs.contains_key(&(id, name.to_owned()));
             let mut found = passed::find(&batch.functions, typed);
             // Calls in a cycle keep the form of the host.
@@ -1203,15 +1204,16 @@ fn run(
         }
         rewrite(&mut batch, &passed);
         // Shows which registers come back unchanged. The one below uses it.
-        calls::recover_frames(&mut batch, profile, &pinned, true)?;
+        calls::recover_frames(&mut batch, profile, true)?;
     }
-    calls::recover_frames(&mut batch, profile, &pinned, binding.is_some())?;
+    calls::recover_frames(&mut batch, profile, true)?;
     let mut singles = singles::Singles::new();
     if binding.is_some() {
         let calls::Batch {
             functions,
             extra_registers,
             failed,
+            outside,
             ..
         } = &mut batch;
         singles = singles::settle(functions, extra_registers, |id| {
@@ -1219,7 +1221,7 @@ fn run(
             match declared(&id) {
                 _ if fixed => None,
                 Some(Some(Scalar::Float)) => Some(true),
-                None => Some(false),
+                None => (!outside.contains(&id)).then_some(false),
                 Some(_) => None,
             }
         });
@@ -1232,7 +1234,6 @@ fn run(
     };
     // The bits that finished functions read of their inputs.
     let mut reads = BTreeMap::<u32, Vec<u64>>::new();
-    let mut helpers = helpers;
 
     let mut order = regions::callee_first(&batch.functions);
     order.retain(|id| tree.contains(id));
@@ -1292,23 +1293,42 @@ fn run(
                     Some(face) => Some(face.result.words()),
                     None => returns.flatten().map(Scalar::words),
                 };
-                let flags: Vec<_> = (0..all)
-                    .map(|n| {
-                        n == 0
-                            || extra[n - 1].starts_with("out_")
-                            || match wide {
-                                Some(words) => words == 2 && extra[n - 1] == "edx",
-                                None => extra[n - 1] == "edx" && all == 2,
-                            }
-                    })
-                    .collect();
-                if wide.is_none() && flags.contains(&false) {
-                    return Err(format!("also returns {}", extra.join(", ")));
+                let double = match wide {
+                    Some(words) => words == 2,
+                    None => extra
+                        .iter()
+                        .copied()
+                        .filter(|n| !n.starts_with("out_"))
+                        .eq(["edx"]),
+                };
+                let fits = |name: &str| name.starts_with("out_") || double && name == "edx";
+                let mut unsupported = BTreeMap::<_, Vec<_>>::new();
+                for &name in extra.iter().filter(|name| !fits(name)) {
+                    let result = (id, name);
+                    let reader = batch
+                        .result_readers
+                        .get(&result)
+                        .and_then(|callers| callers.first())
+                        .or_else(|| batch.external_readers.get(&result));
+                    unsupported.entry(reader).or_default().push(name);
                 }
-                if wide == Some(2) && flags.iter().filter(|f| **f).count() != 2 {
+                if !unsupported.is_empty() {
+                    let groups: Vec<_> = unsupported
+                        .into_iter()
+                        .map(|(reader, names)| {
+                            let names = names.join(", ");
+                            match reader {
+                                Some(reader) => format!("{names}, read by {reader:08x}"),
+                                None => names,
+                            }
+                        })
+                        .collect();
+                    return Err(format!("also returns {}", groups.join(" and ")));
+                }
+                if wide == Some(2) && !extra.contains(&"edx") {
                     return Err("never sets the high half of its result".into());
                 }
-                keep.insert(id, flags);
+                keep.insert(id, vec![true; all]);
                 frames::drop_results(&mut probe, id, &keep);
                 f = probe;
                 let mut lost = None;

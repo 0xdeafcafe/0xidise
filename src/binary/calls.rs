@@ -53,6 +53,12 @@ pub(super) struct Batch {
     /// Functions that return a float. ST(0) stays a result of theirs, whether
     /// or not a caller reads it.
     pub floats: BTreeSet<u32>,
+    /// Functions with a declared EDX:EAX result.
+    pub wide_results: BTreeSet<u32>,
+    /// Callers that need each register in the last result analysis.
+    pub result_readers: BTreeMap<(u32, &'static str), BTreeSet<u32>>,
+    /// A caller outside clean's export tree that needs this register.
+    pub external_readers: BTreeMap<(u32, &'static str), u32>,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -1000,7 +1006,7 @@ pub(super) fn lower(
     if !profile.analysis.bridge_calls {
         batch.outside = outside(d, &batch, None);
         if profile.analysis.recover_frames {
-            recover_frames(&mut batch, profile, &none, false)?;
+            recover_frames(&mut batch, profile, false)?;
         } else if profile.analysis.drop_results {
             drop_results(&mut batch, profile, &none, false, &BTreeMap::new())?;
         }
@@ -1008,7 +1014,7 @@ pub(super) fn lower(
     }
     let mut same = restored(&batch);
     if profile.analysis.recover_frames {
-        recover_frames(&mut batch, profile, &none, false)?;
+        recover_frames(&mut batch, profile, false)?;
     }
     // Without either option only the proven registers go.
     let trim = profile.analysis.drop_results || profile.analysis.recover_frames;
@@ -1023,13 +1029,11 @@ pub(super) fn lower(
 }
 
 /// Take private slots out of guest memory, then drop the registers that no
-/// caller needs back. The `pinned` ones keep every result. In a `closed` batch
-/// every caller is present, so vector lanes can go too.
+/// caller needs back. Clean also drops unused x87 results.
 pub(super) fn recover_frames(
     batch: &mut Batch,
     profile: &Profile,
-    pinned: &BTreeSet<u32>,
-    closed: bool,
+    clean: bool,
 ) -> Result<(), String> {
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -1056,7 +1060,7 @@ pub(super) fn recover_frames(
                 .collect();
         }
     }
-    drop_results(batch, profile, pinned, closed, &BTreeMap::new())
+    drop_results(batch, profile, &BTreeSet::new(), clean, &BTreeMap::new())
 }
 
 /// Extra registers that always equal their input at the return, by the rules
@@ -1092,6 +1096,11 @@ fn restored(batch: &Batch) -> Restored {
 }
 
 type Restored = BTreeMap<u32, BTreeSet<&'static str>>;
+
+/// Record readers from the whole image before clean selects its output group.
+pub(super) fn clean_results(batch: &mut Batch, profile: &Profile) -> Result<(), String> {
+    drop_results(batch, profile, &BTreeSet::new(), true, &BTreeMap::new())
+}
 
 /// Functions that a host call or the code of a refused function leads to, and
 /// those whose address the program can store or pass on. The last need the
@@ -1149,18 +1158,22 @@ fn blank(batch: &mut Batch, id: u32) {
     }
 }
 
-/// Drop the integer registers and vector lanes that no caller needs back. The
-/// `pinned` functions and those reached from outside keep every result, except
-/// the ones listed as `restored`.
+/// Drop registers that no caller needs back. The `pinned` functions and those
+/// reached from outside keep every result, except those listed as `restored`.
 pub(super) fn drop_results(
     batch: &mut Batch,
     profile: &Profile,
     pinned: &BTreeSet<u32>,
-    closed: bool,
+    clean: bool,
     restored: &Restored,
 ) -> Result<(), String> {
     let failed: Vec<_> = batch.failed.keys().copied().collect();
-    failed.into_iter().for_each(|id| blank(batch, id));
+    for id in failed {
+        if clean && let Some(f) = batch.functions.get(&id) {
+            batch.outside.extend(super::regions::targets(&f.body));
+        }
+        blank(batch, id);
+    }
     let order = super::regions::callee_first(&batch.functions);
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -1171,26 +1184,36 @@ pub(super) fn drop_results(
             .extra_registers
             .get(&id)
             .map_or(&[][..], Vec::as_slice);
-        let wide = profile.target.result == ResultRegisters::EaxEdx;
+        let wide =
+            profile.target.result == ResultRegisters::EaxEdx || batch.wide_results.contains(&id);
         let plain = |name: &str| {
-            (closed && !name.starts_with("out_")
+            (clean && matches!(name, "st0" | "st1")
                 || lift::INPUTS.contains(&name)
                 || XMM_LANES.contains(&name))
                 && !(wide && name == "edx")
         };
         let same = restored.get(&id);
         let same = |name: &str| same.is_some_and(|r| r.contains(name));
-        let all = pinned.contains(&id) || !closed && batch.outside.contains(&id);
+        let all = pinned.contains(&id) || batch.outside.contains(&id);
         let odd = fixed.contains(&id) || super::frames::results(&f.body) != Some(names.len() + 1);
         let mut flags = vec![true];
-        let float = |name: &str| name == "st0" && batch.floats.contains(&id);
-        let keeps = |name: &str| all || !plain(name) || float(name);
-        flags.extend((names.iter()).map(|name| odd || keeps(name) && !same(name)));
+        let float = if names.contains(&"st0") {
+            "st0"
+        } else {
+            "xmm0_0"
+        };
+        let keeps = |name: &'static str| {
+            all || !plain(name)
+                || name == float && batch.floats.contains(&id)
+                || batch.external_readers.contains_key(&(id, name))
+        };
+        flags.extend(names.iter().map(|&name| odd || keeps(name) && !same(name)));
         keep.insert(id, flags);
     }
-    loop {
+    let readers = loop {
         let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
         let mut changed = false;
+        let mut readers = BTreeMap::<_, BTreeSet<_>>::new();
         for id in &order {
             let outputs = keep[id].clone();
             let tracked = links
@@ -1204,6 +1227,16 @@ pub(super) fn drop_results(
                             changed |= !*slot;
                             *slot = true;
                         }
+                        if clean
+                            && let Some(n) = index.checked_sub(1)
+                            && let Some(&name) = batch
+                                .extra_registers
+                                .get(&callee)
+                                .and_then(|names| names.get(n))
+                            && !name.starts_with("out_")
+                        {
+                            readers.entry((callee, name)).or_default().insert(*id);
+                        }
                     },
                 )
                 .map_err(|e| format!("result analysis at {id:#x}: {e}"));
@@ -1212,6 +1245,16 @@ pub(super) fn drop_results(
                     // The first reason is the one to know.
                     if !batch.failed.contains_key(id) {
                         batch.failed.insert(*id, why);
+                        if clean {
+                            // Without the caller's body, its targets may need
+                            // every result they can supply.
+                            for target in super::regions::targets(&batch.functions[id].body) {
+                                batch.outside.insert(target);
+                                if let Some(flags) = keep.get_mut(&target) {
+                                    flags.fill(true);
+                                }
+                            }
+                        }
                         blank(batch, *id);
                         changed = true;
                     }
@@ -1220,9 +1263,10 @@ pub(super) fn drop_results(
             }
         }
         if !changed {
-            break;
+            break readers;
         }
-    }
+    };
+    batch.result_readers = readers;
     keep.retain(|_, flags| flags.contains(&false));
     for (&id, f) in &mut batch.functions {
         super::frames::drop_results(f, id, &keep);

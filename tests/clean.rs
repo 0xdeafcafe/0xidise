@@ -50,7 +50,7 @@ const ADD_FIVE: &[u8] = &[
     0xc2, 4, 0, // ret 4
 ];
 // Reads a global, at 0x1040.
-const GLOBAL: &[u8] = &[0xa1, 0, 0x10, 0, 0, 0xc3];
+const GLOBAL: &[u8] = &[0xa1, 0, 0, 0x46, 0, 0xc3];
 // Passes the address of a local, at 0x1060, to a writer at 0x1080.
 const ESCAPES: &[u8] = &[
     0x51, // push ecx
@@ -851,6 +851,97 @@ fn all_equal(export: &Export, name: &str) {
         let (same, total) = line.split('\t').nth(1).unwrap().split_once('/').unwrap();
         assert!(same == total && total != "0", "{text}");
     }
+}
+
+// Returns eax at 0x1020, leaving other words in registers.
+const SCRATCH: &[u8] = &[
+    0x8d, 0x42, 1, // lea eax,[edx+1]
+    0x8b, 0xca, // mov ecx,edx
+    0x83, 0xc2, 2, // add edx,2
+    0x8d, 0x68, 3, // lea ebp,[eax+3]
+    0xc3,
+];
+
+const CALL_SCRATCH: &[u8] = &[0xe8, 0x1b, 0, 0, 0]; // call 1020
+
+#[test]
+fn overwritten_registers_are_left_out_of_clean_and_replay() {
+    let caller = [
+        CALL_SCRATCH,
+        &[0x31, 0xc9, 0x31, 0xd2, 0x31, 0xed, 0xc3], // clear ecx, edx and ebp
+    ]
+    .concat();
+    let image = image(&[(0, &caller), (0x20, SCRATCH)]);
+    // The binding directory has no door-returns.tsv.
+    let export = bound("unused-registers", &image, &[0x1020], &[]);
+    let [f] = &export.functions[..] else {
+        panic!("{:?}", export.refused);
+    };
+    assert_eq!(f.entry, 0x1020);
+    assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
+    all_equal(&export, "unused-registers-replay");
+}
+
+#[test]
+fn a_reader_elsewhere_in_the_image_is_named() {
+    for (name, read, why) in [
+        (
+            "ecx",
+            &[0x01, 0xc8, 0xc3][..], // add eax,ecx
+            "also returns ecx, read by 00001000",
+        ),
+        (
+            "ecx-edx",
+            &[0x01, 0xc8, 0x01, 0xd0, 0xc3], // add eax,ecx; add eax,edx
+            "also returns ecx, edx, read by 00001000",
+        ),
+    ] {
+        let caller = [CALL_SCRATCH, read].concat();
+        let image = image(&[(0, &caller), (0x20, SCRATCH)]);
+        let export = bound(name, &image, &[0x1020], &[]);
+        assert_eq!(export.refused[&0x1020], why);
+    }
+}
+
+#[test]
+fn an_address_taken_without_a_direct_caller_keeps_its_registers() {
+    let address = &[0xb8, 0x20, 0x10, 0, 0, 0xc3]; // mov eax,1020; ret
+    let image = image(&[(0, address), (0x20, SCRATCH)]);
+    let export = bound("unknown-reader", &image, &[0x1020], &[]);
+    let why = &export.refused[&0x1020];
+    assert!(why.starts_with("also returns "), "{why}");
+    for name in ["ecx", "edx", "ebp"] {
+        assert!(why.contains(name), "{why}");
+    }
+}
+
+#[test]
+fn an_unread_xmm_lane_and_x87_value_are_left_out() {
+    let callee = &[
+        0x8d, 0x42, 1, // lea eax,[edx+1]
+        0x0f, 0x57, 0xc0, // xorps xmm0,xmm0
+        0xd9, 0xe8, // fld1
+        0xc3,
+    ];
+    let export = |name, after: &[u8]| {
+        let caller = [CALL_SCRATCH, after].concat();
+        let image = image(&[(0, &caller), (0x20, callee)]);
+        bound(name, &image, &[0x1020], &[])
+    };
+    // Overwrite xmm0 before using it, and leave the x87 stack alone.
+    let unread = &[0x0f, 0x57, 0xc0, 0xf3, 0x0f, 0x2c, 0xc0, 0xc3];
+    let clean = export("unused-float-registers", unread);
+    let [f] = &clean.functions[..] else {
+        panic!("{:?}", clean.refused);
+    };
+    assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
+    all_equal(&clean, "unused-float-registers-replay");
+    // cvttss2si eax,xmm0; ret
+    let read = export("read-xmm", &[0xf3, 0x0f, 0x2c, 0xc0, 0xc3]);
+    assert_eq!(
+        read.refused[&0x1020],
+        "also returns xmm0_0, read by 00001000"
+    );
 }
 
 /// The files to publish are a crate that compiles.
