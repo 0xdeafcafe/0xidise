@@ -219,7 +219,7 @@ pub(super) fn group(
     let mut functions = raw.clone();
     functions.values_mut().for_each(flow::simplify);
     let floats = results.iter().filter(|(_, ty)| *ty == "f32");
-    let tables = own::Tables {
+    let mut tables = own::Tables {
         locals: locals.clone(),
         floats: floats.map(|(&id, _)| id).collect(),
         ..tables(binding, closed, around.signatures)?
@@ -331,17 +331,10 @@ pub(super) fn group(
     for v in &mut tree.views {
         v.fields.retain(|(_, owner)| roots.contains(owner));
     }
-    // The trait of an owner is named after it, and goes to the same file.
-    for ty in &tables.boxes {
-        if let Some((name, file)) = tree.types.get(ty).cloned() {
-            let new = (own::interface(&name), file);
-            tree.types.entry(own::interface(ty)).or_insert(new);
-        }
-    }
-    let tree = Some(&tree).filter(|t| !t.is_empty());
-    let shared = match tree {
-        Some(_) => None,
-        None => context::settle(&mut good, &symbols),
+    let shared = if tree.is_empty() {
+        context::settle(&mut good, &symbols)
+    } else {
+        None
     };
     peek("floats", &good);
     good.values_mut().for_each(context::once);
@@ -373,6 +366,15 @@ pub(super) fn group(
     peek("polish", &good);
     let found_by = handles.declare(&found)
         + &context::methods(&found, &handles, |owner, field| emit.element(owner, field));
+    virtuals::retain_called(&mut tables.boxes, good.values_mut().map(|f| &mut f.block));
+    // The trait of an owner is named after it, and goes to the same file.
+    for ty in &tables.boxes {
+        if let Some((name, file)) = tree.types.get(ty).cloned() {
+            let new = (own::interface(&name), file);
+            tree.types.entry(own::interface(ty)).or_insert(new);
+        }
+    }
+    let tree = Some(&tree).filter(|t| !t.is_empty());
     // The fields without a name get one from the finished code.
     let fields = {
         let spoken = spoken(binding, &tables, around, &raw, &good);
@@ -389,6 +391,8 @@ pub(super) fn group(
     let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
     crate::tick("emit2");
     let emit = emit::Emit {
+        tables: &tables,
+        known: &known,
         placed: placed.as_ref(),
         options: Some(&options),
         states: Some(&states),
@@ -396,7 +400,6 @@ pub(super) fn group(
         handles: Some(&handles),
         flags: Some(&flags),
         names: Some(&fields),
-        ..emit
     };
     let mut owners = emit.owners(good.values().any(|f| f.stops));
     if !sums.is_empty() {
@@ -437,12 +440,14 @@ pub(super) fn group(
     let mut list = String::new();
     let mut names = BTreeMap::new();
     let mut functions = BTreeMap::new();
+    let reference_arguments = emit.reference_arguments();
     for (&id, f) in &good {
         let (module, name) = &homes[&id];
         names.insert(id, name.clone());
         let mut block = f.block.clone();
         let to = emit::call_by_name(&mut block, &symbols, homes);
         let mut plain = block.clone();
+        super::locals::addresses(&mut plain, |_, _, _| Vec::new());
         let mut lost = None;
         binding.callbacks.fill(&mut plain, &mut |c, id| {
             let given = |name: &str, ty: &str, word: &str| emit.given(id, name, ty, word);
@@ -493,6 +498,7 @@ pub(super) fn group(
         });
         closed.note(&mut block);
         emit::instrument(id, &mut block);
+        emit.replay_locals(&mut block, &reference_arguments);
         let uses: String = to
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))

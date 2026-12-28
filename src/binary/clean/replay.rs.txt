@@ -5,6 +5,7 @@ use lifted::Memory;
 include!("list.rs");
 use owners::*;
 use std::cell::RefCell;
+use virtual_arguments::place;
 
 thread_local! {
     static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -34,11 +35,13 @@ fn one<T>(answers: &[T], now: usize) -> &T {
         std::panic::resume_unwind(Box::new(()))
     })
 }
-fn ended() -> Verdict { if BEYOND.with(|b| b.get()) { Verdict::Skip } else { Verdict::Panic } }
+fn ended(why: Box<dyn std::any::Any + Send>) -> Verdict {
+    if why.is::<virtual_arguments::UnrecordedArgument>() { Verdict::UnrecordedVirtualArgument }
+    else if BEYOND.with(|b| b.get()) { Verdict::Skip }
+    else { Verdict::Panic }
+}
 /// Published text has no marks, so it does not say what it selects.
 fn marked() -> bool { std::env::var_os("REPLAY_PLAIN").is_none() }
-/// The object at an address. One of another type can start there too.
-fn place<T>(x: &T) -> (usize, &'static str) { (&raw const *x as usize, std::any::type_name::<T>()) }
 /// The lists of a case stay where they are until it ends.
 fn lend<T>(x: &T) -> &'static T { unsafe { &*&raw const *x } }
 /// A payload of this kind was read before its kind was known.
@@ -196,7 +199,7 @@ pub struct Mem {
     /// Memory that no object has cannot be read.
     strict: bool,
     /// Where each object that others borrow is.
-    placed: std::collections::HashMap<(usize, &'static str), u32>,
+    placed: virtual_arguments::Places,
     /// Of each object that borrows: its table, the index and the address.
     watched: Vec<[u32; 3]>,
     selects: Vec<(u32, u32)>,
@@ -655,7 +658,7 @@ impl<T: Layout> Layout for Vec<T> {
 }
 
 #[derive(Debug)]
-pub enum Verdict { Selects, Error, Same, Skip, Stopped(&'static str), Panic, Result, Calls, Memory(u32) }
+pub enum Verdict { Selects, Error, Same, Skip, Stopped(&'static str), Panic, Result, Calls, UnrecordedVirtualArgument, Memory(u32) }
 
 /// The function returned an error instead of a result.
 /// An error is right if the original used something that is no field of the
