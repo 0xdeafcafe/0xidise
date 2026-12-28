@@ -6,7 +6,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+/// Keyed by the count of seeds, whether calls are known, the entry and the jump.
+pub(super) type Proven = Mutex<BTreeMap<(usize, bool, u32, u32), Option<(Vec<u32>, usize)>>>;
 
 struct ImportDirectory {
     base: u32,
@@ -24,6 +27,8 @@ pub(super) struct Image<'a> {
     import_directory: Option<ImportDirectory>,
     /// Targets of the direct calls that discovery decoded. Empty before that.
     called: OnceLock<BTreeSet<u32>>,
+    /// The destinations of each indexed jump that was proven, with its slots.
+    pub(super) proven: Proven,
 }
 
 pub(super) struct Section<'a> {
@@ -116,6 +121,7 @@ impl<'a> Image<'a> {
             seeds: BTreeSet::new(),
             import_directory: None,
             called: OnceLock::new(),
+            proven: Proven::default(),
         })
     }
 
@@ -149,13 +155,13 @@ impl<'a> Image<'a> {
         let _ = self.called.set(targets);
     }
 
-    /// Whether the image names this address or a direct call reaches it. A
-    /// pointer in data is not enough, since it can be a slot of a jump table.
     /// Whether the called targets are known yet; they add function starts.
     pub(super) fn calls_known(&self) -> bool {
         self.called.get().is_some()
     }
 
+    /// Whether the image names this address or a direct call reaches it. A
+    /// pointer in data is not enough, since it can be a slot of a jump table.
     pub(super) fn is_start(&self, addr: u32) -> bool {
         self.seeds.contains(&addr) || self.called.get().is_some_and(|c| c.contains(&addr))
     }

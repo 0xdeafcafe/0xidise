@@ -912,6 +912,7 @@ fn run(
     mut survey: Option<&mut survey::Survey>,
 ) -> Result<Export, String> {
     let mut image = Image::parse(bytes)?;
+    crate::tick("start");
     let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
     // Virtual methods that lead to one function each.
     let single = match binding {
@@ -941,6 +942,7 @@ fn run(
     }
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
+    crate::tick("lower");
     let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
     // Code before a loop comes out of it first, or the loop keeps the frame.
     for f in batch.functions.values_mut() {
@@ -979,6 +981,7 @@ fn run(
             .filter(|(id, _)| entries.contains(id))
             .collect();
     }
+    crate::tick("export");
     let mut export = Export::default();
     // The functions that a place in a table can lead to. Which type the
     // object has shows only later.
@@ -1233,6 +1236,7 @@ fn run(
 
     let mut order = regions::callee_first(&batch.functions);
     order.retain(|id| tree.contains(id));
+    crate::tick("done");
     let mut done = BTreeMap::<u32, Function>::new();
     let mut faces = BTreeMap::<u32, Interface>::new();
     let mut keep = BTreeMap::new();
@@ -1396,6 +1400,7 @@ fn run(
     }
 
     // Nothing here needs a frame, so the bodies link as plain functions.
+    crate::tick("graph-loop");
     let graph = loop {
         let mut functions = done.clone();
         let mut resolve = |id| Ok(functions.remove(&id).map(|f| (f, None)));
@@ -1480,6 +1485,10 @@ fn run(
         }
         homes.insert(id, (module, name));
     }
+    crate::tick("lifted-all");
+    if std::env::var_os("OXIDISE_TIMES").is_some() {
+        eprintln!("          lowered {}, linked {}, done {}", batch.functions.len(), graph.functions.len(), done.len());
+    }
     if binding.is_some() {
         // Every function in its lifted form, one to a line, also those that
         // are refused: the programs that build owner tables read what the
@@ -1497,6 +1506,7 @@ fn run(
             }
         }
         export.extra.push(("lifted-all.txt".into(), all));
+    crate::tick("group-sources");
     }
     if let Some(binding) = binding {
         let sources = graph.functions.iter().filter(|(id, _)| {
@@ -1518,7 +1528,9 @@ fn run(
             locals: &passed_locals,
             extra: &extra,
         };
+    crate::tick("group");
         let written = group::group(binding, &closed, &sources, &around)?;
+        crate::tick("after-group");
         for f in &written.functions {
             export.refused.remove(&f.entry);
         }

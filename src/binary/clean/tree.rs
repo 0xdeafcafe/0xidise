@@ -445,6 +445,10 @@ pub(super) fn settle<'a>(
             .collect();
         let found = match &written[..] {
             [] => (String::new(), "writes nothing it is given".to_owned()),
+            // A slice or a plain number is no type that can hold a method.
+            [(_, ty)] if !named_type(ty) => {
+                (String::new(), format!("writes only {ty}, which holds no methods"))
+            }
             [(_, ty)] => ((*ty).to_owned(), format!("writes only {ty}")),
             all => {
                 let names: BTreeSet<_> = all.iter().map(|(name, _)| *name).collect();
@@ -914,7 +918,12 @@ impl Placement<'_> {
         functions: &BTreeMap<u32, String>,
         owners: &str,
     ) -> Result<Vec<(String, String)>, String> {
-        let parsed = syn::parse_file(owners).map_err(|e| format!("the owners: {e}"))?;
+        let parsed = syn::parse_file(owners).map_err(|e| {
+            // The text says which name is at fault.
+            let kept = std::env::temp_dir().join("oxidise-owners.rs");
+            let _ = std::fs::write(&kept, owners);
+            format!("the owners: {e} (text kept in {})", kept.display())
+        })?;
         let mut files = BTreeMap::<String, String>::new();
         let mut homes = BTreeMap::<String, String>::new();
         let by_type: BTreeMap<&str, &str> = (self.placed.values())
@@ -1078,6 +1087,13 @@ pub(super) fn unnamed(
         }
     }
     out
+}
+
+/// Whether `ty` is the name of a struct, as `NetworkSession` is and `[u32]`
+/// and `u32` are not.
+fn named_type(ty: &str) -> bool {
+    ty.starts_with(|c: char| c.is_ascii_uppercase())
+        && ty.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 #[cfg(test)]

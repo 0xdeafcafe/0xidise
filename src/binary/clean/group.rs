@@ -204,6 +204,7 @@ pub(super) fn group(
     let mut raw = BTreeMap::new();
     let mut symbols = BTreeMap::new();
     let mut lifted = String::from(emit::LIFTED);
+    crate::tick("parse");
     for (&id, source) in sources {
         let mut f: syn::ItemFn =
             syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
@@ -214,6 +215,7 @@ pub(super) fn group(
         lifted.push('\n');
         raw.insert(id, f);
     }
+    crate::tick("simplify");
     let mut functions = raw.clone();
     functions.values_mut().for_each(flow::simplify);
     let floats = results.iter().filter(|(_, ty)| *ty == "f32");
@@ -222,6 +224,7 @@ pub(super) fn group(
         floats: floats.map(|(&id, _)| id).collect(),
         ..tables(binding, closed, around.signatures)?
     };
+    crate::tick("own-group");
     let (mut known, bound) = own::group(&tables, &symbols, &mut functions, results);
     let mut good = BTreeMap::new();
     for (id, result) in bound {
@@ -245,6 +248,7 @@ pub(super) fn group(
     }
     // A caller goes with a callee that cannot be written, and so does what
     // keeps such a function in a field.
+    crate::tick("lost-loop");
     loop {
         let lost = good.iter().find_map(|(&id, f)| {
             let to = emit::callees(&f.block, &symbols);
@@ -261,6 +265,7 @@ pub(super) fn group(
     }
     // Of what came along, only what something calls or keeps after all is
     // written.
+    crate::tick("called");
     let mut called = BTreeSet::new();
     let mut work: Vec<u32> = (good.keys().copied())
         .filter(|id| !around.extra.contains(id))
@@ -288,6 +293,7 @@ pub(super) fn group(
         states: None,
         names: None,
     };
+    crate::tick("settles");
     loops::settle(&mut good, &|owner, field| emit.field_type(owner, field));
     peek("loops", &good);
     total::settle(&mut good, &symbols, &emit.lengths(), &emit.kinds());
@@ -319,6 +325,7 @@ pub(super) fn group(
     declared::settle(&mut good, &symbols, results);
     let sums = floats::settle(&mut good, &symbols, &emit.floats());
     // A view leaves out what nothing uses.
+    crate::tick("roots");
     let roots = emit.roots();
     let mut tree = binding.tree.clone();
     for v in &mut tree.views {
@@ -348,6 +355,7 @@ pub(super) fn group(
     let unit =
         |e: &syn::Expr| super::words::callee(e, &symbols).is_some_and(|id| units.contains(&id));
     good.values_mut().for_each(|f| tidy::last(f, &unit));
+    crate::tick("options");
     let options = options::settle(&mut good, &symbols);
     let mut used: BTreeMap<u32, Vec<_>> = (good.iter_mut())
         .map(|(&id, f)| {
@@ -379,6 +387,7 @@ pub(super) fn group(
         unnamed::Names::new(&binding.unnamed, &uses, written, |ty| taken(binding, ty))
     };
     let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
+    crate::tick("emit2");
     let emit = emit::Emit {
         placed: placed.as_ref(),
         options: Some(&options),
