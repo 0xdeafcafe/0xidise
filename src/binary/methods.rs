@@ -215,8 +215,8 @@ fn direct(callee: &Direct, args: &[Value], count: usize) -> Option<(Vec<Value>, 
             .position(|n| *n == name)
             .filter(|r| *r != 1 && *r != 2)
     };
-    let mut results = vec![Ok(0), Err(CLOBBERED.into()), Err(CLOBBERED.into())];
-    for name in ["ebx", "ebp", "esi", "edi"] {
+    let mut results = vec![Ok(0)];
+    for name in ["ecx", "edx", "ebx", "ebp", "esi", "edi"] {
         results.push(match (place(name), saved(name)) {
             (Some(n), _) => Ok(n + 1),
             (None, Some(r)) => Err(args[r]),
@@ -262,15 +262,8 @@ fn linked<'a>(exit: &'a Exit, map: &dyn Fn(Value) -> Value, known: &Directs) -> 
         let count = 1 + callee.results.len();
         return Some((id as u32, arguments, results, count, next));
     }
-    // A callee need not keep ECX and EDX. If the caller does read one, the
-    // marker stays in its body and refuses it.
-    let results = (0..count).map(|n| {
-        let name = n.checked_sub(1).and_then(|n| callee.results.get(n));
-        match name {
-            Some(&("ecx" | "edx")) => Err(CLOBBERED.into()),
-            _ => Ok(n),
-        }
-    });
+    // Keep the result slots so caller liveness can see which ones are read.
+    let results = (0..count).map(Ok);
     Some((id as u32, arguments, results.collect(), count, next))
 }
 

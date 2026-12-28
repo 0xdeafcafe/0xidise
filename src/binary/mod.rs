@@ -770,14 +770,9 @@ fn translate_impl(
         skipped,
         extra_registers,
         stack_results,
-        outside: _,
         results,
         lanes,
-        failed: _,
-        tolerant: _,
-        extents: _,
-        floats: _,
-        abi_results: _,
+        ..
     } = calls::lower(&discovery, profile, &slots, &image)?;
     let covered = regions::covered(&image, &discovery, &functions, &skipped);
     let regions = regions::measure(
