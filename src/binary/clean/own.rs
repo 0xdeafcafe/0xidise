@@ -1487,6 +1487,10 @@ impl<'a> Walk<'a> {
 
     fn call_with(&mut self, f: &Expr, id: u32, given: Vec<Given>) -> Expr {
         let signatures = self.signatures;
+        let Some(signature) = signatures.get(&id) else {
+            self.fail(format!("calls {id:08x}, which is refused"));
+            return parse_quote!(0u32);
+        };
         self.next.called.insert(id);
         let mut args: Vec<Expr> = Vec::new();
         let roots = self.known.roots.get(&id).cloned().unwrap_or_default();
@@ -1494,7 +1498,7 @@ impl<'a> Walk<'a> {
             self.touch(root, *mutable);
             args.push(ident_expr(root));
         }
-        for (name, a) in signatures[&id].iter().zip(given) {
+        for (name, a) in signature.iter().zip(given) {
             let key = (id, name.clone());
             let found = match a {
                 Given::Object(p) => Ok(Ok(p)),
@@ -3061,6 +3065,8 @@ pub(super) struct Owned {
     pub block: Block,
     /// Owners first, then the other inputs: name, type.
     pub inputs: Vec<(String, String)>,
+    /// Old input names for each parameter that now holds both words.
+    pub wide_inputs: BTreeMap<String, [String; 2]>,
     /// How many of them are owners.
     pub owners: usize,
     pub answer: Answer,
@@ -3221,6 +3227,7 @@ pub(super) fn group(
                 block: f.block,
                 owners: known.roots[&id].len(),
                 inputs: f.inputs,
+                wide_inputs: BTreeMap::new(),
                 answer: known.answers[&id].clone(),
                 results: f.results,
                 stops: false,
@@ -3243,6 +3250,7 @@ pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
     });
     Owned {
         inputs: inputs.collect(),
+        wide_inputs: BTreeMap::new(),
         block: *f.block,
         owners: 0,
         answer: Answer::Unit,
@@ -3587,7 +3595,7 @@ Door\t12\tclose\t0\t
         };
         let source = "fn f() { let mut local = Hall::cleared(); g(&mut local); }";
         let f = example(source, &[]);
-        let out = emit.cleared(&[(1, f)].into());
+        let out = emit.cleared(&[(1, f)].into()).source();
         assert!(out.contains("front: Door::cleared(),"), "{out}");
         assert!(out.contains("impl Door {"), "{out}");
         // Neither has the bytes that no field covers.

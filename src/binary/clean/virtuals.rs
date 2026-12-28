@@ -359,7 +359,7 @@ mod tests {
             .map(|(id, name, _)| (*id, ("hall".into(), (*name).into())));
         let sources = sources
             .iter()
-            .map(|(id, _, source)| (*id, source.clone()))
+            .map(|(id, name, source)| (*id, (*name, source.as_str())))
             .collect();
         let around = Around {
             signatures: None,
@@ -368,9 +368,12 @@ mod tests {
             results: &BTreeMap::new(),
             locals,
             extra: &extra.iter().copied().collect(),
+            edx_eax: &BTreeSet::new(),
         };
         let closed = Closed::default();
-        group::group(binding, &closed, &sources, &around).unwrap()
+        let mut export = Export::default();
+        group::group(binding, &closed, &sources, &around, &mut export).unwrap();
+        export
     }
 
     fn file<'a>(export: &'a Export, path: &str) -> &'a str {

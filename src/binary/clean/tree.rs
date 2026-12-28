@@ -126,6 +126,131 @@ impl Tree {
     }
 }
 
+/// Keep the boundaries of generated declarations even if one has unbalanced tokens.
+#[derive(Clone, Default)]
+pub(super) struct Declarations(Vec<(String, String)>);
+
+impl Declarations {
+    pub fn push(&mut self, name: &str, source: impl Into<String>) {
+        self.0.push((name.to_owned(), source.into()));
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    pub fn source(&self) -> String {
+        self.0.iter().map(|(_, source)| source.as_str()).collect()
+    }
+
+    pub fn contains(&self, word: &str) -> bool {
+        self.0.iter().any(|(_, source)| source.contains(word))
+    }
+
+    pub fn retain(&mut self, refused: &BTreeMap<String, String>) {
+        self.0.retain(|(name, _)| !refused.contains_key(name));
+    }
+
+    pub fn items(
+        &mut self,
+        tree: &Tree,
+        refused: &mut BTreeMap<String, String>,
+    ) -> Result<Vec<syn::Item>, String> {
+        let source = self.source();
+        if let Ok(file) = syn::parse_file(&source) {
+            return Ok(file.items);
+        }
+
+        let mut items = Vec::new();
+        for (name, source) in &self.0 {
+            let parsed = syn::parse_file(source);
+            match parsed {
+                Ok(file) => items.push((name.clone(), file.items)),
+                Err(error) if name.is_empty() => return Err(format!("the owners: {error}")),
+                Err(error) => {
+                    let name_in_file = tree.renamed(name);
+                    let why = format!("cannot parse declaration for {name_in_file}: {error}");
+                    refused.entry(name.clone()).or_insert(why);
+                }
+            }
+        }
+        // A field, variant or bound can need a declaration that was dropped.
+        loop {
+            let count = refused.len();
+            for (name, items) in &items {
+                if name.is_empty() || refused.contains_key(name) {
+                    continue;
+                }
+                let needs = items.iter().find_map(|item| {
+                    let source = text(item);
+                    refused_name(&source, refused).map(str::to_owned)
+                });
+                if let Some(needs) = needs {
+                    let needs = tree.renamed(&needs);
+                    refused.insert(name.clone(), format!("needs refused declaration {needs}"));
+                }
+            }
+            if refused.len() == count {
+                break;
+            }
+        }
+        self.retain(refused);
+        Ok(items
+            .into_iter()
+            .filter(|(name, _)| !refused.contains_key(name))
+            .flat_map(|(_, items)| items)
+            .collect())
+    }
+}
+
+pub(super) fn refused_name<'a>(
+    source: &str,
+    refused: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    use proc_macro2::{TokenStream, TokenTree};
+
+    fn find(tokens: TokenStream, refused: &BTreeMap<String, String>) -> Option<&str> {
+        tokens.into_iter().find_map(|token| match token {
+            TokenTree::Group(group) => find(group.stream(), refused),
+            TokenTree::Ident(ident) => {
+                let name = ident.to_string();
+                refused.get_key_value(&name).map(|(name, _)| name.as_str())
+            }
+            _ => None,
+        })
+    }
+
+    match source.parse() {
+        Ok(tokens) => find(tokens, refused),
+        Err(_) => super::group::words(source)
+            .into_iter()
+            .find_map(|word| refused.get_key_value(word).map(|(name, _)| name.as_str())),
+    }
+}
+
+/// Validate a finished function with the declarations it can still name.
+fn function_error(
+    source: &str,
+    owner: &str,
+    tree: &Tree,
+    types: &BTreeMap<String, String>,
+) -> Option<String> {
+    if !types.is_empty()
+        && let Some(name) = refused_name(source, types)
+            .or_else(|| types.get_key_value(owner).map(|(name, _)| name.as_str()))
+    {
+        return Some(format!("needs refused declaration {}", tree.renamed(name)));
+    }
+    let source = if tree.types.is_empty() {
+        std::borrow::Cow::Borrowed(source)
+    } else {
+        std::borrow::Cow::Owned(tree.rename(source))
+    };
+    syn::parse_str::<syn::ItemFn>(&source)
+        .err()
+        .map(|error| format!("cannot parse the finished function: {error}"))
+}
+
 /// What a function takes besides its own inputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Head {
@@ -361,8 +486,8 @@ pub(super) struct Placement<'a> {
     direct: BTreeMap<u32, Foot>,
     /// The type that what is written speaks for, and why.
     narrow: BTreeMap<u32, (String, String)>,
-    /// Type of each input that is a field of a small struct now.
-    kinds: BTreeMap<String, String>,
+    /// Bundle type and the name and type of each field.
+    bundles: BTreeMap<String, Vec<(String, String)>>,
     constants: BTreeMap<String, String>,
 }
 
@@ -523,6 +648,15 @@ pub(super) fn settle<'a>(
     }
     let mut placed = BTreeMap::new();
     let mut paths = BTreeMap::new();
+    let mut layouts = BTreeMap::new();
+    let reserved: BTreeSet<_> = tree
+        .bundles
+        .iter()
+        .map(|b| b.name.as_str())
+        .chain(tree.views.iter().map(|v| v.name.as_str()))
+        .chain(tree.types.values().map(|(name, _)| name.as_str()))
+        .chain(places.values().map(|p| p.owner.as_str()))
+        .collect();
     for (&id, f) in group.iter() {
         let place = places[&id].clone();
         let written = |name: &str| {
@@ -580,12 +714,25 @@ pub(super) fn settle<'a>(
                 }
             }
         }
-        let mut bundles = tree.bundles.clone();
-        let has = |input: &str| f.inputs[f.owners..].iter().any(|(n, _)| n == input);
-        bundles.retain(|b| {
-            let free = !has(&b.input) && !hides(&f.block, b);
-            free && b.fields.iter().all(|(_, input)| has(input))
-        });
+        let bundles: Vec<_> = tree
+            .bundles
+            .iter()
+            .filter_map(|b| bind_bundle(f, b))
+            .map(|(mut b, fields)| {
+                if layouts.get(&b.name).is_some_and(|known| *known != fields) {
+                    // A bundle can still take separate words in another function.
+                    b.name = (2..)
+                        .map(|n| format!("{}{n}", b.name))
+                        .find(|name| {
+                            !reserved.contains(name.as_str())
+                                && layouts.get(name).is_none_or(|known| *known == fields)
+                        })
+                        .unwrap();
+                }
+                layouts.entry(b.name.clone()).or_insert(fields);
+                b
+            })
+            .collect();
         for b in &bundles {
             for (field, input) in &b.fields {
                 to.insert(input.clone(), format!("{}.{field}", b.input));
@@ -608,15 +755,6 @@ pub(super) fn settle<'a>(
         );
     }
     let counts: BTreeMap<u32, usize> = group.iter().map(|(&id, f)| (id, f.owners)).collect();
-    let mut kinds = BTreeMap::new();
-    for (id, f) in group.iter() {
-        for b in &placed[id].bundles {
-            for (_, input) in &b.fields {
-                let ty = f.inputs.iter().find(|(n, _)| n == input);
-                kinds.extend(ty.cloned());
-            }
-        }
-    }
     let types: BTreeMap<u32, Vec<String>> = (group.iter())
         .map(|(&id, f)| (id, f.inputs.iter().map(|(_, ty)| ty.clone()).collect()))
         .collect();
@@ -642,9 +780,40 @@ pub(super) fn settle<'a>(
         feet,
         direct,
         narrow,
-        kinds,
+        bundles: layouts,
         constants,
     }
+}
+
+/// Resolve the configured inputs to what the function now takes.
+fn bind_bundle(f: &Owned, bundle: &Bundle) -> Option<(Bundle, Vec<(String, String)>)> {
+    let inputs = &f.inputs[f.owners..];
+    let mut bound = Bundle {
+        fields: Vec::new(),
+        ..bundle.clone()
+    };
+    let mut fields = Vec::new();
+    for (field, parameter) in &bundle.fields {
+        let (name, ty) = inputs
+            .iter()
+            .find(|(name, _)| name == parameter)
+            .or_else(|| {
+                inputs.iter().find(|(name, _)| {
+                    f.wide_inputs
+                        .get(name)
+                        .is_some_and(|words| words.contains(parameter))
+                })
+            })?;
+        if f.wide_inputs.contains_key(name) && bound.fields.iter().any(|(_, input)| input == name) {
+            continue;
+        }
+        bound.fields.push((field.clone(), name.clone()));
+        fields.push((field.clone(), ty.clone()));
+    }
+    let replaced = f.wide_inputs.contains_key(&bundle.input)
+        && bound.fields.iter().any(|(_, input)| *input == bundle.input);
+    let free = !inputs.iter().any(|(name, _)| *name == bundle.input) && !hides(&f.block, &bound);
+    (replaced || free).then_some((bound, fields))
 }
 
 /// Whether a local of its name would hide a struct that is still needed. One
@@ -742,9 +911,10 @@ fn plain(e: &Expr) -> Expr {
 
 impl Placement<'_> {
     /// The views as structs of references.
-    pub fn declare(&self) -> String {
-        let mut out = String::new();
+    pub fn declare(&self) -> Declarations {
+        let mut declarations = Declarations::default();
         for v in self.views() {
+            let mut out = String::new();
             let lives = if self.holds(v) { "'a, 't" } else { "'a" };
             _ = writeln!(out, "pub struct {}<{lives}> {{", v.name);
             for (field, owner) in &v.fields {
@@ -759,25 +929,24 @@ impl Placement<'_> {
                 _ = writeln!(out, "pub {field}: {by} {owner},");
             }
             out.push_str("}\n\n");
+            declarations.push(&v.name, out);
         }
-        for b in &self.tree.bundles {
-            if !self.placed.values().any(|p| p.bundles.contains(b)) {
-                continue;
-            }
+        for (name, fields) in &self.bundles {
+            let mut out = String::new();
             _ = writeln!(
                 out,
-                "#[derive(Clone, Copy, Debug)]\npub struct {} {{",
-                b.name
+                "#[derive(Clone, Copy, Debug)]\npub struct {name} {{"
             );
-            for (field, input) in &b.fields {
-                _ = writeln!(out, "pub {field}: {},", self.kinds[input]);
+            for (field, ty) in fields {
+                _ = writeln!(out, "pub {field}: {ty},");
             }
             out.push_str("}\n\n");
+            declarations.push(name, out);
         }
         for (name, ty) in &self.constants {
-            _ = writeln!(out, "pub const {name}: {ty} = 0;\n");
+            declarations.push(name, format!("pub const {name}: {ty} = 0;\n"));
         }
-        out
+        declarations
     }
 
     /// Whether something in a view borrows from a list.
@@ -794,14 +963,18 @@ impl Placement<'_> {
     }
 
     /// Types that hold a method but nothing else declares.
-    pub fn missing(&self, declared: &BTreeSet<&str>) -> String {
+    pub fn missing(&self, declared: &BTreeSet<&str>) -> Declarations {
         let owners: BTreeSet<_> = (self.placed.values())
             .map(|p| p.place.owner.as_str())
             .collect();
         let lost = owners.into_iter().filter(|o| {
             !o.is_empty() && !declared.contains(o) && !self.tree.views.iter().any(|v| v.name == **o)
         });
-        lost.map(|o| format!("pub struct {o};\n\n")).collect()
+        let mut declarations = Declarations::default();
+        for owner in lost {
+            declarations.push(owner, format!("pub struct {owner};\n\n"));
+        }
+        declarations
     }
 
     /// `w.owner` for the replay, where `w` holds every owner.
@@ -915,21 +1088,30 @@ impl Placement<'_> {
     /// `owners` the types.
     pub fn files(
         &self,
-        functions: &BTreeMap<u32, String>,
-        owners: &str,
+        functions: &mut BTreeMap<u32, String>,
+        owners: &mut Declarations,
+        types: &mut BTreeMap<String, String>,
+        refused: &mut BTreeMap<u32, String>,
+        links: &BTreeMap<u32, BTreeSet<u32>>,
     ) -> Result<Vec<(String, String)>, String> {
-        let parsed = syn::parse_file(owners).map_err(|e| {
-            // The text says which name is at fault.
-            let kept = std::env::temp_dir().join("oxidise-owners.rs");
-            let _ = std::fs::write(&kept, owners);
-            format!("the owners: {e} (text kept in {})", kept.display())
-        })?;
+        let items = owners.items(self.tree, types)?;
+        if !types.is_empty() {
+            functions.retain(|id, source| {
+                let owner = &self.placed[id].place.owner;
+                let Some(why) = function_error(source, owner, self.tree, types) else {
+                    return true;
+                };
+                refused.insert(*id, why);
+                false
+            });
+            super::group::refuse_callers(functions, links, refused);
+        }
         let mut files = BTreeMap::<String, String>::new();
         let mut homes = BTreeMap::<String, String>::new();
         let by_type: BTreeMap<&str, &str> = (self.placed.values())
             .map(|p| (p.place.owner.as_str(), p.place.file.as_str()))
             .collect();
-        for item in &parsed.items {
+        for item in &items {
             let name = match item {
                 syn::Item::Struct(s) => s.ident.to_string(),
                 syn::Item::Enum(s) => s.ident.to_string(),
@@ -960,7 +1142,7 @@ impl Placement<'_> {
         }
         // The methods of one type stay together, in the order of the program.
         let mut blocks = BTreeMap::<(String, String), String>::new();
-        for (id, source) in functions {
+        for (id, source) in functions.iter() {
             let Place { file, owner, name } = &self.placed[id].place;
             if owner.is_empty() {
                 homes.insert(name.clone(), file.clone());
@@ -1102,6 +1284,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_bad_declaration_refuses_its_users_and_leaves_other_items_in_the_file() {
+        let tree = Tree::from_tsv(
+            "entry\tfile\towner\tname\n2\toven\tFlue\topen\n",
+            "",
+            "type\tname\tfile\nFlue\tOvenFlue\toven\nHearth\tHearth\toven\nTray\tTray\toven\n",
+            "",
+        )
+        .unwrap();
+        let homes = ["inspect", "open", "read", "weigh", "bad"]
+            .map(|name| ("oven".to_owned(), name.to_owned()));
+        let homes: BTreeMap<_, _> = (1..=5).zip(homes).collect();
+        let mut group = homes
+            .keys()
+            .map(|&id| (id, example("fn f() {}", &[])))
+            .collect();
+        let closed = Closed::default();
+        let placed = settle(&tree, &closed, &mut group, &BTreeMap::new(), &homes);
+        let mut owners = Declarations::default();
+        owners.push("Flue", "pub struct Flue { gas: [u8; }\n");
+        owners.push("Hearth", "pub struct Hearth { flue: Flue }\n");
+        owners.push("Tray", "pub struct Tray;\n");
+        let mut functions = [
+            (1, "pub fn inspect(hearth: &Hearth) {}"),
+            (2, "pub fn open(&self) {}"),
+            (3, "pub fn read() { inspect(); }"),
+            (4, "pub fn weigh(tray: &Tray) {}"),
+            (5, "pub fn bad( {}"),
+        ]
+        .map(|(id, source)| (id, source.to_owned()))
+        .into();
+        let links = [
+            (1, BTreeSet::new()),
+            (2, BTreeSet::new()),
+            (3, BTreeSet::from([1])),
+            (4, BTreeSet::new()),
+            (5, BTreeSet::new()),
+        ]
+        .into();
+        let mut types = BTreeMap::new();
+        let mut refused = BTreeMap::new();
+        let files = placed
+            .files(
+                &mut functions,
+                &mut owners,
+                &mut types,
+                &mut refused,
+                &links,
+            )
+            .unwrap();
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "src/oven.rs");
+        let source = &files[0].1;
+        syn::parse_file(source).unwrap();
+        assert!(
+            source.contains("struct Tray") && source.contains("fn weigh"),
+            "{source}"
+        );
+        assert!(
+            !source.contains("Hearth") && !source.contains("Flue"),
+            "{source}"
+        );
+        assert_eq!(functions.keys().copied().collect::<Vec<_>>(), [4]);
+        assert!(types["Flue"].contains("OvenFlue"));
+        assert!(types["Hearth"].contains("OvenFlue"));
+        assert!(refused[&1].contains("Hearth"));
+        assert!(refused[&2].contains("OvenFlue"));
+        assert!(refused[&3].contains("00000001"));
+        assert!(refused[&5].contains("cannot parse"));
+    }
+
+    #[test]
     fn a_later_local_does_not_hide_a_struct() {
         let b = Bundle {
             name: "Filter".into(),
@@ -1116,6 +1370,53 @@ mod tests {
         assert!(hides(
             "{ if a { let levels = 1; f(levels); } f(allowed_levels); }"
         ));
+    }
+
+    #[test]
+    fn either_old_word_can_select_the_wide_bundle_field() {
+        for word in ["serial_low", "serial_high"] {
+            let filter = Bundle {
+                name: "Filter".into(),
+                input: "serial".into(),
+                fields: vec![("item".into(), word.into()), ("tag".into(), "tag".into())],
+            };
+            let tree = Tree {
+                bundles: vec![filter],
+                ..Tree::default()
+            };
+            let mut wide = example(
+                "fn select(serial: u64, tag: u32) { use_it(serial, tag); }",
+                &[],
+            );
+            wide.wide_inputs
+                .insert("serial".into(), ["serial_low".into(), "serial_high".into()]);
+            let narrow = example(
+                &format!("fn mask({word}: u32, tag: u32) {{ mask_it({word}, tag); }}"),
+                &[],
+            );
+            let caller = example(
+                "fn caller(serial: u64, tag: u32) { select(serial, tag); }",
+                &[],
+            );
+            let mut group = [(1, wide), (2, narrow), (3, caller)].into();
+            let homes = [(1, "select"), (2, "mask"), (3, "caller")]
+                .map(|(id, name)| (id, ("pocket".into(), name.into())))
+                .into();
+            let symbols = [
+                ("select".into(), 1),
+                ("mask".into(), 2),
+                ("caller".into(), 3),
+            ]
+            .into();
+            let closed = Closed::default();
+            let placed = settle(&tree, &closed, &mut group, &symbols, &homes);
+            let body = |id| text(&group[&id].block).replace(' ', "");
+            assert_eq!(body(1), "{use_it(serial.item,serial.tag);}");
+            assert_eq!(body(3), "{select(Filter{item:serial,tag});}");
+            let declarations = placed.declare();
+            assert!(declarations.contains("pub struct Filter {\npub item: u64,"));
+            assert!(declarations.contains("pub struct Filter2 {\npub item: u32,"));
+        }
     }
 
     const ADD: &str = "fn add(tag_table: &TagTable, faces: &mut Faces, list: &mut List, kind: u32) { faces.model.select(kind); list.count = tag_table.size; }";
@@ -1160,8 +1461,18 @@ mod tests {
             placement.signature(1, &group[&1], "pub fn add()"),
             "pub fn add(&mut self, paints: &mut Paints, kind: u32)"
         );
-        assert!(placement.declare().contains("pub tags: &'a TagTable,"));
-        assert!(placement.declare().contains("pub faces: &'a mut Faces,"));
+        assert!(
+            placement
+                .declare()
+                .source()
+                .contains("pub tags: &'a TagTable,")
+        );
+        assert!(
+            placement
+                .declare()
+                .source()
+                .contains("pub faces: &'a mut Faces,")
+        );
         let call = placement.world_call(2, &group[&2], &["3".into()]);
         let call = tree.rename(&call).replace(' ', "");
         assert_eq!(
@@ -1206,7 +1517,7 @@ mod tests {
             "{}",
             body(3)
         );
-        let declared = placement.declare();
+        let declared = placement.declare().source();
         assert!(
             declared.contains("pub struct Layers {\npub all: u32,"),
             "{declared}"
