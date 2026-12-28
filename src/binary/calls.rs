@@ -75,7 +75,7 @@ pub(super) struct Batch {
     /// Possible EDX:EAX results of address-taken functions without a declaration.
     pub unproven_integer_pairs: BTreeSet<u32>,
     /// Vector lanes that recovery could not supply on every return.
-    unproven_lanes: BTreeMap<u32, u32>,
+    pub(super) unproven_lanes: BTreeMap<u32, u32>,
     /// Callers that need each register in the last result analysis.
     #[serde(deserialize_with = "super::cache_strings::register_keys")]
     pub result_readers: BTreeMap<(u32, &'static str), BTreeSet<u32>>,
