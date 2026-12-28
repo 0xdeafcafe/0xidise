@@ -35,12 +35,13 @@ enum Source {
     Word(u32),
 }
 
+type Roots = BTreeSet<Source>;
+
 /// Sources a finished function uses, and those it dereferences.
 #[derive(Clone, Default)]
 struct Uses {
-    used: BTreeSet<Source>,
-    addresses: BTreeSet<Source>,
-    words: u32,
+    used: Roots,
+    addresses: Roots,
     writes_memory: bool,
     unknown_call: bool,
 }
@@ -62,7 +63,6 @@ impl Scan<'_> {
         if last >= 4 {
             let first = at.max(4) as u32 / 4;
             let last = last as u32 / 4;
-            self.seen.words = self.seen.words.max(last);
             self.seen.used.extend((first..=last).map(Source::Word));
         }
     }
@@ -77,37 +77,37 @@ impl Scan<'_> {
         &mut self,
         body: &Block,
         plan: &Plan,
-        outer: &[Option<Source>],
+        outer: &[Roots],
         // Known contents of frame words, by byte offset from the return slot.
-        mut spills: BTreeMap<i32, Option<Source>>,
-    ) {
+        mut spills: BTreeMap<i32, Roots>,
+        continues: &mut [Roots],
+    ) -> Option<Vec<Roots>> {
         let mut scope = outer.to_vec();
         let offset = |v| plan.frame.as_ref().and_then(|f| f.offset(v));
         for &op in &body.ops {
             if op.produces_value() && !op.has_effect() && plan.uses[scope.len()] == 0 {
-                scope.push(None);
+                scope.push(Roots::new());
                 continue;
             }
-            let root = |v| match v {
-                Value::Slot(i) => scope[i],
-                _ => None,
-            };
+            let root = |v| roots(&scope, v);
             // The entry stack pointer is implicit for ordinary frame accesses.
             let address_root = |address| {
-                root(address).filter(|source| {
+                root(address).filter(move |source| {
                     *source != Source::Register(STACK) || offset(address).is_none()
                 })
             };
-            let mut result = None;
+            let mut result = Roots::new();
             let mut operands = Vec::new();
             match op {
                 Op::Load { address, ty } => {
                     if let Some(at) = offset(address) {
-                        if let Some(&spill) = spills.get(&(at & !3)) {
-                            result = spill;
+                        if let Some(spill) = spills.get(&(at & !3)) {
+                            result.clone_from(spill);
                         } else if at >= 4 {
                             self.stack_read(at, ty.bits() / 8);
-                            result = (ty == Type::U32).then_some(Source::Word(at as u32 / 4));
+                            if ty == Type::U32 {
+                                result.insert(Source::Word(at as u32 / 4));
+                            }
                         }
                     }
                     self.seen.addresses.extend(address_root(address));
@@ -124,8 +124,8 @@ impl Scan<'_> {
                         self.memory_write(at, 4);
                         operands.push(value);
                     } else if let Some(at) = at {
-                        if let Some(&spill) = spills.get(&(at & !3)) {
-                            result = spill;
+                        if let Some(spill) = spills.get(&(at & !3)) {
+                            result.clone_from(spill);
                         } else {
                             self.stack_read(at, 4);
                         }
@@ -140,13 +140,13 @@ impl Scan<'_> {
                     };
                     self.memory_write(at, ty.bits() / 8);
                     if let Some(at) = at {
-                        spills.insert(at & !3, root(value));
+                        spills.insert(at & !3, root(value).collect());
                     } else {
                         operands.push(value);
                     }
                 }
                 Op::Binary(Binary::Add | Binary::Sub, v, Value::Literal(..))
-                | Op::Binary(Binary::Add, Value::Literal(..), v) => result = root(v),
+                | Op::Binary(Binary::Add, Value::Literal(..), v) => result.extend(root(v)),
                 // Writing a low byte or word keeps the rest of the register.
                 Op::Binary(Binary::And, _, Value::Literal(Type::U32, n))
                 | Op::Binary(Binary::And, Value::Literal(Type::U32, n), _)
@@ -170,7 +170,7 @@ impl Scan<'_> {
                         let at = offset(values[0]);
                         self.memory_write(at, ty.bits() / 8);
                         if let Some(at) = at {
-                            spills.insert(at & !3, None);
+                            spills.insert(at & !3, Roots::new());
                         }
                         values = &values[1..];
                     }
@@ -178,7 +178,7 @@ impl Scan<'_> {
                 }
                 Op::CheckFrame { .. } | Op::CheckTarget { .. } | Op::StoreFence => {}
             }
-            self.seen.used.extend(operands.into_iter().filter_map(root));
+            self.seen.used.extend(operands.into_iter().flat_map(root));
             if op.produces_value() {
                 scope.push(result);
             }
@@ -193,32 +193,44 @@ impl Scan<'_> {
             target, arguments, ..
         } = &body.exit
         {
-            let root = |v| match v {
-                Value::Slot(i) => scope[i],
-                _ => None,
-            };
-            self.seen.addresses.extend(root(*target));
+            self.seen.addresses.extend(roots(&scope, *target));
             let base = arguments.get(STACK).and_then(|&v| offset(v));
-            let word = |n: u32| *spills.get(&(base? + 4 * n as i32))?;
             if let Some(callee) = plan.link.as_ref().and_then(|l| self.known.get(&l.target)) {
                 self.seen.writes_memory |= callee.writes_memory;
-                self.seen.unknown_call |= callee.unknown_call;
+                self.seen.unknown_call |= callee.unknown_call
+                    || base.is_none()
+                        && callee
+                            .used
+                            .iter()
+                            .any(|source| matches!(source, Source::Word(_)));
                 for (from, to) in [
                     (&callee.used, &mut self.seen.used),
                     (&callee.addresses, &mut self.seen.addresses),
                 ] {
-                    to.extend(from.iter().filter_map(|&source| match source {
-                        Source::Register(i) => root(*arguments.get(i)?),
-                        Source::Word(n) => word(n),
-                    }));
+                    for &source in from {
+                        match (source, base) {
+                            (Source::Register(i), _) => {
+                                if let Some(&v) = arguments.get(i) {
+                                    to.extend(roots(&scope, v));
+                                }
+                            }
+                            (Source::Word(n), Some(base)) => {
+                                forward_word(to, &spills, base, n);
+                            }
+                            (Source::Word(_), None) => {}
+                        }
+                    }
                 }
             } else {
                 self.seen.unknown_call = true;
                 // The host contract states how many words the callee removes.
-                if let Some(&Value::Literal(_, cleanup)) = arguments.get(9) {
-                    self.seen
-                        .used
-                        .extend((1..=cleanup.min(128) as u32 / 4).filter_map(word));
+                if let (Some(base), Some(&Value::Literal(_, cleanup))) = (base, arguments.get(9)) {
+                    for n in 1..=cleanup.min(128) as i32 / 4 {
+                        if let Some(spill) = base.checked_add(4 * n).and_then(|at| spills.get(&at))
+                        {
+                            self.seen.used.extend(spill);
+                        }
+                    }
                 }
             }
             // A callee may overwrite its arguments and anything below them.
@@ -235,31 +247,91 @@ impl Scan<'_> {
                 Exit::Branch { condition, .. } | Exit::Join { condition, .. } => Some(condition),
                 _ => None,
             };
-            if let Some(Value::Slot(slot)) = value {
-                self.seen.used.extend(scope[*slot]);
+            if let Some(&value) = value {
+                self.seen.used.extend(roots(&scope, value));
             }
         }
-        let start = scope.len();
-        let mut visit = |child: &Block, p: &Plan, extra: usize, spills| {
-            scope.resize(start + extra, None);
-            self.block(child, p, &scope, spills);
+        let slots = |values: &[Value]| {
+            values
+                .iter()
+                .map(|&v| roots(&scope, v).collect())
+                .collect::<Vec<Roots>>()
         };
         match &body.exit {
-            Exit::Branch { yes, no, .. } | Exit::Join { yes, no, .. } => {
-                visit(yes, &plan.children[0], 0, spills.clone());
-                visit(no, &plan.children[1], 0, spills.clone());
-                if let Exit::Join { next, .. } = &body.exit {
-                    // Either arm can have changed the frame.
-                    let kept = spills.keys().map(|&at| (at, None)).collect();
-                    visit(next, &plan.children[2], body.exit.child_slots(), kept);
+            Exit::Branch { yes, no, .. } => {
+                let _ = self.block(yes, &plan.children[0], &scope, spills.clone(), continues);
+                let _ = self.block(no, &plan.children[1], &scope, spills, continues);
+            }
+            Exit::Join { yes, no, next, .. } => {
+                let mut left = self
+                    .block(yes, &plan.children[0], &scope, spills.clone(), continues)
+                    .expect("validated join arm yields");
+                let right = self
+                    .block(no, &plan.children[1], &scope, spills.clone(), continues)
+                    .expect("validated join arm yields");
+                for (a, b) in left.iter_mut().zip(right) {
+                    a.extend(b);
+                }
+                scope.extend(left);
+                // Either arm can have changed the frame.
+                let kept = spills.keys().map(|&at| (at, Roots::new())).collect();
+                return self.block(next, &plan.children[2], &scope, kept, continues);
+            }
+            Exit::Loop {
+                initial,
+                body: inner,
+            } => {
+                let start = scope.len();
+                scope.extend(slots(initial));
+                // Each slot can gain roots from later iterations. Scan until
+                // no back edge adds a possible source to any loop parameter.
+                let mut back = vec![Roots::new(); initial.len()];
+                loop {
+                    let _ = self.block(inner, &plan.children[0], &scope, spills.clone(), &mut back);
+                    let mut changed = false;
+                    for (slot, update) in scope[start..].iter_mut().zip(&back) {
+                        let before = slot.len();
+                        slot.extend(update);
+                        changed |= slot.len() != before;
+                    }
+                    if !changed {
+                        break;
+                    }
                 }
             }
-            Exit::Loop { body: next, .. }
-            | Exit::Call { next, .. }
-            | Exit::CallMany { next, .. } => {
-                visit(next, &plan.children[0], body.exit.child_slots(), spills)
+            Exit::Continue(values) => {
+                for (slot, &v) in continues.iter_mut().zip(values) {
+                    slot.extend(roots(&scope, v));
+                }
+            }
+            Exit::Yield(values) => return Some(slots(values)),
+            Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
+                scope.resize_with(scope.len() + body.exit.child_slots(), Roots::new);
+                return self.block(next, &plan.children[0], &scope, spills, continues);
             }
             _ => {}
+        }
+        None
+    }
+}
+
+fn roots(scope: &[Roots], value: Value) -> impl Iterator<Item = Source> + '_ {
+    let set = match value {
+        Value::Slot(i) => Some(&scope[i]),
+        Value::Literal(..) => None,
+    };
+    set.into_iter().flatten().copied()
+}
+
+fn forward_word(to: &mut Roots, spills: &BTreeMap<i32, Roots>, base: i32, word: u32) {
+    // An unaligned callee word overlaps two caller words.
+    let first = i64::from(base) + 4 * i64::from(word);
+    for at in ((first & !3)..=((first + 3) & !3)).step_by(4) {
+        let Ok(at) = i32::try_from(at) else { continue };
+        if let Some(spill) = spills.get(&at) {
+            to.extend(spill);
+        } else if at >= 4 {
+            to.insert(Source::Word(at as u32 / 4));
         }
     }
 }
@@ -278,14 +350,19 @@ fn gather(bodies: &[(u32, Function, Plan)]) -> BTreeMap<u32, Uses> {
 
 fn scan(f: &Function, plan: &Plan, known: &BTreeMap<u32, Uses>, count_return: bool) -> Uses {
     let roots: Vec<_> = (0..f.inputs.len())
-        .map(|i| (DATA.contains(&i) || count_return).then_some(Source::Register(i)))
+        .map(|i| {
+            (DATA.contains(&i) || count_return)
+                .then_some(Source::Register(i))
+                .into_iter()
+                .collect()
+        })
         .collect();
     let mut scan = Scan {
         known,
         seen: Uses::default(),
         count_return,
     };
-    scan.block(&f.body, plan, &roots, BTreeMap::new());
+    let _ = scan.block(&f.body, plan, &roots, BTreeMap::new(), &mut []);
     scan.seen.used.extend(&scan.seen.addresses);
     scan.seen
 }
@@ -303,7 +380,15 @@ impl Uses {
         Evidence {
             cleanup,
             float_result,
-            stack_words: self.words,
+            stack_words: self
+                .used
+                .iter()
+                .rev()
+                .find_map(|s| match *s {
+                    Source::Word(n) => Some(n),
+                    Source::Register(_) => None,
+                })
+                .unwrap_or(0),
             registers: registers(&self.addresses),
             used_registers: registers(&self.used),
             addresses: self
@@ -638,4 +723,60 @@ pub(super) fn record_handle<'a>(shape: &'a Shape, symbols: &Symbols) -> Option<&
         .types
         .contains_key(name)
         .then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Value::Slot;
+
+    #[test]
+    fn observed_registers_follow_join_values_through_a_loop_back_edge() {
+        let block = |exit| Box::new(Block { ops: vec![], exit });
+        let arm = |value| block(Exit::Yield(vec![value, Slot(3)]));
+        let f = Function {
+            inputs: [
+                ("choose", Type::Bool),
+                ("left", Type::U32),
+                ("right", Type::U32),
+                ("unused", Type::U32),
+                ("esp", Type::U32),
+            ]
+            .map(|(name, ty)| (name.into(), ty))
+            .into(),
+            body: Block {
+                ops: vec![],
+                exit: Exit::Join {
+                    condition: Slot(0),
+                    yes: arm(Slot(1)),
+                    no: arm(Slot(2)),
+                    next: block(Exit::Loop {
+                        initial: vec![Value::Literal(Type::Bool, 0), 0u32.into(), Slot(5)],
+                        body: block(Exit::Branch {
+                            condition: Slot(7),
+                            yes: block(Exit::ReturnWithStack {
+                                value: Slot(8),
+                                pointer: Slot(4),
+                            }),
+                            no: block(Exit::Continue(vec![
+                                Value::Literal(Type::Bool, 1),
+                                Slot(9),
+                                0u32.into(),
+                            ])),
+                        }),
+                    }),
+                },
+            },
+        };
+        let layout = StackLayout {
+            pointer: STACK,
+            first_argument: 4,
+            argument_stride: 4,
+        };
+        let observed = observed_inputs([(1, &f)], layout);
+        assert_eq!(
+            observed[&1].inputs.used_registers,
+            BTreeSet::from([0, 1, 2])
+        );
+    }
 }
