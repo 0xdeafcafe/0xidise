@@ -326,13 +326,12 @@ impl super::Binding {
             fields: callbacks.places(&table, &globals),
             tables: dispatch,
         };
-        let mut closed = super::closed::Closed::from_tsv(
+        let closed = super::closed::Closed::from_tsv(
             &optional("implementations.tsv")?,
             &optional("loans.tsv")?,
             &optional("payloads.tsv")?,
             &mut methods,
         )?;
-        closed.hold(&table, &globals);
         let mut out = Self {
             owners: table,
             globals,
@@ -374,6 +373,7 @@ impl super::Binding {
                 out
             },
         };
+        out.closed.hold(&out.owners, &out.globals, &out.variants);
         out.mark();
         Ok(out)
     }

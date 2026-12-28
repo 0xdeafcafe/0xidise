@@ -93,7 +93,11 @@ impl Walk<'_> {
     /// Walk a loop's body, which can start with what it changed itself.
     pub(super) fn round(&mut self, b: &Block) -> Vec<Stmt> {
         self.changed(&assigned(b));
-        self.block(b, false)
+        self.loops += 1;
+        let out = self.block(b, false);
+        self.loops -= 1;
+        self.left();
+        out
     }
 
     /// A variable that holds an address and may change.
@@ -275,6 +279,9 @@ impl Walk<'_> {
         let to = self.linear(to);
         let (place, row, start, count) = self.span(to, &bytes)?;
         self.touch(&place.root, true);
+        if let (Some(_), Some(held)) = (&place.link, &place.held) {
+            self.relink(&place.root, held);
+        }
         let target: Expr = match &start {
             Some(at) => parse_quote!(#row[#at..][..#count]),
             None => parse_quote!(#row[..#count]),
@@ -350,6 +357,7 @@ impl Walk<'_> {
             root: place.root.clone(),
             rust: String::new(),
             pointee: None,
+            link: None,
             held: Some(of),
             part: None,
             function: None,

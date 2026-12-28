@@ -404,7 +404,8 @@ impl Touch<'_> {
     fn field(&self, e: &Expr) -> Option<String> {
         match bare(e) {
             Expr::Field(f) => {
-                if let (Some(name), Member::Named(field)) = (path_name(&f.base), &f.member)
+                let input = path_name(&f.base).or_else(|| super::own::given(&f.base));
+                if let (Some(name), Member::Named(field)) = (input, &f.member)
                     && let Some(ty) = self.types.get(&name)
                 {
                     return Some(format!("{ty}.{field}"));
@@ -470,7 +471,12 @@ impl<'a> Visit<'a> for Touch<'_> {
     }
 }
 
+/// The type that an input borrows, or may borrow.
 fn inner(ty: &str) -> &str {
+    let ty = ty
+        .strip_prefix("Option<")
+        .and_then(|ty| ty.strip_suffix('>'))
+        .unwrap_or(ty);
     ty.trim_start_matches('&').trim_start_matches("mut ").trim()
 }
 
@@ -552,7 +558,7 @@ pub(super) fn settle<'a>(
     // What each touches.
     let mut feet: BTreeMap<u32, Foot> = (group.iter())
         .map(|(&id, f)| {
-            let types = f.inputs.iter().filter(|(_, ty)| ty.starts_with('&'));
+            let types = f.inputs.iter().filter(|(_, ty)| ty.contains('&'));
             let mut touch = Touch {
                 types: types.map(|(n, ty)| (n.clone(), inner(ty).into())).collect(),
                 symbols,
@@ -744,7 +750,7 @@ pub(super) fn settle<'a>(
                 name.push_str("_owner");
             }
         }
-        let same = |(_, ty): &(String, String)| inner(ty) == place.owner;
+        let same = |(_, ty): &(String, String)| ty.starts_with('&') && inner(ty) == place.owner;
         let receiver = if let Some(n) = list.iter().position(same) {
             Receiver::Head(n)
         } else if let Some(n) = f.inputs[f.owners..].iter().position(same) {
@@ -1077,6 +1083,12 @@ impl Placement<'_> {
         declarations
     }
 
+    /// Whether some function of the program changes this owner, so that the
+    /// replay borrows it for that.
+    pub fn changes(&self, owner: &str) -> bool {
+        self.changed.contains(owner)
+    }
+
     /// `w.owner` for the replay, where `w` holds every owner.
     pub fn world_call(&self, id: u32, f: &Owned, args: &[String]) -> String {
         let placed = &self.placed[&id];
@@ -1137,13 +1149,14 @@ impl Placement<'_> {
                 }
                 .to_owned();
             }
-            let life = !from_self && root.is_some_and(|r| snake(inner(&ty)) == r);
+            let same = |r: &str| ty.starts_with('&') && snake(inner(&ty)) == r;
+            let life = !from_self && root.is_some_and(same);
             let ty = if life {
                 ty.replacen('&', "&'a ", 1)
             } else {
                 ty
             };
-            format!("{name}: {ty}")
+            super::own::parameter(&name, &ty)
         });
         let inputs: Vec<_> = inputs.collect();
         let life = if root.is_some() && !from_self {
