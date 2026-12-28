@@ -1,0 +1,156 @@
+/// Whether a call comes back to its caller or replaces it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transfer {
+    Call,
+    Tail,
+}
+
+/// A locked operation. The other operand comes beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atomic {
+    Add,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    CompareExchange { expected: u32 },
+}
+
+impl Atomic {
+    /// The word to store.
+    pub fn apply(self, old: u32, operand: u32) -> u32 {
+        match self {
+            Self::Add => old.wrapping_add(operand),
+            Self::And => old & operand,
+            Self::Or => old | operand,
+            Self::Xor => old ^ operand,
+            Self::Exchange => operand,
+            Self::CompareExchange { expected } if old == expected => operand,
+            Self::CompareExchange { .. } => old,
+        }
+    }
+}
+
+/// A jump through a table led somewhere the lifted code does not go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetError {
+    pub expected: u32,
+    pub actual: u32,
+}
+
+impl From<TargetError> for () {
+    fn from(_: TargetError) {}
+}
+
+/// The memory of the original program, for the functions that still work on
+/// it by address. An error stops the function at once.
+pub trait Memory {
+    /// Read 1, 2 or 4 bytes. The rest of the word is zero.
+    fn read(&mut self, address: u32, width: u8) -> Result<u32, ()>;
+
+    /// Write the low 1, 2 or 4 bytes of a word.
+    fn write(&mut self, address: u32, width: u8, value: u32) -> Result<(), ()>;
+
+    /// Run the function at an address. It fills `results`. The arguments are
+    /// the ones that the lifted code of that function takes, in its order.
+    fn call(
+        &mut self,
+        kind: Transfer,
+        target: u32,
+        arguments: &[u32],
+        results: &mut [u32],
+    ) -> Result<(), ()>;
+
+    /// The address that an object has in this memory. What is written there
+    /// has to reach the object.
+    fn place(&mut self, object: *const u8) -> u32;
+}
+
+impl dyn Memory + '_ {
+    pub fn dispatch(&mut self, kind: Transfer, target: u32, arguments: &[u32]) -> Result<u32, ()> {
+        let mut results = [0];
+        self.call(kind, target, arguments, &mut results)?;
+        Ok(results[0])
+    }
+
+    pub fn dispatch_words<const N: usize>(&mut self, target: u32, arguments: &[u32]) -> Result<[u32; N], ()> {
+        let mut results = [0; N];
+        self.call(Transfer::Call, target, arguments, &mut results)?;
+        Ok(results)
+    }
+
+    /// One stack word, counted from one after the return address.
+    pub fn read_arg(&mut self, stack: u32, position: u32) -> Result<u32, ()> {
+        self.read(stack.wrapping_add(position.wrapping_mul(4)), 4)
+    }
+
+    pub fn read_local(&mut self, stack: u32, depth: u32) -> Result<u32, ()> {
+        self.read(stack.wrapping_sub(depth), 4)
+    }
+
+    pub fn write_local(&mut self, stack: u32, depth: u32, value: u32) -> Result<(), ()> {
+        self.write(stack.wrapping_sub(depth), 4, value)
+    }
+
+    /// Store words toward lower addresses.
+    pub fn write_locals<const N: usize>(&mut self, stack: u32, depth: u32, words: [u32; N]) -> Result<(), ()> {
+        let mut address = stack.wrapping_sub(depth);
+        for word in words {
+            self.write(address, 4, word)?;
+            address = address.wrapping_sub(4);
+        }
+        Ok(())
+    }
+
+    /// Read words toward higher addresses.
+    pub fn read_locals<const N: usize>(&mut self, stack: u32, depth: u32) -> Result<[u32; N], ()> {
+        self.read_words(stack.wrapping_sub(depth), 1)
+    }
+
+    pub fn clear_words(&mut self, start: u32, count: u32) -> Result<(), ()> {
+        for i in 0..count {
+            self.write(start.wrapping_add(i.wrapping_mul(4)), 4, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Fails if the address does not have the alignment that it needs.
+    pub fn read_words<const N: usize>(&mut self, address: u32, alignment: u8) -> Result<[u32; N], ()> {
+        if address % u32::from(alignment) != 0 {
+            return Err(());
+        }
+        let mut words = [0; N];
+        let mut at = address;
+        for word in &mut words {
+            *word = self.read(at, 4)?;
+            at = at.wrapping_add(4);
+        }
+        Ok(words)
+    }
+
+    pub fn write_words<const N: usize>(&mut self, address: u32, alignment: u8, words: [u32; N]) -> Result<(), ()> {
+        if address % u32::from(alignment) != 0 {
+            return Err(());
+        }
+        let mut at = address;
+        for word in words {
+            self.write(at, 4, word)?;
+            at = at.wrapping_add(4);
+        }
+        Ok(())
+    }
+
+    /// Change a word and return what it was.
+    pub fn atomic(&mut self, address: u32, width: u8, operation: Atomic, operand: u32) -> Result<u32, ()> {
+        let old = self.read(address, width)?;
+        let mask = u32::MAX >> (32 - 8 * u32::from(width));
+        self.write(address, width, operation.apply(old, operand) & mask)?;
+        Ok(old)
+    }
+
+    pub fn store_fence(&mut self) -> Result<(), ()> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+

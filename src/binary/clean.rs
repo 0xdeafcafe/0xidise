@@ -33,6 +33,7 @@ pub mod survey;
 mod tidy;
 mod total;
 pub mod tree;
+pub mod whole;
 mod words;
 use super::image::Image;
 use super::lift::INPUTS;
@@ -97,6 +98,10 @@ pub struct Binding {
     /// Functions that stay as they are for now. What calls one is written
     /// all the same, and calls it by its name.
     pub outside: BTreeSet<u32>,
+    /// Write every wanted function in its place, also with its lifted body.
+    pub all: bool,
+    /// The crate of each module, as text. Only used with `all`.
+    pub modules: String,
     /// The externals table for imports of the image, as text.
     pub externals: String,
     /// The method of the imports object for each import slot.
@@ -111,6 +116,8 @@ pub struct Export {
     pub refused: BTreeMap<u32, String>,
     /// Functions left outside the group, and why each is not written.
     pub outside: BTreeMap<u32, String>,
+    /// With [Binding::all], the functions that are not clean, by entry.
+    pub lifted: Vec<whole::Lifted>,
 }
 
 /// A parameter or result of the finished function.
@@ -778,6 +785,27 @@ fn plain_returns(b: &mut Block) {
     }
 }
 
+/// The lifted text of one function. What it calls is not there: a call gives
+/// words.
+fn alone(id: u32, f: &Function) -> Option<String> {
+    let mut linker = ir::Linker::default().with_word_calls();
+    linker.keep_nesting();
+    let mut resolve = |other: u32| {
+        Ok(match other == id {
+            true => {
+                let mut f = f.clone();
+                plain_returns(&mut f.body);
+                Some((f, None))
+            }
+            false => None,
+        })
+    };
+    let linked = linker.link_from([id], &mut resolve);
+    if let Err((at, e)) = &linked && std::env::var_os("OXIDISE_PEEK").is_some() { eprintln!("LINK {id:08x} at {at:08x}: {e}"); }
+    let graph = linked.ok()?;
+    graph.functions.get(&id).map(|f| f.source.clone())
+}
+
 /// A body with the inputs of a function whose result says nothing.
 fn stand_in(f: &Function) -> Function {
     let address = Value::Literal(Type::U32, 4);
@@ -1267,17 +1295,20 @@ fn run(
         }
         return Ok(export);
     }
-    let mut taken = BTreeSet::new();
-    let mut homes = BTreeMap::new();
-    for &id in done.keys() {
-        let named = signatures
+    let named = |id: u32| {
+        signatures
             .as_ref()
             .and_then(|t| t.contracts.get(&id))
             .map(|c| c.name.clone())
             .or_else(|| names.get(&id).map(|n| plain_name(n, id)))
             .or_else(|| closed.called(id).map(str::to_owned))
             .filter(|n| syn::parse_str::<syn::Ident>(n).is_ok())
-            .unwrap_or_else(|| format!("sub_{id:08x}"));
+            .unwrap_or_else(|| format!("sub_{id:08x}"))
+    };
+    let mut taken = BTreeSet::new();
+    let mut homes = BTreeMap::new();
+    for &id in done.keys() {
+        let named = named(id);
         let module = module(id, signatures.as_ref());
         let mut name = named.clone();
         // The program that replays a bound group has them all side by side.
@@ -1296,25 +1327,7 @@ fn run(
         for (&id, f) in &batch.functions {
             let source = match graph.functions.get(&id) {
                 Some(f) if !export.refused.contains_key(&id) => Some(f.source.clone()),
-                _ => {
-                    // What it calls is not there: a call gives words.
-                    let mut linker = ir::Linker::default().with_word_calls();
-                    linker.keep_nesting();
-                    let mut resolve = |other: u32| {
-                        Ok(match other == id {
-                            true => {
-                                let mut f = f.clone();
-                                plain_returns(&mut f.body);
-                                Some((f, None))
-                            }
-                            false => None,
-                        })
-                    };
-                    let linked = linker.link_from([id], &mut resolve);
-                    if let Err((at, e)) = &linked && std::env::var_os("OXIDISE_PEEK").is_some() { eprintln!("LINK {id:08x} at {at:08x}: {e}"); }
-                    let linked = linked.ok();
-                    linked.and_then(|g| g.functions.get(&id).map(|f| f.source.clone()))
-                }
+                _ => alone(id, f),
             };
             if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
                 prepare::memory(&mut f);
@@ -1343,6 +1356,30 @@ fn run(
         export.extra.extend(written.extra);
         export.refused.extend(written.refused);
         missing(&mut export, entries, &batch);
+        if binding.all {
+            let clean: BTreeSet<u32> = export.functions.iter().map(|f| f.entry).collect();
+            let mut wanted = BTreeMap::new();
+            for &id in entries.iter().chain(export.refused.keys()) {
+                if clean.contains(&id) {
+                    continue;
+                }
+                let why = export.outside.get(&id).or_else(|| export.refused.get(&id));
+                let why = why.map_or("it has no clean form", String::as_str);
+                wanted.insert(id, why.to_owned());
+            }
+            let mut bodies = BTreeMap::new();
+            for &id in wanted.keys() {
+                let source = batch.functions.get(&id).and_then(|f| alone(id, f));
+                if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
+                    prepare::memory(&mut f);
+                    bodies.insert(id, emit::concrete(f));
+                }
+                let home = || (module(id, signatures.as_ref()), named(id));
+                homes.entry(id).or_insert_with(home);
+            }
+            let table = signatures.as_ref();
+            whole::write(&mut export, binding, table, &wanted, &homes, bodies)?;
+        }
         return Ok(export);
     }
     // The simplified body may no longer read everything it was given.

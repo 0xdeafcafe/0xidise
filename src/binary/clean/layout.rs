@@ -65,6 +65,11 @@ impl<'a> Visit<'a> for Bound {
 
 struct Mark;
 
+/// A lifted body stays as it is.
+fn is_lifted(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| text(a).contains(super::whole::NOTE))
+}
+
 impl VisitMut for Mark {
     fn visit_block_mut(&mut self, b: &mut Block) {
         visit_mut::visit_block_mut(self, b);
@@ -117,10 +122,14 @@ pub fn mark(source: &str) -> String {
     }
     for item in &mut file.items {
         match item {
-            syn::Item::Fn(ItemFn { block, .. }) => Mark.visit_block_mut(block),
+            syn::Item::Fn(ItemFn { attrs, block, .. }) if !is_lifted(attrs) => {
+                Mark.visit_block_mut(block);
+            }
             syn::Item::Impl(i) => {
                 for item in &mut i.items {
-                    if let syn::ImplItem::Fn(f) = item {
+                    if let syn::ImplItem::Fn(f) = item
+                        && !is_lifted(&f.attrs)
+                    {
                         Mark.visit_block_mut(&mut f.block);
                     }
                 }
@@ -258,6 +267,15 @@ mod tests {
         let out = mark(source);
         assert!(out.contains("/// One.\n/// Two.\n"), "{out}");
         assert!(out.contains("\n\n/// B.\n"), "{out}");
+    }
+
+    #[test]
+    fn a_lifted_body_gets_no_empty_lines() {
+        let body = "fn f(n: u32) -> u32 { if n == 0 { return 1; } let a = g(n); a }";
+        assert!(mark(body).contains("__gap"));
+        let out = mark(&format!("#[doc = \" NOT CLEAN: a reason\"]\n{body}"));
+        assert!(out.contains("/// NOT CLEAN: a reason\n"), "{out}");
+        assert!(!out.contains("__gap"), "{out}");
     }
 
     #[test]

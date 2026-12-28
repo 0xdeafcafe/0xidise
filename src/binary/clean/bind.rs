@@ -303,6 +303,8 @@ impl super::Binding {
                 .map(|(n, (slot, ..))| (*slot, n as u32))
                 .collect(),
             externals,
+            modules: optional("modules.tsv")?,
+            all: false,
             outside: (optional("outside.tsv")?.lines().skip(1))
                 .filter_map(|l| u32::from_str_radix(l.split('\t').next()?, 16).ok())
                 .collect(),

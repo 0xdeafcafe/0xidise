@@ -367,7 +367,7 @@ pub(super) struct Placement<'a> {
 }
 
 /// Drop the words of a name that its type or file already says.
-fn short(name: &str, owner: &str, file: &str) -> String {
+pub(super) fn short(name: &str, owner: &str, file: &str) -> String {
     let said: BTreeSet<String> = (snake(owner).split('_').chain(file.split(['_', '/'])))
         .map(str::to_owned)
         .collect();

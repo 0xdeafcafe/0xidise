@@ -10,6 +10,12 @@ fn main() -> Result<(), String> {
     match mode.as_str() {
         "binary" => binary()?,
         "replay" => replay()?,
+        // Some lifted functions are nested deeply.
+        "clean" if std::env::args().any(|a| a == "--all") => {
+            let thread = std::thread::Builder::new().stack_size(512 << 20);
+            let work = thread.spawn(clean).map_err(|e| e.to_string())?;
+            work.join().map_err(|_| "the export panicked")??;
+        }
         "clean" => clean()?,
         "check" => {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
@@ -987,7 +993,7 @@ fn format(source: &str) -> Result<String, String> {
 
 fn clean() -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
-    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR [--crates yes]] [--profile FILE] [--survey yes [--library FILE] [--domains FILE]] | oxidise clean IMAGE --passes EXPORT --out DIR [--profile FILE]";
+    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR [--crates yes] [--all yes]] [--profile FILE] [--survey yes [--library FILE] [--domains FILE]] | oxidise clean IMAGE --passes EXPORT --out DIR [--profile FILE]";
     let mut args = std::env::args().skip(2);
     let image = args.next().filter(|a| !a.starts_with("--")).ok_or(usage)?;
     let mut flags = BTreeMap::new();
@@ -1000,6 +1006,7 @@ fn clean() -> Result<(), String> {
             "--owners",
             "--profile",
             "--crates",
+            "--all",
             "--survey",
             "--library",
             "--domains",
@@ -1047,13 +1054,21 @@ fn clean() -> Result<(), String> {
             passes(Path::new(from), out, word)
         })?;
     }
-    let binding = flags
+    let mut binding = flags
         .get("--owners")
         .map(|dir| oxidise::binary::clean::Binding::load(Path::new(dir)))
         .transpose()?;
     let crates = flags.contains_key("--crates");
     if crates && binding.is_none() {
         return Err("--crates needs --owners".into());
+    }
+    let all = flags.contains_key("--all");
+    if all {
+        let binding = binding.as_mut().ok_or("--all needs --owners")?;
+        if binding.tree.is_empty() {
+            return Err("--all needs a places.tsv with the other tables".into());
+        }
+        binding.all = true;
     }
     if flags.contains_key("--survey") {
         let binding = binding.ok_or("--survey needs --owners")?;
@@ -1107,10 +1122,17 @@ fn clean() -> Result<(), String> {
             .map_err(|e| format!("{}: {e}", path.display()))
     };
     let mut modules = BTreeMap::<&str, Vec<&str>>::new();
-    let mut index = String::from("entry\tname\tsignature\tfile\n");
+    let (head, state) = if all { ("\tstate", "\tclean") } else { ("", "") };
+    let mut index = format!("entry\tname\tsignature\tfile{head}\n");
+    for f in export.lifted.iter().filter(|f| !f.file.is_empty()) {
+        index.push_str(&format!(
+            "{:08x}\t{}\t{}\t{base}{}\tlifted\n",
+            f.entry, f.name, f.signature, f.file
+        ));
+    }
     for f in &export.functions {
         index.push_str(&format!(
-            "{:08x}\t{}\t{}\t{base}{}\n",
+            "{:08x}\t{}\t{}\t{base}{}{state}\n",
             f.entry, f.name, f.signature, f.file
         ));
         if f.placed {
@@ -1173,6 +1195,10 @@ fn clean() -> Result<(), String> {
         )?;
     }
     write(&out.join("index.tsv"), &index)?;
+    if let Some(binding) = binding.as_ref().filter(|_| all) {
+        let layout = oxidise::binary::clean::whole::layout(&export, binding, base);
+        write(&out.join("layout.tsv"), &layout)?;
+    }
     let refused = export.refused.iter();
     let refused = refused.map(|(id, why)| format!("{id:08x}\t{why}\n"));
     write(
@@ -1206,13 +1232,24 @@ fn clean() -> Result<(), String> {
         println!("0 functions, {} refused", export.refused.len());
         return Ok(());
     }
-    let status = std::process::Command::new("rustfmt")
-        .args(["--edition", "2024"])
-        .args(&sources)
-        .status()
-        .map_err(|e| format!("rustfmt: {e}"))?;
-    if !status.success() {
-        return Err("rustfmt could not read the generated files".into());
+    let rustfmt = |files: &[&std::path::PathBuf]| {
+        let mut command = std::process::Command::new("rustfmt");
+        let status = command.args(["--edition", "2024"]).args(files).status();
+        status.map(|s| s.success()).map_err(|e| format!("rustfmt: {e}"))
+    };
+    let files: Vec<_> = sources.iter().collect();
+    // The files are large with every function in them.
+    for some in files.chunks(if all { 64 } else { files.len() }) {
+        if rustfmt(some)? {
+            continue;
+        }
+        let mut names = String::new();
+        for one in some.iter().filter(|_| all) {
+            if !rustfmt(&[*one])? {
+                names.push_str(&format!(" {}", one.display()));
+            }
+        }
+        return Err(format!("rustfmt could not read the generated files{names}"));
     }
     for path in sources {
         let text =
@@ -1224,5 +1261,10 @@ fn clean() -> Result<(), String> {
         export.functions.len(),
         export.refused.len()
     );
+    if all {
+        let missing = export.lifted.iter().filter(|f| f.file.is_empty()).count();
+        let lifted = export.lifted.len() - missing;
+        println!("{lifted} written with their lifted body, {missing} have none");
+    }
     Ok(())
 }

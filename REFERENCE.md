@@ -95,6 +95,7 @@ An error from the rewrite matches only a division fault in the original. A case 
 | `--owners DIR` | Experimental. Tables of the program's own objects: `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv`. Lowers the wanted functions and what they call as one closed group: calls go straight to the function, a virtual call listed in `methods.tsv` (`owner`, `slot`, `name`, `arguments`, `result` and optionally `parameters`) needs only its object and arguments, and a value written through a pointer argument is returned instead. An owner with virtual methods and nothing else becomes a trait. One that also has fields, or functions in `places.tsv`, is a struct: `Door` holds `methods: Box<dyn DoorMethods>` where the original has the address of its table, at offset 0, and a virtual call is `door.methods.open(..)`. Such an owner has no other field in its first four bytes, no other field `methods`, and no type `DoorMethods` beside it. Otherwise it stays a trait and what uses its fields is refused, or the export fails if `places.tsv` gives it functions. A call whose address could stand for methods of two objects, one inside or right after the other, is refused, and so is a function that reads or sets the address of the table as a word. The words in memory become fields of the declared objects, so the exported functions take owners as references and hold no address. Optional tables say more: `params.tsv` (`entry`, `input`, `type`) types an input, `names.tsv` (`entry`, `input`, `name`) names one, and `variants.tsv` (`union`, `variant`) lists the payloads of a tag. The types go to `src/owners.rs`. A function that indexes an array or reads a tag payload returns `Result<_, Outside>`: the error means that the index or the kind of tag leads outside the objects, where the original would read other memory. Owners that several functions share go in one context struct. A word that several kinds of payload have in one place is read by kind, padding included. A word that finds an element of a list gets a type of its own, such as `TagIndex`, and so does the address of a function, as `Callback` with a constant for each name in `--names`. A byte that is only tested becomes a `bool`. Float arithmetic whose result is stored, returned or read as bits is done in `SseFloat`, which gives the NaN that SSE does; a result that is only compared stays an `f32`. An access that no table explains refuses the function. `replay/` is a crate that runs each typed function against its lifted form on made-up objects. It compares the result, every byte and the virtual calls, and prints the cases compared, the blocks reached, the cases for each kind of payload, and the cases left out: where the original left the objects, and where the typed function returned an error. An error over a tag counts as a difference if the original used only proper fields. It does not run the original machine code. |
 | `--names FILE` | Tab-separated address and name for the rest. |
 | `--crates yes` | With `--owners`, write a [workspace of small crates](#one-crate-for-each-part-of-the-program) instead of one crate. |
+| `--all yes` | With `--owners` and a `places.tsv`, also write the functions that are refused, [each in its final place](#every-function-in-its-final-place). |
 
 Without a symbol, a parameter is a register or stack word that the code reads, and the result is what some caller reads back. `binds` holds an adapter for each of those, for `oxidise replay --bind`. Known 64-bit helpers such as `_allmul` get their documented types. `refused.tsv` gives the reason for everything left out.
 
@@ -133,6 +134,33 @@ clean/
 A crate depends on those whose items it names. Every item, field and method is `pub`, since another crate may need it. Crates that need each other, directly or around a longer cycle, become one: the crate with the most types, functions and methods. `merged.tsv` has a row for each of the others, with the columns `crate`, `into`, `items`, `uses` and `used_by`. The last two name one use in each direction, which is where to start if the two should be apart.
 
 The name of a crate is in lower case with hyphens. One that Rust or this layout uses already, such as `core` or `shared`, gets `-crate` at the end. The replay still runs its own copies of the functions, with counters in them. Its dependencies, named `clean-<crate>`, only make sure that the crates compile. Modules in `aliases.tsv` have no crate in front.
+
+#### Every function in its final place
+
+With `--all yes`, a [refused function](src/binary/clean/whole.rs) is written too, in the file and `impl` block that its clean form would have. Which functions are clean, their text and the replay's copies of them stay the same.
+
+| Place | First of these that there is |
+| --- | --- |
+| File, owner and name | The row of `places.tsv` |
+| Owner | The class in the symbol, through the `original` column of `owners.tsv` |
+| Otherwise | A free function in the file of its module, or in `unplaced` |
+
+```rust
+impl Door {
+    /// NOT CLEAN: an access that no table explains
+    pub fn open(&mut self, arg_1: u32, memory: &mut dyn Memory) -> Result<u32, ()> {
+        let ecx: u32 = memory.place(std::ptr::from_ref(self).cast());
+        memory.write(ecx.wrapping_add(8u32), 4, arg_1)?;
+        Ok(0u32)
+    }
+}
+```
+
+An input with a row in `params.tsv` is a reference to its type, and the receiver if that is the owner. `memory.place` gives its address. Other inputs stay words with their lifted names. The rest of the body is as in `lifted-all.txt`: a call goes through the memory with the address of the function, and a function that needs its own stack frame shows what it does but cannot run. [Memory](src/binary/clean/guest.rs.txt) and what else the bodies need are in `src/guest_memory.rs`. A type of the program with one of those names keeps it, and the other gets `Guest` in front. A type that no clean function uses is declared without fields. A name that is taken gets the entry at its end.
+
+The optional table `modules.tsv` (`module`, `crate`) says which crate a free function goes to with `--crates yes`. Other columns are ignored. The types in the signatures of lifted functions count as uses, so more crates can need each other and become one than without the switch: see `merged.tsv`. The replay does not depend on the crates then, as the lifted functions may not compile.
+
+`index.tsv` gets a column `state`, which is `clean` or `lifted`. `layout.tsv` has a row for each function with the columns `entry`, `crate`, `file`, `owner`, `name` and `state`. Its state is `missing`, without a file, if there is no lifted body to write; `refused.tsv` says why. Without `--crates yes`, the crate is the one that the tables name.
 
 ### Running a static Linux executable
 

@@ -11,7 +11,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use syn::visit::{self, Visit};
-use syn::{Expr, ImplItem, Item, TraitItem, Type, UseTree, parse_quote};
+use syn::{Expr, ImplItem, Item, TraitItem, UseTree, parse_quote};
 
 /// Types whose row names no crate, and what no single crate can hold.
 const UNPLACED: &str = "unplaced";
@@ -190,7 +190,7 @@ fn assign(nodes: &[Node]) -> (Vec<String>, Vec<Merged>) {
 }
 
 /// The name of an item, and whether it is a type. A macro is `name!`.
-fn named(item: &Item) -> Option<(String, bool)> {
+pub(super) fn named(item: &Item) -> Option<(String, bool)> {
     Some(match item {
         Item::Struct(i) => (i.ident.to_string(), true),
         Item::Enum(i) => (i.ident.to_string(), true),
@@ -206,7 +206,7 @@ fn named(item: &Item) -> Option<(String, bool)> {
 }
 
 /// The path and name of each import. None for all that a path has.
-fn imports(
+pub(super) fn imports(
     tree: &UseTree,
     path: &[String],
     out: &mut Vec<(Vec<String>, Option<String>)>,
@@ -420,10 +420,12 @@ struct Workspace {
 }
 
 /// `files` has the text of each file by its path below `src` without `.rs`,
-/// `table` the crate of each type that has a row.
+/// `table` the crate of each type that has a row, `free` the crate of a free
+/// function, by its file and name, if the tables say one.
 fn workspace(
     files: &BTreeMap<String, String>,
     table: &BTreeMap<String, String>,
+    free: &BTreeMap<(String, String), String>,
 ) -> Result<Workspace, String> {
     let mut parsed = Vec::new();
     let mut nodes = Vec::<Node>::new();
@@ -434,7 +436,10 @@ fn workspace(
             if (declared.insert((path.as_str(), name.clone()), nodes.len())).is_some() {
                 return Err(format!("{path} declares {name} twice"));
             }
-            let row = table.get(&name).filter(|_| ty);
+            let row = match ty {
+                true => table.get(&name),
+                false => free.get(&(path.clone(), name.clone())),
+            };
             nodes.push(Node {
                 krate: row.map(|cell| package(cell)),
                 file: path.clone(),
@@ -509,11 +514,9 @@ fn workspace(
             let node = match &item {
                 Item::Use(_) => continue,
                 Item::Impl(i) => {
-                    let ty = match &*i.self_ty {
-                        Type::Path(p) => of(last(&p.path)),
-                        _ => None,
-                    };
-                    ty.or_else(|| of(i.trait_.as_ref().and_then(|(t, _)| last(t))))
+                    let ty = of(super::whole::self_name(&i.self_ty));
+                    let ty = ty.or_else(|| of(i.trait_.as_ref().and_then(|(t, _)| last(t))));
+                    ty.or_else(|| of(super::whole::argument(i)))
                 }
                 Item::Macro(m) if m.ident.is_none() => {
                     of(last(&m.mac.path).map(|name| format!("{name}!")))
@@ -700,22 +703,38 @@ pub fn split(export: &mut Export, binding: &Binding) -> Result<(), String> {
     let table = types
         .map(|(ty, owner)| (binding.tree.rename(ty), owner.krate.clone()))
         .collect();
-    let made = workspace(&files, &table)?;
+    // Only the lifted ones have a crate of their own without a type.
+    let free = (export.lifted.iter())
+        .filter(|f| f.owner.is_empty() && !f.file.is_empty() && !f.krate.is_empty())
+        .map(|f| {
+            let file = f.file.trim_end_matches(".rs").to_owned();
+            ((file, f.name.clone()), f.krate.clone())
+        })
+        .collect();
+    let made = workspace(&files, &table, &free)?;
+    let place = |file: &str, owner: &str, name: &str| {
+        let of = if owner.is_empty() { name } else { owner };
+        let key = (file.trim_end_matches(".rs").to_owned(), of.to_owned());
+        let krate = (made.places.get(&key)).ok_or_else(|| format!("{name} is in no crate"))?;
+        Ok::<_, String>(format!("crates/{krate}/src/{file}"))
+    };
+    let whole = !export.lifted.is_empty();
     for f in &mut export.functions {
-        let file = f.file.trim_end_matches(".rs").to_owned();
-        let of = if f.owner.is_empty() {
-            &f.name
+        f.file = place(&f.file, &f.owner, &f.name)?;
+        // A copy for each function is too much if the files have everything.
+        if whole {
+            f.source.clear();
         } else {
-            &f.owner
-        };
-        let krate = (made.places.get(&(file, of.clone())))
-            .ok_or_else(|| format!("{} is in no crate", f.name))?;
-        f.file = format!("crates/{krate}/src/{}", f.file);
-        f.source.clone_from(&made.files[&f.file]);
+            f.source.clone_from(&made.files[&f.file]);
+        }
         f.placed = true;
     }
+    for f in export.lifted.iter_mut().filter(|f| !f.file.is_empty()) {
+        f.file = place(&f.file, &f.owner, &f.name)?;
+    }
     for (path, text) in &mut export.extra {
-        if path == "replay/Cargo.toml" {
+        // The replay has to run even if a lifted function does not compile.
+        if path == "replay/Cargo.toml" && !whole {
             // A module of the replay can have the name of a crate.
             let crates = made.crates.iter().map(|k| {
                 format!("clean-{k} = {{ package = \"{k}\", path = \"../crates/{k}\" }}\n")
@@ -875,7 +894,8 @@ pub struct Yard<'a> { pub barn: &'a mut Barn, pub hen: &'a Hen, }
             ("Cart", ""),
         ];
         let own = |(a, b): (&str, &str)| (a.to_owned(), b.to_owned());
-        workspace(&files.map(own).into(), &table.map(own).into()).unwrap()
+        let free = BTreeMap::new();
+        workspace(&files.map(own).into(), &table.map(own).into(), &free).unwrap()
     }
 
     #[test]
@@ -921,7 +941,8 @@ pub struct Yard<'a> { pub barn: &'a mut Barn, pub hen: &'a Hen, }
         ];
         let table = [("A", "main"), ("Tool", "tools"), ("Rack", "main")];
         let own = |(a, b): (&str, &str)| (a.to_owned(), b.to_owned());
-        let made = workspace(&files.map(own).into(), &table.map(own).into()).unwrap();
+        let free = BTreeMap::new();
+        let made = workspace(&files.map(own).into(), &table.map(own).into(), &free).unwrap();
         let a = made.files["crates/main/src/a.rs"].replace(' ', "");
         assert!(a.contains("use::tools::a::tools::{Tool};"), "{a}");
         assert!(a.contains("pubmodtools;"), "{a}");

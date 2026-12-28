@@ -642,3 +642,77 @@ fn a_struct_with_virtual_methods_calls_them_through_a_field() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// With `all`, what is refused is written too, and nothing else changes.
+#[test]
+fn a_refused_function_keeps_its_lifted_body_in_its_place() {
+    let image = image(&[(0x80, WRITER), (0xa0, ASK), (0xd0, ASK_FIXED)]);
+    let files = [
+        (
+            "globals.tsv",
+            "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t12\tHouse\tdoor\tscalar\t\t\tDoor\tt\n",
+        ),
+        (
+            "owners.tsv",
+            "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity\nDoor\tdoor\t12\ta\tb\tt\t\t\n",
+        ),
+        (
+            "fields.tsv",
+            "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam\nDoor\tstate\t4\t4\tu32\t\tt\t\t\nDoor\tkey\t8\t4\tu32\t\tt\t\t\n",
+        ),
+        (
+            "methods.tsv",
+            "owner\tslot\tname\targuments\tresult\tparameters\nDoor\t4\tcheck\t1\tu32\t\nDoor\t8\tclose\t0\t\t\n",
+        ),
+        ("params.tsv", "entry\tinput\ttype\n000010a0\tecx\tDoor\n"),
+        (
+            "places.tsv",
+            "entry\tfile\towner\tname\n00001080\thouse/door\tDoor\tfill\n000010a0\thouse/door\tDoor\task\n",
+        ),
+    ];
+    let dir = std::env::temp_dir().join(format!("oxidise-all-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let mut binding = Binding::load(&dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let run = |binding: &Binding| {
+        let entries = [0x1080, 0x10a0, 0x10d0].into();
+        let names = BTreeMap::new();
+        clean(&image, &entries, &profile(), None, &names, Some(binding)).unwrap()
+    };
+    let plain = run(&binding);
+    assert!(plain.lifted.is_empty());
+    binding.all = true;
+    let whole = run(&binding);
+    assert_eq!(whole.refused, plain.refused);
+    let entries = |e: &Export| e.functions.iter().map(|f| f.entry).collect::<Vec<_>>();
+    assert_eq!(entries(&whole), entries(&plain));
+    let [fill] = &whole.lifted[..] else {
+        panic!("{:?}", whole.lifted);
+    };
+    assert_eq!(
+        (&*fill.file, &*fill.owner, &*fill.name),
+        ("house/door.rs", "Door", "fill")
+    );
+    assert_eq!(fill.why, whole.refused[&0x1080]);
+
+    let text = |e: &Export, path: &str| {
+        let found = e.extra.iter().find(|(p, _)| p == path);
+        found
+            .map(|(_, text)| text.replace(char::is_whitespace, ""))
+            .unwrap_or_default()
+    };
+    let door = text(&whole, "src/house/door.rs");
+    assert!(door.contains("NOTCLEAN:"), "{door}");
+    assert!(door.contains("pubfnfill("), "{door}");
+    assert!(door.contains("pubfnask(&mutself"), "{door}");
+    assert!(!text(&plain, "src/house/door.rs").contains("NOTCLEAN:"));
+    for (path, source) in &plain.extra {
+        if !path.starts_with("src/") {
+            let other = whole.extra.iter().find(|(p, _)| p == path);
+            assert_eq!(other.map(|(_, text)| text), Some(source), "{path}");
+        }
+    }
+}
