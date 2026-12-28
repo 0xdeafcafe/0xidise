@@ -1402,6 +1402,7 @@ impl Emit<'_> {
                 continue;
             }
             if let Some(inner) = ty.strip_prefix('&') {
+                let name = format!("object_{n}");
                 let inner = inner.trim_start_matches("mut ");
                 let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
                 if let Some(element) = super::own::element(inner) {
@@ -1415,7 +1416,7 @@ impl Emit<'_> {
                 _ = writeln!(
                     out,
                     "let mut {name} = {inner}::random(r); {} let {raw_name} = a.take({inner}::SIZE); {name}.store(a, {raw_name});",
-                    self.tables.closed.lend(inner, name, &available)
+                    self.tables.closed.lend(inner, &name, &available)
                 );
                 // The original takes the object that this one owns.
                 let given = raw_name.trim_start_matches("raw_").to_owned();
@@ -1597,10 +1598,11 @@ impl Emit<'_> {
         // No input may end in a panic, whether or not there is a result to
         // compare with.
         let mut stores = String::from("w.store(b);");
-        for (name, ty) in f.inputs.iter().skip(f.owners) {
+        for (n, (_, ty)) in f.inputs.iter().enumerate().skip(f.owners) {
             let Some(inner) = ty.strip_prefix('&') else {
                 continue;
             };
+            let name = format!("object_{n}");
             let inner = inner.trim_start_matches("mut ");
             stores += &match super::own::element(inner) {
                 Some(_) => format!("store_row(&{name}, b);"),

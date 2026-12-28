@@ -29,6 +29,8 @@ pub(super) struct Virtuals {
     pub direct: Direct,
     /// Name and type of every argument of the methods that stay virtual.
     pub arguments: BTreeMap<(u32, String), Vec<(String, String)>>,
+    /// Only names supplied explicitly, for use as naming evidence.
+    pub argument_names: BTreeMap<(u32, String), Vec<Option<String>>>,
 }
 
 /// The functions of each type, by owner and name.
@@ -122,10 +124,12 @@ fn argument(
     signatures: Option<&Table>,
     id: u32,
     word: u32,
-) -> (Option<String>, bool) {
+) -> (Option<String>, bool, bool) {
     let input = (id, format!("arg_{word}"));
     let contract = signatures.and_then(|t| t.contracts.get(&id));
-    let name = (binding.names.get(&input).cloned())
+    let declared = binding.names.get(&input);
+    let name = declared
+        .cloned()
         .or_else(|| contract?.typed_words().remove(&word))
         .or_else(|| {
             let ty = binding.inputs.get(&input)?;
@@ -142,8 +146,10 @@ fn argument(
             }
         )
     });
-    (name.map(|n| snake(&n)), signed)
+    (name.map(|n| snake(&n)), signed, declared.is_some())
 }
+
+type Arguments = (Vec<(String, String)>, Vec<Option<String>>);
 
 /// The arguments of a method that stays virtual. What every function of that
 /// name says about one is taken over.
@@ -153,16 +159,16 @@ fn arguments(
     functions: &Functions,
     traits: &BTreeSet<String>,
     m: &Method,
-) -> Vec<(String, String)> {
+) -> Arguments {
     if !m.parameters.is_empty() {
         return m
             .parameters
             .iter()
             .map(|(name, ty)| {
                 let ty = parameter_type(binding, traits, ty);
-                (name.clone(), ty)
+                ((name.clone(), ty), Some(name.clone()))
             })
-            .collect();
+            .unzip();
     }
     let name = snake(&m.name);
     let own = functions.get(&(m.owner.clone(), name.clone()));
@@ -178,7 +184,10 @@ fn arguments(
         let said: Vec<_> = (all.iter())
             .map(|&id| argument(binding, signatures, id, word))
             .collect();
-        let names: BTreeSet<_> = said.iter().filter_map(|(name, _)| name.clone()).collect();
+        let names: BTreeSet<_> = said
+            .iter()
+            .filter_map(|(name, _, _)| name.clone())
+            .collect();
         let name = match names.first() {
             Some(name) if names.len() == 1 && syn::parse_str::<syn::Ident>(name).is_ok() => {
                 name.clone()
@@ -192,10 +201,16 @@ fn arguments(
             free = format!("{name}_{n}");
             n += 1;
         }
-        let signed = !said.is_empty() && said.iter().all(|(_, signed)| *signed);
-        (free, if signed { "i32" } else { "u32" }.to_owned())
+        let signed = !said.is_empty() && said.iter().all(|(_, signed, _)| *signed);
+        let declared = said
+            .iter()
+            .any(|(said, _, explicit)| *explicit && said.as_ref() == Some(&name));
+        (
+            (free, if signed { "i32" } else { "u32" }.to_owned()),
+            declared.then_some(name),
+        )
     };
-    (1..=m.arguments).map(one).collect()
+    (1..=m.arguments).map(one).unzip()
 }
 
 fn parameter_type(binding: &Binding, traits: &BTreeSet<String>, ty: &str) -> String {
@@ -305,8 +320,9 @@ pub(super) fn settle(binding: &Binding, signatures: Option<&Table>) -> Result<Vi
     }
     for (key, m) in &binding.methods {
         if !out.direct.contains_key(key) {
-            let arguments = arguments(binding, signatures, &functions, &out.traits, m);
+            let (arguments, names) = arguments(binding, signatures, &functions, &out.traits, m);
             out.arguments.insert(key.clone(), arguments);
+            out.argument_names.insert(key.clone(), names);
         }
     }
     Ok(out)

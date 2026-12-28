@@ -1669,6 +1669,7 @@ fn run(
         return Ok(());
     }
     // The simplified body may no longer read everything it was given.
+    let mut fallback_inputs = BTreeMap::new();
     for (id, face) in &mut faces {
         let inputs = &done[id].inputs;
         let used = graph.functions[id].used_inputs.iter();
@@ -1687,15 +1688,19 @@ fn run(
         }
         if !contracts.contains_key(id) && face.parameters.iter().all(|p| p.name.is_empty()) {
             face.parameters.retain(|p| p.words[0].is_some());
-            let count = face.parameters.len();
+            let single = face.parameters.len() == 1;
             for (n, p) in face.parameters.iter_mut().enumerate() {
-                p.name = if count == 1 {
+                p.name = if single {
                     "value".into()
                 } else {
-                    // Nothing in the image names them.
-                    char::from(b'a' + n as u8).to_string()
+                    names::position(n)
                 };
             }
+        } else {
+            fallback_inputs.insert(
+                *id,
+                face.parameters.iter().map(|p| p.name.clone()).collect(),
+            );
         }
     }
     let symbols: BTreeMap<String, u32> = graph
@@ -1712,8 +1717,9 @@ fn run(
         };
         if !contracts.contains_key(&id)
             && !export.refused.contains_key(&id)
-            && let Ok((_, source, _)) = surface::finish(id, &f.source, &world)
+            && let Ok(f) = surface::finish(id, &f.source, &world)
         {
+            let source = f.source(&homes[&id].0);
             tighter.push((id, surface::tighter(&source, &faces[&id])));
         }
     }
@@ -1722,35 +1728,46 @@ fn run(
             faces.get_mut(&id).unwrap().parameters[n].kind = kind;
         }
     }
+    // Give unresolved inputs temporary names for the final naming pass after
+    // the same type probes as before.
+    for face in faces.values_mut() {
+        for (n, p) in face.parameters.iter_mut().enumerate() {
+            p.name = format!("argument_{}", n + 1);
+        }
+    }
     let world = surface::World {
         symbols: &symbols,
         faces: &faces,
         homes: &homes,
     };
+    let mut finished = BTreeMap::new();
     for (&id, f) in &graph.functions {
         if export.refused.contains_key(&id) {
             continue;
         }
         match surface::finish(id, &f.source, &world) {
-            Ok((signature, source, idioms)) => {
-                let (module, name) = &homes[&id];
-                let symbol = contracts.contains_key(&id);
-                export.functions.push(Clean {
-                    entry: id,
-                    name: name.clone(),
-                    signature,
-                    file: format!("{module}/{name}.rs"),
-                    source,
-                    adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
-                    idioms,
-                    placed: false,
-                    owner: String::new(),
-                });
-            }
+            Ok(f) => _ = finished.insert(id, f),
             Err(why) => {
                 export.refused.insert(id, why);
             }
         }
+    }
+    surface::spell(&mut finished, &homes, &fallback_inputs);
+    for (id, f) in finished {
+        let (module, name) = &homes[&id];
+        let (signature, source, idioms) = f.write(module);
+        let symbol = contracts.contains_key(&id);
+        export.functions.push(Clean {
+            entry: id,
+            name: name.clone(),
+            signature,
+            file: format!("{module}/{name}.rs"),
+            source,
+            adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
+            idioms,
+            placed: false,
+            owner: String::new(),
+        });
     }
     // A callee comes along only for an exported caller.
     let mut wanted = BTreeSet::new();

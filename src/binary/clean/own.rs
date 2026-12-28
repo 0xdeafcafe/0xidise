@@ -29,8 +29,6 @@ pub(super) struct Tables<'a> {
     pub inputs: &'a BTreeMap<(u32, String), String>,
     /// What a pointer to one of several types may lead to.
     pub variants: &'a BTreeMap<String, Vec<String>>,
-    /// Names for inputs that nothing in the code explains.
-    pub names: &'a BTreeMap<(u32, String), String>,
     /// Pointer fields that own a run-time buffer, and what it holds.
     pub buffers: &'a BTreeMap<(String, String), super::bind::Buffer>,
     /// Pointer fields that lead into the buffer of a field beside them.
@@ -65,6 +63,7 @@ pub(super) struct Tables<'a> {
     pub direct: super::virtuals::Direct,
     /// Name and type of every argument of the other methods.
     pub arguments: BTreeMap<(u32, String), Vec<(String, String)>>,
+    pub argument_names: BTreeMap<(u32, String), Vec<Option<String>>>,
 }
 
 /// The field that holds the virtual methods, in place of the table's address.
@@ -3081,6 +3080,8 @@ pub(super) struct Owned {
     pub block: Block,
     /// Owners first, then the other inputs: name, type.
     pub inputs: Vec<(String, String)>,
+    /// Lifted name of each input, indexed by its name before any words join.
+    pub lifted_inputs: BTreeMap<String, String>,
     /// Old input names for each parameter that now holds both words.
     pub wide_inputs: BTreeMap<String, [String; 2]>,
     /// How many of them are owners.
@@ -3126,6 +3127,7 @@ pub(super) fn group(
     symbols: &BTreeMap<String, u32>,
     functions: &mut BTreeMap<u32, syn::ItemFn>,
     results: &BTreeMap<u32, String>,
+    spelling: &super::names::Spelling,
 ) -> (Known, BTreeMap<u32, Result<Owned, String>>) {
     ready(functions, symbols);
     let (known, bound) = bind(tables, symbols, functions);
@@ -3180,6 +3182,7 @@ pub(super) fn group(
             id,
             super::words::Typed {
                 block: b.block,
+                owners: known.roots[&id].len(),
                 inputs,
                 types: b.types,
                 results,
@@ -3221,12 +3224,31 @@ pub(super) fn group(
         };
         Some((id, snake(ty)))
     });
-    super::names::choose(&mut typed, symbols, &answers.collect(), tables.names);
+    let lifted: BTreeMap<u32, Vec<String>> = typed
+        .iter()
+        .map(|(&id, f)| {
+            (
+                id,
+                f.inputs
+                    .iter()
+                    .skip(f.owners)
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    super::names::choose(
+        &mut typed,
+        |_| symbols,
+        &answers.collect(),
+        spelling,
+        &tables.argument_names,
+    );
     for (id, mut f) in typed {
         let mutable = f.inputs.iter().filter(|(_, t)| t.starts_with("&mut"));
         let mutable = mutable.map(|(n, _)| n.clone()).collect();
         super::names::inline(&mut f.block, &mutable);
-        super::names::renumber(&mut f);
+        super::names::renumber(&mut f, &spelling.reserved);
         let mut types = f.types.clone();
         types.extend(f.inputs.iter().cloned());
         super::surface::tidy(&mut f.block, &types);
@@ -3242,6 +3264,13 @@ pub(super) fn group(
             Ok(Owned {
                 block: f.block,
                 owners: known.roots[&id].len(),
+                lifted_inputs: f
+                    .inputs
+                    .iter()
+                    .skip(f.owners)
+                    .map(|(name, _)| name.clone())
+                    .zip(lifted[&id].iter().cloned())
+                    .collect(),
                 inputs: f.inputs,
                 wide_inputs: BTreeMap::new(),
                 answer: known.answers[&id].clone(),
@@ -3260,12 +3289,21 @@ pub(super) fn group(
 pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
     let of = |ty: &syn::Type| text(ty).replace(' ', "").replace("&mut", "&mut ");
     let f: syn::ItemFn = syn::parse_str(source).unwrap();
-    let inputs = f.sig.inputs.iter().map(|i| match i {
-        syn::FnArg::Typed(t) => (text(&t.pat), of(&t.ty)),
-        syn::FnArg::Receiver(_) => unreachable!(),
-    });
+    let inputs: Vec<_> = f
+        .sig
+        .inputs
+        .iter()
+        .map(|i| match i {
+            syn::FnArg::Typed(t) => (text(&t.pat), of(&t.ty)),
+            syn::FnArg::Receiver(_) => unreachable!(),
+        })
+        .collect();
     Owned {
-        inputs: inputs.collect(),
+        lifted_inputs: inputs
+            .iter()
+            .map(|(name, _)| (name.clone(), name.clone()))
+            .collect(),
+        inputs,
         wide_inputs: BTreeMap::new(),
         block: *f.block,
         owners: 0,

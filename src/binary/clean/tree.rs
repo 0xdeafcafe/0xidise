@@ -40,7 +40,7 @@ pub struct Bundle {
     pub name: String,
     /// What a function calls it.
     pub input: String,
-    /// Field and the input it stands for.
+    /// Field and the lifted input it stands for.
     pub fields: Vec<(String, String)>,
 }
 
@@ -488,7 +488,7 @@ pub(super) struct Placement<'a> {
     narrow: BTreeMap<u32, (String, String)>,
     /// Bundle type and the name and type of each field.
     bundles: BTreeMap<String, Vec<(String, String)>>,
-    constants: BTreeMap<String, String>,
+    constants: FlagConstants,
 }
 
 /// Drop the words of a name that its type or file already says.
@@ -516,7 +516,25 @@ pub(super) fn settle<'a>(
     symbols: &BTreeMap<String, u32>,
     homes: &BTreeMap<u32, (String, String)>,
     declared: &BTreeSet<&str>,
-) -> Placement<'a> {
+) -> Result<Placement<'a>, String> {
+    let lifted: BTreeSet<_> = group
+        .values()
+        .flat_map(|f| {
+            f.inputs[f.owners..]
+                .iter()
+                .flat_map(move |(name, _)| lifted_inputs(f, name))
+        })
+        .collect();
+    for b in &tree.bundles {
+        for (field, parameter) in &b.fields {
+            if !lifted.contains(parameter.as_str()) {
+                return Err(format!(
+                    "bundles.tsv row {}\t{}\t{field}\t{parameter}: no lifted input named {parameter}",
+                    b.name, b.input
+                ));
+            }
+        }
+    }
     let calls: BTreeMap<u32, BTreeSet<u32>> = (group.iter())
         .map(|(&id, f)| (id, callees(&f.block, symbols)))
         .collect();
@@ -782,7 +800,18 @@ pub(super) fn settle<'a>(
     let types: BTreeMap<u32, Vec<String>> = (group.iter())
         .map(|(&id, f)| (id, f.inputs.iter().map(|(_, ty)| ty.clone()).collect()))
         .collect();
-    let mut constants = BTreeMap::new();
+    let binding_names = group.values().flat_map(|f| {
+        super::names::all(&f.block)
+            .into_iter()
+            .chain(f.inputs.iter().map(|(name, _)| name.clone()))
+    });
+    let mut constants = FlagConstants {
+        taken: binding_names
+            .chain(declared.iter().map(|name| (*name).to_owned()))
+            .chain(placed.values().map(|p| p.place.name.clone()))
+            .collect(),
+        ..FlagConstants::default()
+    };
     for (id, f) in group.iter_mut() {
         let (to, own) = &paths[id];
         let mut put = Put {
@@ -796,7 +825,7 @@ pub(super) fn settle<'a>(
         };
         put.visit_block_mut(&mut f.block);
     }
-    Placement {
+    Ok(Placement {
         tree,
         closed,
         placed,
@@ -806,7 +835,17 @@ pub(super) fn settle<'a>(
         narrow,
         bundles: layouts,
         constants,
-    }
+    })
+}
+
+fn lifted_inputs<'a>(f: &'a Owned, name: &'a String) -> impl Iterator<Item = &'a str> {
+    let words = f
+        .wide_inputs
+        .get(name)
+        .map_or_else(|| std::slice::from_ref(name), |pair| &pair[..]);
+    words
+        .iter()
+        .filter_map(move |word| f.lifted_inputs.get(word).map(String::as_str))
 }
 
 /// Resolve the configured inputs to what the function now takes.
@@ -820,24 +859,18 @@ fn bind_bundle(f: &Owned, bundle: &Bundle) -> Option<(Bundle, Vec<(String, Strin
     for (field, parameter) in &bundle.fields {
         let (name, ty) = inputs
             .iter()
-            .find(|(name, _)| name == parameter)
-            .or_else(|| {
-                inputs.iter().find(|(name, _)| {
-                    f.wide_inputs
-                        .get(name)
-                        .is_some_and(|words| words.contains(parameter))
-                })
-            })?;
+            .find(|(name, _)| lifted_inputs(f, name).any(|lifted| lifted == parameter.as_str()))?;
         let mut field = field.clone();
         if let Some(words) = f.wide_inputs.get(name) {
             if bound.fields.iter().any(|(_, input)| input == name) {
                 continue;
             }
             let configured = |word: &str| {
+                let lifted = f.lifted_inputs.get(word)?;
                 bundle
                     .fields
                     .iter()
-                    .find(|(_, input)| input == word)
+                    .find(|(_, input)| input == lifted)
                     .map(|(field, _)| field.as_str())
             };
             if let (Some(low), Some(high)) = (configured(&words[0]), configured(&words[1])) {
@@ -845,11 +878,10 @@ fn bind_bundle(f: &Owned, bundle: &Bundle) -> Option<(Bundle, Vec<(String, Strin
                     .filter(|stem| syn::parse_str::<syn::Ident>(stem).is_ok())
                     .unwrap_or(name);
                 let taken = |field: &str| {
-                    bundle
-                        .fields
-                        .iter()
-                        .any(|(f, input)| f == field && !words.contains(input))
-                        || bound.fields.iter().any(|(f, _)| f == field)
+                    bundle.fields.iter().any(|(other, input)| {
+                        other == field
+                            && !lifted_inputs(f, name).any(|lifted| lifted == input.as_str())
+                    }) || bound.fields.iter().any(|(f, _)| f == field)
                 };
                 field = stem.to_owned();
                 let mut n = 2;
@@ -880,10 +912,28 @@ fn hides(block: &syn::Block, b: &Bundle) -> bool {
     !binds || block.stmts[at + 1..].iter().any(needed)
 }
 
+#[derive(Default)]
+struct FlagConstants {
+    names: BTreeMap<(String, String), String>,
+    taken: BTreeSet<String>,
+}
+
+impl FlagConstants {
+    fn zero(&mut self, parameter: &str, ty: &str) -> String {
+        let taken = &mut self.taken;
+        self.names
+            .entry((parameter.to_owned(), ty.to_owned()))
+            .or_insert_with(|| {
+                let stem = format!("NO_{}", parameter.to_uppercase());
+                super::names::free(&stem, taken, &BTreeSet::new())
+            })
+            .clone()
+    }
+}
+
 struct Put<'a> {
     types: &'a BTreeMap<u32, Vec<String>>,
-    /// Numbers that got a name: name, type.
-    constants: &'a mut BTreeMap<String, String>,
+    constants: &'a mut FlagConstants,
     symbols: &'a BTreeMap<String, u32>,
     placed: &'a BTreeMap<u32, Placed>,
     /// Owners among the inputs of each function.
@@ -907,9 +957,7 @@ impl VisitMut for Put<'_> {
                 self.visit_expr_mut(a);
                 // No flag at all reads better than a zero.
                 if placed.own[n].ends_with("flags") && number(a) == Some(0) {
-                    let name = format!("NO_{}", placed.own[n].to_uppercase());
-                    (self.constants).insert(name.clone(), self.types[&id][n].clone());
-                    return name;
+                    return self.constants.zero(&placed.own[n], &self.types[&id][n]);
                 }
                 text(a)
             });
@@ -995,7 +1043,7 @@ impl Placement<'_> {
             out.push_str("}\n\n");
             declarations.push(name, out);
         }
-        for (name, ty) in &self.constants {
+        for ((_, ty), name) in &self.constants.names {
             declarations.push(name, format!("pub const {name}: {ty} = 0;\n"));
         }
         declarations
@@ -1359,7 +1407,8 @@ mod tests {
             &BTreeMap::new(),
             &homes,
             &BTreeSet::new(),
-        );
+        )
+        .unwrap();
         let mut owners = Declarations::default();
         owners.push("Flue", "pub struct Flue { gas: [u8; }\n");
         owners.push("Hearth", "pub struct Hearth { flue: Flue }\n");
@@ -1449,6 +1498,10 @@ mod tests {
             );
             wide.wide_inputs
                 .insert("serial".into(), ["serial_low".into(), "serial_high".into()]);
+            wide.lifted_inputs.extend([
+                ("serial_low".into(), "serial_low".into()),
+                ("serial_high".into(), "serial_high".into()),
+            ]);
             let narrow = example(
                 &format!("fn mask({word}: u32, tag: u32) {{ mask_it({word}, tag); }}"),
                 &[],
@@ -1475,7 +1528,8 @@ mod tests {
                 &symbols,
                 &homes,
                 &BTreeSet::new(),
-            );
+            )
+            .unwrap();
             let body = |id| text(&group[&id].block).replace(' ', "");
             assert_eq!(body(1), "{use_it(serial.item,serial.tag);}");
             assert_eq!(body(3), "{select(Filter2{item:serial,tag});}");
@@ -1494,9 +1548,11 @@ mod tests {
         let mut f = example("fn select(serial: u64) { use_it(serial); }", &[]);
         f.wide_inputs
             .insert("serial".into(), ["lo".into(), "hi".into()]);
+        f.lifted_inputs
+            .extend([("lo".into(), "arg_1".into()), ("hi".into(), "arg_2".into())]);
         let halves: [(String, String); 2] = [
-            ("ticket_low".into(), "lo".into()),
-            ("ticket_high".into(), "hi".into()),
+            ("ticket_low".into(), "arg_1".into()),
+            ("ticket_high".into(), "arg_2".into()),
         ];
         for fields in [halves.clone(), [halves[1].clone(), halves[0].clone()]] {
             let bundle = Bundle {
@@ -1540,7 +1596,8 @@ mod tests {
             &symbols,
             &homes,
             &BTreeSet::new(),
-        );
+        )
+        .unwrap();
         (group, placement)
     }
 
@@ -1585,7 +1642,10 @@ mod tests {
         tree.bundles = vec![Bundle {
             name: "Layers".into(),
             input: "levels".into(),
-            fields: vec![("all".into(), "a".into()), ("more".into(), "b".into())],
+            fields: vec![
+                ("all".into(), "arg_1".into()),
+                ("more".into(), "arg_3".into()),
+            ],
         }];
         let symbols = [
             ("put".to_owned(), 1),
@@ -1602,6 +1662,13 @@ mod tests {
             (3, example(g, &[])),
         ]
         .into();
+        for id in [1, 2] {
+            group
+                .get_mut(&id)
+                .unwrap()
+                .lifted_inputs
+                .extend([("a".into(), "arg_1".into()), ("b".into(), "arg_3".into())]);
+        }
         let homes = [1, 2, 3]
             .map(|id| (id, ("m".to_owned(), format!("f{id}"))))
             .into();
@@ -1613,7 +1680,8 @@ mod tests {
             &symbols,
             &homes,
             &BTreeSet::new(),
-        );
+        )
+        .unwrap();
         let body = |id: u32| text(&group[&id].block).replace(' ', "");
         assert_eq!(body(1), "{h(levels.all|levels.more,k);}");
         assert!(body(2).contains("(levels,1,NO_DRAW_FLAGS)"), "{}", body(2));
@@ -1630,6 +1698,84 @@ mod tests {
         assert!(
             declared.contains("pub const NO_DRAW_FLAGS: u8 = 0;"),
             "{declared}"
+        );
+    }
+
+    #[test]
+    fn a_bundle_row_must_name_a_lifted_input() {
+        let tree = Tree {
+            bundles: vec![Bundle {
+                name: "Filter".into(),
+                input: "selection".into(),
+                fields: vec![("limit".into(), "missing".into())],
+            }],
+            ..Tree::default()
+        };
+        let mut group: BTreeMap<_, _> = [(1, example("fn select(missing: u32) {}", &[]))].into();
+        group
+            .get_mut(&1)
+            .unwrap()
+            .lifted_inputs
+            .insert("missing".into(), "arg_1".into());
+        let why = settle(
+            &tree,
+            &Closed::default(),
+            &mut group,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            why.contains("bundles.tsv row Filter\tselection\tlimit\tmissing"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn equal_flag_names_of_distinct_types_get_distinct_constants() {
+        let mut group = [
+            (1, example("fn first(draw_flags: u8) {}", &[])),
+            (2, example("fn second(draw_flags: u16) {}", &[])),
+            (
+                3,
+                example("fn call() { first(0); second(0); first(0); }", &[]),
+            ),
+        ]
+        .into();
+        let symbols = [
+            ("first".into(), 1),
+            ("second".into(), 2),
+            ("call".into(), 3),
+        ]
+        .into();
+        let homes = [(1, "first"), (2, "second"), (3, "call")]
+            .map(|(id, name)| (id, ("draw".into(), name.into())))
+            .into();
+        let tree = Tree::default();
+        let closed = Closed::default();
+        let placed = settle(
+            &tree,
+            &closed,
+            &mut group,
+            &symbols,
+            &homes,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let declarations = placed.declare().source();
+        assert!(
+            declarations.contains("pub const NO_DRAW_FLAGS: u8 = 0;"),
+            "{declarations}"
+        );
+        assert!(
+            declarations.contains("pub const NO_DRAW_FLAGS_2: u16 = 0;"),
+            "{declarations}"
+        );
+        assert_eq!(
+            text(&group[&3].block).replace(' ', ""),
+            "{first(NO_DRAW_FLAGS);second(NO_DRAW_FLAGS_2);first(NO_DRAW_FLAGS);}",
         );
     }
 
