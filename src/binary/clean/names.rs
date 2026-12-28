@@ -138,6 +138,13 @@ impl<'a> Visit<'a> for Find<'_> {
     }
     fn visit_expr_assign(&mut self, a: &'a syn::ExprAssign) {
         syn::visit::visit_expr_assign(self, a);
+        if let Some((value, high)) = half(a)
+            && let (Some(x), Some(f)) = (path_name(value), field(&a.left))
+        {
+            let part = if high { "high" } else { "low" };
+            self.to.entry(x).or_insert(format!("{f}_{part}"));
+            return;
+        }
         let mut value = bare(&a.right);
         while let Expr::Cast(c) = value {
             value = bare(&c.expr);
@@ -639,4 +646,38 @@ pub(super) fn updates(b: &mut Block) {
         }
     }
     Update.visit_block_mut(b);
+}
+
+/// `place = place & mask | u64::from(value)` or the same with the value moved
+/// up 32 bits: the value, and whether it is the high half of the place.
+pub(super) fn half(a: &syn::ExprAssign) -> Option<(&Expr, bool)> {
+    let Expr::Binary(or) = bare(&a.right) else {
+        return None;
+    };
+    let Expr::Binary(and) = bare(&or.left) else {
+        return None;
+    };
+    let kept = matches!(or.op, syn::BinOp::BitOr(_)) && matches!(and.op, syn::BinOp::BitAnd(_));
+    if !kept || text(&and.left) != text(&a.left) {
+        return None;
+    }
+    let wide = |e: &Expr| match bare(e) {
+        Expr::Call(c) if text(&c.func) == "u64 :: from" && c.args.len() == 1 => true,
+        _ => false,
+    };
+    fn inner(e: &Expr) -> Option<&Expr> {
+        let Expr::Call(c) = bare(e) else { return None };
+        c.args.first()
+    }
+    match (number(&and.right)?, bare(&or.right)) {
+        (0xFFFF_FFFF_0000_0000, e) if wide(e) => Some((inner(e)?, false)),
+        (0xFFFF_FFFF, Expr::Binary(up))
+            if matches!(up.op, syn::BinOp::Shl(_))
+                && number(&up.right) == Some(32)
+                && wide(&up.left) =>
+        {
+            Some((inner(&up.left)?, true))
+        }
+        _ => None,
+    }
 }

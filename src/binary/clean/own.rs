@@ -251,6 +251,14 @@ impl Place {
         let Some((shift, width)) = self.part else {
             return word(path, &self.rust);
         };
+        if width == 4 {
+            // Half of a number of 64 bits.
+            let shift: Expr = syn::parse_str(&format!("{shift}u32")).unwrap();
+            return match shift_is_zero(&shift) {
+                true => parse_quote!(#path as u32),
+                false => parse_quote!((#path >> #shift) as u32),
+            };
+        }
         let ty = ident(if width == 1 { "u8" } else { "u16" });
         if shift == 0 {
             return parse_quote!(u32::from(#path as #ty));
@@ -259,6 +267,10 @@ impl Place {
         // Its sign goes with the bits above it.
         parse_quote!(u32::from((#path >> #shift) as #ty))
     }
+}
+
+fn shift_is_zero(e: &Expr) -> bool {
+    number(e) == Some(0)
 }
 
 pub(super) struct Walk<'a> {
@@ -824,7 +836,8 @@ impl<'a> Walk<'a> {
                     }
                     let whole = at == 0 && size == width;
                     let part = size.zip(width).filter(|(size, width)| {
-                        let plain = matches!(rust.as_str(), "u16" | "i16" | "u32" | "i32");
+                        let plain = matches!(rust.as_str(), "u16" | "i16" | "u32" | "i32")
+                            || rust == "u64" && *width == 4 && at % 4 == 0;
                         let led = from.as_ref();
                         plain
                             && !whole
@@ -2057,6 +2070,18 @@ impl<'a> Walk<'a> {
                         self.fail(format!("gives {} another owner", text(&place.path)));
                     }
                     return Vec::new();
+                }
+                if let Some((shift, 4)) = place.part
+                    && place.rust == "u64"
+                {
+                    // One half of a number of 64 bits; the other half stays.
+                    self.touch(&place.root, true);
+                    let value = typed(self.expr((*value).clone()), "u32");
+                    let path = &place.path;
+                    return vec![match shift {
+                        0 => parse_quote!(#path = #path & 0xFFFF_FFFF_0000_0000u64 | u64::from(#value);),
+                        _ => parse_quote!(#path = #path & 0xFFFF_FFFFu64 | u64::from(#value) << 32;),
+                    }];
                 }
                 if place.part.is_some() {
                     self.fail(format!("changes part of {}", text(&place.path)));

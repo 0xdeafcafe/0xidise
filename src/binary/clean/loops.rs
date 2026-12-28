@@ -50,6 +50,7 @@ impl VisitMut for Pass<'_> {
     fn visit_block_mut(&mut self, b: &mut Block) {
         visit_mut::visit_block_mut(self, b);
         decided(b);
+        joined(b);
         let mut at = 0;
         while at < b.stmts.len() {
             if let Some((from, new)) = self.counted(&b.stmts, at) {
@@ -94,6 +95,37 @@ fn decided(b: &mut Block) {
         let count = side.len();
         b.stmts.splice(at..=at, side);
         at += count;
+    }
+}
+
+/// Two stores of the halves of one number of 64 bits, as one store of it.
+fn joined(b: &mut Block) {
+    let store = |s: &Stmt| match s {
+        Stmt::Expr(Expr::Assign(a), Some(_)) => {
+            let (value, high) = super::names::half(a)?;
+            Some((text(&a.left), a.left.clone(), value.clone(), high))
+        }
+        _ => None,
+    };
+    let mut at = 0;
+    while at < b.stmts.len() {
+        let Some((place, left, low, false)) = store(&b.stmts[at]) else {
+            at += 1;
+            continue;
+        };
+        // What lies between must not see the place half written.
+        let other = (at + 1..b.stmts.len()).find(|&n| {
+            !matches!(&b.stmts[n], Stmt::Expr(Expr::Assign(_), Some(_))) || text(&b.stmts[n]).contains(&place)
+        });
+        if let Some(n) = other
+            && let Some((second, _, high, true)) = store(&b.stmts[n])
+            && second == place
+        {
+            b.stmts[n] = parse_quote!(#left = u64::from(#low) | u64::from(#high) << 32;);
+            b.stmts.remove(at);
+        } else {
+            at += 1;
+        }
     }
 }
 

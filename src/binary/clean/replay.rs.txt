@@ -324,6 +324,11 @@ macro_rules! words {
     })* };
 }
 words!(u8 i8 u16 i16 u32 i32);
+impl Layout for u64 {
+    const SIZE: u32 = 8;
+    fn random(r: &mut Rng) -> Self { u64::from(u32::random(r)) | u64::from(u32::random(r)) << 32 }
+    fn store(&self, m: &mut Mem, at: u32) { (*self as u32).store(m, at); ((*self >> 32) as u32).store(m, at + 4); }
+}
 impl Layout for bool {
     const SIZE: u32 = 1;
     fn random(r: &mut Rng) -> Self { r.leaf(); r.below(2) != 0 }
