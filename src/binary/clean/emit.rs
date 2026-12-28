@@ -1251,6 +1251,7 @@ impl Emit<'_> {
                     super::options::Options::read(was, raw_first)
                 )
             }
+            Answer::Word if f.results[0] == "f32" => format!("{raw_first} == {first}.to_bits()"),
             // Callers read no more than this type of it.
             Answer::Word => format!("{raw_first} as {} == {first}", f.results[0]),
             Answer::Index {
@@ -1467,6 +1468,8 @@ impl From<TargetError> for () {
 
 "#,
     include_str!("../../ir/float32.rs"),
+    "\n",
+    include_str!("../../ir/extended.rs"),
     "\n",
     include_str!("../../ir/division.rs"),
     "\n"

@@ -16,6 +16,11 @@ impl Float32 {
         }
     }
 
+    /// The bits after a load onto the x87 stack and a store.
+    pub fn quiet(bits: u32) -> u32 {
+        Self::result(f32::from_bits(bits), bits, bits)
+    }
+
     /// Left fold in guest lane order. Starting at zero would lose negative zero.
     pub fn dot<const N: usize>(a: [u32; N], b: [u32; N]) -> u32 {
         assert!(N > 0);

@@ -50,6 +50,9 @@ pub(super) struct Batch {
     pub tolerant: bool,
     /// The size of what an input points to, where a table says so.
     pub extents: super::frames::Extents,
+    /// Functions that return a float. ST(0) stays a result of theirs, whether
+    /// or not a caller reads it.
+    pub floats: BTreeSet<u32>,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -1180,7 +1183,9 @@ pub(super) fn drop_results(
         let all = pinned.contains(&id) || !closed && batch.outside.contains(&id);
         let odd = fixed.contains(&id) || super::frames::results(&f.body) != Some(names.len() + 1);
         let mut flags = vec![true];
-        flags.extend((names.iter()).map(|name| odd || (all || !plain(name)) && !same(name)));
+        let float = |name: &str| name == "st0" && batch.floats.contains(&id);
+        let keeps = |name: &str| all || !plain(name) || float(name);
+        flags.extend((names.iter()).map(|name| odd || keeps(name) && !same(name)));
         keep.insert(id, flags);
     }
     loop {

@@ -52,7 +52,8 @@ pub trait Memory {
     fn write(&mut self, address: u32, width: u8, value: u32) -> Result<(), ()>;
 
     /// Run the function at an address. It fills `results`. The arguments are
-    /// the ones that the lifted code of that function takes, in its order.
+    /// the ones that the lifted code of that function takes, in its order, and
+    /// so are the results. A float that it returns comes first, as its bits.
     fn call(
         &mut self,
         kind: Transfer,

@@ -84,6 +84,8 @@ const MAKE: u32 = 0xa000_0000;
 const ANSWER: u32 = 0xc000_0000;
 /// The first of eight made-up functions that such a field can hold.
 const HELD: u32 = 0x0cb0_0000;
+// Each access is told by its address, so these ranges must not meet.
+const _: () = assert!(HEAP + HEAP_SIZE <= ARGUMENT && ANSWER + 0x1fff_ffff < LOCALS && LOCALS < MARK);
 
 /// What an import answers: the same on both sides for the same call, and
 /// often one of the few values that code tests a status for.
@@ -554,6 +556,21 @@ impl Layout for u64 {
     const SIZE: u32 = 8;
     fn random(r: &mut Rng) -> Self { u64::from(u32::random(r)) | u64::from(u32::random(r)) << 32 }
     fn store(&self, m: &mut Mem, at: u32) { (*self as u32).store(m, at); ((*self >> 32) as u32).store(m, at + 4); }
+}
+impl Layout for i64 {
+    const SIZE: u32 = 8;
+    fn random(r: &mut Rng) -> Self { u64::random(r) as i64 }
+    fn store(&self, m: &mut Mem, at: u32) { (*self as u64).store(m, at) }
+}
+impl Layout for f64 {
+    const SIZE: u32 = 8;
+    // Now and then a number that no `f32` holds.
+    fn random(r: &mut Rng) -> Self {
+        if r.below(4) == 0 { return f64::from_bits(u64::random(r)) }
+        r.leaf(); r.leaf();
+        f64::from(r.float())
+    }
+    fn store(&self, m: &mut Mem, at: u32) { self.to_bits().store(m, at) }
 }
 impl Layout for bool {
     const SIZE: u32 = 1;

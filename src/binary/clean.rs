@@ -21,6 +21,7 @@ mod kinds;
 pub mod layout;
 mod locals;
 mod loops;
+mod machine;
 mod names;
 mod options;
 mod own;
@@ -29,12 +30,14 @@ pub mod pass;
 mod prepare;
 mod read;
 mod runs;
+mod singles;
 mod states;
 mod surface;
 pub mod survey;
 mod tidy;
 mod total;
 pub mod tree;
+mod walk;
 pub mod whole;
 mod words;
 use super::image::Image;
@@ -422,6 +425,24 @@ fn narrow(ops: &mut Vec<Op>, slots: &mut usize, v: Value, kind: Scalar) -> Value
     }
 }
 
+/// The bits that callers may read of each result of a function. Without a
+/// declared result nothing says that some are left over.
+fn read_of(result: Option<Scalar>, extra: &[&str]) -> Vec<u64> {
+    let Some(result) = result else {
+        return Vec::new();
+    };
+    let first = match result {
+        Scalar::Unit => 0,
+        Scalar::Bool => 0xff,
+        Scalar::Integer { bits, .. } => u64::MAX >> (64 - u32::from(bits)),
+        Scalar::Float => u64::MAX,
+    };
+    // The rest go with the interface, or refuse the caller that reads one.
+    let kept = |name: &str| name.starts_with("out_") || name == "edx" && result.words() == 2;
+    let extra = extra.iter().map(|n| if kept(n) { u64::MAX } else { 0 });
+    std::iter::once(first).chain(extra).collect()
+}
+
 fn narrow_result(b: &mut Block, slots: usize, kind: Scalar) {
     let mut work = vec![(b, slots)];
     while let Some((b, mut slots)) = work.pop() {
@@ -590,6 +611,10 @@ fn interface(
     let uses = ir::checked_inputs(f, None).map_err(|e| e.to_string())?;
     if uses[4] != 0 {
         return Err("uses the stack pointer".into());
+    }
+    let mut wide = f.inputs.iter().zip(&uses);
+    if wide.any(|((_, ty), uses)| *ty == Type::F80 && *uses != 0) {
+        return Err("takes a floating-point value on the x87 stack".into());
     }
     let used = |name: &str| {
         let at = f.inputs.iter().position(|(n, _)| n == name);
@@ -1032,12 +1057,20 @@ fn run(
             .flatten()
             .is_some_and(|result| result.words() == 2)
     }));
+    // The one register that tells what such a function returns, also where only
+    // code that is not converted calls it.
+    if binding.is_some() {
+        let floats = tree.iter().copied();
+        let floats = floats.filter(|id| declared(id) == Some(Some(Scalar::Float)));
+        batch.floats = floats.collect();
+    }
     let mut passed = Passed::new();
     if let Some(binding) = binding {
         // Callers outside the tree would still expect today's interface.
         batch.functions.retain(|id, _| tree.contains(id));
         let constants = fixed::Fixed::new(&image, &discovery);
         for f in batch.functions.values_mut() {
+            machine::plain(f);
             constants.fold(f);
         }
         let directs: methods::Directs = batch
@@ -1130,6 +1163,32 @@ fn run(
         calls::recover_frames(&mut batch, profile, &pinned, true)?;
     }
     calls::recover_frames(&mut batch, profile, &pinned, binding.is_some())?;
+    let mut singles = singles::Singles::new();
+    if binding.is_some() {
+        let calls::Batch {
+            functions,
+            extra_registers,
+            failed,
+            ..
+        } = &mut batch;
+        singles = singles::settle(functions, extra_registers, |id| {
+            let fixed = shared.contains(&id) || blocks.contains(&id) || failed.contains_key(&id);
+            match declared(&id) {
+                _ if fixed => None,
+                Some(Some(Scalar::Float)) => Some(true),
+                None => Some(false),
+                Some(_) => None,
+            }
+        });
+    }
+    // The original returns one through a pointer that its caller passes, and
+    // hands that pointer back. The code shows both.
+    let record = |id: &u32| {
+        let contract = signatures.as_ref().and_then(|t| t.contracts.get(id));
+        binding.is_some() && contract.is_some_and(|c| matches!(c.result, Shape::Record(_)))
+    };
+    // The bits that finished functions read of their inputs.
+    let mut reads = BTreeMap::<u32, Vec<u64>>::new();
     let mut helpers = helpers;
 
     let mut order = regions::callee_first(&batch.functions);
@@ -1151,7 +1210,11 @@ fn run(
             .map_or(&[][..], Vec::as_slice);
         // Without a reader the high half may never have been lifted.
         let known = helpers.remove(&id).filter(|_| extra.contains(&"edx"));
-        let returns = declared(&id);
+        let returns = match declared(&id) {
+            _ if singles.contains_key(&id) => Some(Some(Scalar::Float)),
+            _ if record(&id) => None,
+            returns => returns,
+        };
         let made = (|| {
             if let Some(why) = batch.failed.get(&id) {
                 return Err(why.clone());
@@ -1159,10 +1222,21 @@ fn run(
             if shared.contains(&id) || blocks.contains(&id) {
                 return Err("runs in its caller's frame".to_owned());
             }
-            if returns.is_some_and(|r| r.is_none_or(|r| r == Scalar::Float)) {
-                return Err("returns a floating-point value or a record".into());
+            match returns {
+                Some(None | Some(Scalar::Float)) if binding.is_none() => {
+                    return Err("returns a floating-point value or a record".into());
+                }
+                Some(None) => return Err("returns a floating-point value of 64 bits".into()),
+                Some(Some(Scalar::Float)) if !singles.contains_key(&id) => {
+                    let why = "returns a floating-point value that may not fit its type";
+                    return Err(why.into());
+                }
+                _ => {}
             }
             forget_pointer(&mut f.body);
+            if binding.is_some() {
+                machine::settle(&mut f, &read_of(returns.flatten(), extra), &reads);
+            }
             if let Some(why) = obstacle(&f, &done, &export.refused, binding.is_some()) {
                 return Err(why);
             }
@@ -1211,6 +1285,7 @@ fn run(
                     (f, held) = (new, locals);
                 }
                 let contract = contracts.get(&id).map(|c| &**c);
+                let contract = contract.filter(|_| !record(&id));
                 // What it writes through a pointer comes back beside these.
                 let own: Vec<_> = extra
                     .iter()
@@ -1249,6 +1324,9 @@ fn run(
         })();
         match made {
             Ok(face) => {
+                if binding.is_some() {
+                    reads.insert(id, machine::inputs(&f, &reads));
+                }
                 faces.insert(id, face);
                 if binding.is_some() {
                     let callee = locals::Callee::new(id, &f, &callees, &batch.extents);
@@ -1375,11 +1453,12 @@ fn run(
             why.is_none_or(|w| w.starts_with("reads a register"))
         });
         let sources = sources.map(|(&id, f)| (id, f.source.clone())).collect();
-        let results = (done.keys())
+        let mut results: BTreeMap<u32, String> = (done.keys())
             .filter_map(|id| Some((*id, declared(id)??)))
             .filter(|(_, result)| matches!(result, Scalar::Integer { bits: ..=32, .. }))
             .map(|(id, result)| (id, result.rust()))
             .collect();
+        results.extend(singles.keys().map(|&id| (id, Scalar::Float.rust())));
         let written = group::group(
             binding,
             &closed,

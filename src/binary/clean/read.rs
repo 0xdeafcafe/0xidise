@@ -368,7 +368,10 @@ fn pure(e: &Expr) -> bool {
                 }
                 Expr::Call(c) => {
                     let name = text(&c.func).replace(' ', "");
-                    self.0 |= !(name.ends_with("::from") || name.ends_with("::from_bits"));
+                    let value = ["Float32::", "Extended::from_", "f64::to_bits"];
+                    self.0 |= !(name.ends_with("::from")
+                        || name.ends_with("::from_bits")
+                        || value.iter().any(|v| name.starts_with(v)));
                 }
                 // Those of a program object take arguments.
                 Expr::MethodCall(m) => {

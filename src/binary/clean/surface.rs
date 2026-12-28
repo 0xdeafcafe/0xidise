@@ -135,6 +135,19 @@ pub(super) fn type_of(e: &Expr, types: &BTreeMap<String, String>) -> Option<Stri
                 Some("u32".into())
             } else if name == "is_some" || name == "is_none" {
                 Some("bool".into())
+            } else if [
+                "to_f32",
+                "relation",
+                "trunc_i32",
+                "round_i32",
+                "sign_exponent",
+            ]
+            .contains(&name.as_str())
+            {
+                // What leaves an `Extended` is words.
+                Some("u32".into())
+            } else if ["to_f64", "trunc_i64", "round_i64", "significand"].contains(&name.as_str()) {
+                Some("u64".into())
             } else if name == "unwrap_or"
                 && let Expr::MethodCall(inner) = bare(&m.receiver)
                 && inner.method.to_string().starts_with("checked_sh")
@@ -148,6 +161,12 @@ pub(super) fn type_of(e: &Expr, types: &BTreeMap<String, String>) -> Option<Stri
         }
         Expr::Call(c) => {
             let text = c.func.to_token_stream().to_string().replace(' ', "");
+            if text.starts_with("Float32::") {
+                return Some("u32".into());
+            }
+            if text == "f64::to_bits" {
+                return Some("u64".into());
+            }
             text.strip_suffix("::from").map(str::to_owned)
         }
         _ => None,

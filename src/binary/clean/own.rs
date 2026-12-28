@@ -365,6 +365,11 @@ impl Place {
         };
         if width == 4 {
             // Half of a number of 64 bits.
+            let path: Expr = match self.rust.as_str() {
+                "f64" => parse_quote!(f64::to_bits(#path)),
+                "i64" => parse_quote!((#path as u64)),
+                _ => path.clone(),
+            };
             let shift: Expr = syn::parse_str(&format!("{shift}u32")).unwrap();
             return match shift_is_zero(&shift) {
                 true => parse_quote!(#path as u32),
@@ -1149,7 +1154,9 @@ impl<'a> Walk<'a> {
                     let whole = at == 0 && size == width;
                     let part = size.zip(width).filter(|(size, width)| {
                         let plain = matches!(rust.as_str(), "u16" | "i16" | "u32" | "i32")
-                            || rust == "u64" && *width == 4 && at % 4 == 0;
+                            || matches!(rust.as_str(), "u64" | "i64" | "f64")
+                                && *width == 4
+                                && at % 4 == 0;
                         let led = from.as_ref();
                         plain
                             && !whole
@@ -2627,15 +2634,25 @@ impl<'a> Walk<'a> {
                     return Vec::new();
                 }
                 if let Some((shift, 4)) = place.part
-                    && place.rust == "u64"
+                    && matches!(place.rust.as_str(), "u64" | "i64" | "f64")
                 {
                     // One half of a number of 64 bits; the other half stays.
                     self.touch(&place.root, true);
                     let value = typed(self.expr((*value).clone()), "u32");
                     let path = &place.path;
-                    return vec![match shift {
-                        0 => parse_quote!(#path = #path & 0xFFFF_FFFF_0000_0000u64 | u64::from(#value);),
-                        _ => parse_quote!(#path = #path & 0xFFFF_FFFFu64 | u64::from(#value) << 32;),
+                    let old: Expr = match place.rust.as_str() {
+                        "f64" => parse_quote!(f64::to_bits(#path)),
+                        "i64" => parse_quote!((#path as u64)),
+                        _ => path.clone(),
+                    };
+                    let new: Expr = match shift {
+                        0 => parse_quote!(#old & 0xFFFF_FFFF_0000_0000u64 | u64::from(#value)),
+                        _ => parse_quote!(#old & 0xFFFF_FFFFu64 | u64::from(#value) << 32),
+                    };
+                    return vec![match place.rust.as_str() {
+                        "f64" => parse_quote!(#path = f64::from_bits(#new);),
+                        "i64" => parse_quote!(#path = (#new) as i64;),
+                        _ => parse_quote!(#path = #new;),
                     }];
                 }
                 if place.part.is_some() {
@@ -2667,6 +2684,24 @@ impl<'a> Walk<'a> {
 fn ident_expr(name: &str) -> Expr {
     let x = ident(name);
     parse_quote!(#x)
+}
+
+/// The word in `Extended::from_f32(word).quiet().to_f32()`. The last step makes
+/// a signalling NaN quiet as well.
+fn moved(e: &Expr) -> Option<&Expr> {
+    let Expr::MethodCall(m) = e else { return None };
+    let mut from = bare(&m.receiver);
+    if m.method != "to_f32" {
+        return None;
+    }
+    while let Expr::MethodCall(m) = from
+        && m.method == "quiet"
+    {
+        from = bare(&m.receiver);
+    }
+    let Expr::Call(c) = from else { return None };
+    let load = text(&c.func).replace(' ', "") == "Extended::from_f32";
+    c.args.first().filter(|_| load)
 }
 
 /// Reads and arithmetic inside an expression.
@@ -2730,6 +2765,13 @@ impl VisitMut for Words<'_, '_> {
             }
             return;
         }
+        if let Some(from) = moved(e) {
+            // Loaded onto the x87 stack and stored again.
+            let mut from = from.clone();
+            self.visit_expr_mut(&mut from);
+            *e = parse_quote!(Float32::quiet(#from));
+            return;
+        }
         if let Expr::Call(c) = e {
             // SSE arithmetic on words that hold floats.
             let name = text(&c.func).replace(' ', "");
@@ -2745,9 +2787,6 @@ impl VisitMut for Words<'_, '_> {
                 let (a, b) = (&c.args[0], &c.args[1]);
                 *e = parse_quote!((f32::from_bits(#a) #op f32::from_bits(#b)).to_bits());
                 return;
-            }
-            if name.starts_with("Float32") {
-                self.0.fail(format!("needs {name}"));
             }
         }
         if let Expr::Try(_) = e {
@@ -2882,11 +2921,13 @@ fn ready(functions: &mut BTreeMap<u32, syn::ItemFn>, symbols: &BTreeMap<String, 
     }
 }
 
-/// Bind a closed group and give every word its type.
+/// Bind a closed group and give every word its type. `results` has the declared
+/// type of some results.
 pub(super) fn group(
     tables: &Tables<'_>,
     symbols: &BTreeMap<String, u32>,
     functions: &mut BTreeMap<u32, syn::ItemFn>,
+    results: &BTreeMap<u32, String>,
 ) -> (Known, BTreeMap<u32, Result<Owned, String>>) {
     ready(functions, symbols);
     let (known, bound) = bind(tables, symbols, functions);
@@ -2956,6 +2997,9 @@ pub(super) fn group(
         }
     };
     peek("typed", &typed);
+    let floats = results.iter().filter(|(_, ty)| *ty == "f32");
+    let floats = floats.filter(|(id, _)| known.answers.get(id) == Some(&Answer::Word));
+    super::words::floats(&mut typed, symbols, &floats.map(|(&id, _)| id).collect());
     super::words::settle(&mut typed, symbols, super::surface::tidy);
     peek("settle", &typed);
     for f in typed.values_mut() {
@@ -3283,7 +3327,8 @@ Door\t12\tclose\t0\t
         // A call through its field has no place in the replay.
         let mut b = binding(FIELDS, NO_METHODS, &[]);
         b.inputs.insert((2, "x".into()), "Door".into());
-        let row = "owner\tfield\tname\targuments\tconvention\tresult\nDoor\tstate\ttold\t0\tcdecl\t\n";
+        let row =
+            "owner\tfield\tname\targuments\tconvention\tresult\nDoor\tstate\ttold\t0\tcdecl\t\n";
         b.callbacks = Callbacks::from_tsv(row, &b.owners, &[]).unwrap();
         let why = with_local(&b, 8, &[]).remove(0).unwrap_err();
         assert!(why.contains("holds a function"), "{why}");
@@ -3310,5 +3355,42 @@ Door\t12\tclose\t0\t
         assert!(out.contains("impl Door {"), "{out}");
         assert!(out.contains("gap_8: [0; 56],"), "{out}");
         assert!(syn::parse_file(&out).is_ok(), "{out}");
+    }
+
+    #[test]
+    fn half_of_a_number_of_64_bits_keeps_the_other_half() {
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Hall\twide\t0\t8\tf64\t\tt
+Hall\tlong\t8\t8\ti64\t\tt
+";
+        let b = binding(fields, METHODS, &[("x", "Hall")]);
+        let body = "memory.write(x, 4u32, n)?;
+            let v = memory.read(x.wrapping_add(4u32), 4u32)?;
+            memory.write(x.wrapping_add(12u32), 4u32, v)?;
+            Ok(0u32)";
+        let out = bound(&b, body).unwrap();
+        for part in [
+            "x.wide=f64::from_bits(f64::to_bits(x.wide)&0xFFFF_FFFF_0000_0000u64|",
+            "f64::to_bits(x.wide)>>32u32",
+            "x.long=((x.longasu64)&0xFFFF_FFFFu64|",
+        ] {
+            assert!(out.contains(part), "{part} in {out}");
+        }
+        // Across the two halves.
+        let body = "let v = memory.read(x.wrapping_add(2u32), 4u32)?; Ok(v)";
+        assert!(bound(&b, body).is_err());
+    }
+
+    #[test]
+    fn a_word_through_the_x87_stack_is_a_quiet_word() {
+        let b = binding(FIELDS, METHODS, &[]);
+        let ok = |value: &str| bound(&b, &format!("Ok({value})")).unwrap();
+        let out = ok("Extended::from_f32(n).quiet().to_f32()");
+        assert!(out.contains("Float32::quiet(n)"), "{out}");
+        // Arithmetic in between stays as it is.
+        let out = ok("Extended::from_f32(n).plus(Extended::from_f32(x)).to_f32()");
+        assert!(out.contains(".plus(") && !out.contains("Float32"), "{out}");
+        let out = ok("Float32::trunc_i32(n)");
+        assert!(out.contains("Float32::trunc_i32(n)"), "{out}");
     }
 }

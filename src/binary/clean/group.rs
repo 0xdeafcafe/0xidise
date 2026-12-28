@@ -100,8 +100,8 @@ fn started(f: &syn::ItemFn, locals: &[Local]) -> syn::ItemFn {
 }
 
 /// `sources` holds the lifted function of each entry, `homes` its module and
-/// name. `program` has the names of all functions, `results` the declared integers
-/// and `locals` what each function passes from its frame.
+/// name. `program` has the names of all functions, `results` the declared
+/// integers and floats, and `locals` what each function passes from its frame.
 pub(super) fn group(
     binding: &Binding,
     closed: &Closed,
@@ -131,7 +131,7 @@ pub(super) fn group(
         locals: locals.clone(),
         ..tables(binding, closed)?
     };
-    let (known, bound) = own::group(&tables, &symbols, &mut functions);
+    let (known, bound) = own::group(&tables, &symbols, &mut functions, results);
     let mut good = BTreeMap::new();
     for (id, result) in bound {
         match result {
@@ -262,6 +262,11 @@ pub(super) fn group(
     let mut owners = emit.owners(good.values().any(|f| f.stops));
     if !sums.is_empty() {
         owners.push_str(floats::DECLARED);
+    }
+    for (name, source) in floats::ORIGINAL {
+        if good.values().any(|f| flow::names(&f.block, name)) {
+            _ = writeln!(owners, "\n{source}");
+        }
     }
     owners.push_str(&states.declare());
     owners.push_str(&closed.declare());

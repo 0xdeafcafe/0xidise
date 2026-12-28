@@ -917,3 +917,137 @@ fn a_call_through_a_table_in_memory_passes_the_index() {
     let why = &export.refused[&0x10a0];
     assert!(why.contains("calls through a pointer"), "{why}");
 }
+
+/// Exports the function at 0x1000, with three floats and a word as globals.
+fn machine(code: &[u8], signature: Option<&str>) -> Export {
+    let image = image(&[(0, code)]);
+    let globals = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource
+00460000\t4\tPanel\tdepth\tscalar\t\t\tf32\tt
+00460004\t4\tPanel\tlimit\tscalar\t\t\tf32\tt
+00460008\t4\tPanel\ttotal\tscalar\t\t\tf32\tt
+0046000c\t4\tPanel\tcount\tscalar\t\t\tu32\tt
+00460010\t16\tPanel\tfrom\tarray\t4\t4\tf32\tt
+00460020\t16\tPanel\tto\tarray\t4\t4\tf32\tt
+";
+    let binding = Binding {
+        globals: oxidise::binary::clean::bind::globals(globals).unwrap(),
+        ..Binding::default()
+    };
+    let table = signature.map(|signature| {
+        let head = "entry\tmodule\tmangled\tsignature";
+        Table::from_tsv(&format!("{head}\n00001000\tpanel\t{signature}\n")).unwrap()
+    });
+    let names = [(0x1000, "panel_step".to_owned())].into();
+    let entries = [0x1000].into();
+    clean(&image, &entries, &profile(), table, &names, Some(&binding)).unwrap()
+}
+
+/// Its source without spaces, after a replay against the lifted code.
+fn accepted(export: &Export, name: &str) -> String {
+    let [f] = &export.functions[..] else {
+        panic!("{:?}", export.refused);
+    };
+    let text = compared(export, name);
+    assert!(text.contains("\t20000/20000\t"), "{text}\n{}", f.source);
+    f.source.replace(char::is_whitespace, "")
+}
+
+fn refused(export: &Export, why: &str) {
+    assert!(
+        export.functions.is_empty(),
+        "{}",
+        export.functions[0].source
+    );
+    let reason = &export.refused[&0x1000];
+    assert!(reason.contains(why), "{reason}");
+}
+
+#[test]
+fn sixteen_bytes_at_once_are_the_fields_they_cover() {
+    let copy = |to: u8| {
+        [
+            0x0f, 0x10, 0x05, 0x10, 0, 0x46, 0, // movups xmm0,[460010]
+            0x0f, 0x11, 0x05, to, 0, 0x46, 0, // movups [4600..],xmm0
+            0xc3,
+        ]
+    };
+    let source = accepted(&machine(&copy(0x20), None), "vector");
+    assert!(source.contains(".to"), "{source}");
+    // Past the end of the last field.
+    refused(&machine(&copy(0x24), None), "");
+}
+
+#[test]
+fn a_locked_increment_is_a_read_and_a_write() {
+    let code = [0xf0, 0xff, 0x05, 0x0c, 0, 0x46, 0, 0xc3]; // lock inc [46000c]
+    let source = accepted(&machine(&code, None), "locked");
+    assert!(source.contains(".count"), "{source}");
+    // rdtsc; mov [46000c],eax; ret
+    let code = [0x0f, 0x31, 0xa3, 0x0c, 0, 0x46, 0, 0xc3];
+    refused(&machine(&code, None), "Timestamp");
+}
+
+#[test]
+fn an_x87_comparison_needs_only_the_bits_that_are_tested() {
+    let code = |mask: u8| {
+        [
+            0xd9, 0x05, 0, 0, 0x46, 0, // fld dword [460000]
+            0xd8, 0x1d, 4, 0, 0x46, 0, // fcomp dword [460004]
+            0xdf, 0xe0, // fnstsw ax
+            0xf6, 0xc4, mask, // test ah,mask
+            0x75, 10, // jne 1d
+            0xc7, 0x05, 0x0c, 0, 0x46, 0, 1, 0, 0, 0, // mov dword [46000c],1
+            0xc3,
+        ]
+    };
+    let nothing = Some("?step@@YGXXZ\tvoid __stdcall step(void)");
+    let source = accepted(&machine(&code(0x41), nothing), "status");
+    assert!(source.contains(".count=1"), "{source}");
+    // The top of the stack is in the word as well.
+    refused(&machine(&code(0x30), nothing), "X87Status");
+    // Here the whole word is returned.
+    let word = Some("?step@@YGIXZ\tunsigned int __stdcall step(void)");
+    refused(&machine(&code(0x41), word), "X87Status");
+}
+
+#[test]
+fn a_loaded_float_is_returned_as_one() {
+    let float = Some("?depth@@YGMXZ\tfloat __stdcall depth(void)");
+    // fld dword [460000]; ret
+    let code = [0xd9, 0x05, 0, 0, 0x46, 0, 0xc3];
+    let export = machine(&code, float);
+    accepted(&export, "float");
+    let signature = &export.functions[0].signature;
+    assert!(signature.ends_with("-> f32"), "{signature}");
+    // fld dword [460000]; fadd dword [460004]; ret
+    let code = [0xd9, 0x05, 0, 0, 0x46, 0, 0xd8, 0x05, 4, 0, 0x46, 0, 0xc3];
+    refused(&machine(&code, float), "may not fit its type");
+}
+
+#[test]
+fn a_float_becomes_a_number_as_sse_does_it() {
+    let code = [
+        0xf3, 0x0f, 0x2c, 0x05, 0, 0, 0x46, 0, // cvttss2si eax,[460000]
+        0xa3, 0x0c, 0, 0x46, 0, // mov [46000c],eax
+        0xc3,
+    ];
+    let source = accepted(&machine(&code, None), "truncated");
+    assert!(source.contains("Float32::trunc_i32("), "{source}");
+}
+
+#[test]
+fn x87_arithmetic_keeps_its_precision() {
+    let code = [
+        0xd9, 0x05, 0, 0, 0x46, 0, // fld dword [460000]
+        0xd8, 0x05, 4, 0, 0x46, 0, // fadd dword [460004]
+        0xd9, 0x1d, 8, 0, 0x46, 0, // fstp dword [460008]
+        0xc3,
+    ];
+    let source = accepted(&machine(&code, None), "extended");
+    assert!(source.contains("Extended::from_f32("), "{source}");
+    // fld dword [460000]; fsin; fstp dword [460008]; ret
+    let code = [
+        0xd9, 0x05, 0, 0, 0x46, 0, 0xd9, 0xfe, 0xd9, 0x1d, 8, 0, 0x46, 0, 0xc3,
+    ];
+    refused(&machine(&code, None), "Sine");
+}

@@ -227,7 +227,7 @@ impl Callbacks {
 
     /// Why a function cannot be written, if a function that it stores in a
     /// field does not fit there. `raw` has the lifted form of each function,
-    /// `results` the declared integers.
+    /// `results` the declared integers and floats.
     pub(super) fn unfit(
         &self,
         f: &Owned,
@@ -244,7 +244,10 @@ impl Callbacks {
                     let word = match to.answer {
                         Answer::Bool => true,
                         Answer::Word => {
-                            whole(&to.results[0]) && results.get(&id).is_none_or(|ty| whole(ty))
+                            // A declared float comes back in ST(0) or XMM0,
+                            // and whoever calls the field reads EAX.
+                            let eax = |ty: &String| ty != "f32" && whole(ty);
+                            whole(&to.results[0]) && results.get(&id).is_none_or(eax)
                         }
                         _ => false,
                     };
@@ -530,11 +533,12 @@ mod tests {
         let e = store(&all.0[0], 0x1234);
         let mut keeps = example("fn keeps(door: &mut Door) { }", &[]);
         keeps.block = parse_quote!({ door.on_open = Some(#e); });
-        let unfit = |to: Option<Owned>, raw: &str| {
+        let declared = |to: Option<Owned>, raw: &str, results: &BTreeMap<u32, String>| {
             let raw = [(0x1234, syn::parse_str(raw).unwrap())].into();
             let group = to.into_iter().map(|f| (0x1234, f)).collect();
-            all.unfit(&keeps, &group, &raw, &BTreeMap::new())
+            all.unfit(&keeps, &group, &raw, results)
         };
+        let unfit = |to, raw: &str| declared(to, raw, &BTreeMap::new());
         let good = || {
             let mut f = example("fn f(n: u32) -> u32 { n }", &[]);
             (f.answer, f.results) = (Answer::Word, vec!["u32".into()]);
@@ -551,5 +555,15 @@ mod tests {
         let mut silent = good();
         (silent.answer, silent.results) = (Answer::Unit, Vec::new());
         assert!(why(Some(silent), "fn f(arg_1: u32) {}").ends_with("no whole word"));
+        // A word that is a float is one, but not if it comes back as a float.
+        let float = || {
+            let mut f = good();
+            f.results = vec!["f32".into()];
+            f
+        };
+        assert_eq!(unfit(Some(float()), "fn f(arg_1: u32) {}"), None);
+        let results = [(0x1234, "f32".to_owned())].into();
+        let why = declared(Some(float()), "fn f(arg_1: u32) {}", &results).unwrap();
+        assert!(why.ends_with("no whole word"), "{why}");
     }
 }

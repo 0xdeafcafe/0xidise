@@ -97,6 +97,20 @@ An error from the rewrite matches only a division fault in the original. A case 
 | `--crates yes` | With `--owners`, write a [workspace of small crates](#one-crate-for-each-part-of-the-program) instead of one crate. |
 | `--all yes` | With `--owners` and a `places.tsv`, also write the functions that are refused, [each in its final place](#every-function-in-its-final-place). |
 
+With `--owners`, some instructions get a plain form because a finished function borrows its objects and has no processor state:
+
+| Original | Written as |
+| --- | --- |
+| A move of 8 or 16 bytes | A read or write of each word, so of the fields it covers. An address that isn't aligned is no fault here. |
+| A locked add, exchange, compare and exchange, and, or, xor | A read and a write. |
+| `FNSTSW` after a comparison | C0, C2 and C3 of that comparison, if nothing reads another bit of the word. |
+| A read of the clock or of a control word whose value nothing uses | Nothing. |
+| A result in ST(0) that was loaded from an `f32`, in every path | An `f32`. |
+| Other x87 arithmetic | Calls to `Extended`, which rounds as the x87 does at full precision. |
+| SSE conversions and square roots | Calls to `Float32`. |
+
+`src/owners.rs` declares `Extended` and `Float32` if a function uses them. A record returned by value appears as the pointer that the original takes for it. These stay refused: a clock, control word or status word whose value is used, `FSIN`, `FCOS`, `FPATAN`, `FPTAN`, `FYL2X` and `FRNDINT`, the approximate reciprocals, breakpoints, interrupts and ports, a `double` result, a `float` result that arithmetic on the x87 stack leaves in ST(0), and a float that is passed in on that stack.
+
 Without a symbol, a parameter is a register or stack word that the code reads, and the result is what some caller reads back. `binds` holds an adapter for each of those, for `oxidise replay --bind`. Known 64-bit helpers such as `_allmul` get their documented types. `refused.tsv` gives the reason for everything left out.
 
 The [frame pass](src/binary/frames.rs) behind it is also available for a normal export as `--recover-frames`, or `analysis.recover_frames`. Private stack slots become variables, stack arguments become parameters named `arg_1` and up, and registers that no caller reads are dropped. A slot stays in memory if its address leaves the function, and so do the locals above it, which can be parts of the same object. A callee that only uses a pointer at fixed distances and keeps no copy exposes just [the bytes it can touch](src/binary/frames/extent.rs). With `--owners`, the size of a type in `params.tsv` bounds a pointer that a callee keeps, unless the callee steps or indexes it, or the type has methods. A pointer that a loop only moves up leaves the slots below it alone. A frame that rounds the stack pointer down keeps its slots too, if nothing reaches them from the entry stack pointer. A slot that restores EBX, EBP, ESI or EDI stays a variable even beside such a local. It assumes that no other pointer reaches a private slot, that a pointer to a local never reaches a saved register, and that a host callee keeps EBX, EBP, ESI and EDI.
@@ -128,7 +142,7 @@ Door	on_open	opened	1	stdcall	u32
 
 The field becomes `Option<Box<dyn DoorOpened>>`. That trait has the one method and every `FnMut(u32) -> u32` implements it. A call is `door.on_open.as_mut().ok_or(Outside::Tag)?.opened(size)`, so a call through null returns an error. A test for null stays a test.
 
-Storing zero clears the field. Storing the address of a function that is exported in the same run stores a closure that calls it, `Some(Box::new(|argument_1: u32| twice(argument_1)))`. The box can't borrow the owners, so that function may need no owner and take no reference, and it must return a whole word if the row has a result. Anything else stored there refuses the function that does it, as does any use of the word as a number.
+Storing zero clears the field. Storing the address of a function that is exported in the same run stores a closure that calls it, `Some(Box::new(|argument_1: u32| twice(argument_1)))`. The box can't borrow the owners, so that function may need no owner and take no reference, and it must return a whole word, which is no float in ST(0) or XMM0, if the row has a result. Anything else stored there refuses the function that does it, as does any use of the word as a number.
 
 `dispatch.tsv` has one row for each table.
 

@@ -884,6 +884,62 @@ pub(super) fn signs(
     }
 }
 
+/// Let these functions return an `f32` where they return its bits.
+pub(super) fn floats(
+    group: &mut BTreeMap<u32, Typed>,
+    symbols: &BTreeMap<String, u32>,
+    which: &BTreeSet<u32>,
+) {
+    struct Bits<'a> {
+        symbols: &'a BTreeMap<String, u32>,
+        which: BTreeSet<u32>,
+    }
+    impl Bits<'_> {
+        fn is(&self, e: &Expr) -> bool {
+            let call = match e {
+                Expr::Try(t) => &*t.expr,
+                e => e,
+            };
+            callee(call, self.symbols).is_some_and(|id| self.which.contains(&id))
+        }
+        /// What is inside such a call, but not the call itself.
+        fn inside(&mut self, e: &mut Expr) {
+            match e {
+                Expr::Try(t) => visit_mut::visit_expr_mut(self, &mut t.expr),
+                e => visit_mut::visit_expr_mut(self, e),
+            }
+        }
+    }
+    impl VisitMut for Bits<'_> {
+        fn visit_stmt_mut(&mut self, s: &mut Stmt) {
+            match s {
+                // Nothing reads this one.
+                Stmt::Expr(e, Some(_)) if self.is(e) => self.inside(e),
+                s => visit_mut::visit_stmt_mut(self, s),
+            }
+        }
+        fn visit_expr_mut(&mut self, e: &mut Expr) {
+            if self.is(e) {
+                self.inside(e);
+                *e = parse_quote!(#e.to_bits());
+            } else {
+                visit_mut::visit_expr_mut(self, e);
+            }
+        }
+    }
+    let one = |id: &u32| group.get(id).is_some_and(|f| f.results == ["u32"]);
+    let which: BTreeSet<u32> = which.iter().copied().filter(one).collect();
+    let mut bits = Bits { symbols, which };
+    for f in group.values_mut() {
+        bits.visit_block_mut(&mut f.block);
+    }
+    for id in &bits.which {
+        let f = group.get_mut(id).unwrap();
+        f.results[0] = "f32".into();
+        returned(&mut f.block, &mut |e: &mut Expr| *e = convert(e, "f32"));
+    }
+}
+
 /// A function whose every caller converts its result returns that type.
 pub(super) fn results(
     group: &mut BTreeMap<u32, Typed>,
@@ -946,5 +1002,38 @@ pub(super) fn results(
         let mut types = f.types.clone();
         types.extend(f.inputs.iter().cloned());
         tidy(&mut f.block, &types);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_function_known_to_return_a_float_does() {
+        let typed = |source: &str| Typed {
+            block: *syn::parse_str::<syn::ItemFn>(source).unwrap().block,
+            inputs: Vec::new(),
+            types: BTreeMap::new(),
+            results: vec!["u32".into()],
+            stems: BTreeMap::new(),
+        };
+        let run = |which: &[u32]| {
+            let mut group = BTreeMap::from([
+                (1, typed("fn depth() -> u32 { w }")),
+                (2, typed("fn f() -> u32 { depth(); let a = depth(); a }")),
+            ]);
+            let symbols = BTreeMap::from([("depth".to_owned(), 1), ("f".to_owned(), 2)]);
+            floats(&mut group, &symbols, &which.iter().copied().collect());
+            let out = |id: u32| text(&group[&id].block).replace(char::is_whitespace, "");
+            (out(1), out(2), group[&1].results[0].clone())
+        };
+        let (own, caller, result) = run(&[1]);
+        assert_eq!((&*own, &*result), ("{f32::from_bits(w)}", "f32"));
+        assert_eq!(caller, "{depth();leta=depth().to_bits();a}");
+        // Any other result stays a word.
+        let (own, caller, result) = run(&[]);
+        assert_eq!((&*own, &*result), ("{w}", "u32"));
+        assert_eq!(caller, "{depth();leta=depth();a}");
     }
 }

@@ -59,6 +59,12 @@ sse!(Add add +, Sub sub -, Mul mul *, Div div /);
 
 "#;
 
+/// The arithmetic of the original that a finished function can still call.
+pub(super) const ORIGINAL: [(&str, &str); 2] = [
+    ("Float32", include_str!("../../ir/float32.rs")),
+    ("Extended", include_str!("../../ir/extended.rs")),
+];
+
 /// A function and the name of one of its variables or inputs.
 type Name = (u32, String);
 
@@ -69,6 +75,8 @@ struct Walk<'a> {
     /// Fields that hold floats, or arrays of them.
     fields: &'a BTreeSet<String>,
     inputs: &'a BTreeMap<u32, Vec<String>>,
+    /// Functions that return one.
+    floats: &'a BTreeSet<u32>,
     /// Those whose bits can be seen.
     seen: &'a mut BTreeSet<Name>,
     /// Variables that keep the type, once the rest is known.
@@ -79,7 +87,19 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     fn is_float(&self, e: &Expr) -> bool {
+        let last =
+            |b: &Block| matches!(b.stmts.last(), Some(Stmt::Expr(e, None)) if self.is_float(e));
         match bare(e) {
+            Expr::If(i) => {
+                let other = i.else_branch.as_ref();
+                last(&i.then_branch) || other.is_some_and(|(_, e)| self.is_float(e))
+            }
+            Expr::Block(b) => last(&b.block),
+            Expr::Try(t) => self.is_float(&t.expr),
+            Expr::Call(c) => {
+                callee(bare(e), self.symbols).is_some_and(|id| self.floats.contains(&id))
+                    || super::flow::text(&c.func).replace(' ', "") == "f32::from_bits"
+            }
             Expr::Binary(b) if arithmetic(&b.op) => {
                 self.is_float(&b.left) || self.is_float(&b.right)
             }
@@ -92,6 +112,23 @@ impl Walk<'_> {
             },
             e => type_of(e, &self.types).as_deref() == Some("f32"),
         }
+    }
+
+    /// Take in the variables that start as a float.
+    fn learn(&mut self, b: &Block) {
+        struct Locals<'a, 'b>(&'a mut Walk<'b>);
+        impl<'a> syn::visit::Visit<'a> for Locals<'_, '_> {
+            fn visit_local(&mut self, l: &'a syn::Local) {
+                syn::visit::visit_local(self, l);
+                if let (syn::Pat::Ident(p), Some(init)) = (&l.pat, &l.init)
+                    && !self.0.types.contains_key(&p.ident.to_string())
+                    && self.0.is_float(&init.expr)
+                {
+                    self.0.types.insert(p.ident.to_string(), "f32".into());
+                }
+            }
+        }
+        syn::visit::Visit::visit_block(&mut Locals(self), b);
     }
 
     fn operation(&self, e: &Expr) -> bool {
@@ -247,6 +284,8 @@ pub(super) fn settle(
 ) -> BTreeMap<u32, usize> {
     let names = |f: &Owned| f.inputs.iter().map(|(n, _)| n.clone()).collect();
     let inputs: BTreeMap<u32, Vec<String>> = group.iter().map(|(&id, f)| (id, names(f))).collect();
+    let floats = group.iter().filter(|(_, f)| f.results == ["f32"]);
+    let floats: BTreeSet<u32> = floats.map(|(&id, _)| id).collect();
     let mut seen = BTreeSet::new();
     let walk = |id, f: &mut Owned, seen: &mut BTreeSet<Name>, kept| {
         let mut walk = Walk {
@@ -255,10 +294,12 @@ pub(super) fn settle(
             types: super::context::locals(f),
             fields,
             inputs: &inputs,
+            floats: &floats,
             seen,
             kept,
             count: 0,
         };
+        walk.learn(&f.block);
         walk.block(&mut f.block, true);
         walk.count
     };
@@ -287,16 +328,18 @@ pub(super) fn settle(
                 }
             }
         }
-        let look = Walk {
+        let mut look = Walk {
             id,
             symbols,
             types: super::context::locals(f),
             fields,
             inputs: &inputs,
+            floats: &floats,
             seen: &mut seen,
             kept: None,
             count: 0,
         };
+        look.learn(&f.block);
         let mut kept = Kept(&look, BTreeSet::new());
         syn::visit::Visit::visit_block(&mut kept, &f.block);
         let kept = kept.1;
@@ -334,6 +377,39 @@ mod tests {
     #[test]
     fn a_sum_that_is_only_compared_stays_plain() {
         let (out, count) = settled("fn f(x: f32, y: f32) { let d = x * y; if d < 1.0 { g(); } }");
+        assert_eq!((out.contains("SseFloat"), count), (false, 0), "{out}");
+    }
+
+    #[test]
+    fn what_starts_as_bits_or_a_call_is_a_float_as_well() {
+        let mut group = BTreeMap::from([
+            (
+                1,
+                example(
+                    "fn f(node: &mut Node) { let d = depth_of(node); node.depth = d + 1.0; }",
+                    &[],
+                ),
+            ),
+            (
+                2,
+                example(
+                    "fn depth_of(node: &Node) -> f32 { let w = f32::from_bits(g()); w * w }",
+                    &[],
+                ),
+            ),
+        ]);
+        group.get_mut(&2).unwrap().results = vec!["f32".into()];
+        let symbols = BTreeMap::from([("depth_of".to_owned(), 2)]);
+        settle(&mut group, &symbols, &BTreeSet::new());
+        let out = |id| super::super::flow::text(&group[&id].block).replace(' ', "");
+        assert!(
+            out(1).contains("node.depth=(SseFloat(d)+1.0).0;"),
+            "{}",
+            out(1)
+        );
+        assert!(out(2).contains("(SseFloat(w)*w).0"), "{}", out(2));
+        // A sum of words is none.
+        let (out, count) = settled("fn f(node: &mut Node) { let w = g(); node.depth = h(w + w); }");
         assert_eq!((out.contains("SseFloat"), count), (false, 0), "{out}");
     }
 

@@ -894,6 +894,18 @@ mod tests {
     }
 
     #[test]
+    fn made_up_addresses_stay_apart() {
+        use crate::binary::methods::{BASE, held};
+        // Every address between two marks of a field belongs to the first.
+        const { assert!(held::ANSWER + 0x1fff_ffff < LOCALS) };
+        assert_eq!(held::split(LOCALS), None);
+        assert_eq!(held::split(END - 1), None);
+        const { assert!(LOCALS < END && END <= BASE) };
+        // A step to one of them is no mark either.
+        assert!(!mark(LOCALS as i32) && !mark((END - 1) as i32));
+    }
+
+    #[test]
     fn the_replay_has_the_same_addresses() {
         let line = format!("const LOCALS: u32 = 0x{:x};", LOCALS);
         assert!(include_str!("replay.rs.txt").contains(&line));
