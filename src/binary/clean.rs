@@ -46,7 +46,7 @@ mod words;
 use super::image::Image;
 use super::lift::INPUTS;
 use super::methods::passed::{self, Passed};
-use super::{Externals, Profile, STACK, calls, frames, methods, regions, shape};
+use super::{Externals, Profile, STACK, calls, frames, methods, regions, shape, workers};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Symbols, Type, Value};
 use crate::signatures::{Contract, Place, Shape, Table};
 use iced_x86::FlowControl;
@@ -824,7 +824,7 @@ fn plain_returns(b: &mut Block) {
 
 /// The lifted text of one function. What it calls is not there: a call gives
 /// words.
-fn alone(id: u32, f: &Function) -> Option<String> {
+fn alone(id: u32, f: &Function, diagnostic: impl FnOnce(String)) -> Option<String> {
     let mut linker = ir::Linker::default().with_word_calls();
     linker.keep_nesting();
     let mut resolve = |other: u32| {
@@ -838,7 +838,11 @@ fn alone(id: u32, f: &Function) -> Option<String> {
         })
     };
     let linked = linker.link_from([id], &mut resolve);
-    if let Err((at, e)) = &linked && std::env::var_os("OXIDISE_PEEK").is_some() { eprintln!("LINK {id:08x} at {at:08x}: {e}"); }
+    if let Err((at, e)) = &linked
+        && std::env::var_os("OXIDISE_PEEK").is_some()
+    {
+        diagnostic(format!("LINK {id:08x} at {at:08x}: {e}"));
+    }
     let graph = linked.ok()?;
     graph.functions.get(&id).map(|f| f.source.clone())
 }
@@ -1494,20 +1498,36 @@ fn run(
         // Every function in its lifted form, one to a line, also those that
         // are refused: the programs that build owner tables read what the
         // code does with each pointer from this.
-        let mut all = String::new();
-        for (&id, f) in &batch.functions {
-            let source = match graph.functions.get(&id) {
-                Some(f) if !export.refused.contains_key(&id) => Some(f.source.clone()),
-                _ => alone(id, f),
-            };
-            if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
-                prepare::memory(&mut f);
-                all.push_str(&flow::text(&emit::concrete(f)));
-                all.push('\n');
+        let entries: Vec<_> = batch.functions.iter().collect();
+        let linked = &graph.functions;
+        let refused = &export.refused;
+        let parts = workers::chunks(&entries, workers::count(), |chunk| {
+            let mut text = String::new();
+            let mut diagnostics = Vec::new();
+            for &(&id, f) in chunk {
+                let source = match linked.get(&id) {
+                    Some(f) if !refused.contains_key(&id) => Some(f.source.clone()),
+                    _ => alone(id, f, |message| diagnostics.push(message)),
+                };
+                if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
+                    prepare::memory(&mut f);
+                    text.push_str(&flow::text(&emit::concrete(f)));
+                    text.push('\n');
+                }
             }
-        }
+            (text, diagnostics)
+        });
+        let all = parts
+            .into_iter()
+            .map(|(text, diagnostics)| {
+                for message in diagnostics {
+                    eprintln!("{message}");
+                }
+                text
+            })
+            .collect();
         export.extra.push(("lifted-all.txt".into(), all));
-    crate::tick("group-sources");
+        crate::tick("group-sources");
     }
     if let Some(binding) = binding {
         let sources = graph.functions.iter().filter(|(id, _)| {
@@ -1576,7 +1596,10 @@ fn run(
             }
             let mut bodies = BTreeMap::new();
             for &id in wanted.keys() {
-                let source = batch.functions.get(&id).and_then(|f| alone(id, f));
+                let source = batch
+                    .functions
+                    .get(&id)
+                    .and_then(|f| alone(id, f, |message| eprintln!("{message}")));
                 if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
                     prepare::memory(&mut f);
                     bodies.insert(id, emit::concrete(f));
