@@ -1077,17 +1077,19 @@ impl<'a> Walk<'a> {
             let sum = self.linear(address);
             if let Some((p, slot, 15)) = self.method(&sum) {
                 let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
-                if m.result.as_deref() == Some("u32") {
+                if let Some(result) = self.returned.take() {
                     // The word that the import just returned.
-                    let Some(result) = self.returned.take() else {
-                        self.fail("reads the result of an import that was not called".into());
-                        return Vec::new();
-                    };
                     return vec![parse_quote!(let #x = #result;)];
                 }
+                let scalar = m.result.as_deref() == Some("u32");
                 let call = ident(&m.name);
-                self.touch(&p.root, false);
+                // The arguments were written before the result is read.
+                let args = std::mem::take(&mut self.pushed);
+                self.touch(&p.root, !args.is_empty() || scalar);
                 let path = &p.path;
+                if scalar {
+                    return vec![parse_quote!(let #x = #path.#call(#(#args),*);)];
+                }
                 let result = m.result.clone().unwrap_or_default();
                 let pointer = Pointer {
                     to: self.lead(result),
@@ -1097,7 +1099,7 @@ impl<'a> Walk<'a> {
                     held: None,
                 };
                 self.vars.entry(name.into()).or_default().pointer = Some(pointer);
-                return vec![parse_quote!(let #x = #path.#call();)];
+                return vec![parse_quote!(let #x = #path.#call(#(#args),*);)];
             }
             if self.functions(&sum, width) {
                 let pointer = Pointer {
@@ -2068,13 +2070,11 @@ impl<'a> Walk<'a> {
             }
             let value = self.expr((*value).clone());
             self.pushed.push(value);
-            if n + 1 < m.arguments || m.result.as_deref() == Some("u32") {
+            if n + 1 < m.arguments || m.result.is_some() {
+                // With a result, the read of it makes the call.
                 return Vec::new();
             }
             let args = std::mem::take(&mut self.pushed);
-            if m.result.is_some() {
-                self.fail("a method with arguments and a result".into());
-            }
             self.touch(&p.root, true);
             let (path, call) = (&p.path, ident(&m.name));
             return vec![parse_quote!(#path.#call(#(#args),*);)];

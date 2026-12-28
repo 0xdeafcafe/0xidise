@@ -373,7 +373,14 @@ impl Emit<'_> {
                             let args: String = args.collect();
                             _ = writeln!(out, "fn {}(&mut self{args}) -> u32;", m.name);
                         }
-                        Some(r) => _ = writeln!(out, "fn {}(&self) -> &{r};", m.name),
+                        Some(r) => {
+                            let args = (0..m.arguments as usize).map(|n| match m.parameters.get(n) {
+                                Some((name, ty)) => format!(", {name}: {ty}"),
+                                None => format!(", argument_{}: u32", n + 1),
+                            });
+                            let args: String = args.collect();
+                            _ = writeln!(out, "fn {}(&self{args}) -> &{r};", m.name);
+                        }
                         None => {
                             let args =
                                 (0..m.arguments as usize).map(|n| match m.parameters.get(n) {

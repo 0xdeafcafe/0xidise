@@ -890,6 +890,8 @@ fn run(
             batch.extra_registers.insert(id, Vec::new());
         }
     }
+    // One function whose results cannot be followed is refused; the rest go on.
+    batch.tolerant = binding.is_some();
     if let Some(survey) = &mut survey {
         batch.tolerant = true;
         let named = image.mentioned(entries.iter().copied());
