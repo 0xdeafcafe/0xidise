@@ -1,6 +1,7 @@
 //! A signature is supplied by the caller. An import name alone says nothing
 //! about the callee's stack cleanup, parameter types or return value.
 mod stubs;
+// before-save
 use super::{Image, Profile, STACK, calls, discover::Discovery, profile, regions};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -418,6 +419,7 @@ pub(super) fn check(
     Ok(Some(rows))
 }
 
+// end before-save
 pub(super) fn runtime(slots: &Slots, divides: bool, machine: bool, workspace: bool) -> String {
     let active: Vec<_> = slots
         .iter()
@@ -532,6 +534,7 @@ fn reload_method(out: &mut String, slots: &[(&u32, &Signature)]) {
     out.push_str("        Ok(())\n    }\n");
 }
 
+// before-save
 impl Externals {
     /// External calls named by an address, in declaration order.
     pub(super) fn fixed(&self) -> impl Iterator<Item = (u32, &Signature)> {
@@ -540,3 +543,4 @@ impl Externals {
             .filter_map(|s| Some((s.entry.or(s.slot)?, s)))
     }
 }
+// end before-save

@@ -9,6 +9,7 @@
 //! An object can also keep the address of something that a list owns. The
 //! typed form keeps a reference, so it cannot outlive the list it came from.
 
+// before-save
 use super::super::discover::Discovery;
 use super::super::image::Image;
 use super::super::methods::{self, Declared, Methods};
@@ -20,11 +21,13 @@ use std::fmt::Write;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Expr, Stmt, parse_quote};
 
+// end before-save
 /// The parameter that a borrowed object comes from, whatever its name.
 pub(super) const LENT: &str = "'t";
 
+// before-save
 /// Which function a table has in one of its places.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
     table: u32,
     variant: String,
@@ -33,7 +36,7 @@ struct Row {
 }
 
 /// A field that keeps the address of an element of a list.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Loan {
     /// The global that holds the list, and its field.
     pub lender: String,
@@ -44,7 +47,7 @@ pub struct Loan {
     pub index: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Closed {
     /// The type of the objects, the field with the table, and the enum for it.
     owner: String,
@@ -66,7 +69,7 @@ pub struct Closed {
     /// Types with a borrowed field, their own or further inside.
     pub holders: BTreeSet<String>,
     /// The variant that the image has at the address of each global object.
-    objects: BTreeMap<u32, String>,
+    pub(super) objects: BTreeMap<u32, String>,
 }
 
 impl Closed {
@@ -187,6 +190,7 @@ impl Closed {
         self.methods.iter()
     }
 
+    // end before-save
     /// The name of a function that chooses between several.
     pub fn called(&self, id: u32) -> Option<&str> {
         let mut slots = self.slots();
@@ -209,9 +213,13 @@ impl Closed {
         owners: &crate::owners::Table,
         globals: &[Global],
         variants: &BTreeMap<String, Vec<String>>,
+        original: impl Fn(&str) -> String,
     ) -> BTreeSet<(String, String)> {
         let mut out = BTreeSet::new();
-        let parts = self.loans.values().filter_map(|l| {
+        // Keep the table's loan order when field markers have changed their names.
+        let mut loans: Vec<_> = self.loans.iter().collect();
+        loans.sort_by_cached_key(|((owner, field), _)| (owner.clone(), original(field)));
+        let parts = loans.into_iter().filter_map(|(_, l)| {
             let mut lists = globals.iter();
             let list = lists.find(|g| g.owner == l.lender && g.field == l.list)?;
             Some((list.rust_type.clone(), l.part.clone()))
@@ -256,7 +264,17 @@ impl Closed {
         globals: &[Global],
         variants: &BTreeMap<String, Vec<String>>,
     ) {
-        self.owned = self.lent(owners, globals, variants);
+        self.hold_named(owners, globals, variants, str::to_owned);
+    }
+
+    pub(super) fn hold_named(
+        &mut self,
+        owners: &crate::owners::Table,
+        globals: &[Global],
+        variants: &BTreeMap<String, Vec<String>>,
+        original: impl Fn(&str) -> String,
+    ) {
+        self.owned = self.lent(owners, globals, variants, original);
         self.tagged.clear();
         let mut work: Vec<&String> = variants.values().flatten().collect();
         let mut seen = BTreeSet::new();
@@ -321,6 +339,7 @@ impl Closed {
         !self.is_empty() && ty == self.kind
     }
 
+    // before-save
     fn tables(&self) -> BTreeMap<u32, &str> {
         let rows = self.rows.iter();
         rows.map(|r| (r.table, r.variant.as_str())).collect()
@@ -328,13 +347,13 @@ impl Closed {
 
     /// Compare the list with the image, and look at the global objects.
     pub(in crate::binary) fn check(
-        &mut self,
+        &self,
         image: &Image<'_>,
         d: &Discovery,
         globals: &[Global],
-    ) -> Result<(), String> {
+    ) -> Result<BTreeMap<u32, String>, String> {
         if self.is_empty() {
-            return Ok(());
+            return Ok(BTreeMap::new());
         }
         let fixed = super::fixed::Fixed::new(image, d);
         for r in &self.rows {
@@ -361,8 +380,7 @@ impl Closed {
             }
             objects.insert(g.address, (*variant).to_owned());
         }
-        self.objects = objects;
-        Ok(())
+        Ok(objects)
     }
 
     /// The function that a call through one place of a table leads to.
@@ -468,6 +486,7 @@ impl Closed {
         }
     }
 
+    // end before-save
     /// The enum for the tables.
     pub(super) fn declare(&self) -> super::tree::Declarations {
         let mut declarations = super::tree::Declarations::default();
@@ -698,6 +717,7 @@ impl Closed {
     }
 }
 
+// before-save
 /// Whether anything in a block uses a value.
 fn mentions(b: &Block, slot: usize) -> bool {
     let mut found = false;
@@ -839,6 +859,7 @@ fn choose(inputs: Vec<(String, Type)>, parts: &[(u32, u32, usize)]) -> Function 
     Function { inputs, body }
 }
 
+// end before-save
 #[cfg(test)]
 mod tests {
     use super::*;

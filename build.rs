@@ -1,16 +1,7 @@
-use sha2::{Digest, Sha256};
-use std::fs;
-use std::path::{Path, PathBuf};
+#[path = "build/lift_sources.rs"]
+mod lift_sources;
 
-fn collect(path: &Path, files: &mut Vec<PathBuf>) {
-    if path.is_dir() {
-        for entry in fs::read_dir(path).unwrap() {
-            collect(&entry.unwrap().path(), files);
-        }
-    } else {
-        files.push(path.to_owned());
-    }
-}
+use sha2::{Digest, Sha256};
 
 fn hash_part(hash: &mut Sha256, bytes: &[u8]) {
     hash.update((bytes.len() as u64).to_le_bytes());
@@ -18,22 +9,13 @@ fn hash_part(hash: &mut Sha256, bytes: &[u8]) {
 }
 
 fn main() {
-    // Includes binary, IR, signatures, facts, owners and their transitive
-    // crate modules, entry point input handling, and embedded model bytes.
-    let mut files = ["build.rs", "Cargo.toml", "Cargo.lock"]
-        .map(PathBuf::from)
-        .to_vec();
-    for dir in ["src", "models"] {
-        println!("cargo:rerun-if-changed={dir}");
-        collect(Path::new(dir), &mut files);
+    for root in lift_sources::roots() {
+        println!("cargo:rerun-if-changed={root}");
     }
-    files.sort_unstable();
     let mut hash = Sha256::new();
-    for path in files {
-        let name = path.to_str().unwrap();
-        println!("cargo:rerun-if-changed={name}");
-        hash_part(&mut hash, name.as_bytes());
-        hash_part(&mut hash, &fs::read(path).unwrap());
+    for path in lift_sources::sources().unwrap() {
+        hash_part(&mut hash, path.to_str().unwrap().as_bytes());
+        hash_part(&mut hash, &lift_sources::bytes(&path));
     }
     for name in ["TARGET", "CARGO_CFG_TARGET_FEATURE"] {
         hash_part(

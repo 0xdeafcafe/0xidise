@@ -387,7 +387,6 @@ impl super::Binding {
                 out
             },
         };
-        out.closed.hold(&out.owners, &out.globals, &out.variants);
         out.mark();
         Ok(out)
     }
