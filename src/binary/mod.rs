@@ -730,7 +730,7 @@ fn lower_only(bytes: &[u8], profile: &Profile) -> Result<(), String> {
     let image = Image::parse(bytes)?;
     let slots = Externals::default().resolve(&image, profile)?;
     let discovery = image.discover(&profile.analysis)?;
-    calls::lower(&discovery, profile, &slots, &image).map(drop)
+    calls::lower(&discovery, profile, &slots, &image, None).map(drop)
 }
 
 fn translate_impl(
@@ -768,14 +768,10 @@ fn translate_impl(
         skipped,
         extra_registers,
         stack_results,
-        outside: _,
         results,
         lanes,
-        failed: _,
-        tolerant: _,
-        extents: _,
-        floats: _,
-    } = calls::lower(&discovery, profile, &slots, &image)?;
+        ..
+    } = calls::lower(&discovery, profile, &slots, &image, None)?;
     let covered = regions::covered(&image, &discovery, &functions, &skipped);
     let regions = regions::measure(
         &image,

@@ -2372,7 +2372,7 @@ mod tests {
         }
         let slots = externals.resolve(&image, &profile).unwrap();
         let found = image.discover(&profile.analysis).unwrap();
-        let mut batch = calls::lower(&found, &profile, &slots, &image).unwrap();
+        let mut batch = calls::lower(&found, &profile, &slots, &image, None).unwrap();
         let time = std::time::Instant::now();
         let [before, after] = worlds(&mut batch, &profile);
         println!("recovered in {:?}", time.elapsed());

@@ -764,7 +764,7 @@ fn load(
     }
     d.entries = reached;
     d.evidence.retain(|id, _| d.entries.contains(id));
-    let batch = calls::lower(&d, profile, &slots, image)?;
+    let batch = calls::lower(&d, profile, &slots, image, None)?;
     if let Some(reason) = batch.skipped.get(&entry) {
         return Err(format!("{entry:08x} has no lifted original: {reason}"));
     }

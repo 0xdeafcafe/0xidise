@@ -22,6 +22,15 @@ use std::collections::{BTreeMap, BTreeSet};
 #[rustfmt::skip]
 const XMM_LANES: [&str; 32] = ["xmm0_0", "xmm0_1", "xmm0_2", "xmm0_3", "xmm1_0", "xmm1_1", "xmm1_2", "xmm1_3", "xmm2_0", "xmm2_1", "xmm2_2", "xmm2_3", "xmm3_0", "xmm3_1", "xmm3_2", "xmm3_3", "xmm4_0", "xmm4_1", "xmm4_2", "xmm4_3", "xmm5_0", "xmm5_1", "xmm5_2", "xmm5_3", "xmm6_0", "xmm6_1", "xmm6_2", "xmm6_3", "xmm7_0", "xmm7_1", "xmm7_2", "xmm7_3"];
 
+pub(super) struct CleanResults {
+    /// Methods with a known slot in a bound table.
+    pub table_targets: BTreeSet<u32>,
+    pub declared: BTreeSet<u32>,
+    pub wide: BTreeSet<u32>,
+    pub floats: BTreeSet<u32>,
+    pub trim_x87: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     /// With `access_sites`, whether each access stores, and its instruction.
@@ -50,11 +59,7 @@ pub(super) struct Batch {
     pub tolerant: bool,
     /// The size of what an input points to, where a table says so.
     pub extents: super::frames::Extents,
-    /// Functions that return a float. ST(0) stays a result of theirs, whether
-    /// or not a caller reads it.
-    pub floats: BTreeSet<u32>,
-    /// Functions with a declared EDX:EAX result.
-    pub wide_results: BTreeSet<u32>,
+    pub clean: Option<CleanResults>,
     /// Callers that need each register in the last result analysis.
     pub result_readers: BTreeMap<(u32, &'static str), BTreeSet<u32>>,
     /// A caller outside clean's export tree that needs this register.
@@ -98,6 +103,7 @@ pub(super) fn lower(
     profile: &Profile,
     slots: &super::externals::Slots,
     image: &Image<'_>,
+    clean: Option<CleanResults>,
 ) -> Result<Batch, String> {
     let mut recovery = recover::Recovery::default();
     let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
@@ -110,7 +116,10 @@ pub(super) fn lower(
         }
     }
     let vectors = lift::xmm_input::consumed(&d.entries, &d.code);
-    let mut batch = Batch::default();
+    let mut batch = Batch {
+        clean,
+        ..Batch::default()
+    };
     if profile.analysis.exclude_instruction_interiors {
         for (&entry, source) in &d.evidence {
             if source.call_site.is_none()
@@ -618,7 +627,8 @@ pub(super) fn lower(
             if again {
                 continue;
             }
-            if !bridge || !profile.analysis.xmm_inputs || round > 256 {
+            let last_pass = bridge || batch.clean.is_some() && !profile.analysis.bridge_calls;
+            if !last_pass || !profile.analysis.xmm_inputs || round > 256 {
                 break;
             }
             // Unknown code may read any lane that a function leaves behind.
@@ -626,8 +636,21 @@ pub(super) fn lower(
             batch.outside = outside(d, &batch, Some(image));
             let written = vectors::written(d, image, &batch);
             let mut asked = false;
-            for id in batch.outside.iter().filter(|id| abis.contains_key(id)) {
-                asked |= recovery.vouch(*id, written[id].lanes);
+            for (&id, words) in &written {
+                let Some(abi) = abis.get(&id) else { continue };
+                let declared = batch
+                    .clean
+                    .as_ref()
+                    .is_some_and(|c| c.declared.contains(&id));
+                let float = batch.clean.as_ref().is_some_and(|c| c.floats.contains(&id));
+                let lanes = if float && abi.fp_contract.1 == 0 {
+                    words.lanes & 1
+                } else if !declared && batch.outside.contains(&id) {
+                    words.lanes
+                } else {
+                    0
+                };
+                asked |= recovery.vouch(id, lanes);
             }
             if !asked {
                 break;
@@ -829,15 +852,25 @@ pub(super) fn lower(
     entry_outputs[2] = profile.target.result == ResultRegisters::EaxEdx;
     let mut needed: BTreeMap<_, _> = order.iter().map(|&id| (id, entry_outputs)).collect();
     needed.extend(&explicit_outputs);
-    if profile.analysis.bridge_calls {
-        // A call by address goes through the host and takes every register
-        // back. No table of direct callers shows what it reads.
+    if profile.analysis.bridge_calls || batch.clean.is_some() {
+        // An opaque caller can observe every register the function changes.
         batch.outside = outside(d, &batch, Some(image));
         for id in &batch.outside {
-            if let (Some(outputs), Some(abi)) = (needed.get_mut(id), abis.get(id)) {
+            let declared = batch
+                .clean
+                .as_ref()
+                .is_some_and(|c| c.declared.contains(id));
+            if !declared && let (Some(outputs), Some(abi)) = (needed.get_mut(id), abis.get(id)) {
                 for (output, changed) in outputs.iter_mut().zip(abi.changed) {
                     *output |= changed;
                 }
+            }
+        }
+    }
+    if let Some(clean) = &batch.clean {
+        for id in &clean.wide {
+            if let Some(outputs) = needed.get_mut(id) {
+                outputs[2] = true;
             }
         }
     }
@@ -1004,7 +1037,9 @@ pub(super) fn lower(
     batch.bridges.extend(bridges);
     let none = BTreeSet::new();
     if !profile.analysis.bridge_calls {
-        batch.outside = outside(d, &batch, None);
+        if batch.clean.is_none() {
+            batch.outside = outside(d, &batch, None);
+        }
         if profile.analysis.recover_frames {
             recover_frames(&mut batch, profile, false)?;
         } else if profile.analysis.drop_results {
@@ -1102,17 +1137,42 @@ pub(super) fn clean_results(batch: &mut Batch, profile: &Profile) -> Result<(), 
     drop_results(batch, profile, &BTreeSet::new(), true, &BTreeMap::new())
 }
 
-/// Functions that a host call or the code of a refused function leads to, and
-/// those whose address the program can store or pass on. The last need the
-/// `image`. They matter where calls by address convert.
-pub(super) fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -> BTreeSet<u32> {
+/// Functions with a caller whose register reads are unknown.
+fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -> BTreeSet<u32> {
     use iced_x86::FlowControl;
     let mut out: BTreeSet<u32> = (batch.host_reasons.keys())
         .map(|&(_, target)| target)
         .collect();
     if let Some(image) = image {
+        out.extend(&image.original_seeds);
         out.extend(results::called_from_unknown_code(d, image, batch));
-        out.extend(image.mentioned(batch.functions.keys().copied()));
+        let taken = image.mentioned(d, batch.functions.keys().copied());
+        if let Some(clean) = &batch.clean {
+            let callers = results::callers(batch);
+            // Known pointer slots keep the clean call conventions used for
+            // callbacks and virtual methods. Other callerless entries are open.
+            out.extend(batch.functions.keys().copied().filter(|id| {
+                // A direct call can also be inlined during lifting.
+                let direct = d
+                    .evidence
+                    .get(id)
+                    .and_then(|e| e.call_site)
+                    .and_then(|pc| d.code.get(&pc))
+                    .is_some_and(|i| i.next_ip32() != *id);
+                !direct
+                    && !callers.contains_key(id)
+                    && !taken.contains(id)
+                    && !clean.table_targets.contains(id)
+            }));
+            // A tail jump can forward the register file without an IR call.
+            out.extend(d.code.values().filter_map(|i| {
+                let target = i.near_branch32();
+                (lift::direct_branch(i) && batch.functions.contains_key(&target))
+                .then_some(target)
+            }));
+        } else {
+            out.extend(taken);
+        }
     }
     // No code starts inside an instruction, so nothing is called from there.
     let refused = batch.skipped.iter().filter(|&(_, &why)| why != INTERIOR);
@@ -1184,17 +1244,20 @@ pub(super) fn drop_results(
             .extra_registers
             .get(&id)
             .map_or(&[][..], Vec::as_slice);
-        let wide =
-            profile.target.result == ResultRegisters::EaxEdx || batch.wide_results.contains(&id);
+        let contract = batch.clean.as_ref();
+        let declared = contract.is_some_and(|c| c.declared.contains(&id));
+        let wide = profile.target.result == ResultRegisters::EaxEdx
+            || contract.is_some_and(|c| c.wide.contains(&id));
+        let trim_x87 = clean && (declared || contract.is_some_and(|c| c.trim_x87));
         let plain = |name: &str| {
-            (clean && matches!(name, "st0" | "st1")
+            (trim_x87 && matches!(name, "st0" | "st1")
                 || lift::INPUTS.contains(&name)
                 || XMM_LANES.contains(&name))
                 && !(wide && name == "edx")
         };
         let same = restored.get(&id);
         let same = |name: &str| same.is_some_and(|r| r.contains(name));
-        let all = pinned.contains(&id) || batch.outside.contains(&id);
+        let all = pinned.contains(&id) || !declared && batch.outside.contains(&id);
         let odd = fixed.contains(&id) || super::frames::results(&f.body) != Some(names.len() + 1);
         let mut flags = vec![true];
         let float = if names.contains(&"st0") {
@@ -1204,7 +1267,7 @@ pub(super) fn drop_results(
         };
         let keeps = |name: &'static str| {
             all || !plain(name)
-                || name == float && batch.floats.contains(&id)
+                || name == float && contract.is_some_and(|c| c.floats.contains(&id))
                 || batch.external_readers.contains_key(&(id, name))
         };
         flags.extend(names.iter().map(|&name| odd || keeps(name) && !same(name)));
@@ -1250,7 +1313,11 @@ pub(super) fn drop_results(
                             // every result they can supply.
                             for target in super::regions::targets(&batch.functions[id].body) {
                                 batch.outside.insert(target);
-                                if let Some(flags) = keep.get_mut(&target) {
+                                let declared = batch
+                                    .clean
+                                    .as_ref()
+                                    .is_some_and(|c| c.declared.contains(&target));
+                                if !declared && let Some(flags) = keep.get_mut(&target) {
                                     flags.fill(true);
                                 }
                             }

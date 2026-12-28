@@ -29,6 +29,33 @@ fn image(code: &[(usize, &[u8])]) -> Vec<u8> {
     image
 }
 
+fn with_data(mut image: Vec<u8>, words: &[u32]) -> Vec<u8> {
+    let offset = image.len() as u32;
+    let size = words.len() as u32 * 4;
+    let data = [1, offset, 0x3000, 0x3000, size, size, 4, 4];
+    image[44..46].copy_from_slice(&2u16.to_le_bytes());
+    for (n, word) in data.into_iter().enumerate() {
+        let at = 84 + 4 * n;
+        image[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    image.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+    image
+}
+
+/// Give an internal fixture a caller that only uses its primary result.
+fn with_caller(mut image: Vec<u8>, target: u32, stack_words: usize) -> Vec<u8> {
+    let entry = 0x11e0u32;
+    let mut code = [0x6a, 0].repeat(stack_words); // push 0
+    let next = entry + code.len() as u32 + 5;
+    code.push(0xe8);
+    code.extend_from_slice(&target.wrapping_sub(next).to_le_bytes());
+    code.extend_from_slice(CLEAR_SCRATCH);
+    code.extend_from_slice(&[0x0f, 0x57, 0xc0, 0xc3]); // xorps xmm0,xmm0; ret
+    image[0x2e0..0x2e0 + code.len()].copy_from_slice(&code);
+    image[24..28].copy_from_slice(&entry.to_le_bytes());
+    image
+}
+
 // add(a, b) through a local and a frame pointer. ret 8
 const ADD: &[u8] = &[
     0x55, // push ebp
@@ -50,7 +77,7 @@ const ADD_FIVE: &[u8] = &[
     0xc2, 4, 0, // ret 4
 ];
 // Reads a global, at 0x1040.
-const GLOBAL: &[u8] = &[0xa1, 0, 0, 0x46, 0, 0xc3];
+const GLOBAL: &[u8] = &[0xa1, 0, 0x10, 0, 0, 0xc3];
 // Passes the address of a local, at 0x1060, to a writer at 0x1080.
 const ESCAPES: &[u8] = &[
     0x51, // push ecx
@@ -73,13 +100,17 @@ const SYMBOLS: &str = "entry\tmodule\tmangled\tsignature
 ";
 
 fn export(symbols: bool) -> (Vec<u8>, Export) {
-    let image = image(&[
-        (0, ADD),
-        (0x20, ADD_FIVE),
-        (0x40, GLOBAL),
-        (0x60, ESCAPES),
-        (0x80, WRITER),
-    ]);
+    let image = with_caller(
+        image(&[
+            (0, ADD),
+            (0x20, ADD_FIVE),
+            (0x40, GLOBAL),
+            (0x60, ESCAPES),
+            (0x80, WRITER),
+        ]),
+        0x1020,
+        1,
+    );
     let entries = [0x1000, 0x1020, 0x1040, 0x1060].into();
     let table = symbols.then(|| Table::from_tsv(SYMBOLS).unwrap());
     let export = clean(&image, &entries, &profile(), table, &BTreeMap::new(), None).unwrap();
@@ -260,7 +291,7 @@ const TAKE: &[u8] = &[
 /// program that comes along agrees with the lifted code.
 #[test]
 fn globals_and_pointers_become_fields_of_their_owners() {
-    let image = image(&[(0xa0, TAKE)]);
+    let image = with_caller(image(&[(0xa0, TAKE)]), 0x10a0, 0);
     let globals = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource
 00460000\t4\tRowList\tcount\tscalar\t\t\ti32\tt
 00460004\t4\tRowList\trows\tpointer\t\t\tListRow\tt
@@ -342,7 +373,7 @@ const CLEAR: &[u8] = &[
 /// field that kept the pointer keeps that position.
 #[test]
 fn a_pointer_that_steps_through_a_buffer_becomes_a_position() {
-    let image = image(&[(0xe0, CLEAR)]);
+    let image = with_caller(image(&[(0xe0, CLEAR)]), 0x10e0, 0);
     let owners = "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity
 Cursor\tcursor\t12\ta\tb\tt\t\t
 ";
@@ -477,14 +508,18 @@ const THROUGH: &[u8] = &[
 fn an_object_with_known_tables_calls_its_own_functions() {
     let words = |words: [u32; 3]| words.map(u32::to_le_bytes).concat();
     let (one, two) = (words([0, 0x10a0, 0x10c0]), words([0, 0x10a0, 0x10d0]));
-    let image = image(&[
-        (0xa0, CHOOSE),
-        (0xc0, FIRST),
-        (0xd0, SECOND),
-        (0xe0, THROUGH),
-        (0x140, &one),
-        (0x150, &two),
-    ]);
+    let image = with_caller(
+        image(&[
+            (0xa0, CHOOSE),
+            (0xc0, FIRST),
+            (0xd0, SECOND),
+            (0xe0, THROUGH),
+            (0x140, &one),
+            (0x150, &two),
+        ]),
+        0x10e0,
+        1,
+    );
     let files = [
         (
             "globals.tsv",
@@ -579,6 +614,7 @@ const ASK: &[u8] = &[
 const CHECK: &[u8] = &[
     0x8b, 0x41, 8, // mov eax,[ecx+8]
     0x03, 0x44, 0x24, 4, // add eax,[esp+4]
+    0x31, 0xc9, // xor ecx,ecx
     0xc2, 4, 0, // ret 4
 ];
 // Clears the answer, at 0x10f0.
@@ -599,7 +635,14 @@ const ASK_FIXED: &[u8] = &[
 /// without its offset, and only where a function uses it.
 #[test]
 fn virtual_methods_with_one_function_are_plain_methods() {
-    let image = image(&[(0xa0, ASK), (0xd0, ASK_FIXED), (0xe0, CHECK), (0xf0, CLOSE)]);
+    let image = with_data(
+        with_caller(
+            image(&[(0xa0, ASK), (0xd0, ASK_FIXED), (0xe0, CHECK), (0xf0, CLOSE)]),
+            0x10d0,
+            0,
+        ),
+        &[0x10e0, 0x10f0],
+    );
     let files = [
         (
             "globals.tsv",
@@ -618,6 +661,10 @@ fn virtual_methods_with_one_function_are_plain_methods() {
             "owner\tslot\tname\targuments\tresult\tparameters\nDoor\t4\tcheck\t1\tu32\t\nDoor\t8\tclose\t0\t\t\n",
         ),
         ("params.tsv", "entry\tinput\ttype\n000010a0\tecx\tDoor\n"),
+        (
+            "door-returns.tsv",
+            "entry\tresult\tsource\n000010e0\teax\tt\n",
+        ),
         (
             "places.tsv",
             "entry\tfile\towner\tname\n000010a0\thouse/door\tDoor\task\n000010e0\thouse/door\tDoor\tcheck\n000010f0\thouse/door\tDoor\tclose\n",
@@ -667,7 +714,7 @@ fn virtual_methods_with_one_function_are_plain_methods() {
 /// virtual methods, wherever it is.
 #[test]
 fn a_struct_with_virtual_methods_calls_them_through_a_field() {
-    let image = image(&[(0xa0, ASK), (0xd0, ASK_FIXED)]);
+    let image = with_caller(image(&[(0xa0, ASK), (0xd0, ASK_FIXED)]), 0x10d0, 0);
     let files = [
         (
             "globals.tsv",
@@ -726,7 +773,11 @@ fn a_struct_with_virtual_methods_calls_them_through_a_field() {
 /// With `all`, what is refused is written too, and nothing else changes.
 #[test]
 fn a_refused_function_keeps_its_lifted_body_in_its_place() {
-    let image = image(&[(0x80, WRITER), (0xa0, ASK), (0xd0, ASK_FIXED)]);
+    let image = with_caller(
+        image(&[(0x80, WRITER), (0xa0, ASK), (0xd0, ASK_FIXED)]),
+        0x10d0,
+        0,
+    );
     let files = [
         (
             "globals.tsv",
@@ -863,14 +914,11 @@ const SCRATCH: &[u8] = &[
 ];
 
 const CALL_SCRATCH: &[u8] = &[0xe8, 0x1b, 0, 0, 0]; // call 1020
+const CLEAR_SCRATCH: &[u8] = &[0x31, 0xc9, 0x31, 0xd2, 0x31, 0xed]; // clear ecx, edx and ebp
 
 #[test]
 fn overwritten_registers_are_left_out_of_clean_and_replay() {
-    let caller = [
-        CALL_SCRATCH,
-        &[0x31, 0xc9, 0x31, 0xd2, 0x31, 0xed, 0xc3], // clear ecx, edx and ebp
-    ]
-    .concat();
+    let caller = [CALL_SCRATCH, CLEAR_SCRATCH, &[0xc3]].concat();
     let image = image(&[(0, &caller), (0x20, SCRATCH)]);
     // The binding directory has no door-returns.tsv.
     let export = bound("unused-registers", &image, &[0x1020], &[]);
@@ -887,16 +935,16 @@ fn a_reader_elsewhere_in_the_image_is_named() {
     for (name, read, why) in [
         (
             "ecx",
-            &[0x01, 0xc8, 0xc3][..], // add eax,ecx
+            &[0x01, 0xc8][..], // add eax,ecx
             "also returns ecx, read by 00001000",
         ),
         (
             "ecx-edx",
-            &[0x01, 0xc8, 0x01, 0xd0, 0xc3], // add eax,ecx; add eax,edx
+            &[0x01, 0xc8, 0x01, 0xd0], // add eax,ecx; add eax,edx
             "also returns ecx, edx, read by 00001000",
         ),
     ] {
-        let caller = [CALL_SCRATCH, read].concat();
+        let caller = [CALL_SCRATCH, read, CLEAR_SCRATCH, &[0xc3]].concat();
         let image = image(&[(0, &caller), (0x20, SCRATCH)]);
         let export = bound(name, &image, &[0x1020], &[]);
         assert_eq!(export.refused[&0x1020], why);
@@ -904,15 +952,42 @@ fn a_reader_elsewhere_in_the_image_is_named() {
 }
 
 #[test]
-fn an_address_taken_without_a_direct_caller_keeps_its_registers() {
-    let address = &[0xb8, 0x20, 0x10, 0, 0, 0xc3]; // mov eax,1020; ret
-    let image = image(&[(0, address), (0x20, SCRATCH)]);
-    let export = bound("unknown-reader", &image, &[0x1020], &[]);
-    let why = &export.refused[&0x1020];
-    assert!(why.starts_with("also returns "), "{why}");
-    for name in ["ecx", "edx", "ebp"] {
-        assert!(why.contains(name), "{why}");
-    }
+fn a_declared_word_keeps_the_callee_and_refuses_a_reader_of_ecx() {
+    let caller = [CALL_SCRATCH, &[0x01, 0xc8], CLEAR_SCRATCH, &[0xc3]].concat();
+    let image = image(&[(0, &caller), (0x20, SCRATCH)]);
+    let binding = Binding {
+        results: [(0x1020, 32)].into(),
+        ..Binding::default()
+    };
+    let export = clean(
+        &image,
+        &[0x1000, 0x1020].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&binding),
+    )
+    .unwrap();
+    assert_eq!(
+        export.refused[&0x1000],
+        "reads another register from 00001020"
+    );
+    let [f] = &export.functions[..] else {
+        panic!("{:?}", export.refused);
+    };
+    assert_eq!(f.entry, 0x1020);
+    assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
+}
+
+#[test]
+fn a_function_in_a_pointer_slot_keeps_its_single_word_interface() {
+    let code = &[0x8d, 0x42, 1, 0x31, 0xd2, 0xc3]; // lea eax,[edx+1]; xor edx,edx; ret
+    let image = with_data(image(&[(0x20, code)]), &[0x1020]);
+    let export = bound("address-only-result", &image, &[0x1020], &[]);
+    let [f] = &export.functions[..] else {
+        panic!("{:?}", export.refused);
+    };
+    assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
 }
 
 #[test]
@@ -924,24 +999,107 @@ fn an_unread_xmm_lane_and_x87_value_are_left_out() {
         0xc3,
     ];
     let export = |name, after: &[u8]| {
-        let caller = [CALL_SCRATCH, after].concat();
+        let pop = &[0xdd, 0xd8, 0xc3]; // fstp st(0); ret
+        let caller = [CALL_SCRATCH, after, pop].concat();
         let image = image(&[(0, &caller), (0x20, callee)]);
         bound(name, &image, &[0x1020], &[])
     };
-    // Overwrite xmm0 before using it, and leave the x87 stack alone.
-    let unread = &[0x0f, 0x57, 0xc0, 0xf3, 0x0f, 0x2c, 0xc0, 0xc3];
+    // Overwrite xmm0 before using it. Popping st(0) does not use its value.
+    let unread = &[0x0f, 0x57, 0xc0, 0xf3, 0x0f, 0x2c, 0xc0];
     let clean = export("unused-float-registers", unread);
     let [f] = &clean.functions[..] else {
         panic!("{:?}", clean.refused);
     };
     assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
     all_equal(&clean, "unused-float-registers-replay");
-    // cvttss2si eax,xmm0; ret
-    let read = export("read-xmm", &[0xf3, 0x0f, 0x2c, 0xc0, 0xc3]);
+    // cvttss2si eax,xmm0; xorps xmm0,xmm0
+    let read = export("read-xmm", &[0xf3, 0x0f, 0x2c, 0xc0, 0x0f, 0x57, 0xc0]);
     assert_eq!(
         read.refused[&0x1020],
         "also returns xmm0_0, read by 00001000"
     );
+}
+
+#[test]
+fn a_callerless_entry_keeps_potential_float_and_integer_results() {
+    for (code, register) in [
+        (&[0xd9, 0xe8, 0xc3][..], "st0"),          // fld1; ret
+        (&[0x0f, 0x57, 0xc0, 0xc3][..], "xmm0_0"), // xorps xmm0,xmm0; ret
+        (&[0x8d, 0x42, 1, 0x31, 0xd2, 0xc3][..], "edx"), // lea eax,[edx+1]; xor edx,edx; ret
+    ] {
+        let image = image(&[(0x20, code)]);
+        for profile in [profile(), Profile::default()] {
+            for binding in [None, Some(Binding::default())] {
+                let export = clean(
+                    &image,
+                    &[0x1020].into(),
+                    &profile,
+                    None,
+                    &BTreeMap::new(),
+                    binding.as_ref(),
+                )
+                .unwrap();
+                assert!(export.functions.is_empty());
+                let why = &export.refused[&0x1020];
+                assert!(why.contains(register), "{why}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_image_entry_keeps_registers_even_with_an_observed_caller() {
+    let caller = [CALL_SCRATCH, CLEAR_SCRATCH, &[0xc3]].concat();
+    let mut image = image(&[(0, &caller), (0x20, SCRATCH)]);
+    image[24..28].copy_from_slice(&0x1020u32.to_le_bytes());
+    let export = bound("image-entry-results", &image, &[0x1000, 0x1020], &[]);
+    let why = &export.refused[&0x1020];
+    assert!(why.starts_with("also returns ") && why.contains("ecx"), "{why}");
+}
+
+#[test]
+fn a_refused_caller_a_tail_caller_and_undecoded_code_keep_results() {
+    let reach = &[0xe8, 0x36, 0, 0, 0]; // call 1040 from 1005
+    for (name, reach, other) in [
+        (
+            "refused-caller",
+            &reach[..],
+            &[0xe8, 0xdb, 0xff, 0xff, 0xff, 0x0f, 0x0b][..],
+        ),
+        (
+            "tail-caller",
+            &reach[..],
+            &[0xe9, 0xdb, 0xff, 0xff, 0xff][..],
+        ),
+        (
+            "undecoded-caller",
+            &[][..],
+            &[0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3][..],
+        ),
+    ] {
+        let caller = [CALL_SCRATCH, reach, CLEAR_SCRATCH, &[0xc3]].concat();
+        let image = image(&[(0, &caller), (0x20, SCRATCH), (0x40, other)]);
+        let export = bound(name, &image, &[0x1020], &[]);
+        let why = &export.refused[&0x1020];
+        assert!(
+            why.starts_with("also returns ") && why.contains("ecx"),
+            "{name}: {why}"
+        );
+    }
+}
+
+#[test]
+fn recursion_stays_conservative_alongside_an_unread_direct_call() {
+    // Recurse once when ecx is nonzero, then set the ordinary result and ecx.
+    let prefix = &[
+        0x85, 0xc9, 0x74, 7, 0x31, 0xc9, 0xe8, 0xf5, 0xff, 0xff, 0xff,
+    ][..];
+    let recursive = [prefix, SCRATCH].concat();
+    let caller = [CALL_SCRATCH, CLEAR_SCRATCH, &[0xc3]].concat();
+    let image = image(&[(0, &caller), (0x20, &recursive)]);
+    let export = bound("recursive-caller", &image, &[0x1020], &[]);
+    let why = &export.refused[&0x1020];
+    assert!(why.contains("host") || why.contains("recursive"), "{why}");
 }
 
 /// The files to publish are a crate that compiles.
@@ -1072,7 +1230,7 @@ const STEP_ONLY: &[u8] = &[
 fn a_call_through_a_table_in_memory_passes_the_index() {
     let cases = [("u32", "dispatch", STEP), ("", "dispatch-only", STEP_ONLY)];
     for (result, name, code) in cases {
-        let image = image(&[(0xa0, code)]);
+        let image = with_caller(image(&[(0xa0, code)]), 0x10a0, 0);
         let row = format!("00460000\t4\t3\tstep\t1\tstdcall\t{result}\n");
         let export = bound(name, &image, &[0x10a0], &[("dispatch.tsv", &row)]);
         assert!(export.refused.is_empty(), "{:?}", export.refused);
@@ -1091,7 +1249,7 @@ fn a_call_through_a_table_in_memory_passes_the_index() {
 
 /// Exports the function at 0x1000, with three floats and a word as globals.
 fn machine(code: &[u8], signature: Option<&str>) -> Export {
-    let image = image(&[(0, code)]);
+    let image = with_caller(image(&[(0, code)]), 0x1000, 0);
     let globals = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource
 00460000\t4\tPanel\tdepth\tscalar\t\t\tf32\tt
 00460004\t4\tPanel\tlimit\tscalar\t\t\tf32\tt

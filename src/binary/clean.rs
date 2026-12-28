@@ -931,10 +931,8 @@ fn run(
         Some(b) => virtuals::settle(b, signatures.as_ref())?.direct,
         None => Default::default(),
     };
-    let mut entries_and_tables = entries.clone();
-    entries_and_tables.extend(closed.entries());
-    entries_and_tables.extend(single.values());
-    for &id in &entries_and_tables {
+    let table_targets: BTreeSet<_> = closed.entries().chain(single.values().copied()).collect();
+    for &id in entries.union(&table_targets) {
         image.seed(id);
     }
     let externals = match binding {
@@ -949,17 +947,6 @@ fn run(
             survey.calls.entry(id).or_default();
         }
     }
-    let mut lowering = *profile;
-    lowering.analysis.recover_frames = false;
-    crate::tick("lower");
-    let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
-    // Code before a loop comes out of it first, or the loop keeps the frame.
-    for f in batch.functions.values_mut() {
-        super::peel::settle(f);
-    }
-    if !profile.analysis.bridge_calls {
-        batch.outside = calls::outside(&discovery, &batch, Some(&image));
-    }
     // The helpers and declared results hold even when no caller reads them.
     let declared = |id: &u32| {
         if let Some(c) = signatures.as_ref().and_then(|t| t.contracts.get(id)) {
@@ -971,26 +958,45 @@ fn run(
             signed: false,
         }))
     };
-    let mut helpers: BTreeMap<_, _> = batch
-        .functions
-        .keys()
-        .filter_map(|id| Some((*id, helper(names.get(id)?)?)))
+    let mut helpers: BTreeMap<_, _> = names
+        .iter()
+        .filter_map(|(&id, name)| Some((id, helper(name)?)))
         .collect();
-    batch.wide_results.extend(helpers.keys().copied());
-    batch
-        .wide_results
-        .extend(batch.functions.keys().copied().filter(|id| {
-            declared(id)
-                .flatten()
-                .is_some_and(|result| result.words() == 2)
-        }));
-    batch.floats.extend(
-        batch
-            .functions
-            .keys()
+    let declared_entries: BTreeSet<_> = signatures
+        .iter()
+        .flat_map(|t| t.contracts.keys().copied())
+        .chain(binding.into_iter().flat_map(|b| b.results.keys().copied()))
+        .chain(helpers.keys().copied())
+        .collect();
+    let clean_results = calls::CleanResults {
+        table_targets,
+        wide: declared_entries
+            .iter()
             .copied()
-            .filter(|id| declared(id) == Some(Some(Scalar::Float))),
-    );
+            .filter(|id| {
+                helpers.contains_key(id)
+                    || declared(id)
+                        .flatten()
+                        .is_some_and(|result| result.words() == 2)
+            })
+            .collect(),
+        floats: declared_entries
+            .iter()
+            .copied()
+            .filter(|id| declared(id) == Some(Some(Scalar::Float)))
+            .collect(),
+        declared: declared_entries,
+        trim_x87: binding.is_some(),
+    };
+    let mut lowering = *profile;
+    lowering.analysis.recover_frames = false;
+    lowering.analysis.drop_results = false;
+    crate::tick("lower");
+    let mut batch = calls::lower(&discovery, &lowering, &slots, &image, Some(clean_results))?;
+    // Code before a loop comes out of it first, or the loop keeps the frame.
+    for f in batch.functions.values_mut() {
+        super::peel::settle(f);
+    }
     // One function whose results cannot be followed is refused; the rest go on.
     batch.tolerant = binding.is_some();
     if binding.is_some() {
@@ -1017,7 +1023,7 @@ fn run(
     }
     if let Some(survey) = &mut survey {
         batch.tolerant = true;
-        let named = image.mentioned(entries.iter().copied());
+        let named = image.mentioned(&discovery, entries.iter().copied());
         let unknown = calls::results::called_from_unknown_code(&discovery, &image, &batch);
         survey.roots = (unknown.into_iter())
             .map(|id| (id, "called from code that is not decoded"))
@@ -1142,7 +1148,7 @@ fn run(
             .filter_map(|(&id, f)| {
                 let extra = batch.extra_registers.get(&id);
                 let mut names = extra.cloned().unwrap_or_default();
-                if batch.wide_results.contains(&id) {
+                if batch.clean.as_ref().is_some_and(|c| c.wide.contains(&id)) {
                     names
                         .iter_mut()
                         .filter(|n| **n == "edx")
@@ -1311,29 +1317,36 @@ fn run(
             // Results the interface leaves out must not matter to a caller.
             let face = {
                 let mut probe = f.clone();
-                let all = 1 + extra.len();
                 let wide = match &known {
                     Some(face) => Some(face.result.words()),
                     None => returns.flatten().map(Scalar::words),
                 };
-                let double = match wide {
-                    Some(words) => words == 2,
-                    None => extra
-                        .iter()
-                        .copied()
-                        .filter(|n| !n.starts_with("out_"))
-                        .eq(["edx"]),
-                };
-                let fits = |name: &str| name.starts_with("out_") || double && name == "edx";
-                let mut unsupported = BTreeMap::<_, Vec<_>>::new();
-                for &name in extra.iter().filter(|name| !fits(name)) {
+                let reader = |name| {
                     let result = (id, name);
-                    let reader = batch
+                    batch
                         .result_readers
                         .get(&result)
                         .and_then(|callers| callers.first())
-                        .or_else(|| batch.external_readers.get(&result));
-                    unsupported.entry(reader).or_default().push(name);
+                        .or_else(|| batch.external_readers.get(&result))
+                };
+                let double = match wide {
+                    Some(words) => words == 2,
+                    None => {
+                        (reader("edx").is_some()
+                            || profile.target.result == super::profile::ResultRegisters::EaxEdx)
+                            && extra
+                                .iter()
+                                .copied()
+                                .filter(|n| !n.starts_with("out_"))
+                                .eq(["edx"])
+                    }
+                };
+                let fits = |name: &str| name.starts_with("out_") || double && name == "edx";
+                let mut unsupported = BTreeMap::<_, Vec<_>>::new();
+                if wide.is_none() {
+                    for &name in extra.iter().filter(|name| !fits(name)) {
+                        unsupported.entry(reader(name)).or_default().push(name);
+                    }
                 }
                 if !unsupported.is_empty() {
                     let groups: Vec<_> = unsupported
@@ -1351,9 +1364,9 @@ fn run(
                 if wide == Some(2) && !extra.contains(&"edx") {
                     return Err("never sets the high half of its result".into());
                 }
-                keep.insert(id, vec![true; all]);
-                frames::drop_results(&mut probe, id, &keep);
-                f = probe;
+                let flags = std::iter::once(true)
+                    .chain(extra.iter().map(|name| fits(name)))
+                    .collect();
                 let mut lost = None;
                 calls_read(&f, &mut |callee, index| {
                     if keep
@@ -1366,6 +1379,9 @@ fn run(
                 if let Some(callee) = lost {
                     return Err(format!("reads another register from {callee:08x}"));
                 }
+                keep.insert(id, flags);
+                frames::drop_results(&mut probe, id, &keep);
+                f = probe;
                 if binding.is_some()
                     && let Some((new, locals)) = locals::settle(&f, &callees, &mut taken)
                 {
@@ -1377,7 +1393,7 @@ fn run(
                 let own: Vec<_> = extra
                     .iter()
                     .copied()
-                    .filter(|n| !n.starts_with("out_"))
+                    .filter(|n| !n.starts_with("out_") && fits(n))
                     .collect();
                 interface(&f, &own, contract, known, returns.flatten()).map_err(|why| match why
                     .as_str()

@@ -24,6 +24,8 @@ pub(super) struct Image<'a> {
     /// Every mapped range, including zero-filled storage with no file bytes.
     pub spans: Vec<Span>,
     pub seeds: BTreeSet<u32>,
+    /// Entry points supplied by the file itself, before adding analysis roots.
+    pub original_seeds: BTreeSet<u32>,
     import_directory: Option<ImportDirectory>,
     /// Targets of the direct calls that discovery decoded. Empty before that.
     called: OnceLock<BTreeSet<u32>>,
@@ -79,7 +81,7 @@ fn dword(data: &[u8], offset: u32) -> Parse<u32> {
 
 impl<'a> Image<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
-        if bytes.starts_with(b"XBEH") {
+        let mut image = if bytes.starts_with(b"XBEH") {
             Self::xbe(bytes)
         } else if bytes.starts_with(b"MZ") {
             Self::pe(bytes)
@@ -87,7 +89,9 @@ impl<'a> Image<'a> {
             Self::elf(bytes)
         } else {
             Err("expected an XBE, PE32 or ELF32 image".into())
-        }
+        }?;
+        image.original_seeds.clone_from(&image.seeds);
+        Ok(image)
     }
 
     pub(super) fn new(format: &'static str, mut sections: Vec<Section<'a>>) -> Parse<Self> {
@@ -119,6 +123,7 @@ impl<'a> Image<'a> {
             sections,
             spans,
             seeds: BTreeSet::new(),
+            original_seeds: BTreeSet::new(),
             import_directory: None,
             called: OnceLock::new(),
             proven: Proven::default(),
@@ -137,14 +142,19 @@ impl<'a> Image<'a> {
             .filter(|s| addr - s.base < s.bytes.len() as u32)
     }
 
-    /// The given addresses that occur as a word anywhere in the file, at any
-    /// alignment. This finds pointers in data and constants in code. Some hits
-    /// are chance.
-    pub(super) fn mentioned(&self, addresses: impl Iterator<Item = u32>) -> BTreeSet<u32> {
+    /// Addresses stored as aligned data words or discovered as callback pointers.
+    pub(super) fn mentioned(
+        &self,
+        discovery: &super::discover::Discovery,
+        addresses: impl Iterator<Item = u32>,
+    ) -> BTreeSet<u32> {
         let wanted: std::collections::HashSet<_> = addresses.collect();
-        (self.sections.iter())
-            .flat_map(|s| s.bytes.windows(4))
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        let known = discovery.evidence.iter().filter_map(|(&id, evidence)| {
+            (evidence.data_slot.is_some() || evidence.callback_site.is_some()).then_some(id)
+        });
+        self.data()
+            .flat_map(|(_, words)| words)
+            .chain(known)
             .filter(|word| wanted.contains(word))
             .collect()
     }
