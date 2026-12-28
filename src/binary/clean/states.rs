@@ -85,10 +85,14 @@ impl States {
             }
             out.push_str("}\n\n");
             let tests = self.tests.get(name).map_or(&[][..], Vec::as_slice);
-            if tests.is_empty() {
-                continue;
-            }
             _ = writeln!(out, "impl {name} {{");
+            // The word the original keeps for it, and back. A word with no
+            // name is none of them.
+            out.push_str("pub fn from_word(word: u32) -> Option<Self> { Some(match word {");
+            for (variant, value) in &e.variants {
+                _ = write!(out, "{value} => Self::{variant},");
+            }
+            out.push_str("_ => return None }) }\n\n");
             for (test, values) in tests {
                 let all: Vec<_> = (e.variants.iter())
                     .filter(|(_, v)| values.contains(v))
