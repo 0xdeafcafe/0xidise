@@ -118,6 +118,8 @@ pub struct Binding {
     pub imports: BTreeMap<u32, u32>,
     /// The method of the imports object for each declared in-image entry.
     pub external_entries: BTreeMap<u32, u32>,
+    /// Opaque pointer positions in each method of the imports object.
+    pub opaque_external_args: BTreeMap<u32, BTreeSet<usize>>,
     /// Fields that hold a function.
     pub callbacks: callbacks::Callbacks,
     /// Where a call can go through one of those, or through a table of
@@ -1016,7 +1018,7 @@ fn run(
     externals.seed(&mut image)?;
     let mut discovery = image.discover(&profile.analysis)?;
     let mut slots = externals.resolve(&image, profile, &discovery)?;
-    if let Some(report) = super::externals::check(&slots, &discovery, &image, profile)? {
+    if let Some(report) = super::externals::check(&mut slots, &discovery, &image, profile)? {
         if let Some(survey) = &mut survey {
             survey.externals_check = Some(report);
         } else {

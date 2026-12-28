@@ -30,6 +30,9 @@ pub(super) struct Signature {
     pointer_args: Option<PointerArgs>,
     #[serde(skip)]
     pub(super) clean: bool,
+    /// Why a checked in-image declaration cannot be called.
+    #[serde(skip)]
+    pub(super) rejected: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -87,6 +90,14 @@ impl Word {
 impl Signature {
     pub(super) fn uses_memory(&self) -> bool {
         self.effects == Some(Effects::Memory)
+    }
+
+    pub(super) fn opaque_arguments(&self) -> impl Iterator<Item = usize> + '_ {
+        self.args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| self.pointer_args.is_some() && **arg == Word::Ptr)
+            .map(|(i, _)| i)
     }
 
     pub(super) fn argc(&self) -> usize {
@@ -155,16 +166,30 @@ impl Externals {
                 }
             }
             if matches!(sig.result, Word::F32 | Word::F64) {
-                return Err(format!("{} declares an unsupported float result {:?}", sig.label(), sig.result));
+                return Err(format!(
+                    "{} declares an unsupported float result {:?}",
+                    sig.label(),
+                    sig.result
+                ));
             }
-            if sig.args.iter().any(|arg| matches!(arg, Word::F32 | Word::F64)) {
-                return Err(format!("{} declares an unsupported float argument", sig.label()));
+            if sig
+                .args
+                .iter()
+                .any(|arg| matches!(arg, Word::F32 | Word::F64))
+            {
+                return Err(format!(
+                    "{} declares an unsupported float argument",
+                    sig.label()
+                ));
             }
             if let Some(entry) = sig.entry {
-                let effects = sig.effects.ok_or_else(|| {
-                    format!("{} entry {entry:#010x} requires effects", sig.name)
-                })?;
-                if effects == Effects::None && sig.args.contains(&Word::Ptr) && sig.pointer_args.is_none() {
+                let effects = sig
+                    .effects
+                    .ok_or_else(|| format!("{} entry {entry:#010x} requires effects", sig.name))?;
+                if effects == Effects::None
+                    && sig.args.contains(&Word::Ptr)
+                    && sig.pointer_args.is_none()
+                {
                     return Err(format!(
                         "{} entry {entry:#010x}: pointer arguments with effects = \"none\" require pointer_args = \"opaque\"",
                         sig.name
@@ -201,8 +226,13 @@ impl Externals {
             }
         }
         for sig in &self.external {
-            if let Some(entry) = sig.entry && !image.seed(entry) {
-                return Err(format!("{} hook entry {entry:#010x} outside file-backed code", sig.name));
+            if let Some(entry) = sig.entry
+                && !image.seed(entry)
+            {
+                return Err(format!(
+                    "{} hook entry {entry:#010x} outside file-backed code",
+                    sig.name
+                ));
             }
         }
         Ok(())
@@ -279,7 +309,7 @@ impl Externals {
 
 /// Check the declared bodies in a separate lift with no host substitutions.
 pub(super) fn check(
-    slots: &Slots,
+    slots: &mut Slots,
     discovery: &Discovery,
     image: &Image<'_>,
     profile: &Profile,
@@ -293,6 +323,7 @@ pub(super) fn check(
     profile.analysis.bridge_calls = false;
     profile.analysis.learned_reconstruction = false;
     profile.analysis.recover_frames = false;
+    profile.analysis.frame_blocks = false;
     profile.analysis.drop_results = false;
     profile.analysis.stack_results = false;
     profile.analysis.runtime_stack_checks = false;
@@ -302,32 +333,96 @@ pub(super) fn check(
     let inputs = crate::ir::observed_inputs(bodies, STACK);
     let mut rows = String::from("entry\tname\tverdict\tdetail\n");
     for entry in entries {
-        let sig = &slots[&entry];
-        let (Some(input), Some(result)) = (inputs.get(&entry), batch.abi_results.get(&entry)) else {
-            let reason = batch.skipped.get(&entry).copied().unwrap_or("no validated body");
+        let sig = slots.get_mut(&entry).unwrap();
+        let (Some(observed), Some(result)) = (inputs.get(&entry), batch.abi_results.get(&entry))
+        else {
+            let reason = batch
+                .skipped
+                .get(&entry)
+                .copied()
+                .unwrap_or("no validated body");
+            sig.rejected = Some(format!("unverified: {reason}"));
             writeln!(rows, "{entry:08x}\t{}\tunverified\t{reason}", sig.name).unwrap();
             continue;
         };
-        let expected_stack = (sig.argc() - sig.registers()) as u32;
-        let expected_regs = [sig.registers() >= 1, sig.registers() >= 2];
-        let found_regs = [input.used_registers.contains(&1), input.used_registers.contains(&2)];
-        let registers = |regs: [bool; 2]| {
-            let names: Vec<_> = ["ecx", "edx"].into_iter().zip(regs)
-                .filter_map(|(name, used)| used.then_some(name))
-                .collect();
-            if names.is_empty() { "none".into() } else { names.join(", ") }
-        };
-        let expected = format!("{expected_stack} stack words, inputs {}, result eax", registers(expected_regs));
-        let found = format!("{} stack words, inputs {}, result {}", input.stack_words, registers(found_regs), result);
-        if input.stack_words != expected_stack || found_regs != expected_regs || result != "eax" {
-            return Err(format!("{} entry {entry:#010x}: declared {expected}; body uses {found}", sig.name));
+        if !sig.uses_memory() && observed.writes_memory {
+            return Err(format!(
+                "{} entry {entry:#010x}: effects = \"none\" but the body writes memory outside its private stack",
+                sig.name
+            ));
         }
-        writeln!(rows, "{entry:08x}\t{}\tverified\t{found}", sig.name).unwrap();
+        if observed.unknown_call {
+            let reason = "body calls a function whose effects could not be checked";
+            sig.rejected = Some(format!("unverified: {reason}"));
+            writeln!(rows, "{entry:08x}\t{}\tunverified\t{reason}", sig.name).unwrap();
+            continue;
+        }
+        if !result.clobbers.is_empty() {
+            return Err(format!(
+                "{} entry {entry:#010x}: body clobbers callee-saved registers {}",
+                sig.name,
+                result.clobbers.join(", ")
+            ));
+        }
+        let input = &observed.inputs;
+        let body = &batch.functions[&entry];
+        let expected_stack = (sig.argc() - sig.registers()) as u32;
+        let expected_regs = 1..1 + sig.registers();
+        let mut used = input.used_registers.clone();
+        used.extend(
+            body.inputs
+                .iter()
+                .enumerate()
+                .filter_map(|(n, (_, ty))| (*ty == crate::ir::Type::F80).then_some(n)),
+        );
+        let registers = |names: Vec<&str>| {
+            if names.is_empty() {
+                "none".into()
+            } else {
+                names.join(", ")
+            }
+        };
+        let declared = registers(
+            expected_regs
+                .clone()
+                .map(|n| super::lift::INPUTS[n])
+                .collect(),
+        );
+        let seen = registers(used.iter().map(|&n| body.inputs[n].0.as_str()).collect());
+        let expected = format!("{expected_stack} stack words, inputs {declared}, result eax");
+        let found = format!(
+            "{} stack words, inputs {seen}, result {}",
+            input.stack_words, result.locations
+        );
+        let word_result = result.locations == "eax";
+        if input.stack_words > expected_stack
+            || word_result && used.iter().any(|n| !expected_regs.contains(n))
+        {
+            return Err(format!(
+                "{} entry {entry:#010x}: declared {expected}; body uses {found}",
+                sig.name
+            ));
+        }
+        let mut detail = format!("declared {expected}; body uses {found}");
+        if result.writes_edx {
+            detail.push_str("; writes caller-saved edx");
+        }
+        let verdict = if word_result {
+            "verified"
+        } else {
+            sig.rejected = Some(detail.clone());
+            "refused"
+        };
+        writeln!(rows, "{entry:08x}\t{}\t{verdict}\t{detail}", sig.name).unwrap();
     }
     Ok(Some(rows))
 }
 
 pub(super) fn runtime(slots: &Slots, divides: bool, machine: bool, workspace: bool) -> String {
+    let active: Vec<_> = slots
+        .iter()
+        .filter(|(_, sig)| sig.rejected.is_none())
+        .collect();
     let mut out = String::from(include_str!("hooks.rs"));
     if workspace {
         out.push_str("\nmod stubs;\nuse stubs::guest_stub;\n");
@@ -352,7 +447,7 @@ impl<E> From<DivideError> for HookError<E> {
         out.push_str(include_str!("hooks_machine.rs"));
     }
     out.push_str("\npub struct Hooks<M: Memory, L: std::io::Write = std::io::Stderr> {\n    pub memory: M,\n    pub log: L,\n    guest: std::collections::BTreeMap<u32, GuestBinding<M>>,\n    configured_guest: std::collections::BTreeMap<u32, GuestBinding<M>>,\n");
-    for sig in slots.values() {
+    for &(_, sig) in &active {
         let types = sig
             .args
             .iter()
@@ -368,13 +463,13 @@ impl<E> From<DivideError> for HookError<E> {
         .unwrap();
     }
     out.push_str("}\nimpl<M: Memory, L: std::io::Write> Hooks<M, L> {\n    pub fn with_log(memory: M, log: L) -> Self {\n        Self {\n            memory, log,\n            guest: std::collections::BTreeMap::new(),\n            configured_guest: std::collections::BTreeMap::new(),\n");
-    for sig in slots.values() {
+    for &(_, sig) in &active {
         writeln!(out, "            on_{}: Hook::new(),", sig.name).unwrap();
     }
     out.push_str("        }\n    }\n");
-    reload_method(&mut out, slots);
+    reload_method(&mut out, &active);
     out.push_str("}\nimpl<M: Memory, L: std::io::Write> Host for Hooks<M, L> {\n    fn dispatch(&mut self, kind: Transfer, target: u32, args: &[u32]) -> Result<u32, Self::Error> {\n        match (kind, target, args) {\n");
-    for (slot, sig) in slots {
+    for (slot, sig) in active {
         let stub = if workspace {
             format!("stubs::import_{slot:08x}")
         } else {
@@ -402,7 +497,7 @@ impl<E> From<DivideError> for HookError<E> {
     out
 }
 
-fn reload_method(out: &mut String, slots: &Slots) {
+fn reload_method(out: &mut String, slots: &[(&u32, &Signature)]) {
     out.push_str(
         r#"
     /// Replace configured fallbacks only. Empty input clears them. An error
@@ -412,11 +507,11 @@ fn reload_method(out: &mut String, slots: &Slots) {
     pub fn reload_fallbacks(&mut self, text: &str) -> Result<(), String> {
 "#,
     );
-    for sig in slots.values() {
+    for &(_, sig) in slots {
         writeln!(out, "        let mut on_{} = None;", sig.name).unwrap();
     }
     out.push_str("        let guest = parse_fallbacks(text, |name, _value| match name {\n");
-    for sig in slots.values() {
+    for &(_, sig) in slots {
         let parse = match sig.result {
             Word::I32 => "_value.parse::<i32>().map_err(|_| \"invalid i32 result\")",
             Word::U32 => "fallback_word(_value).ok_or(\"invalid u32 result\")",
@@ -431,7 +526,7 @@ fn reload_method(out: &mut String, slots: &Slots) {
         .unwrap();
     }
     out.push_str("            _ => Err(\"unknown import\"),\n        })?;\n        self.configured_guest = guest;\n");
-    for sig in slots.values() {
+    for &(_, sig) in slots {
         writeln!(out, "        self.on_{0}.configured = on_{0};", sig.name).unwrap();
     }
     out.push_str("        Ok(())\n    }\n");
@@ -440,6 +535,8 @@ fn reload_method(out: &mut String, slots: &Slots) {
 impl Externals {
     /// External calls named by an address, in declaration order.
     pub(super) fn fixed(&self) -> impl Iterator<Item = (u32, &Signature)> {
-        self.external.iter().filter_map(|s| Some((s.entry.or(s.slot)?, s)))
+        self.external
+            .iter()
+            .filter_map(|s| Some((s.entry.or(s.slot)?, s)))
     }
 }

@@ -27,6 +27,7 @@ pub(super) struct Tables<'a> {
     pub owners: &'a Table,
     pub globals: &'a [Global],
     pub methods: &'a Declared,
+    pub opaque_external_args: &'a BTreeMap<u32, BTreeSet<usize>>,
     /// Pointer inputs that no caller in the group gives a type.
     pub inputs: &'a BTreeMap<(u32, String), String>,
     /// What a pointer to one of several types may lead to.
@@ -2856,6 +2857,16 @@ impl<'a> Walk<'a> {
             if direct.is_some() {
                 self.given.push((*value).clone());
             } else {
+                if m.owner == IMPORTS_OWNER
+                    && self.tables.opaque_external_args.get(&slot)
+                        .is_some_and(|args| args.contains(&(n as usize)))
+                {
+                    let argument = self.linear(value);
+                    if self.address(&argument) {
+                        self.fail(format!("passes an owned address to opaque argument {} of {}", n + 1, m.name));
+                        return Vec::new();
+                    }
+                }
                 let key = (slot, p.to.owner().to_owned());
                 let all = self.tables.arguments.get(&key);
                 let ty = all

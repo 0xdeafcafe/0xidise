@@ -57,7 +57,13 @@ pub(super) struct Batch {
     /// or not a caller reads it.
     pub floats: BTreeSet<u32>,
     /// Return registers observed when checking declared external bodies.
-    pub abi_results: BTreeMap<u32, String>,
+    pub abi_results: BTreeMap<u32, ExternalResults>,
+}
+
+pub(super) struct ExternalResults {
+    pub locations: String,
+    pub writes_edx: bool,
+    pub clobbers: Vec<&'static str>,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -304,8 +310,12 @@ fn lower_batch(
                     });
                     starts.record(std::mem::take(&mut cx.private_code));
                     if let Some((target, why)) = cx.external_failure {
-                        let name = &slots[&target].name;
-                        batch.failed.insert(id, format!("{why}: {name} ({target:#010x})"));
+                        let sig = &slots[&target];
+                        let mut detail = format!("{why}: {} ({target:#010x})", sig.name);
+                        if let Some(reason) = &sig.rejected {
+                            detail.push_str(&format!(": {reason}"));
+                        }
+                        batch.failed.insert(id, detail);
                         batch.skipped.insert(id, why);
                         continue;
                     }
@@ -994,6 +1004,11 @@ fn lower_batch(
     // including via another call's inputs. Grow demands until none are new.
     let mut entry_outputs = PRIMARY;
     entry_outputs[2] = profile.target.result == ResultRegisters::EaxEdx;
+    if verify.is_some() {
+        // Keep nonvolatile outputs so frame recovery can prove saves and
+        // restores, including those performed by a linked helper.
+        entry_outputs[3..].fill(true);
+    }
     let mut needed: BTreeMap<_, _> = order.iter().map(|&id| (id, entry_outputs)).collect();
     needed.extend(&explicit_outputs);
     if profile.analysis.bridge_calls {
@@ -1181,20 +1196,21 @@ fn lower_batch(
             return Err(format!("lost stack check at {id:#x}"));
         }
         let result = verify.filter(|entries| entries.contains(id)).map(|_| {
-            if cx.abi.diverges {
-                return "no return".to_owned();
-            }
-            let mut locations = vec!["eax"];
-            if cx.abi.changed[2] {
-                locations.push("edx");
-            }
+            let mut locations = vec![if cx.abi.diverges { "no return" } else { "eax" }];
             if cx.abi.fp_contract.1 != 0 {
                 locations.push("st0");
             }
             if cx.abi.xmm0_result {
                 locations.push("xmm0");
             }
-            locations.join("+")
+            ExternalResults {
+                locations: locations.join("+"),
+                writes_edx: cx.abi.changed[2],
+                clobbers: ["ebx", "ebp", "esi", "edi"].into_iter()
+                    .zip(&cx.abi.changed[3..])
+                    .filter_map(|(name, changed)| (*changed).then_some(name))
+                    .collect(),
+            }
         });
         Ok((*id, f, body, instructions, cx.indirect_sites, result))
     };
@@ -1221,6 +1237,14 @@ fn lower_batch(
     replay::settle(&batch.functions, &batch.extra_registers, &|at| {
         image_byte(image, at)
     });
+    if batch.abi_results.values().any(|result| !result.clobbers.is_empty()) {
+        let same = restored(&batch);
+        for (id, result) in &mut batch.abi_results {
+            if let Some(registers) = same.get(id) {
+                result.clobbers.retain(|name| !registers.contains(name));
+            }
+        }
+    }
     batch.bridges.extend(bridges);
     let none = BTreeSet::new();
     let mut result_bodies = ResultBodies::default();

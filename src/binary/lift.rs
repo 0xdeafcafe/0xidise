@@ -332,6 +332,9 @@ impl<'a> Context<'a> {
 
     fn external_boundary(&mut self, pc: u32, target: u32, sig: &super::externals::Signature) -> Result<()> {
         self.external_sites.insert(pc);
+        if sig.rejected.is_some() {
+            return self.refuse_external(target, "calls an external whose declaration could not be verified");
+        }
         if sig.clean && sig.uses_memory() {
             return self.refuse_external(target, "calls an external with memory effects");
         }

@@ -104,6 +104,7 @@ pub(super) fn tables<'a>(
         owners: &binding.owners,
         globals: &binding.globals,
         methods: &binding.methods,
+        opaque_external_args: &binding.opaque_external_args,
         inputs: &binding.inputs,
         variants: &binding.variants,
         buffers: &binding.buffers,

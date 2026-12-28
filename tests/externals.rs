@@ -309,6 +309,60 @@ fn cdecl_entry_argument_count_must_agree_with_the_body() {
 }
 
 #[test]
+fn entry_wide_loads_count_both_stack_words() {
+    let cfg = ENTRY_CONFIG.replace("[]", r#"["u32"]"#);
+    // fld qword [esp+4]; ret
+    let code = entry_fixture(&[0xc3], &[0xdd, 0x44, 0x24, 4, 0xc3]);
+    let why = compile(&code, &cfg).err().unwrap();
+    assert!(
+        why.contains("declared 1 stack words") && why.contains("body uses 2 stack words"),
+        "{why}"
+    );
+}
+
+#[test]
+fn entry_declared_without_effects_cannot_write_memory() {
+    let cfg = ENTRY_CONFIG.replace("[]", r#"["u32"]"#);
+    for (cfg, body) in [
+        (
+            ENTRY_CONFIG,
+            &[0xc7, 5, 0x80, 0x20, 0x40, 0, 7, 0, 0, 0, 0xc3][..],
+        ), // mov dword [402080h],7; ret
+        (&cfg, &[0x8b, 0x44, 0x24, 4, 0xc7, 0, 7, 0, 0, 0, 0xc3][..]), // mov eax,[esp+4]; mov dword [eax],7; ret
+    ] {
+        let code = entry_fixture(&[0xc3], body);
+        let why = compile(&code, cfg).err().unwrap();
+        assert!(
+            why.contains("stamp_card") && why.contains("writes memory"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn entry_preserves_callee_saved_registers() {
+    for (opcode, name) in [(0xbb, "ebx"), (0xbd, "ebp"), (0xbe, "esi"), (0xbf, "edi")] {
+        let code = entry_fixture(&[0xc3], &[opcode, 7, 0, 0, 0, 0x31, 0xc0, 0xc3]);
+        let why = compile(&code, ENTRY_CONFIG).err().unwrap();
+        assert!(
+            why.contains("clobbers callee-saved registers") && why.contains(name),
+            "{why}"
+        );
+    }
+    // push ebx; mov ebx,7; mov eax,ebx; pop ebx; ret
+    let code = entry_fixture(&[0xc3], &[0x53, 0xbb, 7, 0, 0, 0, 0x89, 0xd8, 0x5b, 0xc3]);
+    assert!(compile(&code, ENTRY_CONFIG).is_ok());
+}
+
+#[test]
+fn entry_cannot_read_an_undeclared_register_input() {
+    // mov eax,esi; ret
+    let code = entry_fixture(&[0xc3], &[0x89, 0xf0, 0xc3]);
+    let why = compile(&code, ENTRY_CONFIG).err().unwrap();
+    assert!(why.contains("inputs esi"), "{why}");
+}
+
+#[test]
 fn entry_float_results_are_refused() {
     for kind in ["f32", "f64"] {
         let cfg = ENTRY_CONFIG.replace(r#"result = "u32""#, &format!(r#"result = "{kind}""#));
@@ -359,6 +413,102 @@ fn entry_tables(test: &str, config: &str) -> std::path::PathBuf {
     dir
 }
 
+fn checked_entry(
+    test: &str,
+    config: &str,
+    caller: &[u8],
+    body: &[u8],
+) -> oxidise::binary::clean::Export {
+    let dir = entry_tables(test, config);
+    let binding = Binding::load(&dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    clean(
+        &pe(&entry_fixture(caller, body)),
+        &[0x401000, 0x401010].into(),
+        &Profile::default(),
+        None,
+        &Default::default(),
+        Some(&binding),
+    )
+    .unwrap()
+}
+
+fn external_report(export: &oxidise::binary::clean::Export) -> &str {
+    &export
+        .extra
+        .iter()
+        .find(|(path, _)| path == "externals-check.tsv")
+        .unwrap()
+        .1
+}
+
+#[test]
+fn entry_result_mismatch_blocks_a_caller_without_aborting_the_export() {
+    // fld1; ret
+    let export = checked_entry(
+        "entry-result",
+        ENTRY_CONFIG,
+        &[0xe8, 11, 0, 0, 0, 0xc3],
+        &[0xd9, 0xe8, 0xc3],
+    );
+    let report = external_report(&export);
+    assert!(
+        report.contains("00401010\tstamp_card\trefused\t"),
+        "{report}"
+    );
+    assert!(report.contains("result eax+st0"), "{report}");
+    let why = &export.refused[&0x401000];
+    assert!(why.contains("stamp_card") && why.contains("st0"), "{why}");
+}
+
+#[test]
+fn unverified_entry_cannot_be_called() {
+    // aam 10; ret
+    let export = checked_entry(
+        "entry-unverified",
+        ENTRY_CONFIG,
+        &[0xe8, 11, 0, 0, 0, 0xc3],
+        &[0xd4, 10, 0xc3],
+    );
+    let report = external_report(&export);
+    assert!(
+        report.contains("00401010\tstamp_card\tunverified\t"),
+        "{report}"
+    );
+    let why = &export.refused[&0x401000];
+    assert!(
+        why.contains("stamp_card") && why.contains("unverified"),
+        "{why}"
+    );
+}
+
+#[test]
+fn unused_arguments_and_scratch_edx_are_compatible() {
+    let cfg = ENTRY_CONFIG.replace("[]", r#"["u32"]"#);
+    let export = checked_entry(
+        "entry-scratch",
+        &cfg,
+        &[0x6a, 7, 0xe8, 9, 0, 0, 0, 0x83, 0xc4, 4, 0xc3],
+        &[0xba, 17, 0, 0, 0, 0x31, 0xc0, 0xc3],
+    );
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    assert!(
+        export
+            .functions
+            .iter()
+            .any(|f| f.source.contains(".stamp_card("))
+    );
+    let report = external_report(&export);
+    assert!(
+        report.contains("stamp_card\tverified\t") && report.contains("writes caller-saved edx"),
+        "{report}"
+    );
+    assert!(
+        report.contains("declared 1 stack words") && report.contains("body uses 0 stack words"),
+        "{report}"
+    );
+}
+
 #[test]
 fn entry_with_memory_effects_refuses_its_clean_caller_by_name() {
     let cfg = ENTRY_CONFIG
@@ -395,6 +545,86 @@ fn entry_with_memory_effects_refuses_its_clean_caller_by_name() {
     );
     assert!(!export.refused.contains_key(&0x401010));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opaque_entry_arguments_reject_owned_addresses() {
+    use std::{fs, io::Write};
+
+    let cfg = ENTRY_CONFIG
+        .replace("0x401010", "0x401050")
+        .replace("[]", r#"["ptr"]"#)
+        + "pointer_args = \"opaque\"\n";
+    let dir = entry_tables("entry-opaque-addresses", &cfg);
+    for (file, row) in [
+        (
+            "owners.tsv",
+            "Ticket\tTicket\t4\tsample\tguest\ttest\tembedded\t\n",
+        ),
+        (
+            "owners.tsv",
+            "TicketRoot\tTicketRoot\t4\tsample\tguest\ttest\tglobal\t\n",
+        ),
+        ("fields.tsv", "Ticket\tvalue\t0\t4\tu32\t\ttest\t\t\n"),
+        (
+            "fields.tsv",
+            "TicketRoot\tticket\t0\t4\tTicket\t\ttest\t\t\n",
+        ),
+        (
+            "globals.tsv",
+            "00402080\t4\tTicketRoot\tticket\tscalar\t\t\tTicket\ttest\n",
+        ),
+    ] {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(file))
+            .unwrap()
+            .write_all(row.as_bytes())
+            .unwrap();
+    }
+    fs::write(
+        dir.join("params.tsv"),
+        "entry\tinput\ttype\n00401000\tecx\tTicket\n",
+    )
+    .unwrap();
+    let binding = Binding::load(&dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let mut code = vec![0xcc; 0x50];
+    code[..10].copy_from_slice(&[
+        0x51, // push ecx
+        0xe8, 0x4a, 0, 0, 0, // call stamp_card
+        0x83, 0xc4, 4, 0xc3, // add esp,4; ret
+    ]);
+    code[0x18..0x29].copy_from_slice(&[
+        0x55, 0x89, 0xe5, 0x83, 0xec, 4, // push ebp; mov ebp,esp; sub esp,4
+        0x8d, 0x45, 0xfc, 0x50, // lea eax,[ebp-4]; push eax
+        0xe8, 0x29, 0, 0, 0, // call stamp_card
+        0xc9, 0xc3, // leave; ret
+    ]);
+    code[0x30..0x3e].copy_from_slice(&[
+        0x68, 0x80, 0x20, 0x40, 0, // push 402080h
+        0xe8, 0x16, 0, 0, 0, // call stamp_card
+        0x83, 0xc4, 4, 0xc3,
+    ]);
+    code.extend_from_slice(&[0x8b, 0x44, 0x24, 4, 0xc3]); // mov eax,[esp+4]; ret
+    let export = clean(
+        &pe(&code),
+        &[0x401000, 0x401018, 0x401030].into(),
+        &Profile::default(),
+        None,
+        &Default::default(),
+        Some(&binding),
+    )
+    .unwrap();
+    assert!(export.functions.is_empty());
+    for id in [0x401000, 0x401030] {
+        let why = &export.refused[&id];
+        assert!(
+            why.contains("opaque argument") && why.contains("stamp_card"),
+            "{why}"
+        );
+    }
+    assert!(export.refused.contains_key(&0x401018));
 }
 
 #[test]
@@ -441,7 +671,11 @@ result = "u32"
     let mut code = vec![0xcc; 0x80];
     code[..caller.len()].copy_from_slice(&caller);
     code[0x30..0x32].copy_from_slice(&[0xeb, 0x1e]); // jmp ring_bell
-    code[0x40..0x44].copy_from_slice(&[0xef, 0xc2, 52, 0]); // out dx,eax; ret 52
+    code[0x40..0x4b].copy_from_slice(&[
+        0x8b, 0x44, 0x24, 52, // mov eax,[esp+52]
+        0x01, 0xc8, 0x01, 0xd0, // add eax,ecx; add eax,edx
+        0xc2, 52, 0, // ret 52
+    ]);
     code[0x50..0x57].copy_from_slice(&[0x8b, 0x44, 0x24, 4, 0xc2, 4, 0]); // mov eax,[esp+4]; ret 4
     let indirect = [
         0x55, 0x89, 0xe5, // push ebp; mov ebp,esp
@@ -470,7 +704,7 @@ result = "u32"
         .unwrap()
         .1;
     assert!(
-        report.contains("00401040\ttake_ticket\tunverified\t"),
+        report.contains("00401040\ttake_ticket\tverified\t"),
         "{report}"
     );
     assert!(

@@ -274,6 +274,7 @@ impl super::Binding {
         let mut methods = super::methods::from_tsv(&read("methods.tsv")?)?;
         let mut imports = BTreeMap::new();
         let mut external_entries = BTreeMap::new();
+        let mut opaque_external_args = BTreeMap::new();
         for (n, (address, sig)) in callable().enumerate() {
             let n = n as u32;
             let method = super::methods::Method {
@@ -292,6 +293,10 @@ impl super::Binding {
                 external_entries.insert(address, n);
             } else {
                 imports.insert(address, n);
+            }
+            let opaque: BTreeSet<_> = sig.opaque_arguments().collect();
+            if !opaque.is_empty() {
+                opaque_external_args.insert(n, opaque);
             }
         }
         for (n, t) in dispatch.iter().enumerate() {
@@ -353,6 +358,7 @@ impl super::Binding {
             enums: super::states::from_tsv(&optional("enums.tsv")?)?,
             imports,
             external_entries,
+            opaque_external_args,
             externals,
             modules: optional("modules.tsv")?,
             all: false,

@@ -754,8 +754,8 @@ fn translate_impl(
     }
     external.seed(&mut image)?;
     let discovery = image.discover(&profile.analysis)?;
-    let slots = external.resolve(&image, profile, &discovery)?;
-    externals::check(&slots, &discovery, &image, profile)?;
+    let mut slots = external.resolve(&image, profile, &discovery)?;
+    externals::check(&mut slots, &discovery, &image, profile)?;
     let calls::Batch {
         instructions,
         mut functions,

@@ -578,7 +578,8 @@ Use `entry = 0x401040` in place of `slot` for a function in file-backed code.
 on program memory with `effects = "none"` or `effects = "memory"`. The clean
 export refuses callers of entries with memory effects. With `effects = "none"`,
 any `ptr` argument requires `pointer_args = "opaque"`. Only use that setting
-for values such as handles that the callee never dereferences.
+for values such as handles that the callee never dereferences. The clean
+export refuses an owned object, local, or global address in such an argument.
 
 A fixed `slot` or an entry without memory effects becomes a method of the
 `Kernel` trait. Direct calls, tail jumps and indirect transfers with a proven
@@ -587,10 +588,14 @@ pointers. Replay compares the call and its argument words and supplies the same
 simulated result on both sides.
 
 The exporter checks the declared stack cleanup against the image. When the
-body lifts, it also compares the observed stack arguments, ECX and EDX inputs,
-and result locations. The clean export writes `externals-check.tsv` with
+body lifts, it checks the stack words and register inputs the body consumes,
+preservation of EBX, EBP, ESI and EDI, and the result locations. A body declared
+with `effects = "none"` that writes outside its private stack is an error.
+Unused declared arguments and scratch writes to EDX are reported and allowed.
+The clean export writes `externals-check.tsv` with
 columns `entry`, `name`, `verdict` and `detail`. An `unverified` row means
-the body could not be checked beyond cleanup. Such an entry can still be used.
+the body could not be checked beyond cleanup. That entry and entries with
+incompatible result locations block their callers.
 The exporter refuses floating-point external signatures.
 
 | Option | What gets emitted |
