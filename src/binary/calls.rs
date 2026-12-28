@@ -1106,7 +1106,7 @@ fn lower_batch(
         for &id in batch.address_taken.difference(&clean.declared) {
             if abis.get(&id).is_some_and(|abi| !abi.diverges && abi.changed[2])
                 && let (Some(f), Some(outputs)) = (batch.functions.get(&id), needed.get_mut(&id))
-                && super::clean::writes_integer_pair(f, blocks.contains(&id))
+                && super::clean::writes_integer_pair(f)
             {
                 batch.unproven_integer_pairs.insert(id);
                 outputs[2] = true;

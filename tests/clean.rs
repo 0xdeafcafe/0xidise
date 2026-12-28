@@ -1288,8 +1288,6 @@ fn a_declared_word_keeps_the_callee_and_refuses_a_reader_of_ecx() {
 fn a_function_in_a_pointer_slot_keeps_its_single_word_interface() {
     let code = &[
         0x8d, 0x42, 1, // lea eax,[edx+1]
-        0x85, 0xc9, 0x74, 2, // test ecx,ecx; jz past the edx write
-        0x31, 0xd2, // xor edx,edx
         0x31, 0xc9, 0xc3, // xor ecx,ecx; ret
     ];
     let pointer = with_data(image(&[(0x20, code)]), &[0x1020]);
@@ -1315,6 +1313,26 @@ fn an_address_taken_integer_pair_needs_a_declared_result() {
     let code = &[0xb8, 7, 0, 0, 0, 0xba, 3, 0, 0, 0, 0xc3]; // eax=7; edx=3; ret
     let image = with_data(image(&[(0x20, code)]), &[0x1020]);
     let export = bound("address-only-pair", &image, &[0x1020], &[]);
+    assert_eq!(
+        export.refused[&0x1020],
+        "returns edx:eax, and its callers through a pointer are unknown"
+    );
+}
+
+#[test]
+fn an_address_taken_fastcall_absolute_value_may_return_an_unchanged_high_half() {
+    // Take EDX:ECX and return its absolute value in EDX:EAX.
+    let code = &[
+        0x89, 0xc8, // mov eax,ecx
+        0x85, 0xd2, // test edx,edx
+        0x79, 7, // jns to ret
+        0xf7, 0xda, // neg edx
+        0xf7, 0xd8, // neg eax
+        0x83, 0xda, 0, // sbb edx,0
+        0xc3, // ret
+    ];
+    let image = with_data(image(&[(0x20, code)]), &[0x1020]);
+    let export = bound("address-only-absolute-pair", &image, &[0x1020], &[]);
     assert_eq!(
         export.refused[&0x1020],
         "returns edx:eax, and its callers through a pointer are unknown"

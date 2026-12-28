@@ -174,8 +174,8 @@ fn direct(d: &Discovery, external: &BTreeSet<u32>) -> BTreeMap<u32, BTreeSet<u32
     d.entries.difference(external).map(calls).collect()
 }
 
-/// Whether the provisional ABI may be carrying an EDX:EAX result.
-pub(in crate::binary) fn writes_integer_pair(f: &Function, blocks: bool) -> bool {
+/// Whether both halves of a possible EDX:EAX result can be written.
+pub(in crate::binary) fn writes_integer_pair(f: &Function) -> bool {
     use super::walk::{Graph, Root, Source, What};
 
     let graph = Graph::new(f);
@@ -186,34 +186,22 @@ pub(in crate::binary) fn writes_integer_pair(f: &Function, blocks: bool) -> bool
             .filter_map(|&(source, root)| (root == Root::Returned(register)).then_some(source))
             .collect();
         let mut seen = BTreeSet::new();
-        let mut written = false;
         while let Some(source) = work.pop() {
-            let replaced = match source {
-                Source::Literal(_, n) => n != u64::from(methods::CLOBBERED),
-                Source::Node(n) if n == register => false,
-                Source::Node(n) => {
-                    if !seen.insert(n) {
-                        continue;
-                    }
+            match source {
+                Source::Literal(_, n) if n != u64::from(methods::CLOBBERED) => return true,
+                Source::Node(n) if n != register && seen.insert(n) => {
                     let node = &graph.nodes[n];
                     work.extend(match node.what {
                         What::Phi => &node.from[..],
                         What::Op(Op::Select { .. }) => &node.from[1..],
-                        _ => {
-                            written = true;
-                            continue;
-                        }
+                        _ => return true,
                     });
-                    continue;
                 }
-            };
-            // Block dispatch shares loop slots between entry and return paths.
-            if !replaced && !blocks {
-                return false;
+                // A return can legitimately reuse the incoming half.
+                _ => {}
             }
-            written |= replaced;
         }
-        written
+        false
     })
 }
 
