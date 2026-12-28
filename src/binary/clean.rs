@@ -673,6 +673,28 @@ fn direct(d: &super::discover::Discovery) -> BTreeMap<u32, BTreeSet<u32>> {
     d.entries.iter().map(calls).collect()
 }
 
+/// Returns without the stack pointer, to show a function that keeps its
+/// frame as text. Not for running.
+fn plain_returns(b: &mut Block) {
+    match &mut b.exit {
+        Exit::ReturnWithStack { value, .. } => b.exit = Exit::Return(*value),
+        Exit::ReturnMany { pointer, .. } | Exit::TailCall { pointer, .. } => *pointer = None,
+        Exit::Join { yes, no, next, .. } => {
+            plain_returns(yes);
+            plain_returns(no);
+            plain_returns(next);
+        }
+        Exit::Branch { yes, no, .. } => {
+            plain_returns(yes);
+            plain_returns(no);
+        }
+        Exit::Loop { body: next, .. } | Exit::Call { next, .. } | Exit::CallMany { next, .. } => {
+            plain_returns(next);
+        }
+        _ => {}
+    }
+}
+
 /// A body with the inputs of a function whose result says nothing.
 fn stand_in(f: &Function) -> Function {
     let address = Value::Literal(Type::U32, 4);
@@ -1168,6 +1190,42 @@ fn run(
             taken.insert((within.to_owned(), name.clone()));
         }
         homes.insert(id, (module, name));
+    }
+    if binding.is_some() {
+        // Every function in its lifted form, one to a line, also those that
+        // are refused: the programs that build owner tables read what the
+        // code does with each pointer from this.
+        let mut all = String::new();
+        for (&id, f) in &batch.functions {
+            let source = match graph.functions.get(&id) {
+                Some(f) if !export.refused.contains_key(&id) => Some(f.source.clone()),
+                _ => {
+                    // What it calls is not there: a call gives words.
+                    let mut linker = ir::Linker::default().with_word_calls();
+                    linker.keep_nesting();
+                    let mut resolve = |other: u32| {
+                        Ok(match other == id {
+                            true => {
+                                let mut f = f.clone();
+                                plain_returns(&mut f.body);
+                                Some((f, None))
+                            }
+                            false => None,
+                        })
+                    };
+                    let linked = linker.link_from([id], &mut resolve);
+                    if let Err((at, e)) = &linked && std::env::var_os("OXIDISE_PEEK").is_some() { eprintln!("LINK {id:08x} at {at:08x}: {e}"); }
+                    let linked = linked.ok();
+                    linked.and_then(|g| g.functions.get(&id).map(|f| f.source.clone()))
+                }
+            };
+            if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
+                prepare::memory(&mut f);
+                all.push_str(&flow::text(&emit::concrete(f)));
+                all.push('\n');
+            }
+        }
+        export.extra.push(("lifted-all.txt".into(), all));
     }
     if let Some(binding) = binding {
         let sources = graph.functions.iter().filter(|(id, _)| {
