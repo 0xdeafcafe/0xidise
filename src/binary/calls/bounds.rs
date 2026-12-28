@@ -449,6 +449,34 @@ pub(in crate::binary) fn proven(
     if !indexed(jump) {
         return None;
     }
+    // The proof reads only the image, so one walk per jump serves every lift.
+    thread_local! {
+        static DONE: std::cell::RefCell<std::collections::HashMap<(usize, usize, bool, u32, u32), Option<(Vec<u32>, usize)>>> =
+            Default::default();
+    }
+    // The known function starts are an input, so a new set is a new key.
+    let key = (
+        image as *const Image<'_> as usize,
+        image.seeds.len(),
+        image.calls_known(),
+        entry,
+        jump.ip32(),
+    );
+    let found = match DONE.with(|done| done.borrow().get(&key).cloned()) {
+        Some(found) => found,
+        None => {
+            let found = prove(image, entry, jump);
+            DONE.with(|done| done.borrow_mut().insert(key, found.clone()));
+            found
+        }
+    };
+    let (cases, slots) = found?;
+    *budget = budget.checked_sub(slots)?;
+    Some(cases)
+}
+
+/// The destinations and the count of table slots behind them.
+fn prove(image: &Image<'_>, entry: u32, jump: &Instruction) -> Option<(Vec<u32>, usize)> {
     let mut info = InstructionInfoFactory::new();
     let mut states = BTreeMap::from([(entry, (State::default(), 0))]);
     let mut work = BTreeSet::from([entry]);
@@ -521,6 +549,5 @@ pub(in crate::binary) fn proven(
     if slots < 2 {
         return None;
     }
-    *budget = budget.checked_sub(slots)?;
-    Some(cases.into_iter().collect())
+    Some((cases.into_iter().collect(), slots))
 }

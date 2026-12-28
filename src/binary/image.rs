@@ -151,6 +151,11 @@ impl<'a> Image<'a> {
 
     /// Whether the image names this address or a direct call reaches it. A
     /// pointer in data is not enough, since it can be a slot of a jump table.
+    /// Whether the called targets are known yet; they add function starts.
+    pub(super) fn calls_known(&self) -> bool {
+        self.called.get().is_some()
+    }
+
     pub(super) fn is_start(&self, addr: u32) -> bool {
         self.seeds.contains(&addr) || self.called.get().is_some_and(|c| c.contains(&addr))
     }
