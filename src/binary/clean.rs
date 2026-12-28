@@ -1400,9 +1400,12 @@ fn run(
                     return Err(format!("reads another register from {callee:08x}"));
                 }
                 if binding.is_some()
-                    && let Some((new, locals)) = locals::settle(&f, &callees, &mut taken)
+                    && let Some(settled) = locals::settle(&f, &callees, &mut taken)
                 {
-                    (f, held) = (new, locals);
+                    if let Some(why) = settled.uninitialized {
+                        return Err(why);
+                    }
+                    (f, held) = (settled.function, settled.locals);
                 }
                 let contract = contracts.get(&id).map(|c| &**c);
                 let contract = contract.filter(|_| !record(&id));

@@ -398,6 +398,7 @@ impl Reads {
         for &op in &block.ops {
             match op {
                 Op::Unary(_, a) | Op::Cast(_, a, _) => self.value(a),
+                Op::FrameOffset { index, .. } => self.value(index),
                 Op::Load { address, .. } => self.value(address),
                 Op::CheckTarget { actual, .. } => self.value(actual),
                 Op::StoreFence => {}

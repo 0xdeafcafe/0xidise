@@ -25,6 +25,7 @@
 //! address stays unknown.
 pub(super) mod bounds;
 mod extent;
+pub(super) mod initialization;
 
 use super::STACK;
 use super::lift::{INPUTS, RESULTS};

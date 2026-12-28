@@ -5,7 +5,12 @@
 //! address to, only reads and writes at distances that the code gives and
 //! keeps no copy. Then nothing outside those bytes can change through it, now
 //! or later.
-use super::{Extents, bounds::Bounds, mark};
+use super::{
+    Extents,
+    bounds::Bounds,
+    initialization::{Effects, Initialization},
+    mark,
+};
 use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
 
 /// Position of ESP among the inputs. It has rules of its own.
@@ -37,10 +42,12 @@ struct Use {
 
 /// What was found for the inputs of a finished function.
 type Found<'a> = &'a dyn Fn(u32) -> Option<&'a [Reach]>;
+type Initialized<'a> = &'a dyn Fn(u32) -> Option<&'a Initialization>;
 
 struct Follow<'a> {
     done: Found<'a>,
     bounds: Option<Bounds>,
+    initialization: Option<(Effects, Initialized<'a>)>,
     uses: Vec<Use>,
     from: Vec<Origin>,
     types: Vec<Type>,
@@ -59,25 +66,30 @@ pub(in crate::binary) fn reaches<'a>(
     done: Found<'a>,
     declared: &Extents,
 ) -> Vec<Reach> {
-    measure(id, f, done, declared, false)
+    measure(id, f, done, declared, None).0
 }
 
 /// A frame local may move only if no callee retains or observes its address.
-pub(in crate::binary) fn local_reaches(f: &Function, done: Found<'_>) -> Vec<Reach> {
-    measure(0, f, done, &Extents::new(), true)
+pub(in crate::binary) fn local_reaches<'a>(
+    f: &Function,
+    done: Found<'a>,
+    initialized: Initialized<'a>,
+) -> (Vec<Reach>, Initialization) {
+    measure(0, f, done, &Extents::new(), Some(initialized))
 }
 
-fn measure(
+fn measure<'a>(
     id: u32,
     f: &Function,
-    done: Found<'_>,
+    done: Found<'a>,
     declared: &Extents,
-    relocating: bool,
-) -> Vec<Reach> {
+    initialized: Option<Initialized<'a>>,
+) -> (Vec<Reach>, Initialization) {
     let count = f.inputs.len();
     let mut follow = Follow {
         done,
-        bounds: relocating.then(|| Bounds::new(count)),
+        bounds: initialized.map(|_| Bounds::new(count)),
+        initialization: initialized.map(|known| (Effects::default(), known)),
         uses: vec![Use::default(); count],
         from: (0..count)
             .map(|i| (i != POINTER).then_some((i, 0, 0)))
@@ -108,10 +120,21 @@ fn measure(
             width: u.width,
         });
     }
-    out
+    let init = follow
+        .initialization
+        .map(|(effects, _)| effects.summarize(&f.body));
+    (out, init.unwrap_or_default())
 }
 
 impl Follow<'_> {
+    fn access(&mut self, from: Origin, width: i32, write: bool) {
+        if let Some((effects, _)) = &mut self.initialization
+            && let Some((base, at, by)) = from
+        {
+            effects.access(base, at, width, by as i32, None, write);
+        }
+    }
+
     fn get(&self, v: Value) -> Origin {
         match v {
             Value::Slot(i) => self.from[i],
@@ -230,21 +253,27 @@ impl Follow<'_> {
             }
             Op::Load { address, ty } => {
                 self.touch(self.get(address), 0, bytes(ty), bytes(ty) as u32);
+                self.access(self.get(address), bytes(ty), false);
                 None
             }
             Op::Store { address, value } => {
                 let width = bytes(self.ty(value));
                 self.touch(self.get(address), 0, width, width as u32);
+                self.access(self.get(address), width, true);
                 self.keep(self.get(value));
                 None
             }
             Op::Wide {
                 address,
                 width,
+                lane,
                 store,
-                ..
             } => {
                 self.touch(self.get(address), 0, 4 * width.words() as i32, 4);
+                let from = self
+                    .get(address)
+                    .and_then(|(i, at, by)| Some((i, at.checked_add(4 * i32::from(lane))?, by)));
+                self.access(from, 4, store.is_some());
                 if let Some(v) = store {
                     self.keep(self.get(v));
                 }
@@ -272,8 +301,16 @@ impl Follow<'_> {
             Value::Literal(_, id) => done(id as u32),
             Value::Slot(_) => None,
         };
-        let callee = callee.filter(|all| all.len() == arguments.len());
         let host = ir::reserved_arity(arguments.len());
+        let callee =
+            callee.filter(|all| all.len() == arguments.len() && (!host || self.bounds.is_none()));
+        let init = self
+            .initialization
+            .as_ref()
+            .and_then(|(_, known)| match target {
+                Value::Literal(_, id) if !host && callee.is_some() => known(id as u32),
+                _ => None,
+            });
         let mut borrowed = std::collections::BTreeSet::new();
         for (i, &v) in arguments.iter().enumerate() {
             let from = self.get(v);
@@ -291,11 +328,24 @@ impl Follow<'_> {
                         self.lose(from);
                     }
                     self.touch(from, start, end, width);
+                    if let Some((input, at, by)) = from
+                        && let Some(init) = init
+                    {
+                        for (set, write) in [(&init.reads, false), (&init.writes, true)] {
+                            for &(_, byte) in set.range((i, i32::MIN)..=(i, i32::MAX)) {
+                                let Some(byte) = at.checked_add(byte) else {
+                                    self.lose(from);
+                                    continue;
+                                };
+                                self.access(Some((input, byte, by)), 1, write);
+                            }
+                        }
+                    }
                 }
                 Some(Reach { moves: true, .. }) => self.lose(from),
-                // A host callee leaves the registers alone that it keeps, as
-                // everywhere in this pass.
-                None if host && matches!(i, 3 | 5 | 6 | 7) => {}
+                // Preserving a register is enough for the original frame
+                // analysis. A host call may still read or retain its address.
+                None if self.bounds.is_none() && host && matches!(i, 3 | 5 | 6 | 7) => {}
                 _ => self.keep(from),
             }
         }
@@ -312,6 +362,15 @@ impl Follow<'_> {
                     let ty = ir::infer(op, &self.types).ok().flatten();
                     self.push(from, ty.unwrap_or(Type::U32), Some(op));
                 }
+                if let Some((effects, _)) = &mut self.initialization {
+                    effects.advance();
+                }
+            }
+            // Calls record their effects on the exit before entering the continuation.
+            if !matches!(b.exit, Exit::Call { .. } | Exit::CallMany { .. })
+                && let Some((effects, _)) = &mut self.initialization
+            {
+                effects.advance();
             }
             b = match &b.exit {
                 Exit::Join {
@@ -375,6 +434,9 @@ impl Follow<'_> {
                     next,
                 } => {
                     self.call(*target, arguments);
+                    if let Some((effects, _)) = &mut self.initialization {
+                        effects.advance();
+                    }
                     self.push(None, Type::U32, None);
                     next
                 }
@@ -385,6 +447,9 @@ impl Follow<'_> {
                     next,
                 } => {
                     self.call(*target, arguments);
+                    if let Some((effects, _)) = &mut self.initialization {
+                        effects.advance();
+                    }
                     for &ty in results {
                         self.push(None, ty, None);
                     }

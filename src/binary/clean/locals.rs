@@ -10,7 +10,12 @@
 //! Two calls of one function are never active at once, because a function
 //! that leads back to itself goes through the host and is refused. So one
 //! address for each local is enough.
-use super::frames::{Extents, Reach, bounds::Bounds, local_reaches, mark};
+use super::frames::{
+    Extents, Reach,
+    bounds::Bounds,
+    initialization::{Effects, Initialization},
+    local_reaches, mark,
+};
 use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit_mut::{self, VisitMut};
@@ -62,10 +67,10 @@ pub(super) fn cleared(e: &Expr) -> Option<String> {
 /// under the final names of the variables.
 pub(super) fn addresses(
     block: &mut syn::Block,
-    mut record: impl FnMut(&Ident, Option<&str>, u32) -> Vec<Stmt>,
+    mut record: impl FnMut(&Ident, &mut Expr, u32) -> Vec<Stmt>,
 ) -> usize {
     struct Addresses<F>(F, usize);
-    impl<F: FnMut(&Ident, Option<&str>, u32) -> Vec<Stmt>> VisitMut for Addresses<F> {
+    impl<F: FnMut(&Ident, &mut Expr, u32) -> Vec<Stmt>> VisitMut for Addresses<F> {
         fn visit_block_mut(&mut self, b: &mut syn::Block) {
             let mut out = Vec::new();
             let mut end = 0;
@@ -92,13 +97,14 @@ pub(super) fn addresses(
 
 fn record_address(
     decl: &mut syn::Local,
-    record: &mut impl FnMut(&Ident, Option<&str>, u32) -> Vec<Stmt>,
+    record: &mut impl FnMut(&Ident, &mut Expr, u32) -> Vec<Stmt>,
 ) -> Option<Vec<Stmt>> {
     let (mark, at) = address(decl)?;
     decl.attrs.remove(mark);
-    let Pat::Ident(p) = &decl.pat else { return None };
-    let ty = cleared(&decl.init.as_ref()?.expr);
-    Some(record(&p.ident, ty.as_deref(), at))
+    let Pat::Ident(p) = &decl.pat else {
+        return None;
+    };
+    Some(record(&p.ident, &mut decl.init.as_mut()?.expr, at))
 }
 
 pub(super) fn address(decl: &syn::Local) -> Option<(usize, u32)> {
@@ -153,6 +159,7 @@ pub(super) struct Callee {
     names: Vec<String>,
     types: Vec<Type>,
     reach: Vec<Reach>,
+    initialization: Initialization,
     declared: Vec<Option<u32>>,
     used: Vec<bool>,
 }
@@ -169,6 +176,8 @@ impl Callee {
         unused(&mut f.body, done);
         let uses = ir::checked_inputs(&f, None).ok()?;
         let reach = |id: u32| done.get(&id).map(|c: &Self| &c.reach[..]);
+        let initialized = |id: u32| done.get(&id).map(|c| &c.initialization);
+        let (reach, initialization) = local_reaches(&f, &reach, &initialized);
         let declared = f
             .inputs
             .iter()
@@ -176,7 +185,8 @@ impl Callee {
         Some(Self {
             names: f.inputs.iter().map(|(name, _)| name.clone()).collect(),
             types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
-            reach: local_reaches(&f, &reach),
+            reach,
+            initialization,
             declared: declared.collect(),
             used: uses.into_iter().map(|n| n != 0).collect(),
         })
@@ -278,7 +288,11 @@ struct Walk<'a> {
     regions: Vec<Region>,
     known: Vec<Known>,
     types: Vec<Type>,
+    /// Identities for slots whose numbers can be reused in sibling arms.
+    identities: Vec<usize>,
+    next_identity: usize,
     bounds: Bounds,
+    effects: Effects,
     /// Where the stack pointer was rounded down, and the mask.
     rounding: Option<(i32, u32)>,
     /// Loops so far, and those around this place with what they start with.
@@ -314,7 +328,10 @@ impl<'a> Walk<'a> {
             regions: Vec::new(),
             known,
             types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
+            identities: (0..f.inputs.len()).collect(),
+            next_identity: f.inputs.len(),
             bounds: Bounds::new(f.inputs.len()),
+            effects: Effects::default(),
             rounding: None,
             loops: 0,
             around: Vec::new(),
@@ -347,6 +364,8 @@ impl<'a> Walk<'a> {
     fn push(&mut self, known: Known, ty: Type, def: Option<Op>) {
         self.known.push(known);
         self.types.push(ty);
+        self.identities.push(self.next_identity);
+        self.next_identity += 1;
         self.bounds.defs.push(def);
     }
 
@@ -373,7 +392,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The address of a read or a write.
-    fn place(&mut self, v: &mut Value, ty: Type) -> Option<()> {
+    fn place(&mut self, v: &mut Value, ty: Type, write: bool) -> Option<()> {
         let width = ty.bits().div_ceil(8);
         match self.get(*v) {
             Other => *v = self.dead(*v),
@@ -381,6 +400,7 @@ impl<'a> Walk<'a> {
             At(part, at) => {
                 let end = at.checked_add(width as i32)?;
                 self.spans.push((part, at, end, width));
+                self.effects.access(part, at, width as i32, 0, None, write);
                 if !self.regions.is_empty() {
                     *v = self.moved(part, at)?;
                 }
@@ -392,6 +412,12 @@ impl<'a> Walk<'a> {
                 origin,
             } => {
                 let by = self.bounds.upper(index, &self.types)?;
+                let Value::Slot(slot) = index else {
+                    return None;
+                };
+                let same_index = 2 * self.identities[slot] + part;
+                self.effects
+                    .access(part, at, width as i32, by as i32, Some(same_index), write);
                 let end = at
                     .checked_add(i32::try_from(by).ok()?)?
                     .checked_add(width as i32)?;
@@ -450,12 +476,12 @@ impl<'a> Walk<'a> {
         match op {
             Op::Load { address, ty } => {
                 let ty = *ty;
-                self.place(address, ty)?;
+                self.place(address, ty, false)?;
             }
             Op::Store { address, value } => {
                 self.plain(*value)?;
                 let ty = self.ty(*value);
-                self.place(address, ty)?;
+                self.place(address, ty, true)?;
             }
             Op::Binary(which @ (Binary::Eq | Binary::Ne), a, b)
                 if let (At(x, left), At(y, right)) = (self.get(*a), self.get(*b))
@@ -467,13 +493,17 @@ impl<'a> Walk<'a> {
                 if let (At(part, at), Other) = (self.get(*a), self.get(*b))
                     && matches!(b, Value::Slot(_)) =>
             {
-                return Some(self.indexed(part, at, a, *b));
+                let (known, new) = self.indexed(part, at, *b);
+                *op = new;
+                return Some(known);
             }
             Op::Binary(Binary::Add, a, b)
                 if let (Other, At(part, at)) = (self.get(*a), self.get(*b))
                     && matches!(a, Value::Slot(_)) =>
             {
-                return Some(self.indexed(part, at, b, *a));
+                let (known, new) = self.indexed(part, at, *a);
+                *op = new;
+                return Some(known);
             }
             Op::Binary(which @ (Binary::Add | Binary::Sub), a, Value::Literal(_, n))
                 if let Indexed {
@@ -509,22 +539,29 @@ impl<'a> Walk<'a> {
         Some(Other)
     }
 
-    fn indexed(&mut self, part: usize, at: i32, base: &mut Value, index: Value) -> Known {
+    fn indexed(&mut self, part: usize, at: i32, index: Value) -> (Known, Op) {
         let origin = self.indexes;
         self.indexes += 1;
-        let relocated = self.indexed_regions.get(&origin).map_or(0, |&i| {
-            let r = &self.regions[i];
-            // Only later loads and stores dereference the address. The
-            // displacement may put the starting address outside the region.
-            r.address.wrapping_add(at.wrapping_sub(r.start) as u32)
-        });
-        *base = relocated.into();
-        Indexed {
-            part,
-            at,
-            index,
-            origin,
-        }
+        let op = self.indexed_regions.get(&origin).map_or(
+            Op::Binary(Binary::Add, 0u32.into(), index),
+            |&i| {
+                let r = &self.regions[i];
+                Op::FrameOffset {
+                    base: r.address,
+                    bias: at.wrapping_sub(r.start) as u32,
+                    index,
+                }
+            },
+        );
+        (
+            Indexed {
+                part,
+                at,
+                index,
+                origin,
+            },
+            op,
+        )
     }
 
     fn call(&mut self, target: Value, arguments: &mut [Value]) -> Option<()> {
@@ -563,6 +600,13 @@ impl<'a> Walk<'a> {
                         input: i,
                         call: self.calls,
                     });
+                    let init = &callee.initialization;
+                    for (set, write) in [(&init.reads, false), (&init.writes, true)] {
+                        for &(_, byte) in set.range((i, i32::MIN)..=(i, i32::MAX)) {
+                            self.effects
+                                .access(part, at.checked_add(byte)?, 1, 0, None, write);
+                        }
+                    }
                     if !self.regions.is_empty() {
                         *v = self.moved(part, at)?;
                     }
@@ -583,6 +627,10 @@ impl<'a> Walk<'a> {
             if op.produces_value() {
                 self.push(known, ty.unwrap_or(Type::U32), Some(def));
             }
+            self.effects.advance();
+        }
+        if !matches!(b.exit, Exit::Call { .. } | Exit::CallMany { .. }) {
+            self.effects.advance();
         }
         let extra = b.exit.child_slots();
         let yields = match &mut b.exit {
@@ -663,6 +711,7 @@ impl<'a> Walk<'a> {
                 next,
             } => {
                 self.call(*target, arguments)?;
+                self.effects.advance();
                 self.push(Other, Type::U32, None);
                 self.block(next)?
             }
@@ -673,6 +722,7 @@ impl<'a> Walk<'a> {
                 next,
             } => {
                 self.call(*target, arguments)?;
+                self.effects.advance();
                 for &ty in &*results {
                     self.push(Other, ty, None);
                 }
@@ -715,6 +765,7 @@ impl<'a> Walk<'a> {
         };
         self.known.truncate(outer);
         self.types.truncate(outer);
+        self.identities.truncate(outer);
         self.bounds.defs.truncate(outer);
         Some(yields)
     }
@@ -763,6 +814,12 @@ fn regions(mut spans: Vec<(usize, i32, i32, u32)>) -> Vec<Region> {
     out
 }
 
+pub(super) struct Settled {
+    pub function: Function,
+    pub locals: Vec<Local>,
+    pub uninitialized: Option<String>,
+}
+
 /// Give each local that a call can reach an address of its own. `next` is how
 /// much of the made-up memory is taken. None if there is none, or if anything
 /// about the frame is not certain. The function then stays as it is.
@@ -770,7 +827,7 @@ pub(super) fn settle(
     f: &Function,
     callees: &BTreeMap<u32, Callee>,
     next: &mut u32,
-) -> Option<(Function, Vec<Local>)> {
+) -> Option<Settled> {
     if *ir::checked_inputs(f, None).ok()?.get(POINTER)? == 0 {
         return None;
     }
@@ -844,6 +901,21 @@ pub(super) fn settle(
         });
     }
     let mut out = f.clone();
+    let uninitialized = found
+        .effects
+        .summarize(&f.body)
+        .reads
+        .first()
+        .and_then(|&(part, at)| {
+            let i = regions
+                .iter()
+                .position(|r| r.part == part && (r.start..r.end).contains(&at))?;
+            let name = &locals[i].name;
+            let offset = at - regions[i].start;
+            Some(format!(
+                "uses the stack pointer: reads `{name}` + {offset:#x} before it is written"
+            ))
+        });
     let mut walk = Walk::new(f, callees, found.broken);
     for (origin, (part, start, end, _)) in found.indexed_uses {
         let i = regions
@@ -858,7 +930,11 @@ pub(super) fn settle(
         return None;
     }
     *next = taken;
-    Some((out, locals))
+    Some(Settled {
+        function: out,
+        locals,
+        uninitialized,
+    })
 }
 
 #[cfg(test)]
@@ -868,6 +944,16 @@ mod tests {
 
     const EAX: Value = Value::Slot(0);
     const ESP: Value = Value::Slot(POINTER);
+
+    fn settle(
+        f: &Function,
+        callees: &BTreeMap<u32, Callee>,
+        next: &mut u32,
+    ) -> Option<(Function, Vec<Local>)> {
+        // The layout tests also exercise regions that would fail initialization.
+        let out = super::settle(f, callees, next)?;
+        Some((out.function, out.locals))
+    }
 
     /// A function of the registers and some stack words.
     fn function(words: usize, ops: Vec<Op>, exit: Exit) -> Function {
@@ -1052,7 +1138,11 @@ mod tests {
         assert!(locals[0].uses.is_empty());
         assert_eq!(
             out.body.ops[3],
-            Op::Binary(Binary::Add, LOCALS.into(), Value::Slot(10))
+            Op::FrameOffset {
+                base: LOCALS,
+                bias: 0,
+                index: Value::Slot(10)
+            }
         );
         assert!(settle(&make(12), &BTreeMap::new(), &mut 0).is_none());
     }
@@ -1102,7 +1192,11 @@ mod tests {
         assert_eq!(locals[0].bytes, 16);
         assert_eq!(
             out.body.ops[1],
-            Op::Binary(Binary::Add, (LOCALS + 16).into(), Value::Slot(8))
+            Op::FrameOffset {
+                base: LOCALS,
+                bias: 16,
+                index: Value::Slot(8)
+            }
         );
     }
 
@@ -1118,6 +1212,62 @@ mod tests {
             out.body.ops[2],
             Op::Binary(Binary::Eq, (-16i32 as u32).into(), (-12i32 as u32).into())
         );
+    }
+
+    #[test]
+    fn a_read_needs_the_local_written_on_both_arms() {
+        let test = Op::Binary(Binary::Ne, EAX, 0u32.into());
+        let read = Block {
+            ops: vec![load(Value::Slot(8))],
+            exit: Exit::Return(Value::Slot(11)),
+        };
+        let store = Op::Store {
+            address: Value::Slot(8),
+            value: 7u32.into(),
+        };
+        let arm = |ops| {
+            Box::new(Block {
+                ops,
+                exit: Exit::Yield(vec![]),
+            })
+        };
+        let edge = |no| Exit::Join {
+            condition: Value::Slot(9),
+            yes: arm(vec![store]),
+            no: arm(no),
+            next: Box::new(Block {
+                ops: vec![],
+                exit: call(1, &[(0, Value::Slot(8))], read.clone()),
+            }),
+        };
+        let done = callees(vec![(1, fill())]);
+        let make = |no| function(0, vec![below(16), test], edge(no));
+        let out = super::settle(&make(vec![]), &done, &mut 0).unwrap();
+        assert_eq!(
+            out.uninitialized.as_deref(),
+            Some("uses the stack pointer: reads `local_1` + 0x0 before it is written")
+        );
+        let out = super::settle(&make(vec![store]), &done, &mut 0).unwrap();
+        assert!(out.uninitialized.is_none());
+    }
+
+    #[test]
+    fn an_unresolved_call_may_read_the_pointer_in_a_saved_register() {
+        let ebx = Value::Slot(3);
+        assert!(ir::reserved_arity(10));
+        let mut arguments = vec![0u32.into(); 10];
+        arguments[3] = ebx;
+        let f = function(
+            0,
+            vec![load(ebx)],
+            Exit::Call {
+                target: 2u32.into(),
+                arguments,
+                next: Box::new(Block::returning(Value::Slot(8))),
+            },
+        );
+        let (reach, _) = local_reaches(&f, &|_| None, &|_| None);
+        assert!(reach[3].range.is_none());
     }
 
     #[test]

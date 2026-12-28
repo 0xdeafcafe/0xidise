@@ -793,6 +793,26 @@ impl<'a> Walk<'a> {
         })
     }
 
+    fn frame_base(&self, e: &Expr) -> Option<&Kept<'a>> {
+        let Expr::Call(c) = bare(e) else { return None };
+        if text(&c.func).replace(' ', "") != "core::convert::identity" || c.args.len() != 1 {
+            return None;
+        }
+        let at = u32::try_from(number(c.args.first()?)?).ok()?;
+        self.locals.values().find(|kept| kept.local.address == at)
+    }
+
+    fn local_pointer(kept: &Kept<'_>) -> Pointer {
+        let x = ident(&kept.local.name);
+        Pointer {
+            to: kept.to.clone(),
+            path: parse_quote!(#x),
+            reference: false,
+            root: kept.local.name.clone(),
+            held: None,
+        }
+    }
+
     fn lead(&self, ty: String) -> To {
         if let Some(element) = element(&ty) {
             return To::Many(element.into());
@@ -997,18 +1017,16 @@ impl<'a> Walk<'a> {
                 .map(|(_, t)| (t.0, t.2.clone()))
                 .collect::<Vec<_>>()
         };
+        if let Some((i, kept)) = sum.terms.iter().enumerate().find_map(|(i, (scale, _, e))| {
+            (*scale == 1).then(|| self.frame_base(e).map(|k| (i, k))).flatten()
+        }) {
+            return Ok(Some((Self::local_pointer(kept), sum.constant, rest(Some(i)))));
+        }
         match &found[..] {
             [(i, p)] => Ok(Some((p.clone(), sum.constant, rest(Some(*i))))),
             [] => {
                 if let Some((kept, inside)) = self.local(sum.constant) {
-                    let x = ident(&kept.local.name);
-                    let pointer = Pointer {
-                        to: kept.to.clone(),
-                        path: parse_quote!(#x),
-                        reference: false,
-                        root: kept.local.name.clone(),
-                        held: None,
-                    };
+                    let pointer = Self::local_pointer(kept);
                     return Ok(Some((pointer, inside, rest(None))));
                 }
                 let at = |g: &&Global| {
@@ -1265,6 +1283,7 @@ impl<'a> Walk<'a> {
             t.0 == 1 && self.vars.get(&t.1).is_some_and(|v| v.pointer.is_some())
         };
         sum.terms.iter().any(base)
+            || sum.terms.iter().any(|(scale, _, e)| *scale == 1 && self.frame_base(e).is_some())
             || self.local(sum.constant).is_some()
             || self.tables.globals.iter().any(|g| {
                 sum.constant
@@ -3595,6 +3614,39 @@ Door\t12\tclose\t0\t
         assert!(caller.contains("letv=local_1[1];"), "{caller}");
         let fill = out[1].as_ref().unwrap();
         assert!(fill.contains("x[1]=1u32;"), "{fill}");
+    }
+
+    #[test]
+    fn a_subtracted_index_keeps_its_frame_region() {
+        use super::super::locals::LOCALS;
+        let second = LOCALS + 96;
+        let source = format!(
+            "fn check<M: Memory>(memory: &mut M, c: u32) -> Result<u32, M::Error> {{
+                let i = c.wrapping_sub(65);
+                if i < 26 {{
+                    let v = memory.read(core::convert::identity({second}u32).wrapping_add(i), 1u32)?;
+                    Ok(v)
+                }} else {{ Ok(0) }}
+            }}"
+        );
+        let make = |n, address, bytes| Local {
+            name: format!("local_{n}"),
+            address,
+            bytes,
+            width: 1,
+            uses: Vec::new(),
+        };
+        let locals = vec![make(1, LOCALS, 80), make(2, second, 26)];
+        let functions = [(1, syn::parse_str(&source).unwrap())].into();
+        let binding = Binding::default();
+        let closed = Closed::default();
+        let tables = Tables {
+            locals: [(1, locals)].into(),
+            ..group::tables(&binding, &closed, None).unwrap()
+        };
+        let (_, all) = bind(&tables, &BTreeMap::new(), &functions);
+        let body = text(&all[&1].as_ref().unwrap().block).replace(char::is_whitespace, "");
+        assert!(body.contains("local_2[") && !body.contains("local_1["), "{body}");
     }
 
     #[test]

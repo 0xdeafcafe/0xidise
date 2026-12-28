@@ -395,12 +395,21 @@ impl Emit<'_> {
             .collect()
     }
 
-    pub fn replay_locals(&self, id: u32, b: &mut syn::Block, references: &BTreeSet<&str>) {
+    pub fn replay_locals(
+        &self,
+        id: u32,
+        b: &mut syn::Block,
+        references: &BTreeSet<&str>,
+    ) -> BTreeMap<u32, (u32, String)> {
         let all = self.tables.locals.get(&id).map_or(&[][..], Vec::as_slice);
         let mut observe = Vec::new();
-        let end = super::locals::addresses(b, |name, ty, at| {
-            if let Some(l) = all.iter().find(|l| l.address == at && !l.uses.is_empty()) {
+        let mut initializers = BTreeMap::new();
+        let end = super::locals::addresses(b, |name, init, at| {
+            let ty = super::locals::cleared(init);
+            if let Some(l) = all.iter().find(|l| l.address == at) {
                 let bytes = l.bytes;
+                initializers.insert(at, (bytes, text(init)));
+                *init = parse_quote!(crate::random_local(#at, || #init));
                 observe.push(parse_quote!(crate::observe_local(#at, #bytes, &#name);));
             }
             let Some(ty) = ty.filter(|_| !references.is_empty()) else {
@@ -426,6 +435,7 @@ impl Emit<'_> {
             start.into_iter().chain(records).collect()
         });
         super::locals::on_return(b, end, observe);
+        initializers
     }
 
     fn local_addresses(
@@ -1464,7 +1474,7 @@ impl Emit<'_> {
         if fallible {
             raw_args.push("a".into());
         }
-        _ = writeln!(out, "a.arm(strict);");
+        _ = writeln!(out, "r.value(); a.local_seed = u64::from(r.next()); LOCAL_SEED.with(|seed| seed.set(a.local_seed)); a.arm(strict);");
         _ = writeln!(
             out,
             "let raw = {open}lifted::{}({}){close};\nif a.deep {{ return Verdict::Skip; }}",

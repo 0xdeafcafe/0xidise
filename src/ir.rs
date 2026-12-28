@@ -414,6 +414,8 @@ pub enum Op {
     Unary(Unary, Value),
     Binary(Binary, Value, Value),
     Cast(Cast, Value, Type),
+    /// An offset from a relocated frame region, with its identity intact.
+    FrameOffset { base: u32, bias: u32, index: Value },
     Select {
         condition: Value,
         yes: Value,
@@ -486,6 +488,7 @@ impl Op {
             Op::Intrinsic(_, operands) => operands.iter_mut().for_each(&mut replace),
             Op::Unary(_, x)
             | Op::Cast(_, x, _)
+            | Op::FrameOffset { index: x, .. }
             | Op::Load { address: x, .. }
             | Op::CheckTarget { actual: x, .. } => replace(x),
             Op::Binary(_, x, y)
