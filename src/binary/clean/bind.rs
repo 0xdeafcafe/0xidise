@@ -251,6 +251,9 @@ impl super::Binding {
                 &optional("bundles.tsv")?,
             )?,
             enums: super::states::from_tsv(&optional("enums.tsv")?)?,
+            outside: (optional("outside.tsv")?.lines().skip(1))
+                .filter_map(|l| u32::from_str_radix(l.split('\t').next()?, 16).ok())
+                .collect(),
             variants: {
                 let mut out = BTreeMap::<String, Vec<String>>::new();
                 for (union, variant, _) in rows(&optional("variants.tsv")?) {

@@ -91,6 +91,9 @@ pub struct Binding {
     pub tree: tree::Tree,
     /// Fields that hold one of a few named values.
     pub enums: states::Enums,
+    /// Functions that stay as they are for now. What calls one is written
+    /// all the same, and calls it by its name.
+    pub outside: BTreeSet<u32>,
 }
 
 #[derive(Default)]
@@ -99,6 +102,8 @@ pub struct Export {
     /// Types of a bound group and a program that replays it: path, text.
     pub extra: Vec<(String, String)>,
     pub refused: BTreeMap<u32, String>,
+    /// Functions left outside the group, and why each is not written.
+    pub outside: BTreeMap<u32, String>,
 }
 
 /// A parameter or result of the finished function.
@@ -1067,14 +1072,19 @@ fn run(
                 done.insert(id, f);
             }
             Err(why) => {
-                if survey.is_some() {
+                let outside = binding.is_some_and(|b| b.outside.contains(&id));
+                if survey.is_some() || outside {
                     // Its callers can still show reasons of their own.
                     let mut flags = vec![false; 1 + extra.len()];
                     flags[0] = true;
                     keep.insert(id, flags);
                     done.insert(id, stand_in(&batch.functions[&id]));
                 }
-                export.refused.insert(id, why);
+                if outside && survey.is_none() {
+                    export.outside.insert(id, why);
+                } else {
+                    export.refused.insert(id, why);
+                }
             }
         }
     }
