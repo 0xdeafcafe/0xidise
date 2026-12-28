@@ -17,7 +17,7 @@ use super::{
     profile::ResultRegisters,
     workers,
 };
-use crate::ir::{self, Function, Linker};
+use crate::ir::{self, Function, Linker, ResultBodies};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[rustfmt::skip]
@@ -841,17 +841,20 @@ pub(super) fn lower(
             }
         }
     }
+    let mut result_bodies = ResultBodies::default();
     loop {
         let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
         let mut changed = false;
         for &id in &order {
             let outputs = needed[&id];
+            let layout = (!explicit_outputs.contains_key(&id)).then_some(STACK);
+            let body = result_bodies.prepare(id, &batch.functions[&id], layout);
             links
                 .track_results(
                     id,
-                    &batch.functions[&id],
-                    (!explicit_outputs.contains_key(&id)).then_some(STACK),
+                    body,
                     &outputs,
+                    |_| true,
                     |callee, index| {
                         // Extended outputs follow the ordinary registers and
                         // are always retained, including in compact signatures.
@@ -870,6 +873,7 @@ pub(super) fn lower(
         }
     }
 
+    drop(result_bodies);
     // Rebuild with compact result slots. No dead register plumbing and no
     // assumption that a non-EAX register is preserved by a calling convention.
     for (&id, outputs) in &needed {
@@ -1024,18 +1028,26 @@ pub(super) fn lower(
     });
     batch.bridges.extend(bridges);
     let none = BTreeSet::new();
+    let mut result_bodies = ResultBodies::default();
     if !profile.analysis.bridge_calls {
         batch.outside = outside(d, &batch, None);
         if profile.analysis.recover_frames {
-            recover_frames(&mut batch, profile, &none, false)?;
+            recover_frames(&mut batch, profile, &none, false, &mut result_bodies)?;
         } else if profile.analysis.drop_results {
-            drop_results(&mut batch, profile, &none, false, &BTreeMap::new())?;
+            drop_results(
+                &mut batch,
+                profile,
+                &none,
+                false,
+                &BTreeMap::new(),
+                &mut result_bodies,
+            )?;
         }
         return Ok(batch);
     }
     let mut same = restored(&batch);
     if profile.analysis.recover_frames {
-        recover_frames(&mut batch, profile, &none, false)?;
+        recover_frames(&mut batch, profile, &none, false, &mut result_bodies)?;
     }
     // Without either option only the proven registers go.
     let trim = profile.analysis.drop_results || profile.analysis.recover_frames;
@@ -1043,7 +1055,14 @@ pub(super) fn lower(
     let pinned = if trim { &none } else { &every };
     // A register that comes back unchanged is no result, whoever calls.
     same.retain(|id, _| batch.outside.contains(id));
-    drop_results(&mut batch, profile, pinned, false, &same)?;
+    drop_results(
+        &mut batch,
+        profile,
+        pinned,
+        false,
+        &same,
+        &mut result_bodies,
+    )?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
     Ok(batch)
@@ -1057,6 +1076,7 @@ pub(super) fn recover_frames(
     profile: &Profile,
     pinned: &BTreeSet<u32>,
     closed: bool,
+    result_bodies: &mut ResultBodies,
 ) -> Result<(), String> {
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -1069,6 +1089,7 @@ pub(super) fn recover_frames(
         &batch.extra_registers,
         &batch.extents,
         &mut kept,
+        |id, previous, next| result_bodies.replacing(id, previous, next),
     );
     if cfg!(test) {
         println!("{stuck} frames never settled");
@@ -1083,7 +1104,14 @@ pub(super) fn recover_frames(
                 .collect();
         }
     }
-    drop_results(batch, profile, pinned, closed, &BTreeMap::new())
+    drop_results(
+        batch,
+        profile,
+        pinned,
+        closed,
+        &BTreeMap::new(),
+        result_bodies,
+    )
 }
 
 /// Extra registers that always equal their input at the return, by the rules
@@ -1099,6 +1127,7 @@ fn restored(batch: &Batch) -> Restored {
         &batch.extra_registers,
         &batch.extents,
         &mut BTreeMap::new(),
+        |_, _, _| {},
     );
     let mut out = Restored::new();
     for (id, names) in &batch.extra_registers {
@@ -1161,18 +1190,22 @@ pub(super) fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -
 
 /// Give a function that is reported as failed a body that says nothing, but
 /// returns as many words, so that its callers still link.
-fn blank(batch: &mut Batch, id: u32) {
+fn blank(batch: &mut Batch, id: u32, result_bodies: &mut ResultBodies) {
     use crate::ir::{Block, Exit, Value};
     let Some(f) = batch.functions.get_mut(&id) else {
         return;
     };
     let more = batch.extra_registers.get(&id).map_or(0, Vec::len);
-    f.body = Block::returning(0u32.into());
+    let mut body = Block::returning(0u32.into());
     if more != 0 {
-        f.body.exit = Exit::ReturnMany {
+        body.exit = Exit::ReturnMany {
             values: vec![Value::from(0u32); 1 + more],
             pointer: None,
         };
+    }
+    if f.body != body {
+        result_bodies.invalidate(id);
+        f.body = body;
     }
 }
 
@@ -1185,9 +1218,12 @@ pub(super) fn drop_results(
     pinned: &BTreeSet<u32>,
     closed: bool,
     restored: &Restored,
+    result_bodies: &mut ResultBodies,
 ) -> Result<(), String> {
     let failed: Vec<_> = batch.failed.keys().copied().collect();
-    failed.into_iter().for_each(|id| blank(batch, id));
+    for id in failed {
+        blank(batch, id, result_bodies);
+    }
     let order = super::regions::callee_first(&batch.functions);
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -1215,44 +1251,68 @@ pub(super) fn drop_results(
         flags.extend((names.iter()).map(|name| odd || keeps(name) && !same(name)));
         keep.insert(id, flags);
     }
-    loop {
-        let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
-        let mut changed = false;
-        for id in &order {
-            let outputs = keep[id].clone();
-            let tracked = links
-                .track_results(
-                    *id,
-                    &batch.functions[id],
-                    (!batch.stack_results.contains(id)).then_some(STACK),
-                    &outputs,
-                    |callee, index| {
-                        if let Some(slot) = keep.get_mut(&callee).and_then(|f| f.get_mut(index)) {
-                            changed |= !*slot;
-                            *slot = true;
-                        }
-                    },
-                )
-                .map_err(|e| format!("result analysis at {id:#x}: {e}"));
-            match tracked {
-                Err(why) if batch.tolerant => {
-                    // The first reason is the one to know.
-                    if !batch.failed.contains_key(id) {
-                        batch.failed.insert(*id, why);
-                        blank(batch, *id);
-                        changed = true;
-                    }
-                }
-                tracked => _ = tracked?,
+    let positions: BTreeMap<_, _> = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut callers = vec![Vec::new(); order.len()];
+    for (i, id) in order.iter().enumerate() {
+        for callee in super::regions::targets(&batch.functions[id].body) {
+            if let Some(&j) = positions.get(&callee)
+                && j < i
+            {
+                callers[j].push(i);
             }
         }
-        if !changed {
-            break;
+    }
+    let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
+    // Keep the old sweeps' order and visibility. Tracking reads the body's
+    // own output flags and signatures of earlier callees. A changed flag
+    // revisits its owner, and a changed signature revisits its later callers.
+    // With identical inputs, its demands are already set and errors already seen.
+    let mut work: BTreeSet<_> = (0..order.len()).map(|i| (0, i)).collect();
+    while let Some((round, i)) = work.pop_first() {
+        let id = order[i];
+        let outputs = keep[&id].clone();
+        let layout = (!batch.stack_results.contains(&id)).then_some(STACK);
+        let body = result_bodies.prepare(id, &batch.functions[&id], layout);
+        let tracked = links.track_results(
+            id,
+            body,
+            &outputs,
+            |callee| positions.get(&callee).is_some_and(|&j| j < i),
+            |callee, index| {
+                if let Some(slot) = keep.get_mut(&callee).and_then(|f| f.get_mut(index))
+                    && !*slot
+                {
+                    *slot = true;
+                    work.insert((round + 1, positions[&callee]));
+                }
+            },
+        );
+        let changed = match tracked {
+            Ok(changed) => changed,
+            Err(error) => {
+                let why = || format!("result analysis at {id:#x}: {error}");
+                if !batch.tolerant {
+                    return Err(why());
+                }
+                // The first reason is the one to know. The replacement can
+                // register at its next turn, just as in the next full sweep.
+                if let std::collections::btree_map::Entry::Vacant(failed) = batch.failed.entry(id) {
+                    failed.insert(why());
+                    blank(batch, id, result_bodies);
+                    work.insert((round + 1, i));
+                }
+                links.forget_results(id)
+            }
+        };
+        if changed {
+            work.extend(callers[i].iter().map(|&j| (round, j)));
         }
     }
     keep.retain(|_, flags| flags.contains(&false));
     for (&id, f) in &mut batch.functions {
-        super::frames::drop_results(f, id, &keep);
+        if super::frames::drop_results(f, id, &keep) {
+            result_bodies.invalidate(id);
+        }
         if let Some(flags) = keep.get(&id)
             && let Some(names) = batch.extra_registers.get_mut(&id)
         {
