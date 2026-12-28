@@ -2329,6 +2329,10 @@ impl<'a> Walk<'a> {
         };
         let mut leaves: Vec<Vec<Value>> = Vec::new();
         let mut e = self.arms(i, names.len(), &mut leaves);
+        if leaves.iter().any(|l| l.len() != names.len()) {
+            self.fail("chooses between arms that give a different number of values".into());
+            return Vec::new();
+        }
         let mut kept = Vec::new();
         for (n, name) in names.iter().enumerate() {
             let pointers: Vec<_> = leaves.iter().filter_map(|l| l[n].pointer.clone()).collect();
