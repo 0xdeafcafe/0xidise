@@ -1695,7 +1695,8 @@ impl<'a> Walk<'a> {
                             let declared = self.tables.inputs.get(&key);
                             // A raised input takes its owner in place of the declared object.
                             let declared_type = declared.filter(|_| !raised);
-                            let old = declared_type.or_else(|| self.next.inputs.get(&key));
+                            let old = declared_type.or_else(|| self.next.inputs.get(&key)).cloned();
+                            let old = old.as_ref();
                             let row = self.known.rows.contains(&key)
                                 || old.is_some_and(|ty| element(ty).is_some());
                             let mut p = p;
