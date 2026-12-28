@@ -311,6 +311,26 @@ impl VisitMut for Element<'_> {
     }
 }
 
+/// Decides a test of a counter against -1.
+struct Never<'a>(&'a str);
+
+impl VisitMut for Never<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        visit_mut::visit_expr_mut(self, e);
+        let Expr::Binary(b) = e else { return };
+        let none = |e: &Expr| {
+            let e = text(e).replace(' ', "");
+            e == "-1" || e == "u32::MAX"
+        };
+        let ours = path_name(&b.left).as_deref() == Some(self.0) && none(&b.right);
+        match b.op {
+            BinOp::Ne(_) if ours => *e = parse_quote!(true),
+            BinOp::Eq(_) if ours => *e = parse_quote!(false),
+            _ => {}
+        }
+    }
+}
+
 struct Rename<'a>(&'a BTreeMap<String, String>);
 
 impl VisitMut for Rename<'_> {
@@ -582,6 +602,10 @@ impl Pass<'_> {
             let init = vars.iter().find(|(v, _)| v == c)?.1;
             Some(init.clone())
         };
+        // A counter that stays is never the number that means none.
+        if let Some(c) = first {
+            body.iter_mut().for_each(|s| Never(c).visit_stmt_mut(s));
+        }
         let block = Block { brace_token: Default::default(), stmts: body };
         let walk: Stmt = match (first, head) {
             (None, Some((item, walk))) => parse_quote!(for #item in #walk #block),

@@ -24,13 +24,62 @@ pub(super) fn settle(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String
             _ => None,
         })
         .collect();
+    same(group, symbols);
     for f in group.values_mut() {
         let types: BTreeMap<String, String> = super::context::locals(f);
         Casts { symbols, returns: &returns }.visit_block_mut(&mut f.block);
         Inline.visit_block_mut(&mut f.block);
+        last(&mut f.block);
         Counts.visit_block_mut(&mut f.block);
+        Any.visit_block_mut(&mut f.block);
         Picks(&types).visit_block_mut(&mut f.block);
         last(&mut f.block);
+    }
+}
+
+/// A function with the body of another calls it.
+fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
+    struct Plain<'a>(&'a BTreeMap<String, String>);
+    impl VisitMut for Plain<'_> {
+        fn visit_ident_mut(&mut self, i: &mut syn::Ident) {
+            if let Some(to) = self.0.get(&i.to_string()) {
+                *i = super::surface::ident(to);
+            }
+        }
+    }
+    let names: BTreeMap<u32, &String> = symbols.iter().map(|(name, &id)| (id, name)).collect();
+    let mut calls: BTreeMap<u32, usize> = BTreeMap::new();
+    for f in group.values() {
+        for to in super::emit::callees(&f.block, symbols) {
+            *calls.entry(to).or_default() += 1;
+        }
+    }
+    let mut bodies: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for (&id, f) in group.iter() {
+        let to: BTreeMap<String, String> = (f.inputs.iter().enumerate())
+            .map(|(n, (name, _))| (name.clone(), format!("input_{n}")))
+            .collect();
+        let mut block = f.block.clone();
+        Plain(&to).visit_block_mut(&mut block);
+        let kinds: Vec<&String> = f.inputs.iter().map(|(_, ty)| ty).collect();
+        // A body of one line is as short as a call of it.
+        if block.stmts.len() > 1 {
+            let key = format!("{kinds:?} {:?} {} {}", f.results, f.stops, text(&block));
+            bodies.entry(key).or_default().push(id);
+        }
+    }
+    for mut all in bodies.into_values().filter(|all| all.len() > 1) {
+        // The one the others call already, else the first.
+        all.sort_by_key(|id| (std::cmp::Reverse(calls.get(id).copied().unwrap_or(0)), *id));
+        let Some(name) = names.get(&all[0]) else {
+            continue;
+        };
+        let name = super::surface::ident(name);
+        for id in &all[1..] {
+            let f = group.get_mut(id).unwrap();
+            let args = f.inputs.iter().map(|(name, _)| super::surface::ident(name));
+            f.block = parse_quote!({ #name(#(#args),*) });
+        }
     }
 }
 
@@ -384,6 +433,51 @@ impl VisitMut for Counts {
             b.stmts[at] = Stmt::Expr(parse_quote!({}), None);
         }
         b.stmts.retain(|s| !matches!(s, Stmt::Expr(Expr::Block(e), None) if e.block.stmts.is_empty() && e.label.is_none()));
+    }
+}
+
+/// A walk that returns true at the first element that passes a test, with
+/// false after it: whether any passes.
+struct Any;
+
+impl VisitMut for Any {
+    fn visit_expr_for_loop_mut(&mut self, f: &mut syn::ExprForLoop) {
+        visit_mut::visit_expr_for_loop_mut(self, f);
+        // A counter nothing reads is not counted.
+        if let Pat::Tuple(t) = &*f.pat
+            && let [Pat::Ident(c), item] = &t.elems.iter().collect::<Vec<_>>()[..]
+            && let Expr::MethodCall(m) = &*f.expr
+            && m.method == "zip"
+            && m.args.len() == 1
+            && !f.body.stmts.iter().any(|s| paths(s).contains(&c.ident.to_string()))
+        {
+            let (item, walk) = ((*item).clone(), m.args[0].clone());
+            *f.pat = item;
+            *f.expr = walk;
+        }
+    }
+
+    fn visit_block_mut(&mut self, b: &mut Block) {
+        visit_mut::visit_block_mut(self, b);
+        let yes = |e: &Expr, want: bool| matches!(bare(e), Expr::Lit(l) if matches!(&l.lit, syn::Lit::Bool(b) if b.value == want));
+        let [.., Stmt::Expr(Expr::ForLoop(f), _), Stmt::Expr(end, None)] = &b.stmts[..] else {
+            return;
+        };
+        let [Stmt::Expr(Expr::If(i), _)] = &f.body.stmts[..] else {
+            return;
+        };
+        let [Stmt::Expr(Expr::Return(r), _)] = &i.then_branch.stmts[..] else {
+            return;
+        };
+        let found = r.expr.as_ref().is_some_and(|e| yes(e, true));
+        let Pat::Ident(item) = &*f.pat else { return };
+        if !found || !yes(end, false) || i.else_branch.is_some() || text(&i.cond).contains("let ") {
+            return;
+        }
+        let (walk, cond, item) = (&f.expr, &i.cond, &item.ident);
+        let any: Expr = parse_quote!(#walk.any(|#item| #cond));
+        b.stmts.truncate(b.stmts.len() - 2);
+        b.stmts.push(Stmt::Expr(any, None));
     }
 }
 
