@@ -1068,6 +1068,33 @@ fn an_address_taken_integer_pair_needs_a_declared_result() {
 }
 
 #[test]
+fn a_shared_block_epilogue_keeps_a_possible_integer_pair() {
+    // Every path shifts EDX before the shared epilogue. Block dispatch
+    // still carries incoming EDX in the same slot used at the return.
+    let mut code = vec![0x31, 0xc0]; // xor eax,eax
+    code.extend([0xd1, 0xea, 0x73, 1, 0x40].repeat(12)); // shr edx,1; jnc skip; inc eax
+    code.extend([0x83, 0xc0, 7, 0xc3]); // add eax,7; ret
+    let image = with_data(image(&[(0x20, &code)]), &[0x1020]);
+    let profile = Profile::from_toml(
+        "[analysis]\nbridge_calls=true\nbranch_joins=false\nmax_expanded_instructions=65536\nblock_loops=true",
+    )
+    .unwrap();
+    let export = clean(
+        &image,
+        &[0x1020].into(),
+        &profile,
+        None,
+        &BTreeMap::new(),
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        export.refused[&0x1020],
+        "returns edx:eax, and its callers through a pointer are unknown"
+    );
+}
+
+#[test]
 fn address_taken_float_results_stay_even_when_direct_callers_ignore_them() {
     for (register, code, ignored, class) in [
         (

@@ -741,8 +741,8 @@ fn interface(
     Ok(Interface { parameters, result })
 }
 
-/// Both words are replaced at every return of the provisional register ABI.
-pub(super) fn writes_integer_pair(f: &Function) -> bool {
+/// Whether the provisional ABI may be carrying an EDX:EAX result.
+pub(super) fn writes_integer_pair(f: &Function, blocks: bool) -> bool {
     use walk::{Graph, Root, Source, What};
 
     let graph = Graph::new(f);
@@ -752,26 +752,35 @@ pub(super) fn writes_integer_pair(f: &Function) -> bool {
             .iter()
             .filter_map(|&(source, root)| (root == Root::Returned(register)).then_some(source))
             .collect();
-        if work.is_empty() {
-            return false;
-        }
         let mut seen = BTreeSet::new();
+        let mut written = false;
         while let Some(source) = work.pop() {
-            match source {
-                Source::Literal(_, n) if n == u64::from(methods::CLOBBERED) => return false,
-                Source::Node(n) if n == register => return false,
-                Source::Node(n) if seen.insert(n) => {
-                    let node = &graph.nodes[n];
-                    match node.what {
-                        What::Phi => work.extend(&node.from),
-                        What::Op(Op::Select { .. }) => work.extend(&node.from[1..]),
-                        _ => {}
+            let replaced = match source {
+                Source::Literal(_, n) => n != u64::from(methods::CLOBBERED),
+                Source::Node(n) if n == register => false,
+                Source::Node(n) => {
+                    if !seen.insert(n) {
+                        continue;
                     }
+                    let node = &graph.nodes[n];
+                    work.extend(match node.what {
+                        What::Phi => &node.from[..],
+                        What::Op(Op::Select { .. }) => &node.from[1..],
+                        _ => {
+                            written = true;
+                            continue;
+                        }
+                    });
+                    continue;
                 }
-                _ => {}
+            };
+            // Block dispatch shares loop slots between entry and return paths.
+            if !replaced && !blocks {
+                return false;
             }
+            written |= replaced;
         }
-        true
+        written
     })
 }
 

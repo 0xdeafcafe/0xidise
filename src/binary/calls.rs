@@ -648,7 +648,8 @@ pub(super) fn lower(
                 continue;
             }
             let last_pass = bridge || batch.clean.is_some() && !profile.analysis.bridge_calls;
-            if !last_pass || !profile.analysis.xmm_inputs || round > 256 {
+            let exhausted = round > 256;
+            if !last_pass || !profile.analysis.xmm_inputs || exhausted && batch.clean.is_none() {
                 break;
             }
             // Unknown code may read any lane that a function leaves behind.
@@ -672,7 +673,14 @@ pub(super) fn lower(
                 } else {
                     0
                 };
-                asked |= recovery.vouch(id, lanes);
+                if exhausted {
+                    let missing = lanes & !abi.xmm_outputs;
+                    if missing != 0 {
+                        *recovery.unproven.entry(id).or_default() |= missing;
+                    }
+                } else {
+                    asked |= recovery.vouch(id, lanes);
+                }
             }
             if !asked {
                 break;
@@ -882,7 +890,7 @@ pub(super) fn lower(
         for &id in batch.address_taken.difference(&clean.declared) {
             if abis.get(&id).is_some_and(|abi| !abi.diverges && abi.changed[2])
                 && let (Some(f), Some(outputs)) = (batch.functions.get(&id), needed.get_mut(&id))
-                && super::clean::writes_integer_pair(f)
+                && super::clean::writes_integer_pair(f, blocks.contains(&id))
             {
                 batch.unproven_integer_pairs.insert(id);
                 outputs[2] = true;
