@@ -59,6 +59,10 @@ pub struct Closed {
     /// Fields that lead from a list to what it lends or from the payload of a
     /// tag, and on from there. The list or the tag has all of that as its own.
     pub(super) owned: BTreeSet<(String, String)>,
+    /// Those of them that something can reach from the payload of a tag. No
+    /// table says that nothing else leads to the same object, or that they are
+    /// never null.
+    pub(super) tagged: BTreeSet<(String, String)>,
     /// Types with a borrowed field, their own or further inside.
     pub holders: BTreeSet<String>,
     /// The variant that the image has at the address of each global object.
@@ -79,10 +83,12 @@ impl Closed {
             let field = new(&owner, &field);
             self.loans.insert((owner, field), l);
         }
-        self.owned = std::mem::take(&mut self.owned)
-            .into_iter()
-            .map(|(owner, field)| (owner.clone(), new(&owner, &field)))
-            .collect();
+        for all in [&mut self.owned, &mut self.tagged] {
+            *all = std::mem::take(all)
+                .into_iter()
+                .map(|(owner, field)| (owner.clone(), new(&owner, &field)))
+                .collect();
+        }
     }
 
     /// Every field that its own tables name, which the written form needs.
@@ -251,6 +257,28 @@ impl Closed {
         variants: &BTreeMap<String, Vec<String>>,
     ) {
         self.owned = self.lent(owners, globals, variants);
+        self.tagged.clear();
+        let mut work: Vec<&String> = variants.values().flatten().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(ty) = work.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            for f in owners.types.get(ty).into_iter().flat_map(|o| &o.fields) {
+                let mut kind = &f.kind;
+                while let crate::owners::Kind::Array(element, _) = kind {
+                    kind = element;
+                }
+                if let crate::owners::Kind::Owner(inner) = kind {
+                    work.push(inner);
+                }
+                let key = (ty.clone(), f.name.clone());
+                if self.owned.contains(&key) {
+                    work.extend(&f.pointee);
+                    self.tagged.insert(key);
+                }
+            }
+        }
         self.holders = self.loans.keys().map(|(ty, _)| ty.clone()).collect();
         loop {
             let within = |ty: &str| self.holders.contains(ty);
@@ -840,6 +868,7 @@ mod tests {
         closed.hold(&owners, &[], &[("Fruit".into(), vec!["Pear".into()])].into());
         let has = |ty: &str, field: &str| closed.owned.contains(&(ty.into(), field.into()));
         assert!(has("Pear", "seed"));
+        assert_eq!(closed.tagged, closed.owned);
         // One of these would be inside itself.
         assert!(!has("Pear", "next"));
         assert!(!(has("Pear", "seed") && has("Seed", "shell") && has("Tree", "pear")));

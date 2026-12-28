@@ -927,6 +927,7 @@ fn bound(name: &str, image: &[u8], entries: &[u32], files: &[(&str, &str)]) -> E
             "dispatch.tsv",
             "table\trows\tcolumns\tname\targuments\tconvention\tresult\n",
         ),
+        ("variants.tsv", "union\tvariant\n"),
     ];
     let dir = std::env::temp_dir().join(format!("oxidise-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2110,6 +2111,94 @@ fn null_gets_to_the_function_that_tests_it() {
     assert!(!above.contains("ok_or"), "{above}");
     compiles(&export, "null-plain");
     all_equal(&export, "null-replay");
+}
+
+const PEAR: [(&str, &str); 3] = [
+    (
+        "owners.tsv",
+        "Pear\tpear\t8\ta\tb\tt\t\t\nSeed\tseed\t8\ta\tb\tt\t\t\n",
+    ),
+    (
+        "fields.tsv",
+        "Pear\tseed\t0\t4\tu32\tSeed\tt\t\t\nPear\tsize\t4\t4\tu32\t\tt\t\t\nSeed\twidth\t0\t4\tu32\t\tt\t\t\nSeed\tweight\t4\t4\tu32\t\tt\t\t\n",
+    ),
+    ("variants.tsv", "Fruit\tPear\n"),
+];
+
+/// The seed of a pear can be another object that the function has too.
+#[test]
+fn what_a_tag_leads_to_stays_unchanged_beside_it() {
+    // At 0x1160: mov eax,[ecx]; mov eax,[eax]; ret
+    let read: &[u8] = &[0x8b, 0x01, 0x8b, 0x00, 0xc3];
+    let export = |name: &str, code: &[u8]| {
+        let image = image(&[(0x160, read), (0x170, code)]);
+        let inputs = "00001160\tecx\tPear\n00001170\tecx\tPear\n00001170\tedx\tSeed\n";
+        let globals = "00460000\t8\tOrchard\tfirst\tscalar\t\t\tSeed\tt\n";
+        let files = [
+            PEAR[0],
+            PEAR[1],
+            PEAR[2],
+            ("params.tsv", inputs),
+            ("globals.tsv", globals),
+        ];
+        bound(name, &image, &[0x1160, 0x1170], &files)
+    };
+    // mov eax,[ecx]; mov eax,[eax]; add eax,[edx]; ret
+    let both = export("tag-read", &[0x8b, 0x01, 0x8b, 0x00, 0x03, 0x02, 0xc3]);
+    assert!(both.refused.is_empty(), "{:?}", both.refused);
+    compiles(&both, "tag-read-plain");
+    all_equal(&both, "tag-read-replay");
+    // mov dword [edx],5; mov eax,[ecx]; mov eax,[eax]; ret
+    let beside: &[u8] = &[0xc7, 0x02, 5, 0, 0, 0, 0x8b, 0x01, 0x8b, 0x00, 0xc3];
+    // mov dword [edx],5; call 1160; ret
+    let callee: &[u8] = &[
+        0xc7, 0x02, 5, 0, 0, 0, 0xe8, 0xe5, 0xff, 0xff, 0xff, 0xc3,
+    ];
+    // mov dword [460000],5; mov eax,[ecx]; mov eax,[eax]; ret
+    let global: &[u8] = &[
+        0xc7, 0x05, 0, 0, 0x46, 0, 5, 0, 0, 0, 0x8b, 0x01, 0x8b, 0x00, 0xc3,
+    ];
+    let cases = [
+        ("tag-beside", beside, "`edx`"),
+        ("tag-callee", callee, "`edx`"),
+        ("tag-global", global, "`orchard`"),
+    ];
+    for (name, code, other) in cases {
+        let export = export(name, code);
+        let why = &export.refused[&0x1170];
+        assert!(why.contains("can be the same object"), "{why}");
+        assert!(why.contains(other), "{why}");
+        // What only reads is as before.
+        assert_eq!(export.functions.len(), 1);
+    }
+}
+
+/// A tag has no null, so a function has to fail on one in the original.
+#[test]
+fn an_address_in_a_tag_is_followed_on_every_way() {
+    let export = |name: &str, code: &[u8]| {
+        let image = image(&[(0x160, code)]);
+        let inputs = ("params.tsv", "00001160\tecx\tPear\n");
+        let files = [PEAR[0], PEAR[1], PEAR[2], inputs];
+        bound(name, &image, &[0x1160], &files)
+    };
+    // mov eax,[ecx]; cmp dword [ecx+4],0; jz b; mov eax,[eax]; ret;
+    // b: xor eax,eax; ret
+    let some = [
+        0x8b, 0x01, 0x83, 0x79, 4, 0, 0x74, 3, 0x8b, 0x00, 0xc3, 0x33, 0xc0, 0xc3,
+    ];
+    let some = export("tag-some", &some);
+    assert!(some.functions.is_empty(), "{}", some.functions[0].source);
+    let why = &some.refused[&0x1160];
+    assert!(why.contains("a tag has no null there"), "{why}");
+    // The same with b: mov eax,[eax+4]; ret
+    let every = [
+        0x8b, 0x01, 0x83, 0x79, 4, 0, 0x74, 3, 0x8b, 0x00, 0xc3, 0x8b, 0x40, 4, 0xc3,
+    ];
+    let every = export("tag-every", &every);
+    assert!(every.refused.is_empty(), "{:?}", every.refused);
+    compiles(&every, "tag-every-plain");
+    all_equal(&every, "tag-every-replay");
 }
 
 /// A reference does not say which object it is.
