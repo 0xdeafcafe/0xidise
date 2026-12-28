@@ -434,18 +434,18 @@ pub(super) fn methods(
     found: &Lookups,
     handles: &super::handles::Handles,
     element: impl Fn(&str, &str) -> String,
-) -> String {
-    let mut out = String::new();
+) -> super::tree::Declarations {
+    let mut declarations = super::tree::Declarations::default();
     for ((owner, field), lookup) in found {
         let one = singular(field).unwrap();
         let ty = element(owner, field);
         let by_type = &handles.lists[&(owner.clone(), field.clone())];
         for (uses, _, end) in lookup.ways() {
             let mut method = |name: String, by: &str, at: &str| {
-                _ = writeln!(
-                    out,
-                    "impl {owner} {{\npub fn {name}(&{by}self, index: {by_type}) -> Result<&{by}{ty}, Outside> {{ self.{field}.{at}(index.index{end}()?) }}\n}}\n"
+                let source = format!(
+                    "impl {owner} {{\npub fn {name}(&{by}self, index: {by_type}) -> Result<&{by}{ty}, Outside> {{ self.{field}.{at}(index.index{end}()?) }}\n}}\n\n"
                 );
+                declarations.push(owner, source);
             };
             if uses.reads {
                 method(format!("{one}{end}"), "", "at");
@@ -455,7 +455,7 @@ pub(super) fn methods(
             }
         }
     }
-    out
+    declarations
 }
 
 /// Bind an element that a run of statements looks up again and again.

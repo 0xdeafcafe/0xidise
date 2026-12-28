@@ -1478,6 +1478,10 @@ impl<'a> Walk<'a> {
 
     fn call_with(&mut self, f: &Expr, id: u32, given: Vec<Given>) -> Expr {
         let signatures = self.signatures;
+        let Some(signature) = signatures.get(&id) else {
+            self.fail(format!("calls {id:08x}, which is refused"));
+            return parse_quote!(0u32);
+        };
         self.next.called.insert(id);
         let mut args: Vec<Expr> = Vec::new();
         let roots = self.known.roots.get(&id).cloned().unwrap_or_default();
@@ -1485,7 +1489,7 @@ impl<'a> Walk<'a> {
             self.touch(root, *mutable);
             args.push(ident_expr(root));
         }
-        for (name, a) in signatures[&id].iter().zip(given) {
+        for (name, a) in signature.iter().zip(given) {
             let key = (id, name.clone());
             let found = match a {
                 Given::Object(p) => Ok(Ok(p)),
@@ -3486,7 +3490,7 @@ Door\t12\tclose\t0\t
         };
         let source = "fn f() { let mut local = Hall::cleared(); g(&mut local); }";
         let f = example(source, &[]);
-        let out = emit.cleared(&[(1, f)].into());
+        let out = emit.cleared(&[(1, f)].into()).source();
         assert!(out.contains("front: Door::cleared(),"), "{out}");
         assert!(out.contains("impl Door {"), "{out}");
         // Neither has the bytes that no field covers.

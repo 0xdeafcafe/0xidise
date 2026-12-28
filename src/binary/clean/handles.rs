@@ -79,9 +79,10 @@ impl Handles {
             .collect()
     }
 
-    pub fn declare(&self, found: &Lookups) -> String {
-        let mut out = String::new();
+    pub fn declare(&self, found: &Lookups) -> super::tree::Declarations {
+        let mut declarations = super::tree::Declarations::default();
         if !self.callbacks.is_empty() {
+            let mut out = String::new();
             _ = writeln!(
                 out,
                 "/// The address of a function of the program.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct {CALLBACK}(pub u32);\n\nimpl {CALLBACK} {{"
@@ -91,6 +92,7 @@ impl Handles {
                 _ = writeln!(out, "pub const {name}: Self = Self({at:#x});");
             }
             out.push_str("}\n\n");
+            declarations.push(CALLBACK, out);
         }
         for (key, ty) in &self.lists {
             let none = match self.none.contains(ty) {
@@ -105,13 +107,13 @@ impl Handles {
                 format!("pub fn index{end}(self) -> Result<usize, Outside> {{ {index} }}\n")
             });
             let ways: String = ways.collect();
-            _ = writeln!(
-                out,
-                "/// Finds an element of `{}::{}`. The low half is its place there.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct {ty}(pub u32);\n\nimpl {ty} {{\n{none}{ways}}}\n",
+            let source = format!(
+                "/// Finds an element of `{}::{}`. The low half is its place there.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct {ty}(pub u32);\n\nimpl {ty} {{\n{none}{ways}}}\n\n",
                 key.0, key.1
             );
+            declarations.push(ty, source);
         }
-        out
+        declarations
     }
 }
 

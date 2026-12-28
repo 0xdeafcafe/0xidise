@@ -1101,27 +1101,50 @@ fn clean() -> Result<(), String> {
         }
         return Ok(());
     }
-    let mut export = oxidise::binary::clean::clean(
+    let out = Path::new(flags.get("--out").ok_or(usage)?);
+    let mut export = oxidise::binary::clean::Export::default();
+    let result = export.clean(
         &bytes,
         &entries,
         &profile,
         signatures,
         &names,
         binding.as_ref(),
-    )?;
-    if let Some(binding) = binding.as_ref().filter(|_| crates) {
-        oxidise::binary::clean::crates::split(&mut export, binding)?;
-    }
+    );
+    let result = result.and_then(|()| {
+        if let Some(binding) = binding.as_ref().filter(|_| crates) {
+            oxidise::binary::clean::crates::split(&mut export, binding)?;
+        }
+        Ok(())
+    });
     // The path of a function in a workspace has its crate already.
-    let base = if crates { "" } else { "src/" };
-    let out = Path::new(flags.get("--out").ok_or(usage)?);
-    let write = |path: &Path, text: &str| {
-        let dir = path.parent().unwrap();
-        std::fs::create_dir_all(dir)
-            .and_then(|()| std::fs::write(path, text))
-            .map_err(|e| format!("{}: {e}", path.display()))
-    };
-    let mut modules = BTreeMap::<&str, Vec<&str>>::new();
+    let base = if crates && result.is_ok() { "" } else { "src/" };
+    write_clean_reports(&export, base, all, result, |name, text| {
+        write_clean_file(&out.join(name), text)
+    })?;
+    match write_clean_sources(out, &export, binding.as_ref(), crates, all, base) {
+        Err(why) if binding.is_none() => match write_clean_file(&out.join("lifted-all.txt"), "") {
+            Ok(()) => Err(why),
+            Err(report) => Err(format!("{why}\n{report}")),
+        },
+        written => written,
+    }
+}
+
+fn write_clean_file(path: &Path, text: &str) -> Result<(), String> {
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(path, text))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_clean_reports(
+    export: &oxidise::binary::clean::Export,
+    base: &str,
+    all: bool,
+    result: Result<(), String>,
+    mut write: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
     let (head, state) = if all { ("\tstate", "\tclean") } else { ("", "") };
     let mut index = format!("entry\tname\tsignature\tfile{head}\n");
     for f in export.lifted.iter().filter(|f| !f.file.is_empty()) {
@@ -1135,6 +1158,119 @@ fn clean() -> Result<(), String> {
             "{:08x}\t{}\t{}\t{base}{}{state}\n",
             f.entry, f.name, f.signature, f.file
         ));
+    }
+    let mut refused = String::from("entry\treason\n");
+    for (id, why) in &export.refused {
+        refused.push_str(&format!("{id:08x}\t{why}\n"));
+    }
+    for (name, why) in &export.refused_types {
+        refused.push_str(&format!("\ttype {name}: {why}\n"));
+    }
+    let lifted = export
+        .extra
+        .iter()
+        .find(|(path, _)| path == "lifted-all.txt");
+    let refused = write("refused.tsv", &refused);
+    let index = write("index.tsv", &index);
+    let failed = result.is_err() || refused.is_err() || index.is_err();
+    let lifted = lifted.map(|(_, text)| text.as_str()).or(failed.then_some(""));
+    let lifted = lifted.map_or(Ok(()), |text| write("lifted-all.txt", text));
+    let reports = refused.and(index).and(lifted);
+    match (result, reports) {
+        (Err(why), Err(report)) => Err(format!("{why}\n{report}")),
+        (Err(why), _) | (_, Err(why)) => Err(why),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod clean_report_tests {
+    use super::*;
+    use oxidise::binary::clean::{Clean, Export};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn reports_keep_what_was_known_before_a_late_error() {
+        let export = Export {
+            functions: vec![Clean {
+                entry: 1,
+                name: "weigh".into(),
+                signature: "fn weigh()".into(),
+                file: "oven/weigh.rs".into(),
+                source: "pub fn weigh() {}".into(),
+                adapter: None,
+                idioms: Vec::new(),
+                placed: false,
+                owner: String::new(),
+            }],
+            refused: BTreeMap::from([(2, "needs refused declaration Flue".into())]),
+            refused_types: BTreeMap::from([("Flue".into(), "unclosed bracket".into())]),
+            extra: vec![("lifted-all.txt".into(), "fn lifted_weigh() {}\n".into())],
+            ..Export::default()
+        };
+        let mut files = BTreeMap::new();
+        let result = write_clean_reports(
+            &export,
+            "src/",
+            true,
+            Err("bad workspace".into()),
+            |name, text| {
+                files.insert(name.to_owned(), text.to_owned());
+                Ok(())
+            },
+        );
+
+        assert_eq!(result.unwrap_err(), "bad workspace");
+        assert_eq!(
+            files["index.tsv"],
+            "entry\tname\tsignature\tfile\tstate\n00000001\tweigh\tfn weigh()\tsrc/oven/weigh.rs\tclean\n"
+        );
+        assert_eq!(
+            files["refused.tsv"],
+            "entry\treason\n00000002\tneeds refused declaration Flue\n\ttype Flue: unclosed bracket\n"
+        );
+        assert_eq!(files["lifted-all.txt"], "fn lifted_weigh() {}\n");
+    }
+
+    #[test]
+    fn a_report_write_error_still_leaves_the_other_reports() {
+        let mut files = BTreeMap::new();
+        let result = write_clean_reports(
+            &Export::default(),
+            "src/",
+            false,
+            Err("bad workspace".into()),
+            |name, text| {
+                if name == "refused.tsv" {
+                    return Err("cannot write refused.tsv".into());
+                }
+                files.insert(name.to_owned(), text.to_owned());
+                Ok(())
+            },
+        );
+
+        assert_eq!(
+            result.unwrap_err(),
+            "bad workspace\ncannot write refused.tsv"
+        );
+        assert_eq!(files["index.tsv"], "entry\tname\tsignature\tfile\n");
+        assert_eq!(files["lifted-all.txt"], "");
+    }
+}
+
+fn write_clean_sources(
+    out: &Path,
+    export: &oxidise::binary::clean::Export,
+    binding: Option<&oxidise::binary::clean::Binding>,
+    crates: bool,
+    all: bool,
+    base: &str,
+) -> Result<(), String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let write = write_clean_file;
+    let mut modules = BTreeMap::<&str, Vec<&str>>::new();
+    for f in &export.functions {
         if f.placed {
             continue;
         }
@@ -1152,6 +1288,9 @@ fn clean() -> Result<(), String> {
     let mut lib = list(&mut modules.keys().copied());
     let mut below = BTreeMap::<&str, String>::new();
     for (path, text) in &export.extra {
+        if path == "lifted-all.txt" {
+            continue;
+        }
         let file = (path.strip_prefix("src/")).and_then(|p| p.strip_suffix(".rs"));
         let Some(file) = file else {
             write(&out.join(path), text)?;
@@ -1194,17 +1333,10 @@ fn clean() -> Result<(), String> {
             "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
         )?;
     }
-    write(&out.join("index.tsv"), &index)?;
-    if let Some(binding) = binding.as_ref().filter(|_| all) {
-        let layout = oxidise::binary::clean::whole::layout(&export, binding, base);
+    if let Some(binding) = binding.filter(|_| all) {
+        let layout = oxidise::binary::clean::whole::layout(export, binding, base);
         write(&out.join("layout.tsv"), &layout)?;
     }
-    let refused = export.refused.iter();
-    let refused = refused.map(|(id, why)| format!("{id:08x}\t{why}\n"));
-    write(
-        &out.join("refused.tsv"),
-        &format!("entry\treason\n{}", refused.collect::<String>()),
-    )?;
     let idioms = export.functions.iter().flat_map(|f| {
         let row = |what| {
             format!(

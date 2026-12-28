@@ -6,6 +6,7 @@ use super::closed::LENT;
 use super::flow::text;
 use super::own::{Answer, INTERFACE, Known, METHODS, Owned, Tables, interface, snake, variant};
 use super::surface::{ident, number};
+use super::tree::Declarations;
 use crate::binary::methods::Method;
 use crate::binary::methods::held::{TABLES, TABLES_OWNER};
 use crate::owners::Kind;
@@ -477,7 +478,7 @@ impl Emit<'_> {
     }
 
     /// For each type that a function has as a local, how one starts.
-    pub fn cleared(&self, group: &BTreeMap<u32, Owned>) -> String {
+    pub fn cleared(&self, group: &BTreeMap<u32, Owned>) -> Declarations {
         struct Find(Vec<String>);
         impl<'a> Visit<'a> for Find {
             fn visit_expr(&mut self, e: &'a Expr) {
@@ -488,11 +489,12 @@ impl Emit<'_> {
         let mut find = Find(Vec::new());
         group.values().for_each(|f| find.visit_block(&f.block));
         let mut work = find.0;
-        let (mut seen, mut out) = (BTreeSet::new(), String::new());
+        let (mut seen, mut declarations) = (BTreeSet::new(), Declarations::default());
         while let Some(ty) = work.pop() {
             if !seen.insert(ty.clone()) {
                 continue;
             }
+            let mut out = String::new();
             _ = writeln!(
                 out,
                 "impl {ty} {{\n/// One with zero in every field.\npub fn cleared() -> Self {{ Self {{"
@@ -502,8 +504,9 @@ impl Emit<'_> {
                 _ = writeln!(out, "{}: {zero},", ident(&f.name));
             }
             out.push_str("} }\n}\n\n");
+            declarations.push(&ty, out);
         }
-        out
+        declarations
     }
 
     /// The value of a type that has zero in every byte. Notes the program's
@@ -534,14 +537,16 @@ impl Emit<'_> {
         format!("{rust}::cleared()")
     }
 
-    pub fn owners(&self, stops: bool) -> String {
-        let mut out = String::from("//! What the functions here work on.\n\n");
+    pub fn owners(&self, stops: bool) -> Declarations {
+        let mut declarations = Declarations::default();
+        declarations.push("", "//! What the functions here work on.\n\n");
         let types = self.types();
         let opaque = self.opaque(&types);
         for c in self.held(&types) {
-            out.push_str(&c.declare());
+            declarations.push(&c.interface, c.declare());
         }
         for ty in types {
+            let mut out = String::new();
             if let Some(owner) = self.interface(&ty) {
                 if ty == TABLES_OWNER {
                     out.push_str("/// Tables of functions that the program can write.\n");
@@ -567,6 +572,7 @@ impl Emit<'_> {
                     };
                 }
                 out.push_str("}\n\n");
+                declarations.push(&ty, out);
                 continue;
             }
             if let Some(all) = self.tables.variants.get(&ty) {
@@ -587,6 +593,7 @@ impl Emit<'_> {
                     );
                 }
                 out.push_str("}\n\n");
+                declarations.push(&ty, out);
                 continue;
             }
             let fields = self.fields(&ty);
@@ -608,14 +615,15 @@ impl Emit<'_> {
                 _ = writeln!(out, "{open} {}: {rust},", ident(&f.name));
             }
             out.push_str("}\n\n");
+            declarations.push(&ty, out);
         }
         if let Some(context) = self.shared {
-            out.push_str(&context.declare());
+            declarations.push(&context.name, context.declare());
         }
-        if out.contains("Outside") || stops {
-            out.push_str(super::total::OUTSIDE);
+        if stops || declarations.contains("Outside") {
+            declarations.push("Outside", super::total::OUTSIDE);
         }
-        out
+        declarations
     }
 
     /// `types-layout.tsv`: where the original keeps each written field, one row for each. A row
@@ -695,7 +703,9 @@ impl Emit<'_> {
         names: &BTreeMap<u32, String>,
         raw: &BTreeMap<u32, syn::ItemFn>,
         group: &BTreeMap<u32, Owned>,
+        refused: &BTreeMap<String, String>,
     ) -> String {
+        let kept = |ty: &str| !refused.contains_key(ty);
         let mut out = String::from(HARNESS);
         // The program's memory has to hold every global of the group.
         let (mut low, mut end) = (LOW, LOW + LOW_SIZE);
@@ -758,25 +768,28 @@ impl Emit<'_> {
         _ = writeln!(out, "const ENTRIES: &[u32] = &{entries:?};");
         let out = &mut out;
         let handles = self.handles.map(super::handles::Handles::types);
-        for ty in handles.into_iter().flatten() {
+        for ty in handles.into_iter().flatten().filter(|ty| kept(ty)) {
             _ = writeln!(
                 out,
                 "impl Layout for {ty} {{ const SIZE: u32 = 4; fn random(r: &mut Rng) -> Self {{ Self(Layout::random(r)) }} fn store(&self, m: &mut Mem, at: u32) {{ self.0.store(m, at); }} }}"
             );
         }
         if let Some(states) = self.states {
-            out.push_str(&states.harness());
+            out.push_str(&states.harness(kept));
         }
         let closed = self.tables.closed;
-        out.push_str(&closed.harness(|ty| {
-            let fields = self.fields(ty).into_iter().filter(|f| !f.pad);
-            fields.map(|f| (f.name, f.rust)).collect()
-        }));
+        out.push_str(&closed.harness(
+            |ty| {
+                let fields = self.fields(ty).into_iter().filter(|f| !f.pad);
+                fields.map(|f| (f.name, f.rust)).collect()
+            },
+            kept,
+        ));
         let types = self.types();
-        for c in self.held(&types) {
+        for c in self.held(&types).into_iter().filter(|c| kept(&c.interface)) {
             out.push_str(&c.harness());
         }
-        for ty in types {
+        for ty in types.into_iter().filter(|ty| kept(ty)) {
             if let Some(owner) = self.interface(&ty) {
                 if ty == TABLES_OWNER {
                     // As the imports, above them in memory.
@@ -1095,24 +1108,25 @@ impl Emit<'_> {
             _ = writeln!(out, "_ = at; }} }}");
         }
         _ = writeln!(out, "struct World {{");
-        for o in self.roots() {
+        let roots: Vec<_> = self.roots().into_iter().filter(|ty| kept(ty)).collect();
+        for o in &roots {
             _ = writeln!(out, "{}: {},", snake(&o), closed.with_life(&o, "'static"));
         }
         _ = writeln!(
             out,
             "}}\nimpl World {{ fn random(r: &mut Rng) -> Self {{ let mut w = Self {{"
         );
-        for o in self.roots() {
+        for o in &roots {
             _ = writeln!(out, "{}: Layout::random(r),", snake(&o));
         }
         _ = writeln!(out, "}};");
-        for o in self.roots() {
+        for o in &roots {
             out.push_str(&closed.lend(&o, &format!("w.{}", snake(&o))));
         }
         _ = writeln!(out, " w }}\nfn store(&self, m: &mut Mem) {{");
         // What is borrowed has its address before what borrows it.
         let (last, first): (Vec<_>, Vec<_>) =
-            (self.roots().into_iter()).partition(|o| closed.holders.contains(o));
+            roots.into_iter().partition(|o| closed.holders.contains(o));
         for o in first.into_iter().chain(last) {
             _ = writeln!(out, "self.{}.store(m, 0);", snake(&o));
         }
@@ -1724,7 +1738,7 @@ Door\t16\tlamp\t0\tLamp
         let names = names("door.oxf0x = 1; hall.front");
         with(|emit| {
             let emit = Emit { names: Some(&names), ..*emit };
-            let out = names.settle(&emit.owners(false));
+            let out = names.settle(&emit.owners(false).source());
             syn::parse_file(&out).unwrap();
             let want = "pub struct Door {\npub methods: Box<dyn DoorMethods>,\npub state: u32,\n/// Not named yet.\npub(crate) unknown_1: u32,\n}";
             assert_eq!(item(&out, "pub struct Door"), want);
@@ -1733,7 +1747,12 @@ Door\t16\tlamp\t0\tLamp
             let offset = |word: &&str| crate::owners::generated(word);
             assert_eq!(group::words(&out).into_iter().find(offset), None);
             // The offsets are in the replay and in the table.
-            let out = names.settle(&emit.replay(&Default::default(), &Default::default(), &Default::default()));
+            let out = names.settle(&emit.replay(
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+            ));
             syn::parse_file(&out).unwrap();
             assert!(out.contains("impl Layout for Door { const SIZE: u32 = 16;"), "{out}");
             assert!(out.contains("self.state.store(m, at + 8);"), "{out}");
@@ -1748,7 +1767,7 @@ Door\t16\tlamp\t0\tLamp
     fn a_method_with_one_function_is_in_no_trait() {
         let check = "00000001\thall\tDoor\tcheck\n";
         placed(check, |emit| {
-            let out = emit.owners(false);
+            let out = emit.owners(false).source();
             let want = "pub trait DoorMethods {\nfn close(&mut self);\nfn lamp(&self) -> &Lamp;\n}";
             assert_eq!(item(&out, "pub trait DoorMethods"), want);
             let source = "fn lifted_check<M: Memory>(memory: &mut M, ecx: u32, arg_1: u32) -> Result<u32, M::Error> { Ok(arg_1) }";
@@ -1760,12 +1779,17 @@ Door\t16\tlamp\t0\tLamp
         });
         let all = format!("{check}00000002\thall\tDoor\tclose\n00000003\thall\tDoor\tlamp\n");
         placed(&all, |emit| {
-            let out = emit.owners(false);
+            let out = emit.owners(false).source();
             syn::parse_file(&out).unwrap();
             assert!(!out.contains("DoorMethods") && !out.contains("methods"), "{out}");
             assert!(item(&out, "pub struct Door").starts_with("pub struct Door {\npub state"));
             // Its objects are still where calls can come from.
-            let out = emit.replay(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+            let out = emit.replay(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            );
             syn::parse_file(&out).unwrap();
             assert!(out.contains("m.object(at);"), "{out}");
         });
@@ -1774,7 +1798,7 @@ Door\t16\tlamp\t0\tLamp
     #[test]
     fn a_struct_holds_its_virtual_methods() {
         with(|emit| {
-            let out = emit.owners(false);
+            let out = emit.owners(false).source();
             syn::parse_file(&out).unwrap();
             let want = "pub struct Door {\npub methods: Box<dyn DoorMethods>,\npub state: u32,\npub ";
             assert!(out.contains(want), "{out}");
@@ -1794,7 +1818,12 @@ Door\t16\tlamp\t0\tLamp
     #[test]
     fn a_stand_in_learns_its_address_when_it_is_stored() {
         with(|emit| {
-            let out = emit.replay(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+            let out = emit.replay(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+            );
             syn::parse_file(&out).unwrap();
             assert!(out.contains("impl DoorMethods for MockDoorMethods"), "{out}");
             assert!(out.contains("let id = at + 0;"), "{out}");

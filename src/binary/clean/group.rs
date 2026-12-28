@@ -57,9 +57,15 @@ pub(super) fn reasons(
     floats: BTreeSet<u32>,
 ) -> Result<BTreeMap<u32, String>, String> {
     let (mut symbols, mut functions) = (BTreeMap::new(), BTreeMap::new());
+    let mut refused = BTreeMap::new();
     for (&id, source) in sources {
-        let mut f: syn::ItemFn =
-            syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
+        let mut f: syn::ItemFn = match syn::parse_str(source) {
+            Ok(f) => f,
+            Err(error) => {
+                refused.insert(id, format!("cannot parse {id:#x}: {error}"));
+                continue;
+            }
+        };
         super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
         flow::simplify(&mut f);
@@ -73,6 +79,7 @@ pub(super) fn reasons(
     };
     let mut out = own::reasons(&tables, &symbols, &mut functions);
     out.retain(|id, _| !tables.stubs.contains(id));
+    out.extend(refused);
     Ok(out)
 }
 
@@ -191,22 +198,59 @@ fn taken(binding: &Binding, ty: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Remove callers and functions that store a refused function in a field.
+pub(super) fn refuse_callers<T>(
+    functions: &mut BTreeMap<u32, T>,
+    links: &BTreeMap<u32, BTreeSet<u32>>,
+    refused: &mut BTreeMap<u32, String>,
+) {
+    let mut lost: Vec<_> = (links.keys().copied())
+        .filter(|id| !functions.contains_key(id))
+        .collect();
+    if lost.is_empty() {
+        return;
+    }
+    let mut callers = BTreeMap::<u32, Vec<u32>>::new();
+    for (&id, links) in links {
+        for &to in links {
+            callers.entry(to).or_default().push(id);
+        }
+    }
+    while let Some(to) = lost.pop() {
+        for &id in callers.get(&to).into_iter().flatten() {
+            if functions.remove(&id).is_some() {
+                refused.insert(id, format!("depends on {to:08x}, which is refused"));
+                lost.push(id);
+            }
+        }
+    }
+}
+
 /// `sources` holds the lifted function of each entry.
 pub(super) fn group(
     binding: &Binding,
     closed: &Closed,
-    sources: &BTreeMap<u32, String>,
+    sources: &BTreeMap<u32, (&str, &str)>,
     around: &Around<'_>,
-) -> Result<Export, String> {
+    export: &mut Export,
+) -> Result<(), String> {
     let (homes, program, results) = (around.homes, around.program, around.results);
     let locals = around.locals;
-    let mut export = Export::default();
     let mut raw = BTreeMap::new();
     let mut symbols = BTreeMap::new();
     let mut lifted = String::from(emit::LIFTED);
-    for (&id, source) in sources {
-        let mut f: syn::ItemFn =
-            syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
+    for (&id, &(symbol, source)) in sources {
+        let mut f: syn::ItemFn = match syn::parse_str(source) {
+            Ok(f) => f,
+            Err(error) => {
+                let name = symbol.rsplit("::").next().unwrap();
+                symbols.insert(name.to_owned(), id);
+                export
+                    .refused
+                    .insert(id, format!("cannot parse {id:#x}: {error}"));
+                continue;
+            }
+        };
         super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
         let start = started(&f, locals.get(&id).map_or(&[][..], Vec::as_slice));
@@ -266,8 +310,10 @@ pub(super) fn group(
         .filter(|id| !around.extra.contains(id))
         .collect();
     while let Some(id) = work.pop() {
-        if called.insert(id) {
-            let block = &good[&id].block;
+        if let Some(f) = good.get(&id)
+            && called.insert(id)
+        {
+            let block = &f.block;
             work.extend(emit::callees(block, &symbols));
             work.extend(callbacks::kept(block).into_iter().map(|(_, to)| to));
         }
@@ -363,21 +409,32 @@ pub(super) fn group(
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
     polish::settle(&mut good, &symbols);
     peek("polish", &good);
-    let found_by = handles.declare(&found)
-        + &context::methods(&found, &handles, |owner, field| emit.element(owner, field));
+    let handles_declared = handles.declare(&found);
+    let find_methods =
+        context::methods(&found, &handles, |owner, field| emit.element(owner, field));
+    let kind_methods = kinds::methods(&readers, false);
     // The fields without a name get one from the finished code.
     let fields = {
         let spoken = spoken(binding, &tables, around, &raw, &good);
         let uses = unnamed::uses(&good, &symbols, &spoken);
         let mut written: Vec<_> = good.values().map(|f| flow::text(&f.block)).collect();
-        written.push(found_by.clone());
-        written.push(kinds::methods(&readers, false));
+        written.push(handles_declared.source() + &find_methods.source());
+        written.push(kind_methods.source());
         if !closed.is_empty() {
             written.extend(closed.fields().map(str::to_owned));
         }
         let written = written.iter().map(String::as_str);
         unnamed::Names::new(&binding.unnamed, &uses, written, |ty| taken(binding, ty))
     };
+    // Placement can turn a named call into a method call.
+    let links: BTreeMap<_, BTreeSet<_>> = good
+        .iter()
+        .map(|(&id, f)| {
+            let mut to = emit::callees(&f.block, &symbols);
+            to.extend(callbacks::kept(&f.block).into_iter().map(|(_, to)| to));
+            (id, to)
+        })
+        .collect();
     let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
     let emit = emit::Emit {
         placed: placed.as_ref(),
@@ -391,46 +448,30 @@ pub(super) fn group(
     };
     let mut owners = emit.owners(good.values().any(|f| f.stops));
     if !sums.is_empty() {
-        owners.push_str(floats::DECLARED);
+        owners.push("SseFloat", floats::DECLARED);
     }
     for (name, source) in floats::ORIGINAL {
         if good.values().any(|f| flow::names(&f.block, name)) {
-            _ = writeln!(owners, "\n{source}");
+            owners.push(name, format!("\n{source}\n"));
         }
     }
-    owners.push_str(&states.declare());
-    owners.push_str(&closed.declare());
-    owners.push_str(&groups);
-    owners.push_str(&emit.cleared(&good));
-    owners.push_str(&handles.declare(&found));
-    owners.push_str(&context::methods(&found, &handles, |owner, field| {
-        emit.element(owner, field)
-    }));
+    owners.extend(states.declare());
+    owners.extend(closed.declare());
+    owners.extend(groups);
+    owners.extend(emit.cleared(&good));
+    owners.extend(handles_declared);
+    owners.extend(find_methods);
     if let Some(placed) = &placed {
-        owners.push_str(&placed.declare());
-        let more = placed.missing(&declared(&owners));
-        owners.push_str(&more);
+        owners.extend(placed.declare());
+        let more = placed.missing(&declared(&owners.source()));
+        owners.extend(more);
     }
-    // The replay counts what is found, to tell how far a case got.
-    let mut noted = owners
-        .replace(
-            ".ok_or(Outside::Index)",
-            ".inspect(|_| crate::step_on()).ok_or(Outside::Index)",
-        )
-        .replace("=> Ok(it)", "=> { crate::step_on(); Ok(it) }")
-        + &kinds::methods(&readers, true);
-    if !noted.contains("pub enum Outside") {
-        // The replay names it also when no function here can stop.
-        noted.push_str(total::OUTSIDE);
-    }
-    owners.push_str(&kinds::methods(&readers, false));
-    let declared = declared(&owners);
-    let mut list = String::new();
-    let mut names = BTreeMap::new();
+    let owner_source = owners.source() + &kind_methods.source();
+    let declared = declared(&owner_source);
+    let mut replay = BTreeMap::new();
     let mut functions = BTreeMap::new();
     for (&id, f) in &good {
         let (module, name) = &homes[&id];
-        names.insert(id, name.clone());
         let mut block = f.block.clone();
         let to = emit::call_by_name(&mut block, &symbols, homes);
         let mut plain = block.clone();
@@ -449,7 +490,8 @@ pub(super) fn group(
             })
         });
         if let Some(why) = lost {
-            return Err(format!("{id:08x}: {why}"));
+            export.refused.insert(id, why);
+            continue;
         }
         // It names the functions that it keeps as well.
         let kept = callbacks::kept(&f.block).into_iter().map(|(_, to)| to);
@@ -469,14 +511,11 @@ pub(super) fn group(
             None => closed.signature(&head, false),
         };
         let body = flow::text(&plain);
-        let owned = words(&format!("{head} {body}"))
-            .iter()
-            .any(|word| declared.contains(word));
+        let function = format!("{head} {body}");
+        let owned = words(&function).iter().any(|word| declared.contains(word));
         let owned = if owned { "use crate::owners::*;\n" } else { "" };
         let source = format!("{owned}{uses}\n{head} {body}\n");
-        if placed.is_some() {
-            functions.insert(id, format!("{head} {body}"));
-        }
+        functions.insert(id, function);
         // The replay has to know which function a field holds.
         binding.callbacks.fill(&mut block, &mut |c, id| {
             let held = quote::format_ident!("Held{}", c.interface);
@@ -488,19 +527,15 @@ pub(super) fn group(
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
             .collect();
-        export.extra.push((format!("replay/src/{name}.rs"), {
+        replay.insert(id, {
             let function = format!("{head} {}", flow::text(&block));
             let function = match &placed {
                 Some(placed) => placed.wrap(id, &function),
                 None => function,
             };
             format!("use crate::owners::*;\n{uses}\n{function}\n")
-        }));
-        _ = writeln!(list, "mod {name};");
-        // A function of no owner is called by its name alone.
-        if placed.as_ref().is_some_and(|p| p.placed[&id].place.owner.is_empty()) {
-            _ = writeln!(list, "use {name}::*;");
-        }
+        });
+        export.refused.remove(&id);
         export.functions.push(Clean {
             entry: id,
             name: name.clone(),
@@ -513,6 +548,7 @@ pub(super) fn group(
             owner: String::new(),
         });
     }
+    let replay_at = export.extra.len();
     if !binding.enums.is_empty() {
         let report = states.report(&binding.enums);
         // For whoever makes the tables, so with the names there.
@@ -523,26 +559,34 @@ pub(super) fn group(
     let layout = emit.layout();
     let layout = tree.map_or_else(|| layout.clone(), |t| t.rename(&layout));
     export.extra.push(("types-layout.tsv".into(), layout));
-    let mut main = emit.replay(&names, &raw, &good);
+    refuse_callers(&mut functions, &links, &mut export.refused);
+    export.functions.retain(|f| functions.contains_key(&f.entry));
+    let mut declarations = owners.clone();
+    declarations.extend(kind_methods);
     if let (Some(placed), Some(tree)) = (&placed, tree) {
-        let files = placed.files(&functions, &owners)?;
         for f in &mut export.functions {
             let p = &placed.placed[&f.entry].place;
             f.file = format!("{}.rs", p.file);
-            let path = format!("src/{}", f.file);
-            let whole = files.iter().find(|(name, _)| *name == path);
-            f.source = whole.map(|(_, text)| text.clone()).unwrap_or_default();
             f.name = p.name.clone();
             f.signature = tree.rename(&f.signature);
             f.owner = tree.rename(&p.owner);
             f.placed = true;
         }
-        main = tree.rename(&main);
-        noted = tree.rename(&noted);
-        for (path, text) in &mut export.extra {
-            if path.starts_with("replay/src/") {
-                *text = tree.rename(text);
-            }
+        let files = placed.files(
+            &mut functions,
+            &mut declarations,
+            &mut export.refused_types,
+            &mut export.refused,
+            &links,
+        )?;
+        for f in export
+            .functions
+            .iter_mut()
+            .filter(|f| functions.contains_key(&f.entry))
+        {
+            let path = format!("src/{}", f.file);
+            let whole = files.iter().find(|(name, _)| *name == path);
+            f.source = whole.map(|(_, text)| text.clone()).unwrap_or_default();
         }
         export.extra.extend(files);
         export
@@ -554,10 +598,71 @@ pub(super) fn group(
         export
             .extra
             .push(("unnamed.tsv".into(), tree::unnamed(&good, homes)));
+    } else {
+        let tree = tree::Tree::default();
+        declarations.items(&tree, &mut export.refused_types)?;
+        functions.retain(|id, source| {
+            let Some(why) = tree::function_error(source, "", &tree, &export.refused_types) else {
+                return true;
+            };
+            export.refused.insert(*id, why);
+            false
+        });
+        refuse_callers(&mut functions, &links, &mut export.refused);
+    }
+    export
+        .functions
+        .retain(|f| functions.contains_key(&f.entry));
+    good.retain(|id, _| functions.contains_key(id));
+    let mut list = String::new();
+    let mut names = BTreeMap::new();
+    let replay = replay
+        .into_iter()
+        .filter(|(id, _)| functions.contains_key(id));
+    let replay = replay.map(|(id, source)| {
+        let name = &homes[&id].1;
+        names.insert(id, name.clone());
+        _ = writeln!(list, "mod {name};");
+        // A function of no owner is called by its name alone.
+        if placed
+            .as_ref()
+            .is_some_and(|p| p.placed[&id].place.owner.is_empty())
+        {
+            _ = writeln!(list, "use {name}::*;");
+        }
+        let source = match tree {
+            Some(tree) => tree.rename(&source),
+            None => source,
+        };
+        (format!("replay/src/{name}.rs"), source)
+    });
+    export.extra.splice(replay_at..replay_at, replay);
+    // The replay counts what is found, to tell how far a case got.
+    let mut noted_methods = kinds::methods(&readers, true);
+    noted_methods.retain(&export.refused_types);
+    owners.retain(&export.refused_types);
+    let mut noted = owners
+        .source()
+        .replace(
+            ".ok_or(Outside::Index)",
+            ".inspect(|_| crate::step_on()).ok_or(Outside::Index)",
+        )
+        .replace("=> Ok(it)", "=> { crate::step_on(); Ok(it) }")
+        + &noted_methods.source();
+    if !noted.contains("pub enum Outside") && !export.refused_types.contains_key("Outside") {
+        // The replay names it also when no function here can stop.
+        noted.push_str(total::OUTSIDE);
+    }
+    let mut main = emit.replay(&names, &raw, &good, &export.refused_types);
+    if let Some(tree) = tree {
+        main = tree.rename(&main);
+        noted = tree.rename(&noted);
     }
     let cargo = "[package]\nname = \"replay\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlifted = { path = \"lifted\" }\n\n[workspace]\n\n[profile.dev]\ndebug = false\nopt-level = 1\n\n[profile.dev.package.lifted]\nopt-level = 0\n";
     if placed.is_none() {
-        export.extra.push(("src/owners.rs".into(), owners));
+        export
+            .extra
+            .push(("src/owners.rs".into(), declarations.source()));
     }
     for (path, text) in [
         ("replay/src/owners.rs", noted),
@@ -584,5 +689,47 @@ pub(super) fn group(
     for why in export.refused.values_mut() {
         *why = binding.unnamed.original(why);
     }
-    Ok(export)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_lifted_function_leaves_an_unrelated_function_in_the_group() {
+        let homes = ["read", "ask", "weigh"]
+            .into_iter()
+            .enumerate()
+            .map(|(n, name)| (n as u32 + 1, ("oven".into(), name.into())))
+            .collect();
+        let around = Around {
+            signatures: None,
+            homes: &homes,
+            program: &BTreeMap::new(),
+            results: &BTreeMap::new(),
+            locals: &BTreeMap::new(),
+            extra: &BTreeSet::new(),
+        };
+        let sources = [
+            (1, ("read", "fn read( {")),
+            (2, ("ask", "fn ask() -> u32 { read() }")),
+            (3, ("weigh", "fn weigh() -> u32 { 7u32 }")),
+        ]
+        .into();
+        let mut export = Export::default();
+        group(
+            &Binding::default(),
+            &Closed::default(),
+            &sources,
+            &around,
+            &mut export,
+        )
+        .unwrap();
+
+        assert!(export.refused[&1].contains("cannot parse"));
+        assert!(export.refused[&2].contains("00000001"));
+        assert_eq!(export.functions.len(), 1);
+        assert_eq!(export.functions[0].name, "weigh");
+    }
 }

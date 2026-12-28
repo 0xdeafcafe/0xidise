@@ -718,9 +718,16 @@ pub fn split(export: &mut Export, binding: &Binding) -> Result<(), String> {
         let krate = (made.places.get(&key)).ok_or_else(|| format!("{name} is in no crate"))?;
         Ok::<_, String>(format!("crates/{krate}/src/{file}"))
     };
+    let functions: Vec<_> = (export.functions.iter())
+        .map(|f| place(&f.file, &f.owner, &f.name))
+        .collect::<Result<_, _>>()?;
+    let lifted: Vec<_> = (export.lifted.iter())
+        .filter(|f| !f.file.is_empty())
+        .map(|f| place(&f.file, &f.owner, &f.name))
+        .collect::<Result<_, _>>()?;
     let whole = !export.lifted.is_empty();
-    for f in &mut export.functions {
-        f.file = place(&f.file, &f.owner, &f.name)?;
+    for (f, file) in export.functions.iter_mut().zip(functions) {
+        f.file = file;
         // A copy for each function is too much if the files have everything.
         if whole {
             f.source.clear();
@@ -729,8 +736,9 @@ pub fn split(export: &mut Export, binding: &Binding) -> Result<(), String> {
         }
         f.placed = true;
     }
-    for f in export.lifted.iter_mut().filter(|f| !f.file.is_empty()) {
-        f.file = place(&f.file, &f.owner, &f.name)?;
+    let written = export.lifted.iter_mut().filter(|f| !f.file.is_empty());
+    for (f, file) in written.zip(lifted) {
+        f.file = file;
     }
     for (path, text) in &mut export.extra {
         // The replay has to run even if a lifted function does not compile.

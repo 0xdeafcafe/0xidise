@@ -73,9 +73,10 @@ impl States {
     }
 
     /// The enums and their tests.
-    pub fn declare(&self) -> String {
-        let mut out = String::new();
+    pub fn declare(&self) -> super::tree::Declarations {
+        let mut declarations = super::tree::Declarations::default();
         for (name, e) in self.enums() {
+            let mut out = String::new();
             _ = writeln!(
                 out,
                 "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n#[repr(u32)]\npub enum {name} {{"
@@ -105,14 +106,15 @@ impl States {
                 );
             }
             out.push_str("}\n\n");
+            declarations.push(name, out);
         }
-        out
+        declarations
     }
 
     /// For the replay: an object only ever has a named value.
-    pub fn harness(&self) -> String {
+    pub fn harness(&self, kept: impl Fn(&str) -> bool) -> String {
         let mut out = String::new();
-        for (name, e) in self.enums() {
+        for (name, e) in self.enums().into_iter().filter(|(name, _)| kept(name)) {
             let all: Vec<_> = e.variants.iter().map(|(n, _)| format!("{name}::{n}")).collect();
             _ = writeln!(
                 out,
@@ -564,7 +566,12 @@ mod tests {
             out[1],
             "{if!lamp.state.lit(){return0;}iflamp.state==LampState::Broken{lamp.state=LampState::Off;}lamp.hours}"
         );
-        assert!(states.declare().contains("pub fn lit(self) -> bool { matches!(self, Self::Warming | Self::On) }"));
+        assert!(
+            states
+                .declare()
+                .source()
+                .contains("pub fn lit(self) -> bool { matches!(self, Self::Warming | Self::On) }")
+        );
         assert!(states.refused.is_empty());
     }
 

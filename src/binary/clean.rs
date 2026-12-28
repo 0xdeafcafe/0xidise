@@ -128,6 +128,8 @@ pub struct Export {
     /// Types of a bound group and a program that replays it: path, text.
     pub extra: Vec<(String, String)>,
     pub refused: BTreeMap<u32, String>,
+    /// Declarations omitted from the export, by their original name.
+    pub refused_types: BTreeMap<String, String>,
     /// Functions left outside the group, and why each is not written.
     pub outside: BTreeMap<u32, String>,
     /// With [Binding::all], the functions that are not clean, by entry.
@@ -786,7 +788,27 @@ pub fn clean(
     names: &BTreeMap<u32, String>,
     binding: Option<&Binding>,
 ) -> Result<Export, String> {
-    run(bytes, entries, profile, signatures, names, binding, None)
+    let mut export = Export::default();
+    export.clean(bytes, entries, profile, signatures, names, binding)?;
+    Ok(export)
+}
+
+impl Export {
+    /// Fill the export, keeping the reports collected before any run-wide error.
+    pub fn clean(
+        &mut self,
+        bytes: &[u8],
+        entries: &BTreeSet<u32>,
+        profile: &Profile,
+        signatures: Option<Table>,
+        names: &BTreeMap<u32, String>,
+        binding: Option<&Binding>,
+    ) -> Result<(), String> {
+        *self = Self::default();
+        run(
+            bytes, entries, profile, signatures, names, binding, None, self,
+        )
+    }
 }
 
 /// Direct calls and jumps between the known functions.
@@ -878,8 +900,8 @@ pub fn survey(
         names,
         Some(binding),
         all,
+        &mut Export::default(),
     )
-    .map(|_| ())
 }
 
 /// Give `run` the bytes of the image that nothing in the program can change.
@@ -910,7 +932,8 @@ fn run(
     names: &BTreeMap<u32, String>,
     binding: Option<&Binding>,
     mut survey: Option<&mut survey::Survey>,
-) -> Result<Export, String> {
+    export: &mut Export,
+) -> Result<(), String> {
     let mut image = Image::parse(bytes)?;
     let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
     // Virtual methods that lead to one function each.
@@ -979,7 +1002,6 @@ fn run(
             .filter(|(id, _)| entries.contains(id))
             .collect();
     }
-    let mut export = Export::default();
     // The functions that a place in a table can lead to. Which type the
     // object has shows only later.
     let mut through = BTreeSet::new();
@@ -1410,6 +1432,12 @@ fn run(
             Ok(graph) => break graph,
             Err((id, e)) => {
                 let why = format!("link at {id:#x}: {e}");
+                if survey.is_none() && done.remove(&id).is_some() {
+                    faces.remove(&id);
+                    export.outside.remove(&id);
+                    export.refused.insert(id, why);
+                    continue;
+                }
                 if survey.is_none() || export.refused.insert(id, why.clone()).is_some() {
                     return Err(why);
                 }
@@ -1454,7 +1482,7 @@ fn run(
                     .insert(*id, format!("calls {id:08x} through the host: {why}"));
             }
         }
-        return Ok(export);
+        return Ok(());
     }
     let named = |id: u32| {
         signatures
@@ -1503,7 +1531,9 @@ fn run(
             let why = export.refused.get(id);
             why.is_none_or(|w| w.starts_with("reads a register"))
         });
-        let sources = sources.map(|(&id, f)| (id, f.source.clone())).collect();
+        let sources = sources
+            .map(|(&id, f)| (id, (f.symbol.as_str(), f.source.as_str())))
+            .collect();
         let mut results: BTreeMap<u32, String> = (done.keys())
             .filter_map(|id| Some((*id, declared(id)??)))
             .filter(|(_, result)| matches!(result, Scalar::Integer { bits: ..=32, .. }))
@@ -1518,14 +1548,17 @@ fn run(
             locals: &passed_locals,
             extra: &extra,
         };
-        let written = group::group(binding, &closed, &sources, &around)?;
+        let mut written = Export::default();
+        let grouped = group::group(binding, &closed, &sources, &around, &mut written);
         for f in &written.functions {
             export.refused.remove(&f.entry);
         }
         export.functions.extend(written.functions);
         export.extra.extend(written.extra);
         export.refused.extend(written.refused);
-        missing(&mut export, entries, &batch);
+        export.refused_types.extend(written.refused_types);
+        missing(export, entries, &batch);
+        grouped?;
         // What nobody asked for and nothing here calls is no loss.
         let mentioned: BTreeSet<u32> = (export.refused.values())
             .flat_map(|why| group::words(why))
@@ -1556,9 +1589,9 @@ fn run(
                 homes.entry(id).or_insert_with(home);
             }
             let table = signatures.as_ref();
-            whole::write(&mut export, binding, table, &wanted, &homes, bodies)?;
+            whole::write(export, binding, table, &wanted, &homes, bodies)?;
         }
-        return Ok(export);
+        return Ok(());
     }
     // The simplified body may no longer read everything it was given.
     for (id, face) in &mut faces {
@@ -1658,8 +1691,8 @@ fn run(
         }
     }
     export.functions.retain(|f| wanted.contains(&f.entry));
-    missing(&mut export, entries, &batch);
-    Ok(export)
+    missing(export, entries, &batch);
+    Ok(())
 }
 
 fn missing(export: &mut Export, entries: &BTreeSet<u32>, batch: &calls::Batch) {

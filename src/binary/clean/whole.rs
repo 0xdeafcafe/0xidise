@@ -339,7 +339,7 @@ struct Files {
     /// Type and name of every method.
     methods: BTreeSet<(String, String)>,
     /// New functions by file and owner.
-    added: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    added: BTreeMap<String, BTreeMap<String, Vec<syn::ItemFn>>>,
     /// What each file needs from another: its file and name.
     needs: BTreeMap<String, BTreeSet<(String, String)>>,
 }
@@ -415,23 +415,21 @@ impl Files {
     /// The new text of each file that something was added to.
     fn texts(mut self) -> Result<Vec<(String, String)>, String> {
         let mut out = Vec::new();
-        for (file, added) in &self.added {
-            let mut items = self.parsed.remove(file).unwrap_or_default();
+        for (file, added) in self.added {
+            let mut items = self.parsed.remove(&file).unwrap_or_default();
             for (owner, functions) in added {
                 if owner.is_empty() {
-                    for source in functions {
-                        items.push(syn::parse_str(source).map_err(|e| format!("{file}: {e}"))?);
-                    }
+                    items.extend(functions.into_iter().map(Item::Fn));
                     continue;
                 }
                 let mine = |item: &Item| {
                     matches!(item, Item::Impl(i) if i.trait_.is_none()
-                        && self_name(&i.self_ty).as_ref() == Some(owner))
+                        && self_name(&i.self_ty).as_ref() == Some(&owner))
                 };
                 let at = match items.iter().rposition(mine) {
                     Some(at) => at,
                     None => {
-                        let head = self.types[owner].whole(owner);
+                        let head = self.types[&owner].whole(&owner);
                         let new = syn::parse_str(&format!("impl {head} {{}}"));
                         items.push(new.map_err(|e| format!("{file}: {owner}: {e}"))?);
                         items.len() - 1
@@ -440,10 +438,15 @@ impl Files {
                 let Item::Impl(block) = &mut items[at] else {
                     unreachable!()
                 };
-                for source in functions {
-                    let f = syn::parse_str(source).map_err(|e| format!("{file}: {owner}: {e}"))?;
-                    block.items.push(ImplItem::Fn(f));
-                }
+                block.items.extend(functions.into_iter().map(|f| {
+                    ImplItem::Fn(syn::ImplItemFn {
+                        attrs: f.attrs,
+                        vis: f.vis,
+                        modifiers: f.modifiers,
+                        sig: f.sig,
+                        block: *f.block,
+                    })
+                }));
             }
             let mut taken = Vec::new();
             for item in &items {
@@ -455,8 +458,8 @@ impl Files {
                 taken.into_iter().filter_map(|(_, name)| name).collect();
             known.extend(items.iter().filter_map(crates::named).map(|(name, _)| name));
             let mut uses = BTreeMap::<&str, Vec<&str>>::new();
-            for (home, name) in self.needs.get(file).into_iter().flatten() {
-                if home != file && !known.contains(name) {
+            for (home, name) in self.needs.get(&file).into_iter().flatten() {
+                if home != &file && !known.contains(name) {
                     uses.entry(home).or_default().push(name);
                 }
             }
@@ -468,7 +471,7 @@ impl Files {
             for item in &items {
                 _ = writeln!(source, "{}\n", text(item));
             }
-            out.push((file.clone(), source));
+            out.push((file, source));
         }
         Ok(out)
     }
@@ -541,6 +544,10 @@ pub(super) fn write(
             export.lifted.push(out);
             continue;
         };
+        if export.refused_types.contains_key(&place.owner) {
+            export.lifted.push(out);
+            continue;
+        }
         let file = &place.file;
         let home = |ty: &str| {
             tree.types
@@ -548,6 +555,13 @@ pub(super) fn write(
                 .map(|(_, file)| file.clone())
                 .filter(|f| !f.is_empty())
         };
+        if !is_name(&out.name) || !owner.is_empty() && !is_name(&owner) {
+            let why = format!("{why}. Invalid name for lifted function {}", out.name);
+            export.refused.insert(id, why.clone());
+            out.why = why;
+            export.lifted.push(out);
+            continue;
+        }
         if !owner.is_empty() {
             files.declare(&owner, &home(&place.owner).unwrap_or_else(|| file.clone()));
             files.need(file, &owner);
@@ -569,7 +583,16 @@ pub(super) fn write(
         }
         if !renames.types.is_empty() {
             let block = renames.rename(&text(&f.block));
-            *f.block = syn::parse_str(&block).map_err(|e| format!("{id:08x}: {e}"))?;
+            match syn::parse_str(&block) {
+                Ok(block) => *f.block = block,
+                Err(error) => {
+                    let why = format!("{why}. Cannot parse lifted {}: {error}", out.name);
+                    export.refused.insert(id, why.clone());
+                    out.why = why;
+                    export.lifted.push(out);
+                    continue;
+                }
+            }
         }
         let mut inputs = BTreeMap::new();
         let words_in = f.sig.inputs.iter().filter_map(|a| match a {
@@ -589,6 +612,9 @@ pub(super) fn write(
             };
             let element = own::element(given);
             let old = element.unwrap_or(given);
+            if export.refused_types.contains_key(old) {
+                continue;
+            }
             let of = tree.rename(old);
             let whole = if PRIMITIVES.contains(&old) {
                 of.clone()
@@ -623,13 +649,23 @@ pub(super) fn write(
         }
 
         let (signature, source) = wrap(&f, &out.name, &owner, &inputs, why, &memory);
+        let function = match syn::parse_str(&source) {
+            Ok(function) => function,
+            Err(error) => {
+                let why = format!("{why}. Cannot parse lifted {}: {error}", out.name);
+                export.refused.insert(id, why.clone());
+                out.why = why;
+                export.lifted.push(out);
+                continue;
+            }
+        };
         files.need(file, &memory);
         let body = text(&f.block);
         for name in words(&body).into_iter().filter(|w| provided.contains(*w)) {
             files.need(file, name);
         }
         let blocks = files.added.entry(file.clone()).or_default();
-        blocks.entry(owner).or_default().push(source);
+        blocks.entry(owner).or_default().push(function);
         out.signature = signature;
         out.file = format!("{file}.rs");
         export.lifted.push(out);

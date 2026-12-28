@@ -380,9 +380,10 @@ impl Closed {
     }
 
     /// The enum for the tables.
-    pub(super) fn declare(&self) -> String {
+    pub(super) fn declare(&self) -> super::tree::Declarations {
+        let mut declarations = super::tree::Declarations::default();
         if self.is_empty() {
-            return String::new();
+            return declarations;
         }
         let mut out = format!(
             "/// Which functions an object has.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum {} {{\n",
@@ -391,7 +392,8 @@ impl Closed {
         for variant in self.tables().values() {
             _ = writeln!(out, "{variant},");
         }
-        out + "}\n\n"
+        declarations.push(&self.kind, out + "}\n\n");
+        declarations
     }
 
     /// `x.field == 0x..` as `x.field == Kind::Variant`.
@@ -509,7 +511,11 @@ impl Closed {
     }
 
     /// For the replay: the enum as a word, and objects that already borrow.
-    pub(super) fn harness(&self, fields: impl Fn(&str) -> Vec<(String, String)>) -> String {
+    pub(super) fn harness(
+        &self,
+        fields: impl Fn(&str) -> Vec<(String, String)>,
+        kept: impl Fn(&str) -> bool,
+    ) -> String {
         let mut out = String::new();
         if self.is_empty() {
             return out;
@@ -527,12 +533,17 @@ impl Closed {
             true => format!("_ => {kind}::{variant},"),
             false => format!("{n} => {kind}::{variant},"),
         });
-        _ = writeln!(
+        if kept(kind) {
+            _ = writeln!(
             out,
             "pub fn table(kind: {kind}) -> u32 {{ match kind {{ {to_word} }} }}\nfn any_table(r: &mut Rng) -> {kind} {{ match r.below({}) {{ {from_word} }} }}",
             last + 1
-        );
+            );
+        }
         for ((owner, field), l) in &self.loans {
+            if !kept(owner) || !kept(&l.lender) {
+                continue;
+            }
             _ = writeln!(
                 out,
                 "impl {owner}<'static> {{
@@ -554,7 +565,7 @@ impl Closed {
         // The others hand it on to what they hold.
         let lender = self.loans.values().next().map_or("", |l| &l.lender);
         for ty in &self.holders {
-            if self.loans.keys().any(|(owner, _)| owner == ty) {
+            if !kept(ty) || !kept(lender) || self.loans.keys().any(|(owner, _)| owner == ty) {
                 continue;
             }
             let inner = fields(ty).into_iter();
