@@ -7,7 +7,7 @@
 
 use super::flow::text;
 use super::own::{Answer, Owned};
-use super::surface::{bare, number};
+use super::surface::{bare, number, path_name};
 use super::words::callee;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
@@ -48,17 +48,50 @@ struct Check<'a> {
     lengths: &'a BTreeMap<String, u64>,
     /// Methods that take a tag for one of its kinds.
     kinds: &'a BTreeSet<String>,
+    /// Length of each variable that is an array.
+    arrays: BTreeMap<String, u64>,
+}
+
+/// Variables that are an array from the start, and their lengths.
+fn arrays(b: &Block) -> BTreeMap<String, u64> {
+    struct Find(BTreeMap<String, Option<u64>>);
+    impl<'a> Visit<'a> for Find {
+        fn visit_local(&mut self, l: &'a syn::Local) {
+            if let (syn::Pat::Ident(p), Some(init)) = (&l.pat, &l.init) {
+                let length = match &*init.expr {
+                    Expr::Repeat(r) => number(&r.len),
+                    _ => None,
+                };
+                // Nothing is certain about a name that is there twice.
+                let known = self.0.entry(p.ident.to_string());
+                known.and_modify(|n| *n = None).or_insert(length);
+            }
+            syn::visit::visit_local(self, l);
+        }
+    }
+    let mut find = Find(BTreeMap::new());
+    find.visit_block(b);
+    let known = find.0.into_iter();
+    known.filter_map(|(x, n)| Some((x, n?))).collect()
 }
 
 impl Check<'_> {
     fn inside(&self, i: &syn::ExprIndex) -> bool {
-        let Expr::Field(f) = bare(&i.expr) else {
-            return false;
+        let length = match bare(&i.expr) {
+            Expr::Field(f) => {
+                let syn::Member::Named(name) = &f.member else {
+                    return false;
+                };
+                self.lengths.get(&name.to_string())
+            }
+            Expr::Path(_) => path_name(&i.expr).and_then(|name| self.arrays.get(&name)),
+            _ => return false,
         };
-        let syn::Member::Named(name) = &f.member else {
-            return false;
-        };
-        let length = self.lengths.get(&name.to_string());
+        // The rest of an array from an element on.
+        if let (Expr::Path(_), Expr::Range(r)) = (bare(&i.expr), bare(&i.index)) {
+            let start = r.start.as_ref().and_then(|start| number(start));
+            return r.end.is_none() && matches!((start, length), (Some(n), Some(&all)) if n <= all);
+        }
         matches!((number(&i.index), length), (Some(n), Some(&all)) if n < all)
     }
 
@@ -70,7 +103,7 @@ impl Check<'_> {
             Expr::Index(i) => {
                 self.place(&mut i.expr, change);
                 self.visit_expr_mut(&mut i.index);
-                if matches!(bare(&i.index), Expr::Range(_)) {
+                if matches!(bare(&i.index), Expr::Range(_)) && !self.inside(i) {
                     let (base, part) = (&i.expr, bare(&i.index));
                     *e = match change {
                         true => parse_quote!(#base.get_mut(#part).ok_or(Outside::Index)?),
@@ -235,7 +268,12 @@ pub(super) fn settle(
     kinds: &BTreeSet<String>,
 ) {
     for f in group.values_mut() {
-        Check { lengths, kinds }.visit_block_mut(&mut f.block);
+        let mut check = Check {
+            lengths,
+            kinds,
+            arrays: arrays(&f.block),
+        };
+        check.visit_block_mut(&mut f.block);
     }
     let mut able = BTreeSet::new();
     loop {
@@ -286,9 +324,23 @@ mod tests {
         let mut check = Check {
             lengths: &lengths,
             kinds: &kinds,
+            arrays: arrays(&b),
         };
         check.visit_block_mut(&mut b);
         text(&b).replace(' ', "")
+    }
+
+    #[test]
+    fn an_array_of_the_function_itself_has_a_known_length() {
+        let out = checked("{ let mut x = [0u32; 2]; f(&mut x); g(&mut x[1..]); x[1] = x[n]; }");
+        assert_eq!(
+            out,
+            "{letmutx=[0u32;2];f(&mutx);g(&mutx[1..]);x[1]=*x.at(n)?;}"
+        );
+        let out = checked("{ let mut x = [0u32; 2]; g(&mut x[3..]); x[2] = 0; }");
+        let slice = "g(x.get_mut(3..).ok_or(Outside::Index)?);";
+        assert!(out.contains(slice), "{out}");
+        assert!(out.contains("*x.at_mut(2)?=0;"), "{out}");
     }
 
     #[test]

@@ -7,6 +7,8 @@ use super::bind::{Global, Parent};
 use super::callbacks::Callbacks;
 use super::closed::{Closed, LENT};
 use super::flow::{leaves, text};
+use super::locals::Local;
+use super::states::Enums;
 use super::surface::{bare, ident, number, path_name, place_key};
 use crate::binary::methods::held::{ANSWER, TABLES_OWNER, Table as Dispatch};
 use crate::binary::methods::{BASE, CALL, Declared, IMPORTS, IMPORTS_OWNER};
@@ -43,6 +45,10 @@ pub(super) struct Tables<'a> {
     pub callbacks: &'a Callbacks,
     /// Tables of functions that the program can write.
     pub dispatch: &'a [Dispatch],
+    /// Fields that hold one of a few named values.
+    pub enums: &'a Enums,
+    /// Locals that a function passes by address, which have made-up ones.
+    pub locals: BTreeMap<u32, Vec<Local>>,
     /// Functions that were refused before. Their bodies say nothing.
     pub stubs: BTreeSet<u32>,
     /// Owners with virtual methods that have fields or functions too. Each is
@@ -272,10 +278,15 @@ pub(super) struct Known {
     kept: BTreeSet<u32>,
     /// Inputs that lead to more than one element.
     rows: BTreeSet<(u32, String)>,
+    /// Inputs whose type is only what fits a local that some caller passes.
+    /// Any other type is better.
+    guessed: BTreeSet<(u32, String)>,
 }
 
 pub(super) struct Bound {
     pub block: Block,
+    /// The variables for its locals, which go in front of that.
+    pub locals: Vec<Stmt>,
     /// Rust type of each place it reads or writes.
     pub types: BTreeMap<String, String>,
 }
@@ -374,6 +385,14 @@ fn shift_is_zero(e: &Expr) -> bool {
     number(e) == Some(0)
 }
 
+/// A local that has a variable.
+struct Kept<'a> {
+    local: &'a Local,
+    to: To,
+    /// No callee has a type for it.
+    guess: bool,
+}
+
 pub(super) struct Walk<'a> {
     pub tables: &'a Tables<'a>,
     pub symbols: &'a BTreeMap<String, u32>,
@@ -383,6 +402,8 @@ pub(super) struct Walk<'a> {
     pub next: Known,
     pub id: u32,
     vars: BTreeMap<String, Var>,
+    /// Its locals that calls can reach.
+    locals: BTreeMap<String, Kept<'a>>,
     types: BTreeMap<String, String>,
     pub error: Option<String>,
     /// Arguments of a method call seen so far.
@@ -514,6 +535,7 @@ impl<'a> Walk<'a> {
             next: known.clone(),
             id,
             vars: BTreeMap::new(),
+            locals: BTreeMap::new(),
             types: BTreeMap::new(),
             error: None,
             pushed: Vec::new(),
@@ -547,7 +569,11 @@ impl<'a> Walk<'a> {
                     self.vars.insert(name.clone(), var);
                     continue;
                 }
-                self.next.inputs.insert(key, ty.clone());
+                // Another caller may have replaced a guess since.
+                let guess = |all: &Known| all.guessed.contains(&key);
+                if !guess(self.known) || guess(&self.next) {
+                    self.next.inputs.insert(key, ty.clone());
+                }
                 let x = ident(name);
                 let pointer = Pointer {
                     to: self.lead(ty),
@@ -563,6 +589,7 @@ impl<'a> Walk<'a> {
                 self.vars.insert(name.clone(), var);
             }
         }
+        let locals = self.locals();
         struct Tested<'b>(&'b mut BTreeSet<String>);
         impl<'b> Visit<'b> for Tested<'_> {
             fn visit_expr_binary(&mut self, b: &'b syn::ExprBinary) {
@@ -592,8 +619,161 @@ impl<'a> Walk<'a> {
         self.next.answers.insert(self.id, answer);
         Bound {
             block: parse_quote!({ #(#stmts)* }),
+            locals,
             types: std::mem::take(&mut self.types),
         }
+    }
+
+    /// Choose what each local is. Returns the statements that make them.
+    fn locals(&mut self) -> Vec<Stmt> {
+        let tables = self.tables;
+        let mut out = Vec::new();
+        for local in tables.locals.get(&self.id).into_iter().flatten() {
+            match self.kept(local) {
+                Ok((kept, value)) => {
+                    let x = ident(&local.name);
+                    out.push(parse_quote!(let mut #x = #value;));
+                    self.locals.insert(local.name.clone(), kept);
+                }
+                Err(why) => self.fail(why),
+            }
+        }
+        out
+    }
+
+    /// The type of a local, which is what its callees take, and its zeros.
+    fn kept(&self, local: &'a Local) -> Outcome<(Kept<'a>, Expr)> {
+        let owners = self.tables.owners;
+        // The largest object, a row of numbers, and what nothing has typed.
+        let mut object: Option<(u32, String)> = None;
+        let (mut row, mut open) = (None, None);
+        let mut short = None;
+        for u in &local.uses {
+            let key = (u.callee, u.input.clone());
+            if self.known.raised.contains(&key) {
+                return Err("passes a local for a part of an owner".into());
+            }
+            let ty = self.tables.inputs.get(&key);
+            let learnt = self.next.inputs.get(&key);
+            let learnt = learnt.filter(|_| !self.next.guessed.contains(&key));
+            let Some(ty) = ty.or(learnt) else {
+                open.get_or_insert(match u.bytes {
+                    1 => "u8",
+                    2 => "u16",
+                    _ => "u32",
+                });
+                continue;
+            };
+            let one = element(ty).unwrap_or(ty);
+            if one != ty || self.known.rows.contains(&key) {
+                row.get_or_insert(one.to_owned());
+                continue;
+            }
+            let size = size_of(owners, &named(ty)).unwrap_or(0);
+            if u.offset != 0 || size < local.bytes || !matches!(named(ty), Kind::Owner(_)) {
+                short.get_or_insert(ty);
+            } else if object.as_ref().is_none_or(|(most, _)| *most < size) {
+                object = Some((size, ty.clone()));
+            }
+        }
+        if let Some((_, ty)) = object {
+            self.clears(&ty)?;
+            let x = ident(&ty);
+            let kept = Kept {
+                local,
+                to: To::One(ty),
+                guess: false,
+            };
+            return Ok((kept, parse_quote!(#x::cleared())));
+        }
+        if let Some(ty) = short.filter(|_| row.is_none()) {
+            let bytes = local.bytes;
+            return Err(format!("passes a local of {bytes} bytes as one {ty}"));
+        }
+        let guess = row.is_none();
+        let ty = row.unwrap_or_else(|| open.unwrap_or("u32").to_owned());
+        let zero = match (named(&ty), ty.as_str()) {
+            (Kind::Owner(_), _) => return Err(format!("passes locals as a row of {ty}")),
+            (_, "bool") => "false".to_owned(),
+            (_, "f32" | "f64") => format!("0.0{ty}"),
+            _ => format!("0{ty}"),
+        };
+        let size = size_of(owners, &named(&ty)).unwrap_or(4);
+        let zero: Expr = syn::parse_str(&zero).map_err(|_| format!("{ty} is no number"))?;
+        let count = local.bytes.div_ceil(size).to_string();
+        let count: syn::LitInt = syn::parse_str(&count).unwrap();
+        let to = To::Many(ty);
+        let kept = Kept { local, to, guess };
+        Ok((kept, parse_quote!([#zero; #count])))
+    }
+
+    /// Whether zeros are a value of an owner, so that a local can start as
+    /// one. An address, a table of functions and a tag are none.
+    fn clears(&self, ty: &str) -> Outcome<()> {
+        let t = self.tables;
+        let no = |why: &str| Err(format!("keeps a {ty} in its frame, which {why}"));
+        let owner = t.owners.types.get(ty);
+        let Some(owner) = owner.filter(|o| o.size.is_some()) else {
+            return no("has no known size");
+        };
+        let of = |key: &(String, String)| key.0 == ty;
+        if t.split.contains(ty) || t.traits.contains(ty) {
+            return no("has virtual methods");
+        }
+        if t.variants.contains_key(ty)
+            || t.closed.holders.contains(ty)
+            || t.closed.has_table(ty)
+            || t.globals.iter().any(|g| g.owner == ty)
+            || t.buffers.keys().any(of)
+            || t.positions.keys().any(of)
+            || t.constants.keys().any(of)
+            || t.parents.iter().any(|(key, p)| of(key) || p.owner == ty)
+        {
+            return no("is more than its own bytes");
+        }
+        for f in &owner.fields {
+            let key = (ty.to_owned(), f.name.clone());
+            if self.known.followed.contains(&key) {
+                return no("leads to another object");
+            }
+            if t.callbacks.field(ty, &f.name).is_some() {
+                return no("holds a function");
+            }
+            let zero = |e: &super::states::Enum| e.variants.iter().any(|(_, v)| *v == 0);
+            if t.enums.get(&key).is_some_and(|e| !zero(e)) {
+                return no("has a state without a name for 0");
+            }
+            let mut kind = &f.kind;
+            while let Kind::Array(element, _) = kind {
+                kind = element;
+            }
+            if let Kind::Owner(inner) = kind {
+                self.clears(inner)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A reference to pass on. A local is no reference yet.
+    fn borrow(&self, p: &Pointer, mutable: bool) -> Expr {
+        let local = path_name(&p.path).filter(|_| !p.reference);
+        if local.is_some_and(|name| self.locals.contains_key(&name)) {
+            let path = &p.path;
+            return match mutable {
+                true => parse_quote!(&mut #path),
+                false => parse_quote!(&#path),
+            };
+        }
+        p.borrow(mutable)
+    }
+
+    /// The local at an address, and how far into it that is.
+    fn local(&self, at: u32) -> Option<(&Kept<'a>, u32)> {
+        let mut all = self.locals.values();
+        all.find_map(|kept| {
+            let inside = at.checked_sub(kept.local.address)?;
+            (inside < kept.local.bytes).then_some((kept, inside))
+        })
     }
 
     fn lead(&self, ty: String) -> To {
@@ -665,6 +845,9 @@ impl<'a> Walk<'a> {
     }
 
     fn touch(&mut self, root: &str, write: bool) {
+        if self.locals.contains_key(root) {
+            return;
+        }
         let owned = self.tables.globals.iter().any(|g| snake(&g.owner) == root);
         if owned {
             let roots = self.next.roots.get_mut(&self.id).unwrap();
@@ -800,6 +983,17 @@ impl<'a> Walk<'a> {
         match &found[..] {
             [(i, p)] => Ok(Some((p.clone(), sum.constant, rest(Some(*i))))),
             [] => {
+                if let Some((kept, inside)) = self.local(sum.constant) {
+                    let x = ident(&kept.local.name);
+                    let pointer = Pointer {
+                        to: kept.to.clone(),
+                        path: parse_quote!(#x),
+                        reference: false,
+                        root: kept.local.name.clone(),
+                        held: None,
+                    };
+                    return Ok(Some((pointer, inside, rest(None))));
+                }
                 let at = |g: &&Global| {
                     sum.constant
                         .checked_sub(g.address)
@@ -1049,6 +1243,7 @@ impl<'a> Walk<'a> {
             t.0 == 1 && self.vars.get(&t.1).is_some_and(|v| v.pointer.is_some())
         };
         sum.terms.iter().any(base)
+            || self.local(sum.constant).is_some()
             || self.tables.globals.iter().any(|g| {
                 sum.constant
                     .checked_sub(g.address)
@@ -1283,14 +1478,27 @@ impl<'a> Walk<'a> {
                                 continue;
                             }
                         };
-                        self.next.inputs.insert(key.clone(), ty.clone());
                         let one = |ty: &str| element(ty).unwrap_or(ty).to_owned();
-                        if old.is_some_and(|old| one(&old) != one(&ty)) {
+                        let new = old.is_none();
+                        let other = old.is_some_and(|old| one(&old) != one(&ty));
+                        // The type of a local comes from its callees, so it is
+                        // no evidence against what another caller passes.
+                        let local = self.locals.get(&p.root).map(|kept| kept.guess);
+                        let guessed = self.next.guessed.contains(&key);
+                        if !other || local.is_none() || local == Some(false) && guessed {
+                            self.next.inputs.insert(key.clone(), ty.clone());
+                        }
+                        match local {
+                            Some(true) if new => _ = self.next.guessed.insert(key.clone()),
+                            Some(true) => {}
+                            _ => _ = self.next.guessed.remove(&key),
+                        }
+                        if other {
                             self.fail(format!("passes {ty} for `{name}` of {id:08x}"));
                         }
                         let mutable = self.known.written.contains(&key);
                         self.touch(&p.root, mutable);
-                        args.push(p.borrow(mutable));
+                        args.push(self.borrow(&p, mutable));
                     }
                     Err(why) => self.fail(why),
                 }
@@ -2603,6 +2811,8 @@ pub(super) fn bind(
             };
             let result = result.map(|mut b| {
                 super::flow::merge(&signatures[&id], &mut b.block);
+                // After that, as it can take two alike for one.
+                b.block.stmts.splice(0..0, std::mem::take(&mut b.locals));
                 b
             });
             let next = std::mem::take(&mut walk.next);
@@ -2972,5 +3182,133 @@ Door\t12\tclose\t0\t
         let b = binding(FIELDS, METHODS, &[("x", "Door")]);
         let why = bound(&b, "memory.write(x, 4u32, 4096u32)?; Ok(0u32)").unwrap_err();
         assert!(why.contains("table of functions of Door"), "{why}");
+    }
+
+    /// What two functions become. The first has a local of some bytes at
+    /// [LOCALS] and passes it to the second, `fill`, as `x`.
+    fn with_local(b: &Binding, bytes: u32, more: &[(u32, &str)]) -> Vec<Result<String, String>> {
+        use super::super::locals::{LOCALS, Use};
+        let (first, second) = (LOCALS, LOCALS + 4);
+        let caller = format!(
+            "fn f<M: Memory>(memory: &mut M) -> Result<u32, M::Error> {{
+            memory.write({second}u32, 4u32, 7u32)?; let _ = fill(memory, {first}u32)?;
+            let v = memory.read({second}u32, 4u32)?; Ok(v) }}"
+        );
+        let fill = "fn fill<M: Memory>(memory: &mut M, x: u32) -> Result<u32, M::Error> {
+            memory.write(x.wrapping_add(4u32), 4u32, 1u32)?; Ok(0u32) }";
+        let all = [(1, &*caller), (2, fill)];
+        let all = all.iter().chain(more);
+        let functions: BTreeMap<u32, syn::ItemFn> = all
+            .map(|(id, source)| (*id, syn::parse_str(source).unwrap()))
+            .collect();
+        let local = Local {
+            name: "local_1".into(),
+            address: LOCALS,
+            bytes,
+            uses: vec![Use {
+                offset: 0,
+                callee: 2,
+                input: "x".into(),
+                bytes: 8,
+            }],
+        };
+        let closed = Closed::default();
+        let tables = Tables {
+            locals: [(1, vec![local])].into(),
+            ..group::tables(b, &closed).unwrap()
+        };
+        let symbols = [("fill".to_owned(), 2)].into();
+        let (_, all) = bind(&tables, &symbols, &functions);
+        let text = |b: Bound| text(&b.block).replace(char::is_whitespace, "");
+        all.into_values().map(|b| b.map(text)).collect()
+    }
+
+    const NO_METHODS: &str = "owner\tslot\tname\targuments\tresult\n";
+
+    #[test]
+    fn a_local_has_the_type_that_its_callee_takes() {
+        let mut b = binding(FIELDS, NO_METHODS, &[]);
+        b.inputs.insert((2, "x".into()), "Door".into());
+        let out = with_local(&b, 8, &[]);
+        let caller = out[0].as_ref().unwrap();
+        let start = "{letmutlocal_1=Door::cleared();local_1.state=7u32;fill(&mutlocal_1);";
+        assert!(caller.starts_with(start), "{caller}");
+        assert!(caller.contains("letv=local_1.state;"), "{caller}");
+        let fill = out[1].as_ref().unwrap();
+        assert!(fill.contains("x.state=1u32;"), "{fill}");
+    }
+
+    #[test]
+    fn a_local_that_nothing_types_is_a_row_of_words() {
+        let out = with_local(&binding(FIELDS, NO_METHODS, &[]), 8, &[]);
+        let caller = out[0].as_ref().unwrap();
+        let start = "{letmutlocal_1=[0u32;2];local_1[1]=7u32;fill(&mutlocal_1);";
+        assert!(caller.starts_with(start), "{caller}");
+        assert!(caller.contains("letv=local_1[1];"), "{caller}");
+        let fill = out[1].as_ref().unwrap();
+        assert!(fill.contains("x[1]=1u32;"), "{fill}");
+    }
+
+    #[test]
+    fn a_guess_gives_way_to_what_another_caller_passes() {
+        let mut b = binding(FIELDS, NO_METHODS, &[]);
+        b.inputs.insert((3, "y".into()), "Hall".into());
+        let other = "fn g<M: Memory>(memory: &mut M, y: u32) -> Result<u32, M::Error> {
+            let _ = fill(memory, y.wrapping_add(8u32))?; Ok(0u32) }";
+        let out = with_local(&b, 8, &[(3, other)]);
+        let caller = out[0].as_ref().unwrap();
+        assert!(caller.contains("Door::cleared()"), "{caller}");
+        let other = out[2].as_ref().unwrap();
+        assert!(other.contains("fill(&muty.front);"), "{other}");
+    }
+
+    #[test]
+    fn a_local_that_cannot_be_its_type_is_refused() {
+        // More of the frame than the type has.
+        let mut b = binding(FIELDS, NO_METHODS, &[]);
+        b.inputs.insert((2, "x".into()), "Door".into());
+        let why = with_local(&b, 80, &[]).remove(0).unwrap_err();
+        assert!(why.contains("80 bytes as one Door"), "{why}");
+        // It would need an implementation of its methods.
+        b.methods = crate::binary::methods::from_tsv(METHODS).unwrap();
+        let why = with_local(&b, 8, &[]).remove(0).unwrap_err();
+        assert!(why.contains("has virtual methods"), "{why}");
+        // Zero is none of its states.
+        let mut b = binding(FIELDS, NO_METHODS, &[]);
+        b.inputs.insert((2, "x".into()), "Door".into());
+        let states = "owner\tfield\tenum\tvariant\tvalue\nDoor\tstate\tDoorState\tOpen\t1\n";
+        b.enums = super::super::states::from_tsv(states).unwrap();
+        let why = with_local(&b, 8, &[]).remove(0).unwrap_err();
+        assert!(why.contains("without a name for 0"), "{why}");
+        // A call through its field has no place in the replay.
+        let mut b = binding(FIELDS, NO_METHODS, &[]);
+        b.inputs.insert((2, "x".into()), "Door".into());
+        let row = "owner\tfield\tname\targuments\tconvention\tresult\nDoor\tstate\ttold\t0\tcdecl\t\n";
+        b.callbacks = Callbacks::from_tsv(row, &b.owners, &[]).unwrap();
+        let why = with_local(&b, 8, &[]).remove(0).unwrap_err();
+        assert!(why.contains("holds a function"), "{why}");
+    }
+
+    #[test]
+    fn a_type_that_is_a_local_can_start_as_zeros() {
+        let b = binding(FIELDS, NO_METHODS, &[]);
+        let closed = Closed::default();
+        let emit = super::super::emit::Emit {
+            tables: &group::tables(&b, &closed).unwrap(),
+            known: &Known::default(),
+            shared: None,
+            handles: None,
+            flags: None,
+            placed: None,
+            options: None,
+            states: None,
+        };
+        let source = "fn f() { let mut local = Hall::cleared(); g(&mut local); }";
+        let f = example(source, &[]);
+        let out = emit.cleared(&[(1, f)].into());
+        assert!(out.contains("front: Door::cleared(),"), "{out}");
+        assert!(out.contains("impl Door {"), "{out}");
+        assert!(out.contains("gap_8: [0; 56],"), "{out}");
+        assert!(syn::parse_file(&out).is_ok(), "{out}");
     }
 }

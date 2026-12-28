@@ -153,7 +153,8 @@ fn plain(ty: &str) -> &str {
 struct Walk<'a> {
     enums: &'a Enums,
     owners: &'a Table,
-    inputs: &'a [(String, String)],
+    /// Inputs and the variables that hold an object, with their types.
+    inputs: Vec<(String, String)>,
     tests: &'a BTreeMap<String, Vec<(String, Values)>>,
     /// A variable that holds the field's value, and the field.
     aliases: BTreeMap<String, (Key, Expr)>,
@@ -396,6 +397,19 @@ impl VisitMut for Inline<'_> {
     }
 }
 
+/// The variables that hold an object of their own.
+fn objects(b: &Block) -> Vec<(String, String)> {
+    let objects = b.stmts.iter().filter_map(|s| {
+        let Stmt::Local(l) = s else { return None };
+        let syn::Pat::Ident(p) = &l.pat else {
+            return None;
+        };
+        let ty = super::locals::cleared(&l.init.as_ref()?.expr)?;
+        Some((p.ident.to_string(), ty))
+    });
+    objects.collect()
+}
+
 fn walk<'a>(
     enums: &'a Enums,
     owners: &'a Table,
@@ -405,7 +419,7 @@ fn walk<'a>(
     Walk {
         enums,
         owners,
-        inputs: &f.inputs,
+        inputs: f.inputs.iter().cloned().chain(objects(&f.block)).collect(),
         tests,
         aliases: BTreeMap::new(),
         bad: BTreeMap::new(),
@@ -476,9 +490,12 @@ pub(super) fn settle(
                 Expr::Field(f) => &f.base,
                 e => e,
             });
+            // What a call does to a variable is not seen here.
+            let own = objects(&f.block).into_iter();
+            let own = own.map(|(name, _)| name).any(|x| Some(x) == owner);
             let shared = (f.inputs.iter())
                 .any(|(n, ty)| Some(n) == owner.as_ref() && !ty.contains("mut"));
-            if count.1 <= 1 || shared {
+            if count.1 <= 1 && !own || shared {
                 Inline(&name, &place).visit_block_mut(&mut block);
                 f.types.remove(&name);
             } else {
@@ -518,6 +535,16 @@ mod tests {
         let states = settle(&mut group, &from_tsv(TABLE).unwrap(), &owners(), &names);
         let text = |f: &Owned| text(&f.block).replace(' ', "");
         (states, group.values().map(text).collect())
+    }
+
+    #[test]
+    fn a_variable_that_holds_an_object_has_its_states() {
+        let table = from_tsv(TABLE).unwrap();
+        let source = "fn f() { let mut lamp = Lamp::cleared(); lamp.state = 2; g(&mut lamp); }";
+        let mut group = [(1, example(source, &[]))].into();
+        settle(&mut group, &table, &owners(), &BTreeMap::new());
+        let out = text(&group[&1].block).replace(' ', "");
+        assert!(out.contains("lamp.state=LampState::On;"), "{out}");
     }
 
     #[test]

@@ -28,7 +28,7 @@ mod extent;
 use super::STACK;
 use super::lift::{INPUTS, RESULTS};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value};
-use extent::Reach;
+pub(super) use extent::{Reach, reaches};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bytes behind an input, by function and name of the input, as a table gives
@@ -52,7 +52,7 @@ pub(super) fn rounded(at: i32) -> bool {
 /// A step from an object to the marks that stand for its methods, which begin
 /// at [super::methods::BASE], or to those for a call of the function that one
 /// of its fields holds.
-fn mark(by: i32) -> bool {
+pub(super) fn mark(by: i32) -> bool {
     use super::methods::BASE;
     use super::methods::held::{ANSWER, ARGUMENT, MAKE};
     let far = |start: u32| (by as u32).wrapping_sub(start) < 0x0100_0000;
@@ -1376,7 +1376,12 @@ fn recover(
             }
         };
         let summary = Summary {
-            reach: extent::reaches(id, &bare, done, extents),
+            reach: reaches(
+                id,
+                &bare,
+                &|id| done.get(&id).map(|s| &s.reach[..]),
+                extents,
+            ),
             same,
             used: used.iter().map(|&n| n != 0).collect(),
             registers: Vec::new(),

@@ -19,6 +19,7 @@ mod hoist;
 mod idioms;
 mod kinds;
 pub mod layout;
+mod locals;
 mod loops;
 mod names;
 mod options;
@@ -1136,8 +1137,14 @@ fn run(
     let mut done = BTreeMap::<u32, Function>::new();
     let mut faces = BTreeMap::<u32, Interface>::new();
     let mut keep = BTreeMap::new();
+    // What each finished function does behind its inputs, and the locals that
+    // some pass to one.
+    let mut callees = BTreeMap::<u32, locals::Callee>::new();
+    let mut passed_locals = BTreeMap::<u32, Vec<locals::Local>>::new();
+    let mut taken = 0;
     for id in order {
         let mut f = batch.functions[&id].clone();
+        let mut held = Vec::new();
         let extra = batch
             .extra_registers
             .get(&id)
@@ -1198,6 +1205,11 @@ fn run(
                 if let Some(callee) = lost {
                     return Err(format!("reads another register from {callee:08x}"));
                 }
+                if binding.is_some()
+                    && let Some((new, locals)) = locals::settle(&f, &callees, &mut taken)
+                {
+                    (f, held) = (new, locals);
+                }
                 let contract = contracts.get(&id).map(|c| &**c);
                 // What it writes through a pointer comes back beside these.
                 let own: Vec<_> = extra
@@ -1238,6 +1250,13 @@ fn run(
         match made {
             Ok(face) => {
                 faces.insert(id, face);
+                if binding.is_some() {
+                    let callee = locals::Callee::new(id, &f, &callees, &batch.extents);
+                    callees.extend(callee.map(|callee| (id, callee)));
+                }
+                if !held.is_empty() {
+                    passed_locals.insert(id, held);
+                }
                 done.insert(id, f);
             }
             Err(why) => {
@@ -1290,7 +1309,7 @@ fn run(
         let sources = graph.functions.iter();
         let sources = sources.map(|(&id, f)| (id, f.source.clone())).collect();
         let stubs = export.refused.keys().copied().collect();
-        survey.own = group::reasons(binding, &closed, &sources, stubs)?;
+        survey.own = group::reasons(binding, &closed, &sources, stubs, &passed_locals)?;
         survey.own.extend(std::mem::take(&mut export.refused));
         // Arguments stay in memory for a callee that is refused itself.
         let shares = |why: &str| {
@@ -1361,7 +1380,15 @@ fn run(
             .filter(|(_, result)| matches!(result, Scalar::Integer { bits: ..=32, .. }))
             .map(|(id, result)| (id, result.rust()))
             .collect();
-        let written = group::group(binding, &closed, &sources, &homes, names, &results)?;
+        let written = group::group(
+            binding,
+            &closed,
+            &sources,
+            &homes,
+            names,
+            &results,
+            &passed_locals,
+        )?;
         for f in &written.functions {
             export.refused.remove(&f.entry);
         }

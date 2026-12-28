@@ -2,6 +2,7 @@
 //! it against the lifted code.
 
 use super::closed::Closed;
+use super::locals::Local;
 use super::{
     Binding, Clean, Export, absent, callbacks, context, declared, emit, flags, floats, flow,
     handles, hoist, idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
@@ -34,6 +35,7 @@ pub(super) fn reasons(
     closed: &Closed,
     sources: &BTreeMap<u32, String>,
     stubs: BTreeSet<u32>,
+    locals: &BTreeMap<u32, Vec<Local>>,
 ) -> Result<BTreeMap<u32, String>, String> {
     let (mut symbols, mut functions) = (BTreeMap::new(), BTreeMap::new());
     for (&id, source) in sources {
@@ -46,6 +48,7 @@ pub(super) fn reasons(
     }
     let tables = own::Tables {
         stubs,
+        locals: locals.clone(),
         ..tables(binding, closed)?
     };
     let mut out = own::reasons(&tables, &symbols, &mut functions);
@@ -74,12 +77,31 @@ pub(super) fn tables<'a>(
         parents: &binding.parents,
         callbacks: &binding.callbacks,
         dispatch: &binding.held.tables,
+        enums: &binding.enums,
+        locals: BTreeMap::new(),
         stubs: BTreeSet::new(),
     })
 }
 
+/// A lifted function that starts with zeros in its locals, as the variables of
+/// the typed one do. The original finds there what was left behind.
+fn started(f: &syn::ItemFn, locals: &[Local]) -> syn::ItemFn {
+    let mut f = f.clone();
+    let memory =
+        |a: &syn::FnArg| matches!(a, syn::FnArg::Typed(t) if flow::text(&t.pat) == "memory");
+    if f.sig.inputs.iter().any(memory) {
+        let clear = locals.iter().map(|l| -> syn::Stmt {
+            let (at, bytes) = (l.address, l.bytes.next_multiple_of(4));
+            syn::parse_quote!(memory.clear(#at, #bytes);)
+        });
+        f.block.stmts.splice(0..0, clear);
+    }
+    f
+}
+
 /// `sources` holds the lifted function of each entry, `homes` its module and
-/// name. `program` has the names of all functions, `results` the declared integers.
+/// name. `program` has the names of all functions, `results` the declared integers
+/// and `locals` what each function passes from its frame.
 pub(super) fn group(
     binding: &Binding,
     closed: &Closed,
@@ -87,6 +109,7 @@ pub(super) fn group(
     homes: &BTreeMap<u32, (String, String)>,
     program: &BTreeMap<u32, String>,
     results: &BTreeMap<u32, String>,
+    locals: &BTreeMap<u32, Vec<Local>>,
 ) -> Result<Export, String> {
     let mut export = Export::default();
     let mut raw = BTreeMap::new();
@@ -97,13 +120,17 @@ pub(super) fn group(
             syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
         super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
-        lifted.push_str(&flow::text(&emit::concrete(f.clone())));
+        let start = started(&f, locals.get(&id).map_or(&[][..], Vec::as_slice));
+        lifted.push_str(&flow::text(&emit::concrete(start)));
         lifted.push('\n');
         raw.insert(id, f);
     }
     let mut functions = raw.clone();
     functions.values_mut().for_each(flow::simplify);
-    let tables = tables(binding, closed)?;
+    let tables = own::Tables {
+        locals: locals.clone(),
+        ..tables(binding, closed)?
+    };
     let (known, bound) = own::group(&tables, &symbols, &mut functions);
     let mut good = BTreeMap::new();
     for (id, result) in bound {
@@ -239,6 +266,7 @@ pub(super) fn group(
     owners.push_str(&states.declare());
     owners.push_str(&closed.declare());
     owners.push_str(&groups);
+    owners.push_str(&emit.cleared(&good));
     owners.push_str(&handles.declare(&found));
     owners.push_str(&context::methods(&found, &handles, |owner, field| {
         emit.element(owner, field)

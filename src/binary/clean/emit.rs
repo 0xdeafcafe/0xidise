@@ -441,6 +441,64 @@ impl Emit<'_> {
         }
     }
 
+    /// For each type that a function has as a local, how one starts.
+    pub fn cleared(&self, group: &BTreeMap<u32, Owned>) -> String {
+        struct Find(Vec<String>);
+        impl<'a> Visit<'a> for Find {
+            fn visit_expr(&mut self, e: &'a Expr) {
+                self.0.extend(super::locals::cleared(e));
+                syn::visit::visit_expr(self, e);
+            }
+        }
+        let mut find = Find(Vec::new());
+        group.values().for_each(|f| find.visit_block(&f.block));
+        let mut work = find.0;
+        let (mut seen, mut out) = (BTreeSet::new(), String::new());
+        while let Some(ty) = work.pop() {
+            if !seen.insert(ty.clone()) {
+                continue;
+            }
+            _ = writeln!(
+                out,
+                "impl {ty} {{\n/// One with zero in every field.\npub fn cleared() -> Self {{ Self {{"
+            );
+            for f in self.fields(&ty) {
+                let zero = self.zero(&f.rust, &mut work);
+                _ = writeln!(out, "{}: {zero},", ident(&f.name));
+            }
+            out.push_str("} }\n}\n\n");
+        }
+        out
+    }
+
+    /// The value of a type that has zero in every byte. Notes the program's
+    /// own types that it takes, which [Self::cleared] writes too.
+    fn zero(&self, rust: &str, more: &mut Vec<String>) -> String {
+        let row = rust.strip_prefix('[').and_then(|r| r.strip_suffix(']'));
+        if let Some((element, count)) = row.and_then(|r| r.rsplit_once("; ")) {
+            let one = self.zero(element, more);
+            return match one.contains("::cleared()") {
+                true => format!("std::array::from_fn(|_| {one})"),
+                false => format!("[{one}; {count}]"),
+            };
+        }
+        match rust {
+            "bool" => return "false".into(),
+            "f32" | "f64" => return "0.0".into(),
+            _ if self.is_handle(rust) => return format!("{rust}(0)"),
+            _ if !rust.starts_with(|c: char| c.is_ascii_uppercase()) => return "0".into(),
+            _ => {}
+        }
+        let mut states = self.states.iter().flat_map(|s| s.fields.values());
+        if let Some(e) = states.find(|e| e.name == rust) {
+            let zero = e.variants.iter().find(|(_, value)| *value == 0);
+            let (name, _) = zero.expect("a local has only types that can be zero");
+            return format!("{rust}::{name}");
+        }
+        more.push(rust.to_owned());
+        format!("{rust}::cleared()")
+    }
+
     pub fn owners(&self, stops: bool) -> String {
         let mut out = String::from("//! What the functions here work on.\n\n");
         let types = self.types();
@@ -1393,6 +1451,8 @@ pub trait Memory {
     type Error;
     fn read(&mut self, at: u32, width: u32) -> Result<u32, Self::Error>;
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
+    /// A function starts, and these are its locals.
+    fn clear(&mut self, at: u32, bytes: u32);
 }
 
 /// A jump through a table led somewhere the lifted code does not go.

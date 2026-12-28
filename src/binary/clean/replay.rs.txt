@@ -70,6 +70,8 @@ const HEAP_SIZE: u32 = 0x0080_0000;
 /// else may start there, or a call could be on either.
 const REACH: u32 = 0;
 const MARK: u32 = 0xf000_0000;
+/// Locals that the original passes by address have a place of their own.
+const LOCALS: u32 = 0xe9a50000;
 /// Where the object for the imports stands above the mark, the word of a
 /// method that makes the call, and what the list of calls has for it.
 const IMPORTS: u32 = 0x0800_0000;
@@ -187,11 +189,15 @@ pub struct Mem {
     selects: Vec<(u32, u32)>,
     /// Fields with a function that cannot be told.
     unknown: Vec<u32>,
+    /// The locals of every function, and how often one was used. They are
+    /// variables of the typed code, so nothing compares them.
+    locals: Vec<u8>,
+    used: u32,
 }
 
 impl Mem {
     fn new() -> Self {
-        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new() }
+        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), used: 0 }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -213,6 +219,7 @@ impl Mem {
         self.watched.clear();
         self.selects.clear();
         self.unknown.clear();
+        self.used = 0;
     }
     /// Put a function in a field.
     fn hold(&mut self, at: u32, function: Option<u32>) {
@@ -227,6 +234,14 @@ impl Mem {
         let word = self.read(at & 0x1fff_ffff, 4)?;
         let known = (HELD..HELD + 8).contains(&word) || ENTRIES.contains(&word);
         if known { Ok(word) } else { Err(()) }
+    }
+    /// The bytes of a local.
+    fn local(&mut self, at: u32, width: u32) -> Result<&mut [u8], ()> {
+        // No case needs nearly as many.
+        self.used += 1;
+        if self.used > 1_000_000 { return Err(()); }
+        let from = (at - LOCALS) as usize;
+        self.locals.get_mut(from..from + width as usize).ok_or(())
     }
     fn span(&mut self, at: u32, width: u32) -> Option<&mut [u8]> {
         let (bytes, from) = if at >= HEAP { (&mut self.heap, HEAP) } else { (&mut self.low, LOW) };
@@ -298,6 +313,12 @@ impl Mem {
 
 impl Memory for Mem {
     type Error = ();
+    fn clear(&mut self, at: u32, bytes: u32) {
+        let from = (at - LOCALS) as usize;
+        let to = from + bytes as usize;
+        if self.locals.len() < to { self.locals.resize(to, 0); }
+        self.locals[from..to].fill(0);
+    }
     fn read(&mut self, at: u32, width: u32) -> Result<u32, ()> {
         if at >= MARK {
             if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
@@ -322,6 +343,11 @@ impl Memory for Mem {
                 };
             }
             return Err(());
+        }
+        if at >= LOCALS {
+            let mut bytes = [0; 4];
+            bytes[..width as usize].copy_from_slice(self.local(at, width)?);
+            return Ok(u32::from_le_bytes(bytes));
         }
         if at >= ARGUMENT {
             return if at & 0xe000_0000 == ANSWER { Ok(self.imported) } else { Err(()) };
@@ -360,6 +386,10 @@ impl Memory for Mem {
                 return Ok(());
             }
             return Err(());
+        }
+        if at >= LOCALS {
+            self.local(at, width)?.copy_from_slice(&value.to_le_bytes()[..width as usize]);
+            return Ok(());
         }
         if at >= ARGUMENT {
             let function = self.function(at)?;

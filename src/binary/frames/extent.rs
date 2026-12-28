@@ -5,16 +5,15 @@
 //! address to, only reads and writes at distances that the code gives and
 //! keeps no copy. Then nothing outside those bytes can change through it, now
 //! or later.
-use super::{Extents, Summary, mark};
+use super::{Extents, mark};
 use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
-use std::collections::BTreeMap;
 
 /// Position of ESP among the inputs. It has rules of its own.
 const POINTER: usize = 4;
 
 /// What a caller has to assume about one input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Reach {
+pub(in crate::binary) struct Reach {
     /// The bytes behind it that can be read or written, and nothing else
     /// happens to it. None if anything can.
     pub range: Option<(i32, i32)>,
@@ -33,8 +32,11 @@ struct Use {
     moves: bool,
 }
 
+/// What was found for the inputs of a finished function.
+type Found<'a> = &'a dyn Fn(u32) -> Option<&'a [Reach]>;
+
 struct Follow<'a> {
-    done: &'a BTreeMap<u32, Summary>,
+    done: Found<'a>,
     uses: Vec<Use>,
     from: Vec<Origin>,
     types: Vec<Type>,
@@ -47,10 +49,10 @@ struct Follow<'a> {
 /// has. An extent in `declared` holds for a pointer that is kept or handed on
 /// out of sight, but not if a function here steps or indexes it: that could
 /// be the first of a row.
-pub(super) fn reaches(
+pub(in crate::binary) fn reaches<'a>(
     id: u32,
     f: &Function,
-    done: &BTreeMap<u32, Summary>,
+    done: Found<'a>,
     declared: &Extents,
 ) -> Vec<Reach> {
     let count = f.inputs.len();
@@ -212,14 +214,14 @@ impl Follow<'_> {
         self.keep(self.get(target));
         let done = self.done;
         let callee = match target {
-            Value::Literal(_, id) => done.get(&(id as u32)),
+            Value::Literal(_, id) => done(id as u32),
             Value::Slot(_) => None,
         };
-        let callee = callee.filter(|s| s.reach.len() == arguments.len());
+        let callee = callee.filter(|all| all.len() == arguments.len());
         let host = ir::reserved_arity(arguments.len());
         for (i, &v) in arguments.iter().enumerate() {
             let from = self.get(v);
-            match callee.map(|s| s.reach[i]) {
+            match callee.map(|all| all[i]) {
                 Some(Reach {
                     range: Some((start, end)),
                     ..
