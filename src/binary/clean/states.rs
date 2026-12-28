@@ -7,6 +7,7 @@
 //! The typed form cannot hold a value without a name, so the replay only
 //! makes objects with the named ones.
 
+// before-save
 use super::own::Owned;
 use super::surface::{bare, ident, number, path_name};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +53,7 @@ pub fn from_tsv(text: &str) -> Result<Enums, String> {
     Ok(out)
 }
 
+// end before-save
 /// What became of each enum.
 #[derive(Default)]
 pub(super) struct States {

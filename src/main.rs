@@ -991,6 +991,7 @@ fn format(source: &str) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
+// before-save
 fn clean() -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
     let usage = "Usage: oxidise clean IMAGE (--out DIR | --plain 0xADDR) [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR [--crates yes] [--all yes]] [--profile FILE] [--survey yes [--library FILE] [--domains FILE]] | oxidise clean IMAGE --passes EXPORT --out DIR [--profile FILE]";
@@ -1126,6 +1127,7 @@ fn clean() -> Result<(), String> {
             &mut survey,
             cache.as_ref(),
         )?;
+        // end before-save
         let out = Path::new(flags.get("--out").ok_or(usage)?);
         std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
         for (name, text) in survey.report(&names) {
@@ -1134,6 +1136,7 @@ fn clean() -> Result<(), String> {
         }
         return Ok(());
     }
+    // before-save
     if let Some(id) = plain {
         let source = oxidise::binary::clean::plain(
             id,
@@ -1160,6 +1163,7 @@ fn clean() -> Result<(), String> {
         binding.as_ref(),
         cache.as_ref(),
     );
+    // end before-save
     let result = result.and_then(|()| {
         if let Some(binding) = binding.as_ref().filter(|_| crates) {
             oxidise::binary::clean::crates::split(&mut export, binding)?;

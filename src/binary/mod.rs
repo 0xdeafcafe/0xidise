@@ -1,31 +1,32 @@
 //! Offline 32-bit x86 analysis. No execution, project symbols or plugins.
 //! Functions project EAX and ordered data memory accesses. See [Translation].
-mod cache_strings;
-mod calls;
-pub mod clean;
-mod coverage;
+// before-save
+mod cache_strings; // before-save module
+mod calls; // before-save module
+pub mod clean; // before-save module
+mod coverage; // before-save module
 pub use coverage::BoundaryTier;
-mod discover;
+mod discover; // before-save module
 pub use discover::{Boundary, BoundaryKind};
-mod externals;
+mod externals; // before-save module
 pub use externals::Externals;
-mod frames;
-mod image;
-mod lift;
-pub mod methods;
+mod frames; // before-save module
+mod image; // before-save module
+mod lift; // before-save module
+pub mod methods; // before-save module
 pub mod oracle;
-mod original;
-mod peel;
-pub mod profile;
-mod proposals;
-mod regions;
-mod shape;
+mod original; // before-save module
+mod peel; // before-save module
+pub mod profile; // before-save module
+mod proposals; // before-save module
+mod regions; // before-save module
+mod shape; // before-save module
 pub mod spoken;
 pub use regions::Regions;
 mod runner;
 #[cfg(feature = "proposal-study")]
 pub mod teacher;
-mod workers;
+mod workers; // before-save module
 use profile::ControlChange;
 pub use profile::Profile;
 
@@ -73,6 +74,7 @@ impl<'de> serde::Deserialize<'de> for Proposal {
     }
 }
 
+// end before-save
 pub struct Translation {
     runner: Option<runner::Runner>,
     context: crate::ir::StringIndex,

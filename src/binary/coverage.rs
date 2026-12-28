@@ -1,5 +1,6 @@
 //! Count each candidate once, including rejected decodes. Keep the start
 //! evidence attached to the caller when a dependency blocks translation.
+// before-save
 use super::{Boundary, BoundaryKind, Translation};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -68,6 +69,7 @@ impl Boundary {
     }
 }
 
+// end before-save
 #[derive(Default)]
 struct Counts {
     emitted: usize,

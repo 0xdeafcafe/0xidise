@@ -5,8 +5,9 @@
 //! left goes in a trait. The tables show the implementation if the type itself
 //! has one function of that name, in `places.tsv` or in the symbols.
 
+// before-save
 use super::Binding;
-use super::own::{self, METHODS, interface};
+use super::own;
 use crate::binary::methods::held::TABLES_OWNER;
 use crate::binary::methods::{IMPORTS_OWNER, Method};
 use crate::signatures::{Place, Shape, Table, snake};
@@ -16,6 +17,16 @@ use syn::{Expr, ExprMethodCall, GenericArgument, parse_quote};
 
 /// Place in the table and owner to the only function there.
 pub(super) type Direct = BTreeMap<(u32, String), u32>;
+
+/// The field that holds the virtual methods, in place of the table's address.
+pub(super) const METHODS: &str = "methods";
+/// What the name of their trait ends with.
+pub(super) const INTERFACE: &str = "Methods";
+
+/// The trait with the virtual methods of an owner that is a struct.
+pub(super) fn interface(ty: &str) -> String {
+    format!("{ty}{INTERFACE}")
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Virtuals {
@@ -34,8 +45,9 @@ pub(super) struct Virtuals {
 }
 
 /// The functions of each type, by owner and name.
-type Functions = BTreeMap<(String, String), BTreeSet<u32>>;
+pub(super) type Functions = BTreeMap<(String, String), BTreeSet<u32>>;
 
+// end before-save
 /// Keep the resolved table entry on a call until the final bodies are known.
 /// The marker occupies the call's otherwise unused generic arguments.
 pub(super) fn call(receiver: &Expr, m: &Method, slot: u32, args: &[Expr]) -> Expr {
@@ -90,6 +102,7 @@ pub(super) fn retain_called<'a>(
     boxes.retain(|owner| calls.0.contains(owner));
 }
 
+// before-save
 fn functions(binding: &Binding, signatures: Option<&Table>) -> Functions {
     let mut out = Functions::new();
     for (&id, p) in &binding.tree.places {
@@ -117,6 +130,7 @@ fn functions(binding: &Binding, signatures: Option<&Table>) -> Functions {
     out
 }
 
+// end before-save
 /// What the tables say about a stack argument of one function: its name, and
 /// whether it is a signed word.
 fn argument(
@@ -250,11 +264,15 @@ pub(super) fn reference(ty: &str) -> Option<(&str, bool)> {
     })
 }
 
-/// Sort out the virtual methods of every owner.
-pub(super) fn settle(binding: &Binding, signatures: Option<&Table>) -> Result<Virtuals, String> {
+// before-save
+/// Classify owners and find virtual methods that can call a single body.
+pub(super) fn classify(
+    binding: &Binding,
+    signatures: Option<&Table>,
+) -> Result<(Virtuals, Functions), String> {
     let mut out = Virtuals::default();
     if binding.methods.is_empty() {
-        return Ok(out);
+        return Ok((out, Functions::new()));
     }
     let functions = functions(binding, signatures);
     let all: BTreeSet<&String> = binding.methods.values().map(|m| &m.owner).collect();
@@ -318,6 +336,13 @@ pub(super) fn settle(binding: &Binding, signatures: Option<&Table>) -> Result<Vi
         // What uses its fields is refused.
         out.traits.insert(ty.clone());
     }
+    Ok((out, functions))
+}
+
+// end before-save
+/// Add the surface types and names of virtual arguments for export.
+pub(super) fn settle(binding: &Binding, signatures: Option<&Table>) -> Result<Virtuals, String> {
+    let (mut out, functions) = classify(binding, signatures)?;
     for (key, m) in &binding.methods {
         if !out.direct.contains_key(key) {
             let (arguments, names) = arguments(binding, signatures, &functions, &out.traits, m);

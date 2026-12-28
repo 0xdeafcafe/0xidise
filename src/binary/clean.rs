@@ -2,14 +2,14 @@
 //! one result, no guest memory, host or stack pointer. Anything else is
 //! refused with a reason.
 mod absent;
-pub mod bind;
-pub mod callbacks;
-pub mod closed;
+pub mod bind; // before-save module
+pub mod callbacks; // before-save module
+pub mod closed; // before-save module
 mod context;
 pub mod crates;
 mod declared;
 mod emit;
-mod fixed;
+mod fixed; // before-save module
 mod flags;
 mod floats;
 mod flow;
@@ -19,30 +19,30 @@ mod hoist;
 mod idioms;
 mod kinds;
 pub mod layout;
-mod lift_cache;
-mod lifting;
+mod lift_cache; // before-save module
+mod lifting; // before-save module
 mod locals;
 mod loops;
-mod machine;
+mod machine; // before-save module
 mod names;
 mod options;
 mod own;
 pub mod pass;
-mod plain;
+mod plain; // before-save module
 mod polish;
 mod prepare;
 mod read;
 mod runs;
-mod singles;
-mod states;
+mod singles; // before-save module
+mod states; // before-save module
 mod surface;
 pub mod survey;
 mod tidy;
 mod total;
-pub mod tree;
-pub mod unnamed;
-mod virtuals;
-mod walk;
+pub mod tree; // before-save module
+pub mod unnamed; // before-save module
+mod virtuals; // before-save module
+mod walk; // before-save module
 pub mod whole;
 mod wide;
 mod words;
@@ -51,8 +51,10 @@ use super::lift::INPUTS;
 use super::{Profile, calls, frames, methods, regions, workers};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Type, Value};
 use crate::signatures::{Contract, Place, Shape, Table};
+// before-save
 pub use lift_cache::LiftCache;
 pub(super) use lifting::writes_integer_pair;
+// end before-save
 use lifting::{Interface, Parameter, Scalar, WORD};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,6 +77,7 @@ pub struct Clean {
     pub owner: String,
 }
 
+// before-save
 /// What the guest's own objects are, so accesses to them become fields.
 #[derive(Default)]
 pub struct Binding {
@@ -127,6 +130,7 @@ pub struct Binding {
     pub held: methods::held::Held,
 }
 
+// end before-save
 #[derive(Default)]
 pub struct Export {
     pub functions: Vec<Clean>,
@@ -687,6 +691,7 @@ pub fn clean(
     Ok(export)
 }
 
+// before-save
 impl Export {
     /// Fill the export, keeping the reports collected before any run-wide error.
     pub fn clean(
@@ -720,6 +725,7 @@ impl Export {
     }
 }
 
+// end before-save
 /// Returns without the stack pointer, to show a function that keeps its
 /// frame as text. Not for running.
 fn plain_returns(b: &mut Block) {
@@ -796,6 +802,7 @@ pub fn survey(
     survey_with_cache(bytes, profile, signatures, names, binding, survey, None)
 }
 
+// before-save
 /// Run a survey with the CLI's recorded lift inputs.
 pub fn survey_with_cache(
     bytes: &[u8],
@@ -821,6 +828,7 @@ pub fn survey_with_cache(
     )
 }
 
+// end before-save
 /// Give `run` the bytes of the image that nothing in the program can change.
 pub fn constants<T>(
     bytes: &[u8],
@@ -841,6 +849,7 @@ pub fn constants<T>(
     }))
 }
 
+// before-save
 /// The original decoded instructions of an entry, using the same cached lift as export.
 #[allow(clippy::too_many_arguments)]
 pub fn plain(
@@ -956,7 +965,7 @@ fn run(
     }
     let lift_cache::State {
         batch,
-        closed,
+        closed_objects,
         tree,
         extra,
         shared,
@@ -980,6 +989,14 @@ fn run(
         survey.roots = saved.roots;
     }
     crate::tick("done");
+    // end before-save
+    let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
+    closed.objects = closed_objects;
+    if let Some(binding) = binding {
+        closed.hold_named(&binding.owners, &binding.globals, &binding.variants, |field| {
+            binding.unnamed.original(field)
+        });
+    }
     let declared = |id: &u32| lifting::declared(binding, signatures.as_ref(), id);
     let record = |id: &u32| {
         let contract = signatures.as_ref().and_then(|t| t.contracts.get(id));

@@ -4,6 +4,7 @@
 //! name the methods and files, and group owners that go together into a view,
 //! a struct of references.
 
+// before-save
 use super::closed::{Closed, LENT};
 use super::emit::callees;
 use super::flow::{names, text};
@@ -105,6 +106,7 @@ impl Tree {
         self.places.is_empty()
     }
 
+    // end before-save
     fn renamed<'a>(&'a self, ty: &'a str) -> &'a str {
         self.types.get(ty).map_or(ty, |(name, _)| name)
     }

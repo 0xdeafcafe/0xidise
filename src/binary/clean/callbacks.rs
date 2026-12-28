@@ -6,8 +6,9 @@
 //!
 //! A function of the program that is stored there goes in as a closure. The
 //! box cannot borrow the owners, so only a function that needs none fits.
+// before-save
 use super::bind::{Global, columns};
-use super::own::{Answer, Owned, size_of};
+use super::own::{Answer, Owned};
 use super::surface::ident;
 use crate::binary::methods::held::Signature;
 use crate::owners::{Kind, Table};
@@ -28,6 +29,7 @@ pub struct Callback {
     address: Option<u32>,
 }
 
+// end before-save
 impl Callback {
     /// The type of the field.
     pub(super) fn rust(&self) -> String {
@@ -90,6 +92,7 @@ impl Callback {
     }
 }
 
+// before-save
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Callbacks(Vec<Callback>);
 
@@ -232,6 +235,7 @@ impl Callbacks {
         out
     }
 
+    // end before-save
     /// Why a function cannot be written, if a function that it stores in a
     /// field does not fit there. `raw` has the lifted form of each function,
     /// `results` the declared integers and floats.
@@ -319,6 +323,7 @@ impl Callbacks {
     }
 }
 
+// before-save
 /// The type inside a field, if it is one of the program's own.
 fn inner(kind: &Kind) -> Option<&str> {
     match kind {
@@ -366,7 +371,7 @@ impl Places<'_> {
         match kind {
             Kind::Owner(ty) => self.owner(ty, at),
             Kind::Array(element, count) => {
-                let size = size_of(self.owners, element).unwrap_or(0);
+                let size = self.owners.size_of(element).unwrap_or(0);
                 for n in 0..if size == 0 { 1 } else { *count } {
                     self.kind(element, at.wrapping_add(n * size));
                 }
@@ -376,6 +381,7 @@ impl Places<'_> {
     }
 }
 
+// end before-save
 /// Stands for a function that a field gets, until all names and types are
 /// known. A path of several parts is no variable to any pass.
 pub(super) fn store(c: &Callback, id: u32) -> Expr {

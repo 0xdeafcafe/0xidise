@@ -852,6 +852,20 @@ impl Table {
         Ok(table)
     }
 
+    pub(crate) fn size_of(&self, kind: &Kind) -> Option<u32> {
+        Some(match kind {
+            Kind::Unknown => return None,
+            Kind::Scalar(s) => match s.as_str() {
+                "bool" | "u8" | "i8" => 1,
+                "u16" | "i16" => 2,
+                "u64" | "i64" | "f64" => 8,
+                _ => 4,
+            },
+            Kind::Array(element, count) => self.size_of(element)? * count,
+            Kind::Owner(owner) => self.types.get(owner)?.size?,
+        })
+    }
+
     fn width(&self, kind: &Kind, depth: usize) -> Result<Option<u32>, String> {
         Ok(match kind {
             Kind::Unknown => None,

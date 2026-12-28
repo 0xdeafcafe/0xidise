@@ -71,15 +71,7 @@ pub(super) struct Tables<'a> {
     pub argument_names: BTreeMap<(u32, String), Vec<Option<String>>>,
 }
 
-/// The field that holds the virtual methods, in place of the table's address.
-pub(super) const METHODS: &str = "methods";
-/// What the name of their trait ends with.
-pub(super) const INTERFACE: &str = "Methods";
-
-/// The trait with the virtual methods of an owner that is a struct.
-pub(super) fn interface(ty: &str) -> String {
-    format!("{ty}{INTERFACE}")
-}
+pub(super) use super::virtuals::{INTERFACE, METHODS, interface};
 
 /// `constant + Σ factor * term`, modulo 2^32.
 #[derive(Clone, Default)]
@@ -470,17 +462,7 @@ type Outcome<T> = Result<T, String>;
 type Start = (Pointer, u32, Vec<(u32, Expr)>);
 
 pub(super) fn size_of(owners: &Table, kind: &Kind) -> Option<u32> {
-    Some(match kind {
-        Kind::Unknown => return None,
-        Kind::Scalar(s) => match s.as_str() {
-            "bool" | "u8" | "i8" => 1,
-            "u16" | "i16" => 2,
-            "u64" | "i64" | "f64" => 8,
-            _ => 4,
-        },
-        Kind::Array(e, n) => size_of(owners, e)? * n,
-        Kind::Owner(o) => owners.types.get(o)?.size?,
-    })
+    owners.size_of(kind)
 }
 
 fn named(ty: &str) -> Kind {

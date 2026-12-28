@@ -98,7 +98,7 @@ An error from the rewrite matches only a division fault in the original. A case 
 | `--all yes` | With `--owners` and a `places.tsv`, also write the functions that are refused, [each in its final place](#every-function-in-its-final-place). |
 | `--plain 0xADDR` | Print one function's original decoded instructions to stdout, with their addresses and bytes. Use the same lift options as the export. This mode does not need `--out`. |
 
-Set `OXIDISE_LIFT_CACHE=DIR` to reuse lifting and frame recovery between runs. The cache also supplies the instruction listing for `--plain`, including notes on switch targets outside a function's bounds or cases it could not decode. Source changes anywhere under `src/` invalidate the cache.
+Set `OXIDISE_LIFT_CACHE=DIR` to reuse lifting and frame recovery between runs. The cache also supplies the instruction listing for `--plain`, including notes on switch targets outside a function's bounds or cases it could not decode. Changes to the lifter, its input readers or the saved format invalidate the cache. Ownership inference and export run after loading.
 
 Populate the cache with the full entry list, then use a smaller `--entries` file with the same lifting inputs. A request uses the largest valid save that covers it, selecting the requested roots and their callees. A request with an uncovered root saves its own set alongside existing saves. A checksum mismatch or decode error causes that file to be skipped.
 

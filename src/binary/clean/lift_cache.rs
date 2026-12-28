@@ -1,4 +1,4 @@
-use super::{Binding, closed, lifting::Interface, singles::Singles};
+use super::{Binding, lifting::Interface, singles::Singles};
 use crate::binary::{calls::Batch, regions};
 use crate::signatures::Contract;
 use serde::{Deserialize, Serialize};
@@ -11,13 +11,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
+#[path = "../../../build/lift_sources.rs"]
+mod lift_sources;
+
 const CHECKSUM_BYTES: usize = 32;
 const KEY_BYTES: usize = 64;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct State {
     pub batch: Batch,
-    pub closed: closed::Closed,
+    pub closed_objects: BTreeMap<u32, String>,
     pub tree: BTreeSet<u32>,
     pub extra: BTreeSet<u32>,
     pub shared: BTreeSet<u32>,
@@ -378,6 +382,7 @@ mod tests {
         );
         state.order.push(1);
         state.plain.insert(1, "00000001: ret\n".into());
+        state.closed_objects.insert(1, "InventedVariant".into());
         state.survey = Some(SurveyLift {
             roots: BTreeMap::from([(1, "invented root")]),
             ..SurveyLift::default()
@@ -388,6 +393,7 @@ mod tests {
             bincode::serde::decode_from_slice(&before, config).unwrap();
         assert_eq!(length, before.len());
         assert_eq!(after.batch.functions[&1], function);
+        assert_eq!(after.closed_objects, state.closed_objects);
         assert_eq!(
             bincode::serde::encode_to_vec(&after, config).unwrap(),
             before

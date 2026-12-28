@@ -1,13 +1,13 @@
 //! Translate file images or typed IR and check candidate behaviour.
-pub mod binary;
-pub mod facts;
+pub mod binary; // before-save module
+pub mod facts; // before-save module
 pub mod hybrid;
-pub mod ir;
-mod mlp;
+pub mod ir; // before-save module
+mod mlp; // before-save module
 pub mod native;
-pub mod owners;
+pub mod owners; // before-save module
 pub mod retrieval;
-pub mod signatures;
+pub mod signatures; // before-save module
 pub mod synth;
 pub mod trace;
 pub mod verify;

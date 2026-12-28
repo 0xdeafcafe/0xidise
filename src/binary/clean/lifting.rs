@@ -235,13 +235,17 @@ pub(super) fn run(
     let mut survey = surveyed.then(SurveyLift::default);
     let mut image = Image::parse(bytes)?;
     crate::tick("start");
-    let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
+    let closed = binding.map(|b| &b.closed);
     // Virtual methods that lead to one function each.
     let single = match binding {
-        Some(b) => virtuals::settle(b, signatures)?.direct,
+        Some(b) => virtuals::classify(b, signatures)?.0.direct,
         None => Default::default(),
     };
-    let table_targets: BTreeSet<_> = closed.entries().chain(single.values().copied()).collect();
+    let table_targets: BTreeSet<_> = closed
+        .into_iter()
+        .flat_map(closed::Closed::entries)
+        .chain(single.values().copied())
+        .collect();
     for &id in entries.union(&table_targets) {
         image.seed(id);
     }
@@ -362,10 +366,9 @@ pub(super) fn run(
             }
         }
     }
-    if let Some(binding) = binding
-        && !closed.is_empty()
-    {
-        closed.check(&image, &discovery, &binding.globals)?;
+    let mut closed_objects = BTreeMap::new();
+    if let Some((binding, closed)) = binding.zip(closed).filter(|(_, c)| !c.is_empty()) {
+        closed_objects = closed.check(&image, &discovery, &binding.globals)?;
         let results = batch.extra_registers.iter();
         let results = results.map(|(&id, names)| (id, 1 + names.len())).collect();
         for id in closed.settle(&mut batch.functions, &results)? {
@@ -637,7 +640,7 @@ pub(super) fn run(
     order.retain(|id| tree.contains(id));
     Ok(State {
         batch,
-        closed,
+        closed_objects,
         tree,
         extra,
         shared,
