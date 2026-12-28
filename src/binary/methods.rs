@@ -29,13 +29,42 @@ pub struct Method {
     pub parameters: Vec<(String, String)>,
 }
 
-/// Byte offset in the table of functions to its method.
+/// Byte offset in the table of functions to its method, for one owner.
 pub type Methods = BTreeMap<u32, Method>;
+
+/// The methods of every owner, by place in the table and then owner. Two
+/// owners can each have a method in the same place.
+pub type Declared = BTreeMap<(u32, String), Method>;
+
+/// What a call through a place of a table can be, if anything declared there
+/// takes that many bytes of arguments: the argument words and whether
+/// something comes back.
+pub(super) trait Places {
+    fn place(&self, slot: u32, cleanup: u64) -> Option<(u32, bool)>;
+}
+
+impl Places for Methods {
+    fn place(&self, slot: u32, cleanup: u64) -> Option<(u32, bool)> {
+        let m = self.get(&slot)?;
+        (cleanup == u64::from(m.arguments * 4)).then_some((m.arguments, m.result.is_some()))
+    }
+}
+
+impl Places for Declared {
+    fn place(&self, slot: u32, cleanup: u64) -> Option<(u32, bool)> {
+        let here = self.range((slot, String::new())..(slot + 1, String::new()));
+        let mut same = here.map(|(_, m)| m).filter(|m| cleanup == u64::from(m.arguments * 4));
+        let first = same.next()?;
+        // The read of a result that one owner does not have is never used.
+        let result = first.result.is_some() || same.any(|m| m.result.is_some());
+        Some((first.arguments, result))
+    }
+}
 
 /// Columns `owner slot name arguments result parameters`. An empty result means
 /// none. The last is optional and lists `name: Type` for every argument.
-pub fn from_tsv(text: &str) -> Result<Methods, String> {
-    let mut out = Methods::new();
+pub fn from_tsv(text: &str) -> Result<Declared, String> {
+    let mut out = Declared::new();
     for (n, line) in text.lines().enumerate().skip(1) {
         let bad = || format!("methods.tsv line {}: {line:?}", n + 1);
         let f: Vec<_> = line.split('\t').collect();
@@ -59,7 +88,7 @@ pub fn from_tsv(text: &str) -> Result<Methods, String> {
         if slot > 0x1000
             || method.arguments > 15
             || !matches!(method.parameters.len() as u32, n if n == 0 || n == method.arguments)
-            || out.insert(slot, method).is_some()
+            || out.insert((slot, method.owner.clone()), method).is_some()
         {
             return Err(bad());
         }
@@ -237,7 +266,7 @@ fn linked<'a>(exit: &'a Exit, map: &dyn Fn(Value) -> Value, known: &Directs) -> 
 }
 
 struct Rewrite<'a> {
-    methods: &'a Methods,
+    methods: &'a Declared,
     passed: &'a Passed,
     directs: &'a Directs,
     found: usize,
@@ -499,7 +528,7 @@ fn method(
     ops: &[Op],
     target: Value,
     args: &[Value],
-    methods: &Methods,
+    methods: &impl Places,
 ) -> Option<(u32, Vec<Value>, bool)> {
     let load = |v: Value| match v {
         Value::Slot(i) => match defs.get(&i) {
@@ -515,18 +544,15 @@ fn method(
     if load(table)? != args[1] {
         return None;
     }
-    let declared = methods.get(&slot)?;
     let Some(&Value::Literal(_, cleanup)) = args.get(9) else {
         return None;
     };
-    if cleanup != u64::from(declared.arguments * 4) {
-        return None;
-    }
+    let (arguments, result) = methods.place(slot, cleanup)?;
     // The return address is at the stack pointer, the arguments above it.
-    let words = (1..=declared.arguments)
+    let words = (1..=arguments)
         .map(|n| pushed(defs, ops, args[STACK], n * 4))
         .collect::<Option<_>>()?;
-    Some((slot, words, declared.result.is_some()))
+    Some((slot, words, result))
 }
 
 /// Rewrite every declared method call and every host call of a function in
@@ -534,7 +560,7 @@ fn method(
 /// said. Returns the number of method calls.
 pub(super) fn rewrite(
     f: &mut Function,
-    methods: &Methods,
+    methods: &Declared,
     passed: &Passed,
     directs: &Directs,
 ) -> usize {

@@ -11,7 +11,7 @@
 
 use super::super::discover::Discovery;
 use super::super::image::Image;
-use super::super::methods::{self, Methods};
+use super::super::methods::{self, Declared, Methods};
 use super::bind::{Global, columns};
 use super::surface::number;
 use crate::ir::{Binary, Block, Exit, Function, Op, Type, Value};
@@ -71,7 +71,7 @@ impl Closed {
         implementations: &str,
         loans: &str,
         payloads: &str,
-        all: &mut Methods,
+        all: &mut Declared,
     ) -> Result<Self, String> {
         let hex = |file: &str, word: &str| {
             u32::from_str_radix(word, 16).map_err(|_| format!("{file}: invalid address {word:?}"))
@@ -119,10 +119,11 @@ impl Closed {
             out.payloads
                 .insert((hex("payloads.tsv", entry)?, at), ty.clone());
         }
-        let (own, rest) = std::mem::take(all)
+        let (own, rest): (Declared, Declared) = std::mem::take(all)
             .into_iter()
             .partition(|(_, m)| !out.rows.is_empty() && m.owner == out.owner);
-        (out.methods, *all) = (own, rest);
+        out.methods = own.into_iter().map(|((slot, _), m)| (slot, m)).collect();
+        *all = rest;
         for slot in out.methods.keys() {
             let has = |table| out.rows.iter().any(|r| r.table == table && r.slot == *slot);
             if !out.tables().keys().all(|&table| has(table)) {

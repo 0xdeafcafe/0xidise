@@ -7,7 +7,7 @@ use super::bind::{Global, Parent};
 use super::closed::{Closed, LENT};
 use super::flow::{leaves, text};
 use super::surface::{bare, ident, number, path_name, place_key};
-use crate::binary::methods::{BASE, CALL, Methods};
+use crate::binary::methods::{BASE, CALL, Declared};
 use crate::owners::{Kind, Table};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
@@ -19,7 +19,7 @@ mod steps;
 pub(super) struct Tables<'a> {
     pub owners: &'a Table,
     pub globals: &'a [Global],
-    pub methods: &'a Methods,
+    pub methods: &'a Declared,
     /// Pointer inputs that no caller in the group gives a type.
     pub inputs: &'a BTreeMap<(u32, String), String>,
     /// What a pointer to one of several types may lead to.
@@ -80,6 +80,16 @@ pub(super) enum To {
     Methods(String),
     /// Its table of functions.
     Functions,
+}
+
+impl To {
+    /// The type it leads to, if it leads to objects.
+    fn owner(&self) -> &str {
+        match self {
+            Self::One(ty) | Self::Many(ty) | Self::Methods(ty) => ty,
+            Self::Functions => "",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -928,7 +938,8 @@ impl<'a> Walk<'a> {
         if let [(1, name, _)] = &sum.terms[..] {
             let p = self.vars.get(name)?.pointer.clone()?;
             let (slot, n) = split(sum.constant.checked_sub(BASE)?);
-            return (matches!(p.to, To::Methods(_)) && self.tables.methods.contains_key(&slot))
+            let methods = self.tables.methods;
+            return matches!(&p.to, To::Methods(o) if methods.contains_key(&(slot, o.clone())))
                 .then_some((p, slot, n));
         }
         if !sum.terms.is_empty() {
@@ -937,7 +948,7 @@ impl<'a> Walk<'a> {
         let at = sum.constant.checked_sub(BASE)?;
         self.tables.globals.iter().find_map(|g| {
             let (slot, n) = split(at.checked_sub(g.address)?);
-            let m = self.tables.methods.get(&slot)?;
+            let m = self.tables.methods.get(&(slot, g.rust_type.clone()))?;
             // The next object can be closer than one slot.
             if m.owner != g.rust_type || n >= m.arguments && n != 15 && n != CALL {
                 return None;
@@ -1065,7 +1076,7 @@ impl<'a> Walk<'a> {
         if let Some((address, width)) = Self::read(inner) {
             let sum = self.linear(address);
             if let Some((p, slot, 15)) = self.method(&sum) {
-                let m = &self.tables.methods[&slot];
+                let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
                 if m.result.as_deref() == Some("u32") {
                     // The word that the import just returned.
                     let Some(result) = self.returned.take() else {
@@ -2044,7 +2055,7 @@ impl<'a> Walk<'a> {
         };
         let sum = self.linear(address);
         if let Some((p, slot, n)) = self.method(&sum) {
-            let m = &self.tables.methods[&slot];
+            let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
             if n == CALL {
                 // An import: every argument is written, and this makes the call.
                 let args = std::mem::take(&mut self.pushed);

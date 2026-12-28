@@ -10,7 +10,7 @@ use super::context::{Lookups, locals, singular};
 use super::own::Owned;
 use super::surface::{bare, number, path_name};
 use super::words::callee;
-use crate::binary::methods::Methods;
+use crate::binary::methods::Declared as Methods;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use syn::visit::{self, Visit};

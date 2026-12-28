@@ -248,7 +248,9 @@ impl super::Binding {
                 result: Some("u32".into()),
                 parameters: Vec::new(),
             };
-            if methods.insert(n as u32, method).is_some() {
+            if methods
+                .insert((n as u32, method.owner.clone()), method)
+                .is_some() {
                 return Err(format!("methods.tsv has slot {n}, which an import needs"));
             }
         }

@@ -68,7 +68,7 @@ pub struct Clean {
 pub struct Binding {
     pub owners: crate::owners::Table,
     pub globals: Vec<bind::Global>,
-    pub methods: methods::Methods,
+    pub methods: methods::Declared,
     /// Type a pointer input leads to, by entry and lifted name.
     pub inputs: BTreeMap<(u32, String), String>,
     /// Bits of the one integer that a function without a signature returns.
