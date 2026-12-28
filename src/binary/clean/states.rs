@@ -9,7 +9,6 @@
 
 use super::own::Owned;
 use super::surface::{bare, ident, number, path_name};
-use crate::owners::{Kind, Table};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use syn::visit::{self, Visit};
@@ -27,6 +26,7 @@ pub type Enums = BTreeMap<(String, String), Enum>;
 
 type Key = (String, String);
 type Values = BTreeSet<u32>;
+type FieldType<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
 
 /// Columns `owner field enum variant value`.
 pub fn from_tsv(text: &str) -> Result<Enums, String> {
@@ -152,9 +152,17 @@ fn plain(ty: &str) -> &str {
     }
 }
 
+fn element(ty: &str) -> Option<&str> {
+    if let Some(ty) = ty.strip_prefix("Vec<") {
+        return ty.strip_suffix('>');
+    }
+    let ty = ty.strip_prefix('[')?.strip_suffix(']')?;
+    Some(ty.split(';').next()?.trim())
+}
+
 struct Walk<'a> {
     enums: &'a Enums,
-    owners: &'a Table,
+    field_type: &'a FieldType<'a>,
     /// Inputs and the variables that hold an object, with their types.
     inputs: Vec<(String, String)>,
     tests: &'a BTreeMap<String, Vec<(String, Values)>>,
@@ -174,24 +182,15 @@ impl Walk<'_> {
                 Some(plain(ty).to_owned())
             }
             Expr::Field(f) => {
-                let owner = self.owners.types.get(&self.owner(&f.base)?)?;
                 let syn::Member::Named(name) = &f.member else {
                     return None;
                 };
-                let field = owner.fields.iter().find(|f| name == &f.name)?;
-                match &field.kind {
-                    Kind::Owner(o) => Some(o.clone()),
-                    Kind::Array(of, _) => match &**of {
-                        Kind::Owner(o) => Some(format!("[{o}]")),
-                        _ => None,
-                    },
-                    _ => None,
-                }
+                (self.field_type)(&self.owner(&f.base)?, &name.to_string())
             }
+            Expr::Index(i) => Some(element(&self.owner(&i.expr)?)?.to_owned()),
             Expr::Try(t) => self.owner(&t.expr),
             Expr::MethodCall(m) if m.method == "at" || m.method == "at_mut" => {
-                let list = self.owner(&m.receiver)?;
-                Some(list.strip_prefix('[')?.strip_suffix(']')?.to_owned())
+                Some(element(&self.owner(&m.receiver)?)?.to_owned())
             }
             Expr::Reference(r) => self.owner(&r.expr),
             _ => None,
@@ -234,12 +233,15 @@ impl Walk<'_> {
             }
             Expr::Binary(b) if matches!(b.op, BinOp::And(_) | BinOp::Or(_)) => {
                 let (key, place, left) = self.set(&b.left)?;
-                let (other, _, right) = self.set(&b.right)?;
+                let (other, there, right) = self.set(&b.right)?;
+                if key != other || text(&place) != text(&there) {
+                    return None;
+                }
                 let values = match b.op {
                     BinOp::And(_) => left.intersection(&right).copied().collect(),
                     _ => left.union(&right).copied().collect(),
                 };
-                (key == other).then_some((key, place, values))
+                Some((key, place, values))
             }
             Expr::Binary(b) => {
                 let (term, n, swapped) = match (self.term(&b.left), self.term(&b.right)) {
@@ -414,13 +416,13 @@ fn objects(b: &Block) -> Vec<(String, String)> {
 
 fn walk<'a>(
     enums: &'a Enums,
-    owners: &'a Table,
+    field_type: &'a FieldType<'a>,
     tests: &'a BTreeMap<String, Vec<(String, Values)>>,
     f: &'a Owned,
 ) -> Walk<'a> {
     Walk {
         enums,
-        owners,
+        field_type,
         inputs: f.inputs.iter().cloned().chain(objects(&f.block)).collect(),
         tests,
         aliases: BTreeMap::new(),
@@ -430,9 +432,9 @@ fn walk<'a>(
 }
 
 /// A function that is one test of its only input: the name and the values.
-fn tested(enums: &Enums, owners: &Table, f: &Owned) -> Option<(Key, Values)> {
+fn tested(enums: &Enums, field_type: &FieldType<'_>, f: &Owned) -> Option<(Key, Values)> {
     let none = BTreeMap::new();
-    let mut w = walk(enums, owners, &none, f);
+    let mut w = walk(enums, field_type, &none, f);
     let (last, first) = f.block.stmts.split_last()?;
     for s in first {
         let Stmt::Local(l) = s else { return None };
@@ -449,7 +451,7 @@ fn tested(enums: &Enums, owners: &Table, f: &Owned) -> Option<(Key, Values)> {
 pub(super) fn settle(
     group: &mut BTreeMap<u32, Owned>,
     enums: &Enums,
-    owners: &Table,
+    field_type: &FieldType<'_>,
     names: &BTreeMap<u32, (String, String)>,
 ) -> States {
     let mut out = States::default();
@@ -458,7 +460,7 @@ pub(super) fn settle(
     }
     let none = BTreeMap::new();
     for f in group.values() {
-        let mut w = walk(enums, owners, &none, f);
+        let mut w = walk(enums, field_type, &none, f);
         w.visit_block_mut(&mut f.block.clone());
         for (key, why) in w.bad {
             out.refused.entry(key).or_insert(why);
@@ -469,7 +471,7 @@ pub(super) fn settle(
         .map(|(key, e)| (key.clone(), e.clone()))
         .collect();
     for (id, f) in group.iter() {
-        let Some((key, values)) = tested(&good, owners, f) else {
+        let Some((key, values)) = tested(&good, field_type, f) else {
             continue;
         };
         let (Some((_, name)), Some(e)) = (names.get(id), good.get(&key)) else {
@@ -481,7 +483,7 @@ pub(super) fn settle(
         }
     }
     for f in group.values_mut() {
-        let mut w = walk(&good, owners, &out.tests, f);
+        let mut w = walk(&good, field_type, &out.tests, f);
         let mut block = f.block.clone();
         w.visit_block_mut(&mut block);
         let (aliases, used) = (w.aliases, w.used);
@@ -515,17 +517,10 @@ pub(super) fn settle(
 #[cfg(test)]
 mod tests {
     use super::super::own::example;
+    use super::super::{Binding, bind, closed::Closed, emit::Emit, group, own::Known};
     use super::*;
 
     const TABLE: &str = "owner\tfield\tenum\tvariant\tvalue\nLamp\tstate\tLampState\tOff\t0\nLamp\tstate\tLampState\tWarming\t1\nLamp\tstate\tLampState\tOn\t2\nLamp\tstate\tLampState\tBroken\t3\n";
-
-    fn owners() -> Table {
-        Table::from_tsv(
-            "type\toriginal\tsize\tcrate\tside\tsource\nLamp\tlamp\t8\t\t\t\n",
-            "type\tfield\toffset\twidth\trust_type\tpointee\tsource\nLamp\tstate\t0\t4\ti32\t\t\nLamp\thours\t4\t4\tu32\t\t\n",
-        )
-        .unwrap()
-    }
 
     fn settled(sources: &[(&str, &str)]) -> (States, Vec<String>) {
         let mut group = BTreeMap::new();
@@ -534,7 +529,7 @@ mod tests {
             group.insert(n as u32, example(source, &[]));
             names.insert(n as u32, (String::new(), (*name).to_owned()));
         }
-        let states = settle(&mut group, &from_tsv(TABLE).unwrap(), &owners(), &names);
+        let states = settle(&mut group, &from_tsv(TABLE).unwrap(), &|_, _| None, &names);
         let text = |f: &Owned| text(&f.block).replace(' ', "");
         (states, group.values().map(text).collect())
     }
@@ -544,7 +539,7 @@ mod tests {
         let table = from_tsv(TABLE).unwrap();
         let source = "fn f() { let mut lamp = Lamp::cleared(); lamp.state = 2; g(&mut lamp); }";
         let mut group = [(1, example(source, &[]))].into();
-        settle(&mut group, &table, &owners(), &BTreeMap::new());
+        settle(&mut group, &table, &|_, _| None, &BTreeMap::new());
         let out = text(&group[&1].block).replace(' ', "");
         assert!(out.contains("lamp.state=LampState::On;"), "{out}");
     }
@@ -573,6 +568,46 @@ mod tests {
                 .contains("pub fn lit(self) -> bool { matches!(self, Self::Warming | Self::On) }")
         );
         assert!(states.refused.is_empty());
+    }
+
+    #[test]
+    fn a_state_reached_through_a_global_pointer_uses_enum_variants() {
+        let binding = Binding {
+            globals: bind::globals(
+                "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00002000\t4\tLampRack\tcurrent\tpointer\t\t\tLamp\tt\n",
+            )
+            .unwrap(),
+            ..Binding::default()
+        };
+        let closed = Closed::default();
+        let tables = group::tables(&binding, &closed, None).unwrap();
+        let mut known = Known::default();
+        known.followed.insert(("LampRack".into(), "current".into()));
+        let emit = Emit {
+            tables: &tables,
+            known: &known,
+            shared: None,
+            handles: None,
+            flags: None,
+            placed: None,
+            options: None,
+            states: None,
+            names: None,
+        };
+        let source = "fn eligible(rack: &LampRack, enabled: bool) -> bool {
+            let mode = rack.current.state;
+            mode != 0 && mode > 1 && mode <= 2 && enabled
+        }";
+        let mut group = [(1, example(source, &[]))].into();
+        let states = settle(
+            &mut group,
+            &from_tsv(TABLE).unwrap(),
+            &|ty, field| emit.field_type(ty, field),
+            &BTreeMap::new(),
+        );
+        assert!(states.is("LampState"));
+        let out = text(&group[&1].block).replace(' ', "");
+        assert_eq!(out, "{rack.current.state==LampState::On&&enabled}");
     }
 
     #[test]

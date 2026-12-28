@@ -1397,6 +1397,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sse_arithmetic_can_call_its_helper_from_another_file() {
+        let tree = Tree::default();
+        let closed = Closed::default();
+        let mut group = [(1, example("fn weigh() {}", &[]))].into();
+        let homes = [(1, ("scales".into(), "weigh".into()))].into();
+        let placed = settle(
+            &tree,
+            &closed,
+            &mut group,
+            &BTreeMap::new(),
+            &homes,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let mut owners = Declarations::default();
+        owners.push("SseFloat", super::super::floats::DECLARED);
+        let files: BTreeMap<_, _> = placed
+            .files(
+                &mut [(1, "pub fn weigh() {}".into())].into(),
+                &mut owners,
+                &mut BTreeMap::new(),
+                &mut BTreeMap::new(),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+            .into_iter()
+            .collect();
+        let scales = files["src/scales.rs"].replace(char::is_whitespace, "");
+        assert!(scales.contains("usecrate::owners::{SseFloat};"), "{scales}");
+        assert!(scales.contains("sse!(Addadd+"), "{scales}");
+        let owners = files["src/owners.rs"].replace(char::is_whitespace, "");
+        assert!(owners.contains("pub(crate)fnresult("), "{owners}");
+    }
+
+    #[test]
     fn a_bad_declaration_refuses_its_users_and_leaves_other_items_in_the_file() {
         let tree = Tree::from_tsv(
             "entry\tfile\towner\tname\n2\toven\tFlue\topen\n",

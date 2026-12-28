@@ -457,7 +457,12 @@ pub(super) fn group(
     peek("idioms", &good);
     let groups = tidy::groups(&mut good, &emit.groups());
     good.values_mut().for_each(|f| closed.name(&mut f.block));
-    let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
+    let states = states::settle(
+        &mut good,
+        &binding.enums,
+        &|ty, field| emit.field_type(ty, field),
+        homes,
+    );
     let local_aliases = polish::settle(&mut good, &symbols, &spelling.called);
     peek("polish", &good);
     let mut spoken = spoken(binding, &tables, around, &good);
@@ -869,6 +874,77 @@ mod tests {
         assert!(export.refused[&2].contains("00000001"));
         assert_eq!(export.functions.len(), 1);
         assert_eq!(export.functions[0].name, "weigh");
+    }
+
+    #[test]
+    fn a_rejected_caller_cannot_change_a_receivers_fields() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource
+Gauge\tgauge\t8\t\t\tt
+Valve\tvalve\t8\t\t\tt
+";
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Gauge\to0\t0\t4\tu32\t\tt
+Gauge\to4\t4\t4\tu32\t\tt
+Valve\topen\t0\t4\tu32\t\tt
+";
+        let places = "entry\tfile\towner\tname
+00000001\tgauge\tGauge\treset
+";
+        let mut binding = Binding {
+            owners: crate::owners::Table::from_tsv(owners, fields).unwrap(),
+            inputs: [
+                ((1, "ecx".into()), "Gauge".into()),
+                ((2, "ecx".into()), "Valve".into()),
+            ]
+            .into(),
+            tree: tree::Tree::from_tsv(places, "", "", "").unwrap(),
+            ..Binding::default()
+        };
+        binding.mark();
+        let reset =
+            "pub fn reset<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(ecx, 4u32, 0u32)?;
+            Ok(0u32)
+        }";
+        let caller =
+            "pub fn caller<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            reset(ecx, memory)?;
+            Ok(0u32)
+        }";
+        let sources = [(1, ("reset", reset)), (2, ("caller", caller))].into();
+        let homes = [
+            (1, ("gauge".into(), "reset".into())),
+            (2, ("valve".into(), "caller".into())),
+        ]
+        .into();
+        let mut export = Export::default();
+        group(
+            &binding,
+            &Closed::default(),
+            &sources,
+            &Around {
+                signatures: None,
+                homes: &homes,
+                program: &BTreeMap::new(),
+                results: &BTreeMap::new(),
+                edx_eax: &BTreeSet::new(),
+                locals: &BTreeMap::new(),
+                extra: &BTreeSet::new(),
+            },
+            &mut export,
+        )
+        .unwrap();
+        assert!(export.refused[&2].contains("passes Valve"));
+        assert_eq!(export.functions.len(), 1);
+        assert_eq!(export.functions[0].signature, "fn reset(&mut self)");
+        let source = export.functions[0].source.replace(char::is_whitespace, "");
+        let (_, declaration) = source.split_once("structGauge{").unwrap();
+        let (fields, _) = declaration.split_once('}').unwrap();
+        assert!(
+            fields.contains("pub(crate)unknown_1:u32,") && !fields.contains("unknown_2"),
+            "{source}"
+        );
+        assert!(source.contains("self.unknown_1=0"), "{source}");
     }
 
     #[test]

@@ -22,7 +22,8 @@ pub(super) const DECLARED: &str = r#"
 pub struct SseFloat(pub f32);
 
 impl SseFloat {
-    fn result(value: f32, a: f32, b: f32) -> Self {
+    // The operator impls can be expanded in another module.
+    pub(crate) fn result(value: f32, a: f32, b: f32) -> Self {
         let quiet = |nan: f32| f32::from_bits(nan.to_bits() | 0x40_0000);
         Self(match (value.is_nan(), a.is_nan(), b.is_nan()) {
             (false, ..) => value,

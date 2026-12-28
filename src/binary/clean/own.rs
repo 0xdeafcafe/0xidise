@@ -1692,17 +1692,17 @@ impl<'a> Walk<'a> {
                     match found {
                         Ok(p) => {
                             let local = self.locals.get(&p.root).map(|kept| kept.guess);
-                            let old = local
-                                .and_then(|_| self.tables.inputs.get(&key))
-                                .or_else(|| self.next.inputs.get(&key))
-                                .cloned();
+                            let declared = self.tables.inputs.get(&key);
+                            // A raised input takes its owner in place of the declared object.
+                            let declared_type = declared.filter(|_| !raised);
+                            let old = declared_type.or_else(|| self.next.inputs.get(&key));
                             let row = self.known.rows.contains(&key)
-                                || old.as_ref().is_some_and(|ty| element(ty).is_some());
+                                || old.is_some_and(|ty| element(ty).is_some());
                             let mut p = p;
                             if local.is_some()
                                 && !row
                                 && let To::Many(ty) = &p.to
-                                && old.as_ref() == Some(ty)
+                                && old == Some(ty)
                             {
                                 let path = &p.path;
                                 p.path = parse_quote!(#path[0]);
@@ -1723,13 +1723,18 @@ impl<'a> Walk<'a> {
                                     continue;
                                 }
                             };
-                            let one = |ty: &str| element(ty).unwrap_or(ty).to_owned();
                             let new = old.is_none();
-                            let other = old.is_some_and(|old| one(&old) != one(&ty));
-                            // The type of a local comes from its callees, so it
-                            // is no evidence against what another caller passes.
+                            let other = old.is_some_and(|old| {
+                                element(old).unwrap_or(old) != element(&ty).unwrap_or(&ty)
+                            });
+                            // A disagreement can only update an inferred input.
+                            // A local takes its type from its callees and can
+                            // only replace another guess.
                             let guessed = self.next.guessed.contains(&key);
-                            if !other || local.is_none() || local == Some(false) && guessed {
+                            if !other
+                                || declared.is_none()
+                                    && (local.is_none() || local == Some(false) && guessed)
+                            {
                                 self.next.inputs.insert(key.clone(), ty.clone());
                             }
                             match local {
