@@ -2295,7 +2295,7 @@ mod tests {
         let names = BTreeMap::from([(1, vec!["ebp"])]);
         let extents = Extents::new();
         let mut kept = BTreeMap::new();
-        let stuck = super::run(&mut functions, &none, &none, &names, &extents, &mut kept);
+        let stuck = super::run(&mut functions, &none, &none, &names, &extents, &mut kept, |_, _, _| {});
         assert_eq!(stuck, 0);
         let Exit::CallMany { next, .. } = &functions[&1].body.exit else {
             panic!("the call stays");
@@ -2379,7 +2379,7 @@ mod tests {
         let none = BTreeSet::new();
         let names = BTreeMap::new();
         let mut kept = BTreeMap::new();
-        let stuck = super::run(&mut functions, &none, &none, &names, extents, &mut kept);
+        let stuck = super::run(&mut functions, &none, &none, &names, extents, &mut kept, |_, _, _| {});
         assert_eq!(stuck, 0);
         let mut b = &functions[&last].body;
         loop {
@@ -2530,7 +2530,7 @@ mod tests {
             let none = BTreeSet::new();
             let (names, extents) = (BTreeMap::new(), Extents::new());
             let mut kept = BTreeMap::new();
-            super::run(&mut functions, &none, &none, &names, &extents, &mut kept);
+            super::run(&mut functions, &none, &none, &names, &extents, &mut kept, |_, _, _| {});
             let ops = functions[&1].body.ops.iter();
             assert_eq!(ops.filter(|op| matches!(op, Op::Store { .. })).count(), 1);
         }
