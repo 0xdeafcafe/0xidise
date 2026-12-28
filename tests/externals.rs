@@ -309,6 +309,32 @@ fn cdecl_entry_argument_count_must_agree_with_the_body() {
 }
 
 #[test]
+fn entry_counts_register_inputs_carried_into_a_loop() {
+    // xor eax,eax; again: add eax,ecx; dec ecx; jnz again; ret
+    let code = entry_fixture(&[0xc3], &[0x31, 0xc0, 0x01, 0xc8, 0x49, 0x75, 0xfb, 0xc3]);
+    let why = compile(&code, ENTRY_CONFIG).err().unwrap();
+    assert!(
+        why.contains("stamp_card") && why.contains("inputs ecx"),
+        "{why}"
+    );
+}
+
+#[test]
+fn entry_counts_its_incoming_stack_words_read_by_a_helper() {
+    // call helper; ret; helper: mov eax,[esp+8]; ret
+    // The helper skips both return addresses to read the entry's first argument.
+    let code = entry_fixture(
+        &[0xc3],
+        &[0xe8, 1, 0, 0, 0, 0xc3, 0x8b, 0x44, 0x24, 8, 0xc3],
+    );
+    let why = compile(&code, ENTRY_CONFIG).err().unwrap();
+    assert!(
+        why.contains("stamp_card") && why.contains("body uses 1 stack words"),
+        "{why}"
+    );
+}
+
+#[test]
 fn entry_wide_loads_count_both_stack_words() {
     let cfg = ENTRY_CONFIG.replace("[]", r#"["u32"]"#);
     // fld qword [esp+4]; ret
