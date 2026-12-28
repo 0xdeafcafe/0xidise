@@ -13,7 +13,8 @@
 use super::frames::{Extents, Reach, mark, reaches};
 use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use syn::Expr;
+use syn::visit_mut::{self, VisitMut};
+use syn::{Expr, Ident, LitInt, Pat, Stmt};
 
 /// Where the made-up addresses start. No object is there, and the marks of
 /// methods are above.
@@ -53,6 +54,51 @@ pub(super) fn cleared(e: &Expr) -> Option<String> {
     let mut names = p.path.segments.iter().map(|s| s.ident.to_string());
     let (ty, call) = (names.next()?, names.next()?);
     (call == "cleared" && names.next().is_none() && c.args.is_empty()).then_some(ty)
+}
+
+/// Consume the guest addresses on local declarations. Replay records them
+/// under the final names of the variables.
+pub(super) fn addresses(
+    block: &mut syn::Block,
+    mut record: impl FnMut(&Ident, &str, u32) -> Vec<Stmt>,
+) {
+    struct Addresses<F>(F);
+    impl<F: FnMut(&Ident, &str, u32) -> Vec<Stmt>> VisitMut for Addresses<F> {
+        fn visit_block_mut(&mut self, b: &mut syn::Block) {
+            let mut out = Vec::new();
+            for mut stmt in std::mem::take(&mut b.stmts) {
+                visit_mut::visit_stmt_mut(self, &mut stmt);
+                let after = match &mut stmt {
+                    Stmt::Local(l) => record_address(l, &mut self.0),
+                    _ => None,
+                };
+                out.push(stmt);
+                out.extend(after.into_iter().flatten());
+            }
+            b.stmts = out;
+        }
+    }
+    Addresses(&mut record).visit_block_mut(block);
+}
+
+fn record_address(
+    decl: &mut syn::Local,
+    record: &mut impl FnMut(&Ident, &str, u32) -> Vec<Stmt>,
+) -> Option<Vec<Stmt>> {
+    let mark = decl
+        .attrs
+        .iter()
+        .position(|a| a.path().is_ident("__oxidise_address"))?;
+    let at = decl
+        .attrs
+        .remove(mark)
+        .parse_args::<LitInt>()
+        .ok()?
+        .base10_parse()
+        .ok()?;
+    let Pat::Ident(p) = &decl.pat else { return None };
+    let ty = cleared(&decl.init.as_ref()?.expr)?;
+    Some(record(&p.ident, &ty, at))
 }
 
 /// What a caller has to know about a finished function.

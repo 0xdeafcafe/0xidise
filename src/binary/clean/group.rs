@@ -431,12 +431,14 @@ pub(super) fn group(
     let mut list = String::new();
     let mut names = BTreeMap::new();
     let mut functions = BTreeMap::new();
+    let reference_arguments = emit.reference_arguments();
     for (&id, f) in &good {
         let (module, name) = &homes[&id];
         names.insert(id, name.clone());
         let mut block = f.block.clone();
         let to = emit::call_by_name(&mut block, &symbols, homes);
         let mut plain = block.clone();
+        super::locals::addresses(&mut plain, |_, _, _| Vec::new());
         let mut lost = None;
         binding.callbacks.fill(&mut plain, &mut |c, id| {
             let given = |name: &str, ty: &str, word: &str| emit.given(id, name, ty, word);
@@ -487,6 +489,7 @@ pub(super) fn group(
         });
         closed.note(&mut block);
         emit::instrument(id, &mut block);
+        emit.replay_locals(&mut block, &reference_arguments);
         let uses: String = to
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))

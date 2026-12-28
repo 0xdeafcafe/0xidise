@@ -380,6 +380,100 @@ impl Emit<'_> {
         seen
     }
 
+    pub fn reference_arguments(&self) -> BTreeSet<&str> {
+        self.references_in(&self.types())
+    }
+
+    fn references_in(&self, types: &BTreeSet<String>) -> BTreeSet<&str> {
+        types
+            .iter()
+            .filter_map(|ty| self.interface(ty))
+            .flat_map(|owner| self.open(owner))
+            .flat_map(|(slot, m)| self.arguments(slot, m))
+            .filter_map(|(_, ty)| super::virtuals::reference(ty).map(|(owner, _)| owner))
+            .collect()
+    }
+
+    pub fn replay_locals(&self, b: &mut syn::Block, references: &BTreeSet<&str>) {
+        super::locals::addresses(b, |name, ty, at| {
+            if references.is_empty() {
+                return Vec::new();
+            }
+            let guards = quote::format_ident!("__oxidise_local_{at}");
+            let kind = Kind::Owner(ty.into());
+            let records = self.local_addresses(
+                &kind,
+                &parse_quote!(#name),
+                &parse_quote!(#at),
+                &guards,
+                references,
+            );
+            if records.is_empty() {
+                return records;
+            }
+            let start: Stmt = parse_quote!(let mut #guards = Vec::new(););
+            std::iter::once(start).chain(records).collect()
+        });
+    }
+
+    fn local_addresses(
+        &self,
+        kind: &Kind,
+        object: &Expr,
+        at: &Expr,
+        guards: &syn::Ident,
+        references: &BTreeSet<&str>,
+    ) -> Vec<Stmt> {
+        match kind {
+            Kind::Owner(ty) => {
+                let mut out = Vec::new();
+                if references.contains(ty.as_str()) {
+                    out.push(parse_quote! {
+                        #guards.push(crate::virtual_arguments::local(&#object, #at));
+                    });
+                }
+                let fields = self
+                    .tables
+                    .owners
+                    .types
+                    .get(ty)
+                    .into_iter()
+                    .flat_map(|o| &o.fields);
+                for f in fields.filter(|f| !f.name.starts_with("pad_") && self.lists(&f.name)) {
+                    let name = ident(&f.name);
+                    let offset = f.offset;
+                    let field = parse_quote!((#object).#name);
+                    let address = parse_quote!(#at + #offset);
+                    out.extend(self.local_addresses(
+                        &f.kind, &field, &address, guards, references,
+                    ));
+                }
+                out
+            }
+            Kind::Array(element, _) => {
+                let records = self.local_addresses(
+                    element,
+                    &parse_quote!(*__oxidise_element),
+                    &parse_quote!(__oxidise_at),
+                    guards,
+                    references,
+                );
+                if records.is_empty() {
+                    return records;
+                }
+                let size = super::own::size_of(self.tables.owners, element)
+                    .expect("an element of a cleared local has a size");
+                vec![parse_quote! {
+                    for (__oxidise_index, __oxidise_element) in (#object).iter().enumerate() {
+                        let __oxidise_at = #at + __oxidise_index as u32 * #size;
+                        #(#records)*
+                    }
+                }]
+            }
+            Kind::Scalar(_) | Kind::Unknown => Vec::new(),
+        }
+    }
+
     /// What a list holds.
     /// The type of a field of an owner, as written.
     pub fn field_type(&self, ty: &str, field: &str) -> Option<String> {
@@ -704,6 +798,9 @@ impl Emit<'_> {
         group: &BTreeMap<u32, Owned>,
     ) -> String {
         let mut out = String::from(HARNESS);
+        out.push_str("\nmod virtual_arguments {\n");
+        out.push_str(include_str!("replay/virtual_arguments.rs"));
+        out.push_str("}\n");
         // The program's memory has to hold every global of the group.
         let (mut low, mut end) = (LOW, LOW + LOW_SIZE);
         for g in self.tables.globals {
@@ -780,16 +877,7 @@ impl Emit<'_> {
             fields.map(|f| (f.name, f.rust)).collect()
         }));
         let types = self.types();
-        let references: BTreeSet<_> = types
-            .iter()
-            .filter_map(|ty| self.interface(ty))
-            .flat_map(|owner| self.open(owner))
-            .flat_map(|(slot, m)| self.arguments(slot, m))
-            .filter_map(|(_, ty)| super::virtuals::reference(ty).map(|(owner, _)| owner))
-            .collect();
-        if !references.is_empty() {
-            out.push_str(VIRTUAL_ARGUMENTS);
-        }
+        let references = self.references_in(&types);
         for c in self.held(&types) {
             out.push_str(&c.harness());
         }
@@ -847,7 +935,7 @@ impl Emit<'_> {
                             "u32" => name.clone(),
                             "i32" => format!("{name} as u32"),
                             ty if super::virtuals::reference(ty).is_some() => {
-                                format!("virtual_argument_word({name})")
+                                format!("virtual_arguments::word({name})")
                             }
                             _ => format!("{name}.0"),
                         };
@@ -1357,7 +1445,7 @@ impl Emit<'_> {
             "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
         );
         if reference_arguments {
-            out.push_str("VIRTUAL_ARGUMENTS.with(|p| p.borrow_mut().clone_from(&a.placed));\n");
+            out.push_str("virtual_arguments::start(&a.placed);\n");
         }
         let wrap = |body: &str| {
             format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
@@ -1492,7 +1580,7 @@ impl Emit<'_> {
         };
         _ = writeln!(
             out,
-            "let Ok(own) = {call} else {{ return ended() }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
+            "let own = match {call} {{ Ok(own) => own, Err(why) => return ended(why) }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
         );
         _ = writeln!(out, "let mut same = {same}; _ = (&raw, &own);");
         for n in 0..outs {
@@ -1571,19 +1659,6 @@ const HARNESS: &str = include_str!("replay.rs.txt");
 
 const RECORD_ARGUMENT: &str = "m.placed.insert(place(self), at);\n";
 
-const VIRTUAL_ARGUMENTS: &str = "
-thread_local! {
-    static VIRTUAL_ARGUMENTS: RefCell<std::collections::HashMap<(usize, &'static str), u32>> =
-        RefCell::new(std::collections::HashMap::new());
-}
-
-fn virtual_argument_word<T>(x: &T) -> u32 {
-    VIRTUAL_ARGUMENTS.with(|p| p.borrow().get(&place(x)).copied()).unwrap_or_else(|| {
-        BEYOND.with(|b| b.set(true));
-        std::panic::resume_unwind(Box::new(()))
-    })
-}
-";
 /// The memory that the harness has for globals unless some lie outside it.
 const LOW: u32 = 0x45_0000;
 const LOW_SIZE: u32 = 0xc_0000;

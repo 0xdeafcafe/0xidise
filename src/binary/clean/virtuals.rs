@@ -217,11 +217,11 @@ fn parameter_type(binding: &Binding, traits: &BTreeSet<String>, ty: &str) -> Str
     } else {
         owners.originals.get(owner).map_or(owner, String::as_str)
     };
-    if owners.types.contains_key(owner) && !traits.contains(owner) {
+    if ty.is_empty() || traits.contains(owner) {
+        "u32".into()
+    } else if owners.types.contains_key(owner) {
         let by = if mutable { "&mut " } else { "&" };
         format!("{by}{owner}")
-    } else if ty.is_empty() {
-        "u32".into()
     } else {
         ty.into()
     }
@@ -317,9 +317,14 @@ mod tests {
     use super::super::Export;
     use super::super::closed::Closed;
     use super::super::group::{self, Around};
+    use super::super::locals::{LOCALS, Local, Use};
     use super::super::tree::Tree;
     use super::*;
     use crate::binary::methods::BASE;
+
+    mod replay {
+        include!("replay/virtual_arguments.rs");
+    }
 
     const OWNERS: &str = "type\toriginal\tsize\tcrate\tside\tsource\nDoor\tdoor\t8\ta\tb\tt\n";
     const FIELDS: &str =
@@ -338,6 +343,17 @@ mod tests {
     }
 
     fn write(binding: &Binding, sources: &[(u32, &str, String)], extra: &[u32]) -> Export {
+        let export = export(binding, sources, extra, &BTreeMap::new());
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        export
+    }
+
+    fn export(
+        binding: &Binding,
+        sources: &[(u32, &str, String)],
+        extra: &[u32],
+        locals: &BTreeMap<u32, Vec<Local>>,
+    ) -> Export {
         let homes = sources
             .iter()
             .map(|(id, name, _)| (*id, ("hall".into(), (*name).into())));
@@ -350,13 +366,11 @@ mod tests {
             homes: &homes.collect(),
             program: &BTreeMap::new(),
             results: &BTreeMap::new(),
-            locals: &BTreeMap::new(),
+            locals,
             extra: &extra.iter().copied().collect(),
         };
         let closed = Closed::default();
-        let export = group::group(binding, &closed, &sources, &around).unwrap();
-        assert!(export.refused.is_empty(), "{:?}", export.refused);
-        export
+        group::group(binding, &closed, &sources, &around).unwrap()
     }
 
     fn file<'a>(export: &'a Export, path: &str) -> &'a str {
@@ -442,9 +456,125 @@ Door\t8\tclose\t0\t\t
         let replay = file(&export, "replay/src/main.rs");
         syn::parse_file(replay).unwrap();
         assert!(replay.contains(sig));
-        assert!(replay.contains("virtual_argument_word(latch)"));
-        assert!(replay.contains("virtual_argument_word(spool)"));
+        assert!(replay.contains("Verdict::UnrecordedVirtualArgument"));
+        assert!(replay.contains("virtual_arguments::word(latch)"));
+        assert!(replay.contains("virtual_arguments::word(spool)"));
         assert!(replay.contains("m.placed.insert(place(self), at);"));
+    }
+
+    #[test]
+    fn a_wrong_object_keeps_its_own_address_and_a_copy_fails_lookup() {
+        #[derive(Clone, Copy)]
+        struct Latch(u32);
+        let (expected, wrong) = (Latch(7), Latch(7));
+        replay::start(&[(replay::place(&expected), 16), (replay::place(&wrong), 32)].into());
+        assert_eq!(expected.0, wrong.0);
+        assert_ne!(replay::word(&wrong), replay::word(&expected));
+
+        let copy = expected;
+        let why = std::panic::catch_unwind(|| replay::word(&copy)).unwrap_err();
+        assert!(why.is::<replay::UnrecordedArgument>());
+    }
+
+    #[test]
+    fn a_stack_local_keeps_its_address_through_a_call() {
+        let mut b = binding("");
+        let owners = format!("{OWNERS}Latch\tlatch\t4\ta\tb\tt\n");
+        let fields = format!("{FIELDS}Latch\tstate\t0\t4\tu32\t\tt\n");
+        b.owners = crate::owners::Table::from_tsv(&owners, &fields).unwrap();
+        let check = b.methods.get_mut(&(4, "Door".into())).unwrap();
+        check.arguments = 1;
+        check.parameters = vec![("latch".into(), "Latch".into())];
+        b.inputs.insert((1, "door".into()), "Door".into());
+        b.inputs.insert((2, "door".into()), "Door".into());
+        b.inputs.insert((2, "latch".into()), "Latch".into());
+        let local = Local {
+            name: "local_1".into(),
+            address: LOCALS,
+            bytes: 4,
+            uses: vec![Use {
+                offset: 0,
+                callee: 2,
+                input: "latch".into(),
+                bytes: 4,
+            }],
+        };
+        let locals = [(1, vec![local])].into();
+        let mark = BASE + 4 * 16;
+        let caller = format!("pub fn lifted_from_frame<E>(door: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {{
+            let result = lifted_inspect(door, {LOCALS}u32, memory)?;
+            Ok(result)
+        }}");
+        let callee = format!("pub fn lifted_inspect<E>(door: u32, latch: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {{
+            memory.write(door.wrapping_add({mark}u32), 4u32, latch)?;
+            let result = memory.read(door.wrapping_add({}u32), 4u32)?;
+            Ok(result)
+        }}", mark + 15);
+        let export = export(&b, &[(1, "from_frame", caller), (2, "inspect", callee)], &[], &locals);
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        let f = export.functions.iter().find(|f| f.entry == 1).unwrap();
+        assert!(f.source.contains("cleared"));
+        assert!(!f.source.contains("__oxidise_address"));
+        let replay = file(&export, "replay/src/from_frame.rs").replace(char::is_whitespace, "");
+        assert!(replay.contains("crate::virtual_arguments::local(&"), "{replay}");
+        assert!(replay.contains(&format!(",{LOCALS}u32)")), "{replay}");
+        assert!(!replay.contains("__oxidise_address"));
+
+        replay::start(&Default::default());
+        let latch = 7u32;
+        let local = replay::local(&latch, LOCALS);
+        assert_eq!(replay::word(&latch), LOCALS);
+        drop(local);
+        let why = std::panic::catch_unwind(|| replay::word(&latch)).unwrap_err();
+        assert!(why.is::<replay::UnrecordedArgument>());
+    }
+
+    #[test]
+    fn overlapping_virtual_borrows_are_refused() {
+        let mut b = binding("");
+        b.inputs.insert((1, "door".into()), "Door".into());
+        let mark = BASE + 4 * 16;
+        let source = |first: &str, second: &str| format!(
+            "pub fn lifted_check<E>(door: u32, other: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {{
+                memory.write(door.wrapping_add({mark}u32), 4u32, {first})?;
+                memory.write(door.wrapping_add({}u32), 4u32, {second})?;
+                let result = memory.read(door.wrapping_add({}u32), 4u32)?;
+                Ok(result)
+            }}", mark + 1, mark + 15
+        );
+        for (parameters, first, second) in [
+            (["Door", "u32"], "door", "other"),
+            (["Door", "*mut Door"], "other", "other"),
+            (["*mut Door", "*mut Door"], "other", "other"),
+        ] {
+            let check = b.methods.get_mut(&(4, "Door".into())).unwrap();
+            check.parameters = ["first", "second"]
+                .into_iter()
+                .zip(parameters)
+                .map(|(name, ty)| (name.into(), ty.into()))
+                .collect();
+            let export = export(&b, &[(1, "check", source(first, second))], &[], &BTreeMap::new());
+            assert!(export.functions.is_empty());
+            assert_eq!(export.refused[&1], "passes overlapping borrows to Door::check");
+        }
+    }
+
+    #[test]
+    fn a_trait_only_parameter_keeps_its_word() {
+        let mut b = binding("");
+        let owners = format!("{OWNERS}Bell\tbell\t4\ta\tb\tt\n");
+        b.owners = crate::owners::Table::from_tsv(&owners, FIELDS).unwrap();
+        let methods = "owner\tslot\tname\targuments\tresult\tparameters
+Door\t4\tcheck\t1\tu32\tbell: *const Bell
+Bell\t8\tring\t0\t\t
+";
+        b.methods = crate::binary::methods::from_tsv(methods).unwrap();
+        let found = settle(&b, None).unwrap();
+        assert!(found.traits.contains("Bell"));
+        assert_eq!(
+            found.arguments[&(4, "Door".into())],
+            [("bell".to_owned(), "u32".to_owned())]
+        );
     }
 
     #[test]

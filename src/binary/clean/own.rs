@@ -170,6 +170,8 @@ impl Pointer {
 struct Var {
     sum: Option<Sum>,
     pointer: Option<Pointer>,
+    /// The receiver borrowed by a result of a virtual method.
+    borrowed_from: Option<String>,
     /// Null if the callee found nothing. Not a pointer until that is tested.
     maybe: Option<Pointer>,
     /// Read through a pointer whose type is still open: that pointer, and the
@@ -612,7 +614,14 @@ impl<'a> Walk<'a> {
             match self.kept(local) {
                 Ok((kept, value)) => {
                     let x = ident(&local.name);
-                    out.push(parse_quote!(let mut #x = #value;));
+                    let Stmt::Local(mut decl) = parse_quote!(let mut #x = #value;) else {
+                        unreachable!()
+                    };
+                    if matches!(&kept.to, To::One(_)) {
+                        let at = local.address;
+                        decl.attrs.push(parse_quote!(#[__oxidise_address(#at)]));
+                    }
+                    out.push(Stmt::Local(decl));
                     self.locals.insert(local.name.clone(), kept);
                 }
                 Err(why) => self.fail(why),
@@ -1611,9 +1620,7 @@ impl<'a> Walk<'a> {
                 }
                 let scalar = m.result.as_deref() == Some("u32");
                 // The arguments were written before the result is read.
-                let args = std::mem::take(&mut self.pushed);
-                self.touch(&p.root, !args.is_empty() || scalar);
-                let call = super::virtuals::call(&p.path, m, slot, &args);
+                let call = self.virtual_call(&p, m, slot);
                 if scalar {
                     return vec![parse_quote!(let #x = #call;)];
                 }
@@ -1625,7 +1632,10 @@ impl<'a> Walk<'a> {
                     root: name.into(),
                     held: None,
                 };
-                self.vars.entry(name.into()).or_default().pointer = Some(pointer);
+                let borrowed_from = self.borrowed_place(&p.path);
+                let var = self.vars.entry(name.into()).or_default();
+                var.pointer = Some(pointer);
+                var.borrowed_from = borrowed_from;
                 return vec![parse_quote!(let #x = #call;)];
             }
             if self.functions(&sum, width) {
@@ -1853,11 +1863,73 @@ impl<'a> Walk<'a> {
             let call = self.direct_call(p, id)?;
             return Some(parse_quote!(#call;));
         }
-        let args = std::mem::take(&mut self.pushed);
-        let pure = m.result.as_deref().is_some_and(|r| r != "u32") && args.is_empty();
-        self.touch(&p.root, !pure);
-        let call = super::virtuals::call(&p.path, m, slot, &args);
+        let call = self.virtual_call(p, m, slot);
         Some(parse_quote!(#call;))
+    }
+
+    fn virtual_call(&mut self, p: &Pointer, m: &crate::binary::methods::Method, slot: u32) -> Expr {
+        let args = std::mem::take(&mut self.pushed);
+        let mutable = m.result.as_deref().is_none_or(|ty| ty == "u32");
+        self.touch(&p.root, mutable || !args.is_empty());
+        let key = (slot, m.owner.clone());
+        let parameters = self.tables.arguments.get(&key).into_iter().flatten();
+        let mut borrowed = Vec::new();
+        borrowed.extend(self.borrowed_place(&p.path).map(|path| (path, mutable)));
+        let within = |whole: &str, part: &str| {
+            part.strip_prefix(whole)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+        };
+        for (arg, (_, ty)) in args.iter().zip(parameters) {
+            let Some((_, mutable)) = super::virtuals::reference(ty) else {
+                continue;
+            };
+            let Some(path) = self.borrowed_place(arg) else {
+                continue;
+            };
+            let overlaps = borrowed.iter().any(|(other, written)| {
+                (mutable || *written) && (within(other, &path) || within(&path, other))
+            });
+            if overlaps {
+                self.fail(format!(
+                    "passes overlapping borrows to {}::{}",
+                    m.owner, m.name
+                ));
+                break;
+            }
+            borrowed.push((path, mutable));
+        }
+        super::virtuals::call(&p.path, m, slot, &args)
+    }
+
+    /// Rust splits borrows of fields. An indexed place or a borrow returned
+    /// by a method keeps its base borrowed.
+    fn borrowed_place(&self, e: &Expr) -> Option<String> {
+        fn place(walk: &Walk<'_>, e: &Expr) -> Option<(String, bool)> {
+            let unsplit = |e: &Expr| place(walk, e).map(|(path, _)| (path, false));
+            match bare(e) {
+                Expr::Reference(r) => place(walk, &r.expr),
+                Expr::Field(f) => {
+                    let (mut path, split) = place(walk, &f.base)?;
+                    if split {
+                        path.push('.');
+                        path.push_str(&text(&f.member));
+                    }
+                    Some((path, split))
+                }
+                Expr::Index(i) => unsplit(&i.expr),
+                Expr::MethodCall(m) => unsplit(&m.receiver),
+                Expr::Try(t) => unsplit(&t.expr),
+                Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => unsplit(&u.expr),
+                _ => {
+                    let name = path_name(e)?;
+                    match walk.vars.get(&name).and_then(|v| v.borrowed_from.as_ref()) {
+                        Some(path) => Some((path.clone(), false)),
+                        None => Some((name, true)),
+                    }
+                }
+            }
+        }
+        place(self, e).map(|(path, _)| path)
     }
 
     fn virtual_argument(&mut self, value: &Expr, ty: Option<&str>) -> Expr {
@@ -2667,9 +2739,7 @@ impl<'a> Walk<'a> {
             let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
             if n == CALL {
                 // An import: every argument is written, and this makes the call.
-                let args = std::mem::take(&mut self.pushed);
-                self.touch(&p.root, true);
-                let call = super::virtuals::call(&p.path, m, slot, &args);
+                let call = self.virtual_call(&p, m, slot);
                 self.returned = None;
                 if m.result.is_none() {
                     return vec![parse_quote!(#call;)];
@@ -2700,9 +2770,7 @@ impl<'a> Walk<'a> {
                 let call = self.direct_call(&p, id);
                 return call.map(|call| parse_quote!(#call;)).into_iter().collect();
             }
-            let args = std::mem::take(&mut self.pushed);
-            self.touch(&p.root, true);
-            let call = super::virtuals::call(&p.path, m, slot, &args);
+            let call = self.virtual_call(&p, m, slot);
             return vec![parse_quote!(#call;)];
         }
         let width = number(width).unwrap_or(0) as u32;
@@ -3428,7 +3496,10 @@ Door\t12\tclose\t0\t
         };
         let symbols = [("fill".to_owned(), 2)].into();
         let (_, all) = bind(&tables, &symbols, &functions);
-        let text = |b: Bound| text(&b.block).replace(char::is_whitespace, "");
+        let text = |mut b: Bound| {
+            super::super::locals::addresses(&mut b.block, |_, _, _| Vec::new());
+            text(&b.block).replace(char::is_whitespace, "")
+        };
         all.into_values().map(|b| b.map(text)).collect()
     }
 
