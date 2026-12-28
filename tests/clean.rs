@@ -1066,6 +1066,37 @@ fn address_taken_float_results_stay_even_when_direct_callers_ignore_them() {
 }
 
 #[test]
+fn an_import_can_leave_a_potential_xmm_result_unproven() {
+    let callback = &[
+        0x85, 0xc9, // test ecx,ecx
+        0x74, 7, // jz the import path
+        0xf3, 0x0f, 0x2a, 0xc2, // cvtsi2ss xmm0,edx
+        0x31, 0xc0, 0xc3, // xor eax,eax; ret
+        0xff, 0x15, 0x04, 0x30, 0, 0, // call [3004]
+        0xc3,
+    ];
+    let image = with_data(image(&[(0x20, callback)]), &[0x1020, 0]);
+    let binding = Binding {
+        externals: "[[external]]\nname='read_word'\nslot=0x3004\nabi='cdecl'\nargs=[]\nresult='u32'".into(),
+        imports: [(0x3004, 0)].into(),
+        ..Binding::default()
+    };
+    let export = clean(
+        &image,
+        &[0x1020].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&binding),
+    )
+    .unwrap();
+    assert_eq!(
+        export.refused[&0x1020],
+        "cannot prove it returns xmm0_0 on every path"
+    );
+}
+
+#[test]
 fn an_interior_decode_cannot_supply_a_caller_for_clean_results() {
     let target = &[0x8d, 0x42, 1, 0x31, 0xc9, 0xc3]; // lea eax,[edx+1]; xor ecx,ecx; ret
     let mut profile = profile();

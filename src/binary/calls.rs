@@ -62,10 +62,22 @@ pub(super) struct Batch {
     pub clean: Option<CleanResults>,
     /// Possible pointer targets in a clean run, including bound table entries.
     pub address_taken: BTreeSet<u32>,
+    /// Vector lanes that recovery could not supply on every return.
+    unproven_lanes: BTreeMap<u32, u32>,
     /// Callers that need each register in the last result analysis.
     pub result_readers: BTreeMap<(u32, &'static str), BTreeSet<u32>>,
     /// A caller outside clean's export tree that needs this register.
     pub external_readers: BTreeMap<(u32, &'static str), u32>,
+}
+
+impl Batch {
+    pub(super) fn unproven_lanes(&self, id: u32) -> impl Iterator<Item = &'static str> {
+        let mask = self.unproven_lanes.get(&id).copied().unwrap_or(0);
+        XMM_LANES
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(n, name)| (mask & (1 << n) != 0).then_some(name))
+    }
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -1048,6 +1060,9 @@ pub(super) fn lower(
         image_byte(image, at)
     });
     batch.bridges.extend(bridges);
+    if batch.clean.is_some() {
+        batch.unproven_lanes = recovery.unproven;
+    }
     let none = BTreeSet::new();
     if !profile.analysis.bridge_calls {
         if batch.clean.is_none() {

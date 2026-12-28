@@ -1309,6 +1309,18 @@ fn run(
             if shared.contains(&id) || blocks.contains(&id) {
                 return Err("runs in its caller's frame".to_owned());
             }
+            if declared(&id).is_none()
+                && known.is_none()
+                && (batch.address_taken.contains(&id) || batch.outside.contains(&id))
+            {
+                let lanes: Vec<_> = batch.unproven_lanes(id).collect();
+                if !lanes.is_empty() {
+                    return Err(format!(
+                        "cannot prove it returns {} on every path",
+                        lanes.join(", ")
+                    ));
+                }
+            }
             match returns {
                 Some(None | Some(Scalar::Float)) if binding.is_none() => {
                     return Err("returns a floating-point value or a record".into());
