@@ -376,7 +376,8 @@ fn copy(
             }
             Value::Slot(next.wrapping_sub(1))
         };
-        let at = |n: u32| Value::from(BASE + slot * 16 + n);
+        let stride = if made { IMPORT_STRIDE } else { 16 };
+        let at = |n: u32| Value::from(BASE + slot * stride + n);
         let bare = words.is_empty();
         for (n, word) in words.into_iter().enumerate() {
             let address = emit(Op::Binary(Binary::Add, object, at(n as u32)), &mut out);
@@ -389,7 +390,7 @@ fn copy(
             );
         }
         if made {
-            let address = emit(Op::Binary(Binary::Add, object, at(CALL)), &mut out);
+            let address = emit(Op::Binary(Binary::Add, object, at(IMPORT_CALL)), &mut out);
             emit(
                 Op::Store {
                     address,
@@ -399,7 +400,8 @@ fn copy(
             );
         }
         if result || bare {
-            let address = emit(Op::Binary(Binary::Add, object, at(15)), &mut out);
+            let word = if made { IMPORT_RESULT } else { 15 };
+            let address = emit(Op::Binary(Binary::Add, object, at(word)), &mut out);
             let value = emit(
                 Op::Load {
                     address,
@@ -814,11 +816,14 @@ pub(super) fn pass_values(f: &mut Function, names: &mut Vec<&'static str>, regio
 pub const IMPORTS: u32 = 0x0800_0000;
 /// The owner whose methods are the imports.
 pub const IMPORTS_OWNER: &str = "Kernel";
-/// A write to this word of a method makes the call with the arguments
-/// written so far. Its result is read at word 15.
+/// The imports have room for 32 argument words and two control words.
+pub const IMPORT_STRIDE: u32 = 64;
+pub const IMPORT_CALL: u32 = 62;
+pub const IMPORT_RESULT: u32 = 63;
+/// A write to this word of a dispatch method makes the call.
 pub const CALL: u32 = 14;
 
-/// Write every call of an import as its method on the imports object: one
+/// Write each external call as a method on the imports object: one
 /// write per argument, one that makes the call and a read of the result.
 pub fn imports(b: &mut Block, slots: &BTreeMap<u32, u32>) {
     loop {
@@ -837,7 +842,7 @@ pub fn imports(b: &mut Block, slots: &BTreeMap<u32, u32>) {
         else {
             unreachable!()
         };
-        let at = |n: u32| Value::from(BASE + IMPORTS + method * 16 + n);
+        let at = |n: u32| Value::from(BASE + IMPORTS + method * IMPORT_STRIDE + n);
         for (n, value) in arguments.into_iter().enumerate() {
             b.ops.push(Op::Store {
                 address: at(n as u32),
@@ -845,12 +850,12 @@ pub fn imports(b: &mut Block, slots: &BTreeMap<u32, u32>) {
             });
         }
         b.ops.push(Op::Store {
-            address: at(CALL),
+            address: at(IMPORT_CALL),
             value: 0u32.into(),
         });
         // The result takes the slot that the call gave it.
         b.ops.push(Op::Load {
-            address: at(15),
+            address: at(IMPORT_RESULT),
             ty: Type::U32,
         });
         let next = *next;

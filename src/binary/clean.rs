@@ -112,10 +112,12 @@ pub struct Binding {
     pub modules: String,
     /// Fields of the tables without a name of their own.
     pub unnamed: unnamed::Unnamed,
-    /// The externals table for imports of the image, as text.
+    /// The externals table for platform calls, as text.
     pub externals: String,
     /// The method of the imports object for each import slot.
     pub imports: BTreeMap<u32, u32>,
+    /// The method of the imports object for each declared in-image entry.
+    pub external_entries: BTreeMap<u32, u32>,
     /// Fields that hold a function.
     pub callbacks: callbacks::Callbacks,
     /// Where a call can go through one of those, or through a table of
@@ -829,21 +831,23 @@ fn plain_name(name: &str, entry: u32) -> String {
 
 /// The entries that the code of a function calls or jumps to. Another entry can
 /// lie inside its body, so its code does not end at the next one.
-fn near(d: &super::discover::Discovery, id: u32) -> BTreeSet<u32> {
+fn near(d: &super::discover::Discovery, id: u32, external: &BTreeSet<u32>) -> BTreeSet<u32> {
     let end = d.entries.range(id + 1..).next().copied();
     // Cases of a switch are not followed, but mostly lie before the next entry.
     let listed = d.code.range(id..end.unwrap_or(u32::MAX));
     let mut work: Vec<u32> = listed.map(|(&at, _)| at).collect();
     let (mut seen, mut out) = (BTreeSet::new(), BTreeSet::new());
     while let Some(at) = work.pop() {
-        if !seen.insert(at) {
+        if external.contains(&at) || !seen.insert(at) {
             continue;
         }
         let Some(i) = d.code.get(&at) else { continue };
         let to = i.near_branch_target() as u32;
         let flow = i.flow_control();
         if d.entries.contains(&to) {
-            out.insert(to);
+            if !external.contains(&to) {
+                out.insert(to);
+            }
         } else if to != 0 && flow != FlowControl::Call {
             work.push(to);
         }
@@ -892,13 +896,13 @@ impl Export {
 }
 
 /// Direct calls and jumps between the known functions.
-fn direct(d: &super::discover::Discovery) -> BTreeMap<u32, BTreeSet<u32>> {
+fn direct(d: &super::discover::Discovery, external: &BTreeSet<u32>) -> BTreeMap<u32, BTreeSet<u32>> {
     let calls = |&id: &u32| {
-        let mut to = near(d, id);
+        let mut to = near(d, id, external);
         to.remove(&id);
         (id, to)
     };
-    d.entries.iter().map(calls).collect()
+    d.entries.difference(external).map(calls).collect()
 }
 
 /// Returns without the stack pointer, to show a function that keeps its
@@ -1034,11 +1038,26 @@ fn run(
         Some(b) if !b.externals.is_empty() => Externals::from_toml(&b.externals)?,
         _ => Externals::default(),
     };
-    let slots = externals.resolve(&image, profile)?;
+    externals.seed(&mut image)?;
     let discovery = image.discover(&profile.analysis)?;
+    let mut slots = externals.resolve(&image, profile, &discovery)?;
+    if let Some(report) = super::externals::check(&slots, &discovery, &image, profile)? {
+        if let Some(survey) = &mut survey {
+            survey.externals_check = Some(report);
+        } else {
+            export.extra.push(("externals-check.tsv".into(), report));
+        }
+    }
+    let external: BTreeSet<_> = slots.values().filter_map(|sig| sig.entry).collect();
+    let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
+    let entries = &wanted;
+    for sig in slots.values_mut() {
+        sig.clean = true;
+    }
     let imports = image.imports().unwrap_or_default();
     if let Some(survey) = &mut survey {
-        survey.calls = direct(&discovery);
+        survey.wanted.retain(|id| !external.contains(id));
+        survey.calls = direct(&discovery, &external);
         for &id in entries {
             survey.calls.entry(id).or_default();
         }
@@ -1088,11 +1107,14 @@ fn run(
     lowering.analysis.recover_frames = false;
     lowering.analysis.drop_results = false;
     crate::tick("lower");
-    let mut batch = calls::lower(&discovery, &lowering, &slots, &image, Some(clean_results))?;
+    // Keep callers outside the requested export in the result analysis.
+    // Declared platform entries are filtered by the lowerer.
+    let mut batch = calls::lower_clean(&discovery, &lowering, &slots, &image, &clean_results)?;
     if !slots.is_empty() || !imports.is_empty() {
         for f in batch.functions.values() {
             for target in regions::targets(&f.body) {
                 if !batch.functions.contains_key(&target)
+                    && super::externals::entry_at(&slots, target).is_none()
                     && (slots.contains_key(&target) || imports.contains_key(&target))
                 {
                     batch.skipped.insert(target, "import has no guest body");
@@ -1110,9 +1132,17 @@ fn run(
         // The export tree omits callers elsewhere in the image.
         calls::clean_results(&mut batch, profile)?;
     }
-    if let Some(binding) = binding.filter(|b| !b.imports.is_empty()) {
-        for f in batch.functions.values_mut() {
-            methods::imports(&mut f.body, &binding.imports);
+    if let Some(binding) = binding {
+        let methods: BTreeMap<_, _> = binding
+            .imports
+            .iter()
+            .chain(&binding.external_entries)
+            .map(|(&target, &method)| (target, method))
+            .collect();
+        if !methods.is_empty() {
+            for f in batch.functions.values_mut() {
+                methods::imports(&mut f.body, &methods);
+            }
         }
     }
     if let Some(binding) = binding
@@ -1205,7 +1235,7 @@ fn run(
             .filter_map(|&id| {
                 Some((
                     id,
-                    calls::return_cleanup(&discovery, id, &lowering, &image)?,
+                    calls::return_cleanup(&discovery, id, &lowering, &image, &slots)?,
                 ))
             })
             .collect();
@@ -2021,8 +2051,13 @@ fn refuse_callers(
 }
 
 fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: &calls::Batch) {
+    let skipped = |id: &u32| {
+        batch.skipped.get(id).map(|why| {
+            batch.failed.get(id).map_or(*why, String::as_str)
+        })
+    };
     for id in entries {
-        if let Some(why) = batch.skipped.get(id) {
+        if let Some(why) = skipped(id) {
             refused.insert(*id, why.to_string());
         } else if !batch.functions.contains_key(id) {
             refused.insert(*id, "no function starts here".into());
@@ -2036,7 +2071,7 @@ fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: 
             .and_then(|rest| rest.strip_suffix(" through the host"))
             .and_then(|target| u32::from_str_radix(target, 16).ok());
         let target = if let Some(target) = host {
-            if let Some(reason) = batch.skipped.get(&target) {
+            if let Some(reason) = skipped(&target) {
                 *why = format!("{why}: {reason}");
             } else if let Some(reason) = batch.host_reasons.get(&(id, target)) {
                 *why = format!("{why}: {reason}");
@@ -2044,14 +2079,14 @@ fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: 
             target
         } else if let Some(cause) = batch.blocked_by.get(&id) {
             let target = cause.target;
-            if let Some(reason) = batch.skipped.get(&target) {
+            if let Some(reason) = skipped(&target) {
                 *why = format!("calls {target:08x}, which could not be lowered: {reason}");
             }
             target
         } else {
             continue;
         };
-        if let Some(reason) = batch.skipped.get(&target)
+        if let Some(reason) = skipped(&target)
             && let std::collections::btree_map::Entry::Vacant(slot) = refused.entry(target)
         {
             slot.insert(reason.to_string());

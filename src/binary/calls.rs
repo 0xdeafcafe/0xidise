@@ -14,6 +14,7 @@ use super::image::Image;
 use super::{
     Profile, STACK,
     discover::Discovery,
+    externals::{Slots, entry_at},
     lift::{self, Abi, Context, PRIMARY},
     profile::ResultRegisters,
     workers,
@@ -62,6 +63,8 @@ pub(super) struct Batch {
     pub tolerant: bool,
     /// The size of what an input points to, where a table says so.
     pub extents: super::frames::Extents,
+    /// Return registers observed when checking declared external bodies.
+    pub abi_results: BTreeMap<u32, String>,
     pub clean: Option<CleanResults>,
     /// Possible pointer targets in a clean run, including bound table entries.
     pub address_taken: BTreeSet<u32>,
@@ -120,15 +123,51 @@ pub(super) fn linker(
 pub(super) fn lower(
     d: &Discovery,
     profile: &Profile,
-    slots: &super::externals::Slots,
+    slots: &Slots,
     image: &Image<'_>,
-    clean: Option<CleanResults>,
+) -> Result<Batch, String> {
+    lower_with(d, profile, slots, image, Purpose::Translate)
+}
+
+pub(super) fn lower_clean(
+    d: &Discovery,
+    profile: &Profile,
+    slots: &Slots,
+    image: &Image<'_>,
+    clean: &CleanResults,
+) -> Result<Batch, String> {
+    lower_with(d, profile, slots, image, Purpose::Clean(clean))
+}
+
+pub(super) fn lower_for(
+    d: &Discovery,
+    profile: &Profile,
+    slots: &Slots,
+    image: &Image<'_>,
+    entries: &BTreeSet<u32>,
+) -> Result<Batch, String> {
+    lower_with(d, profile, slots, image, Purpose::Verify(entries))
+}
+
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
+    Translate,
+    Clean(&'a CleanResults),
+    Verify(&'a BTreeSet<u32>),
+}
+
+fn lower_with(
+    d: &Discovery,
+    profile: &Profile,
+    slots: &Slots,
+    image: &Image<'_>,
+    purpose: Purpose<'_>,
 ) -> Result<Batch, String> {
     let mut rejected = BTreeSet::new();
     let mut starts = starts::Starts::new(d, profile, slots, image);
     loop {
         if let Some(batch) =
-            lower_batch(d, profile, slots, image, clean.as_ref(), &mut rejected, &mut starts)?
+            lower_batch(d, profile, slots, image, &mut rejected, &mut starts, purpose)?
         {
             return Ok(batch);
         }
@@ -138,14 +177,22 @@ pub(super) fn lower(
 fn lower_batch(
     d: &Discovery,
     profile: &Profile,
-    slots: &super::externals::Slots,
+    slots: &Slots,
     image: &Image<'_>,
-    clean: Option<&CleanResults>,
     rejected: &mut BTreeSet<(u32, u32)>,
     starts: &mut starts::Starts<'_, '_>,
+    purpose: Purpose<'_>,
 ) -> Result<Option<Batch>, String> {
-    let mut entries = d.entries.clone();
-    let mut roots = entries.clone();
+    let mut entries: BTreeSet<_> = d
+        .entries
+        .iter()
+        .copied()
+        .filter(|&id| entry_at(slots, id).is_none())
+        .collect();
+    let mut roots = match purpose {
+        Purpose::Verify(wanted) => entries.intersection(wanted).copied().collect(),
+        _ => entries.clone(),
+    };
     let mut deferred = BTreeSet::new();
     let mut new_roots = BTreeSet::new();
     let mut initial = true;
@@ -156,22 +203,26 @@ fn lower_batch(
     let mut settled = BTreeMap::<u32, BTreeMap<u32, lift::transfer::Site>>::new();
     let mut headers = BTreeMap::new();
     for i in d.code.values() {
-        if lift::direct_branch(i) && i.near_branch32() <= i.ip32() {
+        if lift::direct_branch(i)
+            && i.near_branch32() <= i.ip32()
+            && entry_at(slots, i.near_branch32()).is_none()
+        {
             // Ordered by address, so the final insertion is the last possible latch.
             headers.insert(i.near_branch32(), i.ip32());
         }
     }
-    let vectors = lift::xmm_input::consumed(&d.entries, &d.code);
+    let vectors = lift::xmm_input::consumed(&entries, &d.code, slots);
     let mut batch = Batch::default();
     let mut scanned_entries = entries.len();
-    if let Some(clean) = clean {
-        batch.address_taken = image.mentioned(d.entries.iter().copied());
-        batch.address_taken.extend(&clean.table_targets);
+    if let Purpose::Clean(clean) = purpose {
+        batch.address_taken = image.mentioned(entries.iter().copied());
+        batch.address_taken.extend(entries.intersection(&clean.table_targets));
         batch.clean = Some(clean.clone());
     }
     if profile.analysis.exclude_instruction_interiors {
         for (&entry, source) in &d.evidence {
-            if source.call_site.is_none()
+            if entry_at(slots, entry).is_none()
+                && source.call_site.is_none()
                 && source.boundary.kind == super::BoundaryKind::InstructionInterior
             {
                 batch.skipped.insert(entry, INTERIOR);
@@ -305,6 +356,12 @@ fn lower_batch(
                         }
                     });
                     starts.record(std::mem::take(&mut cx.private_code));
+                    if let Some((target, why)) = cx.external_failure {
+                        let name = &slots[&target].name;
+                        batch.failed.insert(id, format!("{why}: {name} ({target:#010x})"));
+                        batch.skipped.insert(id, why);
+                        continue;
+                    }
                     if profile.analysis.learned_reconstruction
                         && matches!(
                             result,
@@ -468,7 +525,7 @@ fn lower_batch(
                     }
                     if let Some(target) = cx.missing.filter(|t| active.contains(t))
                         && !rejected.contains(&(id, target))
-                        && let Some(Exits::Returns(bytes)) = exits(d, target, profile, image)
+                        && let Some(Exits::Returns(bytes)) = exits(d, target, profile, image, slots)
                     {
                         let abi = Abi::recursive(bytes, profile.target.direction);
                         recursive.entry(id).or_default().insert(target, abi);
@@ -485,7 +542,7 @@ fn lower_batch(
                     if let Some((target, reason)) = boundary {
                         if !bridge {
                             retry_sites.insert(id);
-                        } else if let Some(n) = return_cleanup(d, target, profile, image) {
+                        } else if let Some(n) = return_cleanup(d, target, profile, image, slots) {
                             let pc = cx.pc;
                             sites.entry(id).or_default().insert(pc, n);
                             batch.host_reasons.insert((id, target), reason);
@@ -500,7 +557,7 @@ fn lower_batch(
                         // host checks. The body stays available as an export.
                         if !bridge {
                             retry_sites.insert(id);
-                        } else if let Some(n) = return_cleanup(d, target, profile, image) {
+                        } else if let Some(n) = return_cleanup(d, target, profile, image, slots) {
                             let pc = cx.pc;
                             sites.entry(id).or_default().insert(pc, n);
                             batch
@@ -509,7 +566,7 @@ fn lower_batch(
                             batch.bridges.insert(target, n);
                             continue;
                         } else if !open.contains(&target)
-                            && leaves_elsewhere(d, target, profile, image)
+                            && leaves_elsewhere(d, target, profile, image, slots)
                         {
                             open.insert(target);
                             continue;
@@ -543,11 +600,11 @@ fn lower_batch(
                                 continue;
                             }
                             if bridge && entries.contains(&target) && checked.insert(target) {
-                                if let Some(n) = return_cleanup(d, target, profile, image) {
+                                if let Some(n) = return_cleanup(d, target, profile, image, slots) {
                                     bridges.insert(target, n);
                                     continue;
                                 }
-                                if leaves_elsewhere(d, target, profile, image) {
+                                if leaves_elsewhere(d, target, profile, image, slots) {
                                     open.insert(target);
                                     continue;
                                 }
@@ -710,7 +767,7 @@ fn lower_batch(
             }
             // Unknown code may read any lane that a function leaves behind.
             // One that only the host changes is already in its register file.
-            batch.outside = outside(d, &batch, Some(image));
+            batch.outside = outside(d, &batch, slots, Some(image));
             let written = vectors::written(d, image, &batch);
             let mut asked = false;
             for (&id, words) in &written {
@@ -968,7 +1025,7 @@ fn lower_batch(
                             let target = cx.missing.or(cx.missing_lanes);
                             if profile.analysis.bridge_calls
                                 && let Some(target) = target
-                                && let Some(n) = return_cleanup(d, target, profile, image)
+                                && let Some(n) = return_cleanup(d, target, profile, image, slots)
                             {
                                 local.insert(pc, n);
                                 batch.bridges.insert(target, n);
@@ -1035,7 +1092,7 @@ fn lower_batch(
     }
     if profile.analysis.bridge_calls || batch.clean.is_some() {
         // An opaque caller can observe every register the function changes.
-        batch.outside = outside(d, &batch, Some(image));
+        batch.outside = outside(d, &batch, slots, Some(image));
         for (&id, outputs) in &mut needed {
             let declared = batch
                 .clean
@@ -1235,16 +1292,34 @@ fn lower_batch(
         if guarded.contains(id) && !guard_frame(&mut f, &abis) {
             return Err(format!("lost stack check at {id:#x}"));
         }
-        Ok((*id, f, body, instructions, cx.indirect_sites))
+        let report_abi = matches!(purpose, Purpose::Verify(entries) if entries.contains(id));
+        let result = report_abi.then(|| {
+            if cx.abi.diverges {
+                return "no return".to_owned();
+            }
+            let mut locations = vec!["eax"];
+            if cx.abi.changed[2] {
+                locations.push("edx");
+            }
+            if cx.abi.fp_contract.1 != 0 {
+                locations.push("st0");
+            }
+            if cx.abi.xmm0_result {
+                locations.push("xmm0");
+            }
+            locations.join("+")
+        });
+        Ok((*id, f, body, instructions, cx.indirect_sites, result))
     };
     let parts = workers::chunks(&entries, threads, |chunk| {
         chunk.iter().map(compact).collect::<Result<Vec<_>, _>>()
     });
     let mut bodies = BTreeMap::new();
     for part in parts {
-        for (id, f, body, instructions, indirect_sites) in part? {
+        for (id, f, body, instructions, indirect_sites, result) in part? {
             batch.functions.insert(id, f);
             bodies.insert(id, body);
+            batch.abi_results.extend(result.map(|result| (id, result)));
             if let Some(instructions) = instructions {
                 batch.instructions.insert(id, instructions);
             }
@@ -1267,7 +1342,7 @@ fn lower_batch(
     let mut result_bodies = ResultBodies::default();
     if !profile.analysis.bridge_calls {
         if batch.clean.is_none() {
-            batch.outside = outside(d, &batch, None);
+            batch.outside = outside(d, &batch, slots, None);
         }
         if profile.analysis.recover_frames {
             recover_frames(&mut batch, profile, false, &mut result_bodies)?;
@@ -1384,7 +1459,7 @@ pub(super) fn clean_results(batch: &mut Batch, profile: &Profile) -> Result<(), 
 }
 
 /// Functions with a caller whose register reads are unknown.
-fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -> BTreeSet<u32> {
+fn outside(d: &Discovery, batch: &Batch, slots: &Slots, image: Option<&Image<'_>>) -> BTreeSet<u32> {
     use iced_x86::FlowControl;
     let mut out: BTreeSet<u32> = (batch.host_reasons.keys())
         .map(|&(_, target)| target)
@@ -1429,6 +1504,11 @@ fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -> BTreeSet<
     // No code starts inside an instruction, so nothing is called from there.
     let refused = batch.skipped.iter().filter(|&(_, &why)| why != INTERIOR);
     let mut work: Vec<u32> = refused.map(|(&id, _)| id).collect();
+    if batch.clean.is_some() {
+        // Platform entries have no guest lift in this run. Their original
+        // bodies may still call a function whose results we are deciding.
+        work.extend(slots.values().filter_map(|sig| sig.entry));
+    }
     let mut seen = BTreeSet::new();
     while let Some(at) = work.pop() {
         if !seen.insert(at) {
@@ -1818,16 +1898,23 @@ pub(super) fn return_cleanup(
     target: u32,
     profile: &Profile,
     image: &Image<'_>,
+    slots: &Slots,
 ) -> Option<u16> {
-    match exits(d, target, profile, image)? {
+    match exits(d, target, profile, image, slots)? {
         Exits::Returns(bytes) => Some(bytes),
         Exits::Never => Some(0),
         Exits::Elsewhere => None,
     }
 }
 
-fn leaves_elsewhere(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> bool {
-    matches!(exits(d, target, profile, image), Some(Exits::Elsewhere))
+fn leaves_elsewhere(
+    d: &Discovery,
+    target: u32,
+    profile: &Profile,
+    image: &Image<'_>,
+    slots: &Slots,
+) -> bool {
+    matches!(exits(d, target, profile, image, slots), Some(Exits::Elsewhere))
 }
 
 /// How control leaves a callee that has no validated frame.
@@ -1841,8 +1928,8 @@ enum Exits {
     Elsewhere,
 }
 
-fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<Exits> {
-    exits_walk(d, target, profile, image, false, |_| true)
+fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>, slots: &Slots) -> Option<Exits> {
+    exits_walk(d, target, profile, image, slots, false, |_| true)
 }
 
 fn exits_walk(
@@ -1850,6 +1937,7 @@ fn exits_walk(
     target: u32,
     profile: &Profile,
     image: &Image<'_>,
+    slots: &Slots,
     require_closed: bool,
     mut visit: impl FnMut(&iced_x86::Instruction) -> bool,
 ) -> Option<Exits> {
@@ -1864,6 +1952,13 @@ fn exits_walk(
             continue;
         }
         budget = budget.checked_sub(1)?;
+        if let Some(sig) = entry_at(slots, pc) {
+            let n = sig.cleanup() as u16;
+            if *result.get_or_insert(n) != n {
+                return None;
+            }
+            continue;
+        }
         let decoded;
         let i = match d.code.get(&pc) {
             Some(i) => i,

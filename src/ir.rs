@@ -11,6 +11,7 @@ mod concepts;
 mod contracts;
 mod homes;
 pub use contracts::{Conflict, Nominal};
+pub(crate) use contracts::observed_inputs;
 mod counter;
 mod division;
 mod emit;

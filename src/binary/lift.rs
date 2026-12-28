@@ -62,6 +62,7 @@ pub(super) struct Abi {
     extra_inputs: Option<u64>,
     pub outputs: [bool; 7],
     pub(super) changed: [bool; 7],
+    pub(super) xmm0_result: bool,
     cleanup: Option<u16>,
     direction: Direction,
     depth: usize,
@@ -103,6 +104,8 @@ pub(super) struct Context<'a> {
     pub site_cleanups: BTreeMap<u32, u16>,
     pub loop_members: Option<BTreeSet<u32>>,
     pub slots: Option<&'a super::externals::Slots>,
+    external_sites: BTreeSet<u32>,
+    pub external_failure: Option<(u32, &'static str)>,
     profile: &'a Profile,
     pub private_entry: bool,
     pub private_code: BTreeMap<u32, u32>,
@@ -230,6 +233,8 @@ impl<'a> Context<'a> {
             site_cleanups: BTreeMap::new(),
             loop_members: None,
             slots: None,
+            external_sites: BTreeSet::new(),
+            external_failure: None,
             profile,
             private_entry: false,
             private_code: BTreeMap::new(),
@@ -295,11 +300,47 @@ impl<'a> Context<'a> {
         self.callees.get(&target).map_or(0, |abi| abi.xmm_outputs)
     }
 
-    /// Declared imports return only EAX. Their other state stays unknown.
-    pub fn is_import(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> bool {
-        self.fetch(code, pc)
-            .and_then(|i| import_slot(&i, code))
-            .is_some_and(|slot| self.slots.is_some_and(|s| s.contains_key(&slot)))
+    fn external_entry(&self, target: u32) -> Option<&'a super::externals::Signature> {
+        super::externals::entry_at(self.slots?, target)
+    }
+
+    fn external_call(
+        &self,
+        i: &Instruction,
+        code: &BTreeMap<u32, Instruction>,
+    ) -> Option<(u32, &'a super::externals::Signature)> {
+        if i.code() == Code::Call_rel32_32 {
+            let target = i.near_branch32();
+            if let Some(sig) = self.external_entry(target) {
+                return Some((target, sig));
+            }
+        }
+        let slot = import_slot(i, code)?;
+        let sig = self.slots?.get(&slot).filter(|sig| sig.entry.is_none())?;
+        Some((slot, sig))
+    }
+
+    /// Declared external calls return only EAX.
+    pub fn is_external(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> bool {
+        self.external_sites.contains(&pc)
+            || self.external_entry(pc).is_some()
+            || self.fetch(code, pc).is_some_and(|i| {
+                self.external_call(&i, code).is_some()
+                    || direct_branch(&i) && self.external_entry(i.near_branch32()).is_some()
+            })
+    }
+
+    fn external_boundary(&mut self, pc: u32, target: u32, sig: &super::externals::Signature) -> Result<()> {
+        self.external_sites.insert(pc);
+        if sig.clean && sig.uses_memory() {
+            return self.refuse_external(target, "calls an external with memory effects");
+        }
+        Ok(())
+    }
+
+    fn refuse_external<T>(&mut self, target: u32, why: &'static str) -> Result<T> {
+        self.external_failure = Some((target, why));
+        Err(why)
     }
 
     /// Lanes that the instruction at `pc` needed and could not find.
@@ -347,6 +388,9 @@ impl<'a> Context<'a> {
 
     /// Argument bytes that a direct callee removes.
     pub(super) fn known_cleanup(&self, pc: u32, target: u32) -> Option<u16> {
+        if let Some(sig) = self.external_entry(target) {
+            return Some(sig.cleanup() as u16);
+        }
         if self.is_open(target) {
             return None;
         }
@@ -368,6 +412,7 @@ impl<'a> Context<'a> {
             state.direction
         };
         self.saw_return = true;
+        self.abi.xmm0_result |= state.xmm[0][0].is_some_and(|word| word != Value::Slot(INPUTS.len()));
         self.abi.compared |= !state.fp.native;
         let mut values = Vec::new();
         for (i, reg) in RESULTS.into_iter().enumerate() {
@@ -848,12 +893,13 @@ struct State {
 // Chase only plain, same-width direct jumps. If both sides converge we
 // can continue on the fallthrough path after validating the condition.
 // Keep the original instructions on that path for budget and cycle checks.
-fn jump_destination(code: &BTreeMap<u32, Instruction>, mut pc: u32) -> u32 {
+fn jump_destination(code: &BTreeMap<u32, Instruction>, mut pc: u32, cx: &Context<'_>) -> u32 {
     for _ in 0..16 {
         let Some(i) = code.get(&pc) else {
             break;
         };
-        if i.ip32() != pc
+        if cx.external_entry(pc).is_some()
+            || i.ip32() != pc
             || i.code_size() != CodeSize::Code32
             || !i.is_jmp_short_or_near()
             || !direct_branch(i)
@@ -1015,6 +1061,9 @@ impl State {
             cx.pc = pc;
             cx.abi.fp_peak = cx.abi.fp_peak.max(b.state.fp_peak);
             cx.lost = b.state.missing();
+            if let Some(sig) = cx.external_entry(pc) {
+                break b.external_tail(pc, pc, sig, cx)?;
+            }
             if let Some(region) = b.state.region {
                 if region.is_header(pc) && path.contains(&pc) {
                     break region.resume(b.state, pc)?;
@@ -1124,7 +1173,7 @@ impl State {
                     return Err("callee cleanup conflicts with cdecl");
                 }
                 if let Some(helper) = b.state.followed {
-                    pc = float_call::leave(&mut b, helper, cleanup, code, &mut path)?;
+                    pc = float_call::leave(&mut b, helper, cleanup, code, &mut path, cx)?;
                     pushed = 0;
                     continue;
                 }
@@ -1160,6 +1209,25 @@ impl State {
                 // EAX already holds the complete word. Its known condition
                 // bits do not describe whatever the callee returns.
                 b.state.status_ax = None;
+                let external = match cx.external_call(i, code) {
+                    Some(call) => Some(call),
+                    None if i.code() == Code::Call_rm32 => b.indirect_external(i, cx)?,
+                    None => None,
+                };
+                if let Some((target, sig)) = external {
+                    cx.external_boundary(pc, target, sig)?;
+                    let (sp, _) = b.push_continuation(i);
+                    let arguments = b.external_arguments(sig, sp, pc)?;
+                    if sig.cleanup() != 0 {
+                        b.state.regs[4] = b.bin(B::Add, sp, sig.cleanup().into());
+                    }
+                    let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
+                    break Exit::Call {
+                        target: target.into(),
+                        arguments,
+                        next: Box::new(next),
+                    };
+                }
                 if float_call::inline(&mut b, i, code, cx) {
                     pushed = 0;
                     pc = i.next_ip32();
@@ -1175,51 +1243,13 @@ impl State {
                     let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
                     break arms.join(next);
                 }
-                if let Some(slot) = import_slot(i, code)
-                    && let Some(sig) = cx.slots.and_then(|slots| slots.get(&slot))
-                {
-                    b.state.fp.balanced()?;
-                    if b.state.direction != Direction::Forward {
-                        return Err("external call requires forward direction");
-                    }
-                    let (sp, _) = b.push_continuation(i);
-                    let mut arguments = Vec::new();
-                    for n in 0..sig.registers() {
-                        if b.state.volatile & (2 << n) != 0 {
-                            return Err("unavailable register input after external call");
-                        }
-                        arguments.push(b.state.regs[1 + n]);
-                    }
-                    for n in 0..sig.argc() - sig.registers() {
-                        let address = b.bin(B::Add, sp, (4 * n as u32).into());
-                        arguments.push(b.emit(Op::Load {
-                            address,
-                            ty: Type::U32,
-                        }));
-                    }
-                    if sig.cleanup() != 0 {
-                        b.state.regs[4] = b.bin(B::Add, sp, sig.cleanup().into());
-                    }
-                    b.state.flags = None;
-                    b.state.clobber(pc);
-                    b.state.fp.comparison = None;
-                    b.state.volatile = 6;
-                    b.state.regs[0] = Value::Slot(b.state.next);
-                    b.state.next += 1;
-                    let next = b.state.continuation(code, i.next_ip32(), path, depth, cx)?;
-                    break Exit::Call {
-                        target: slot.into(),
-                        arguments,
-                        next: Box::new(next),
-                    };
-                }
                 let thunk = if cx.indirect
                     && i.code() == Code::Call_rel32_32
                     && cx
                         .callee(i.near_branch32())
                         .is_none_or(|abi| abi.cleanup.is_none())
                 {
-                    thunk::forwarder(code, i.near_branch32())
+                    thunk::forwarder(code, i.near_branch32(), cx)
                 } else {
                     None
                 };
@@ -1494,7 +1524,7 @@ impl State {
                     _ => b.condition(i.condition_code())?,
                 };
                 if cx.profile.analysis.branch_joins
-                    && jump_destination(code, pc) == jump_destination(code, i.next_ip32())
+                    && jump_destination(code, pc, cx) == jump_destination(code, i.next_ip32(), cx)
                 {
                     pc = i.next_ip32();
                     continue;
@@ -1529,6 +1559,9 @@ impl State {
                 };
             }
             if i.code() == Code::Jmp_rm32 {
+                if let Some((target, sig)) = b.indirect_external(i, cx)? {
+                    break b.external_tail(pc, target, sig, cx)?;
+                }
                 if cx.profile.analysis.jump_tables
                     && let Some(cases) = b.indexed_targets(i, &path, cx)
                 {
@@ -1717,6 +1750,126 @@ struct Builder {
 }
 
 impl Builder {
+    fn external_tail(
+        &mut self,
+        pc: u32,
+        target: u32,
+        sig: &super::externals::Signature,
+        cx: &mut Context<'_>,
+    ) -> Result<Exit> {
+        cx.external_boundary(pc, target, sig)?;
+        // A tail transfer keeps the caller's return address in place.
+        let sp = self.bin(B::Add, self.state.regs[4], 4u32.into());
+        let arguments = self.external_arguments(sig, sp, pc)?;
+        if cx.profile.target.result == profile::ResultRegisters::EaxEdx {
+            return Err("unavailable EDX result after external call");
+        }
+        let fp = self.state.fp.results(cx.fp_contract.1)?;
+        let exit = cx.finish(self.state, Some(sig.cleanup() as u16), fp)?;
+        Ok(Exit::Call {
+            target: target.into(),
+            arguments,
+            next: Box::new(Block { ops: vec![], exit }),
+        })
+    }
+
+    fn indirect_external<'a>(
+        &self,
+        i: &Instruction,
+        cx: &mut Context<'a>,
+    ) -> Result<Option<(u32, &'a super::externals::Signature)>> {
+        if cx.slots.is_none_or(BTreeMap::is_empty) {
+            return Ok(None);
+        }
+        let cell = match i.op0_kind() {
+            OpKind::Register => {
+                match self.state.regs[index(i.op0_register())?] {
+                    Value::Literal(Type::U32, target) => {
+                        let target = target as u32;
+                        return Ok(cx.external_entry(target).map(|sig| (target, sig)));
+                    }
+                    Value::Slot(slot) => {
+                        let defs = self.ops.iter().filter(|op| op.produces_value());
+                        match self.state.next.checked_sub(slot + 1).and_then(|n| defs.rev().nth(n)) {
+                            Some(Op::Load { address: Value::Literal(Type::U32, address), ty: Type::U32 }) => *address as u32,
+                            _ => return Ok(None),
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            OpKind::Memory if i.memory_base() == Register::None
+                && i.memory_index() == Register::None && i.memory_displ_size() == 4 =>
+            {
+                i.memory_displacement32()
+            }
+            _ => return Ok(None),
+        };
+        let overlap = cell.saturating_sub(3)..=cell.saturating_add(3);
+        if cx.slots.is_some_and(|slots| {
+            slots.range(overlap.clone()).any(|(_, sig)| sig.entry.is_none())
+        }) {
+            return Ok(None);
+        }
+        let Some((target, section)) = cx.image.and_then(|image| {
+            let section = image.section(cell)?;
+            let offset = (cell - section.base) as usize;
+            let bytes = section.bytes.get(offset..offset + 4)?.try_into().ok()?;
+            Some((u32::from_le_bytes(bytes), section))
+        }) else {
+            return Ok(None);
+        };
+        let Some(sig) = cx.external_entry(target) else {
+            return Ok(None);
+        };
+        let fixed = !section.writable && cx.image.is_some_and(|image| {
+            image.imports().is_ok_and(|slots| {
+                slots.range(overlap).next().is_none()
+            })
+        });
+        if !fixed {
+            return cx.refuse_external(target, "cannot prove indirect target of declared external");
+        }
+        Ok(Some((target, sig)))
+    }
+
+    /// Arguments start at `sp`, immediately above the return address.
+    fn external_arguments(
+        &mut self,
+        sig: &super::externals::Signature,
+        sp: Value,
+        pc: u32,
+    ) -> Result<Vec<Value>> {
+        self.state.fp.balanced()?;
+        if self.state.direction != Direction::Forward {
+            return Err("external call requires forward direction");
+        }
+        let mut arguments = Vec::with_capacity(sig.argc());
+        for n in 0..sig.registers() {
+            if self.state.volatile & (2 << n) != 0 {
+                return Err("unavailable register input after external call");
+            }
+            arguments.push(self.state.regs[1 + n]);
+        }
+        for n in 0..sig.argc() - sig.registers() {
+            let address = self.bin(B::Add, sp, (4 * n as u32).into());
+            arguments.push(self.emit(Op::Load {
+                address,
+                ty: Type::U32,
+            }));
+        }
+        self.state.flags = None;
+        self.state.status_ax = None;
+        self.state.clobber(pc);
+        self.state.fp.comparison = None;
+        self.state.fp.native = false;
+        self.state.fp_call = pc;
+        self.state.volatile = 6;
+        self.state.regs[0] = Value::Slot(self.state.next);
+        self.state.next += 1;
+        Ok(arguments)
+    }
+
     fn push_continuation(&mut self, i: &Instruction) -> (Value, Value) {
         let sp = self.state.regs[4];
         let address = self.bin(B::Sub, sp, 4u32.into());

@@ -236,12 +236,13 @@ impl super::Binding {
             &text,
         )?;
         let externals = optional("externals.toml")?;
-        let imports = match externals.is_empty() {
-            true => Vec::new(),
-            false => crate::binary::Externals::from_toml(&externals)?.fixed(),
+        let declared = match externals.is_empty() {
+            true => crate::binary::Externals::default(),
+            false => crate::binary::Externals::from_toml(&externals)?,
         };
-        if !imports.is_empty() {
-            // The imports are the methods of one object that the caller supplies.
+        let callable = || declared.fixed().filter(|(_, sig)| !sig.uses_memory());
+        if callable().next().is_some() {
+            // External calls are methods of one object that the caller supplies.
             let (owner, at) = (super::methods::IMPORTS_OWNER, super::methods::IMPORTS);
             let note = "externals.toml";
             arrays.owners += &format!(
@@ -271,18 +272,26 @@ impl super::Binding {
         )?;
         let globals = globals(&(text + &arrays.globals))?;
         let mut methods = super::methods::from_tsv(&read("methods.tsv")?)?;
-        for (n, (_, name, arguments)) in imports.iter().enumerate() {
+        let mut imports = BTreeMap::new();
+        let mut external_entries = BTreeMap::new();
+        for (n, (address, sig)) in callable().enumerate() {
+            let n = n as u32;
             let method = super::methods::Method {
                 owner: super::methods::IMPORTS_OWNER.into(),
-                name: name.clone(),
-                arguments: *arguments,
+                name: sig.name.clone(),
+                arguments: sig.argc() as u32,
                 result: Some("u32".into()),
                 parameters: Vec::new(),
             };
             if methods
-                .insert((n as u32, method.owner.clone()), method)
+                .insert((n, method.owner.clone()), method)
                 .is_some() {
                 return Err(format!("methods.tsv has slot {n}, which an import needs"));
+            }
+            if sig.entry.is_some() {
+                external_entries.insert(address, n);
+            } else {
+                imports.insert(address, n);
             }
         }
         for (n, t) in dispatch.iter().enumerate() {
@@ -342,9 +351,8 @@ impl super::Binding {
                 &optional("bundles.tsv")?,
             )?,
             enums: super::states::from_tsv(&optional("enums.tsv")?)?,
-            imports: (imports.iter().enumerate())
-                .map(|(n, (slot, ..))| (*slot, n as u32))
-                .collect(),
+            imports,
+            external_entries,
             externals,
             modules: optional("modules.tsv")?,
             all: false,

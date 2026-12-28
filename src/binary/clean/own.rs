@@ -11,7 +11,9 @@ use super::locals::Local;
 use super::states::Enums;
 use super::surface::{bare, ident, number, path_name, place_key};
 use crate::binary::methods::held::{ANSWER, TABLES_OWNER, Table as Dispatch};
-use crate::binary::methods::{BASE, CALL, Declared, IMPORTS};
+use crate::binary::methods::{
+    BASE, CALL, Declared, IMPORT_CALL, IMPORT_RESULT, IMPORT_STRIDE, IMPORTS, IMPORTS_OWNER,
+};
 use crate::owners::{Kind, Table};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
@@ -1464,17 +1466,22 @@ impl<'a> Walk<'a> {
 
     /// The same for an object at a fixed address that is only its methods.
     fn global_method(&self, sum: &Sum) -> Option<(Pointer, u32, u32)> {
-        let split = |rest: u32| (rest >> 4, rest & 15);
         if !sum.terms.is_empty() {
             return None;
         }
         let at = sum.constant.checked_sub(BASE)?;
         let traits = |g: &&Global| self.tables.traits.contains(&g.rust_type);
         self.tables.globals.iter().filter(traits).find_map(|g| {
-            let (slot, n) = split(at.checked_sub(g.address)?);
+            let (stride, call, result) = if g.rust_type == IMPORTS_OWNER {
+                (IMPORT_STRIDE, IMPORT_CALL, IMPORT_RESULT)
+            } else {
+                (16, CALL, 15)
+            };
+            let rest = at.checked_sub(g.address)?;
+            let (slot, n) = (rest / stride, rest % stride);
             let m = self.tables.methods.get(&(slot, g.rust_type.clone()))?;
             // The next object can be closer than one slot.
-            if m.owner != g.rust_type || n >= m.arguments && n != 15 && n != CALL {
+            if m.owner != g.rust_type || n >= m.arguments && n != result && n != call {
                 return None;
             }
             let (owner, field) = (ident(&snake(&g.owner)), ident(&g.field));
@@ -1487,6 +1494,16 @@ impl<'a> Walk<'a> {
             };
             Some((pointer, slot, n))
         })
+    }
+
+    fn method_result(&self, sum: &Sum) -> Option<(Pointer, u32)> {
+        let (p, slot, word) = self.method(sum)?;
+        let result = if p.to.owner() == IMPORTS_OWNER {
+            IMPORT_RESULT
+        } else {
+            15
+        };
+        (word == result).then_some((p, slot))
     }
 
     /// The address and width of `memory.read(..)?`.
@@ -1667,7 +1684,7 @@ impl<'a> Walk<'a> {
                 self.vars.entry(name.into()).or_default().function = Some(false);
                 return Vec::new();
             }
-            if let Some((p, slot, 15)) = self.method(&sum) {
+            if let Some((p, slot)) = self.method_result(&sum) {
                 let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
                 if let Some(result) = self.returned.take() {
                     // The word that the import just returned.
@@ -2561,7 +2578,7 @@ impl<'a> Walk<'a> {
                                 // Nobody reads what the function in a field returned, or
                                 // the call says by an index which function it is.
                                 let answer = matches!(self.marked(&sum), Some((ANSWER, _)));
-                                if let Some((p, slot, 15)) = self.method(&sum) {
+                                if let Some((p, slot)) = self.method_result(&sum) {
                                     out.extend(self.unread(&p, slot));
                                 } else if !(answer && self.returned.take().is_some()
                                     || self.in_table(&sum, width)
@@ -2818,7 +2835,12 @@ impl<'a> Walk<'a> {
         }
         if let Some((p, slot, n)) = self.method(&sum) {
             let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
-            if n == CALL {
+            let call_word = if m.owner == IMPORTS_OWNER {
+                IMPORT_CALL
+            } else {
+                CALL
+            };
+            if n == call_word {
                 // An import: every argument is written, and this makes the call.
                 let call = self.virtual_call(&p, m, slot);
                 self.returned = None;
