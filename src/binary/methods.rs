@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 pub(super) const STACK: usize = 4;
 
 /// A method becomes accesses at `object + BASE + slot * 16`: one write per
-/// argument, then a read of the result. No guest object reaches this far.
+/// argument, then a read of the result. A method that takes nothing has the
+/// read in any case, or no trace of the call would be left. No guest object
+/// reaches this far.
 pub const BASE: u32 = 0xf000_0000;
 /// Stands for a register that the callee leaves undefined.
 pub const CLOBBERED: u32 = 0xc10b_be5d;
@@ -334,6 +336,7 @@ fn copy(
             Value::Slot(next.wrapping_sub(1))
         };
         let at = |n: u32| Value::from(BASE + slot * 16 + n);
+        let bare = words.is_empty();
         for (n, word) in words.into_iter().enumerate() {
             let address = emit(Op::Binary(Binary::Add, object, at(n as u32)), &mut out);
             emit(
@@ -354,15 +357,18 @@ fn copy(
                 &mut out,
             );
         }
-        if result {
+        if result || bare {
             let address = emit(Op::Binary(Binary::Add, object, at(15)), &mut out);
-            returned[0] = emit(
+            let value = emit(
                 Op::Load {
                     address,
                     ty: Type::U32,
                 },
                 &mut out,
             );
+            if result {
+                returned[0] = value;
+            }
         }
         for (name, to) in ["ebx", "ebp", "esi", "edi"].iter().zip(3..) {
             let from = INPUTS.iter().position(|n| n == name).unwrap();

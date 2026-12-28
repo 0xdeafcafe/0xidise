@@ -559,3 +559,86 @@ fn an_object_with_known_tables_calls_its_own_functions() {
     assert!(why.contains("does not have 000010c0"), "{why}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+// Asks its object, keeps the answer and closes it, at 0x10a0.
+const ASK: &[u8] = &[
+    0x56, // push esi
+    0x8b, 0xf1, // mov esi,ecx
+    0xff, 0x76, 4, // push [esi+4]
+    0x8b, 0x06, // mov eax,[esi]
+    0xff, 0x50, 4, // call [eax+4]
+    0x89, 0x46, 4, // mov [esi+4],eax
+    0x8b, 0x16, // mov edx,[esi]
+    0x8b, 0xce, // mov ecx,esi
+    0xff, 0x52, 8, // call [edx+8]
+    0x33, 0xc0, // xor eax,eax
+    0x5e, // pop esi
+    0xc3,
+];
+// Does that with the object at a fixed address, at 0x10d0.
+const ASK_FIXED: &[u8] = &[
+    0xb9, 0, 0, 0x46, 0, // mov ecx,460000
+    0xe8, 0xc6, 0xff, 0xff, 0xff, // call 10a0
+    0x33, 0xc0, // xor eax,eax
+    0xc3,
+];
+
+/// An object with fields and functions of its own is a struct that holds its
+/// virtual methods, wherever it is.
+#[test]
+fn a_struct_with_virtual_methods_calls_them_through_a_field() {
+    let image = image(&[(0xa0, ASK), (0xd0, ASK_FIXED)]);
+    let files = [
+        (
+            "globals.tsv",
+            "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t12\tHouse\tdoor\tscalar\t\t\tDoor\tt\n",
+        ),
+        (
+            "owners.tsv",
+            "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity\nDoor\tdoor\t12\ta\tb\tt\t\t\n",
+        ),
+        (
+            "fields.tsv",
+            "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam\nDoor\tstate\t4\t4\tu32\t\tt\t\t\nDoor\tkey\t8\t4\tu32\t\tt\t\t\n",
+        ),
+        (
+            "methods.tsv",
+            "owner\tslot\tname\targuments\tresult\tparameters\nDoor\t4\tcheck\t1\tu32\t\nDoor\t8\tclose\t0\t\t\n",
+        ),
+        ("params.tsv", "entry\tinput\ttype\n000010a0\tecx\tDoor\n"),
+    ];
+    let places = "entry\tfile\towner\tname\n000010a0\thouse/door\tDoor\task\n";
+    let dir = std::env::temp_dir().join(format!("oxidise-struct-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    for placed in [false, true] {
+        if placed {
+            std::fs::write(dir.join("places.tsv"), places).unwrap();
+        }
+        let binding = Binding::load(&dir).unwrap();
+        let entries = [0x10a0, 0x10d0].into();
+        let names = BTreeMap::new();
+        let export = clean(&image, &entries, &profile(), None, &names, Some(&binding)).unwrap();
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        assert_eq!(export.functions.len(), 2);
+        let sources = export.functions.iter().map(|f| f.source.as_str());
+        let sources = sources.collect::<String>().replace(char::is_whitespace, "");
+        assert!(sources.contains(".methods.check("), "{sources}");
+        assert!(sources.contains(".methods.close();"), "{sources}");
+        assert_eq!(sources.contains("implDoor{"), placed, "{sources}");
+
+        let text = compared(&export, if placed { "struct-placed" } else { "struct" });
+        let compared: Vec<_> = text
+            .lines()
+            .filter(|l| l.contains("\toriginal left"))
+            .collect();
+        assert_eq!(compared.len(), 2, "{text}");
+        for line in compared {
+            let (same, total) = line.split('\t').nth(1).unwrap().split_once('/').unwrap();
+            assert!(same == total && total != "0", "{text}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

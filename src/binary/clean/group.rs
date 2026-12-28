@@ -46,15 +46,21 @@ pub(super) fn reasons(
     }
     let tables = own::Tables {
         stubs,
-        ..tables(binding, closed)
+        ..tables(binding, closed)?
     };
     let mut out = own::reasons(&tables, &symbols, &mut functions);
     out.retain(|id, _| !tables.stubs.contains(id));
     Ok(out)
 }
 
-fn tables<'a>(binding: &'a Binding, closed: &'a Closed) -> own::Tables<'a> {
-    own::Tables {
+pub(super) fn tables<'a>(
+    binding: &'a Binding,
+    closed: &'a Closed,
+) -> Result<own::Tables<'a>, String> {
+    let (split, traits) = own::split(binding)?;
+    Ok(own::Tables {
+        split,
+        traits,
         closed,
         owners: &binding.owners,
         globals: &binding.globals,
@@ -67,7 +73,7 @@ fn tables<'a>(binding: &'a Binding, closed: &'a Closed) -> own::Tables<'a> {
         constants: &binding.constants,
         parents: &binding.parents,
         stubs: BTreeSet::new(),
-    }
+    })
 }
 
 /// `sources` holds the lifted function of each entry, `homes` its module and
@@ -95,7 +101,7 @@ pub(super) fn group(
     }
     let mut functions = raw.clone();
     functions.values_mut().for_each(flow::simplify);
-    let tables = tables(binding, closed);
+    let tables = tables(binding, closed)?;
     let (known, bound) = own::group(&tables, &symbols, &mut functions);
     let mut good = BTreeMap::new();
     for (id, result) in bound {
@@ -169,6 +175,13 @@ pub(super) fn group(
     let mut tree = binding.tree.clone();
     for v in &mut tree.views {
         v.fields.retain(|(_, owner)| roots.contains(owner));
+    }
+    // The trait of an owner is named after it, and goes to the same file.
+    for ty in &tables.split {
+        if let Some((name, file)) = tree.types.get(ty).cloned() {
+            let new = (own::interface(&name), file);
+            tree.types.entry(own::interface(ty)).or_insert(new);
+        }
     }
     let tree = Some(&tree).filter(|t| !t.is_empty());
     let shared = match tree {

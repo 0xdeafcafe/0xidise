@@ -22,6 +22,19 @@ pub fn selected<T>(table: u32, index: &T) {
     let index = unsafe { std::mem::transmute_copy(index) };
     SELECTS.with(|s| s.borrow_mut().push((table, index)));
 }
+thread_local! {
+    /// The typed code used a result that was not made up.
+    static BEYOND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// The current answer. What answers lead to ends somewhere, and a case that
+/// goes further is left out.
+fn one<T>(answers: &[T], now: usize) -> &T {
+    answers.get(now).unwrap_or_else(|| {
+        BEYOND.with(|b| b.set(true));
+        std::panic::resume_unwind(Box::new(()))
+    })
+}
+fn ended() -> Verdict { if BEYOND.with(|b| b.get()) { Verdict::Skip } else { Verdict::Panic } }
 /// Published text has no marks, so it does not say what it selects.
 fn marked() -> bool { std::env::var_os("REPLAY_PLAIN").is_none() }
 /// The object at an address. One of another type can start there too.
@@ -53,6 +66,9 @@ const LOW: u32 = 0x450000;
 const LOW_SIZE: u32 = 0xc0000;
 const HEAP: u32 = 0x1000_0000;
 const HEAP_SIZE: u32 = 0x0080_0000;
+/// How far the marks of the methods of one object in the heap reach. Nothing
+/// else may start there, or a call could be on either.
+const REACH: u32 = 0;
 const MARK: u32 = 0xf000_0000;
 /// Where the object for the imports stands above the mark, the word of a
 /// method that makes the call, and what the list of calls has for it.
@@ -123,8 +139,8 @@ pub struct Mem {
     writes: Vec<(u32, u32)>,
     /// Each virtual object: address and which of its answers is current.
     objects: Vec<(u32, u32)>,
-    /// Each method of one: object, place, kind (1 a pointer, 2 a number), answers, size of one.
-    methods: Vec<(u32, u32, u32, u32, u32)>,
+    /// Each method of one: object, place, kind (1 a pointer, 2 a number), answers, size of one, arguments.
+    methods: Vec<(u32, u32, u32, u32, u32, u32)>,
     calls: Vec<(u32, u32)>,
     /// The arguments of the import being called, mixed, and its answer.
     importing: u32,
@@ -170,7 +186,7 @@ impl Mem {
     }
     fn take(&mut self, size: u32) -> u32 {
         let at = self.next;
-        self.next += (size + 63) & !15;
+        self.next += (size + REACH + 63) & !15;
         assert!(self.next < HEAP + HEAP_SIZE);
         at
     }
@@ -218,13 +234,15 @@ impl Mem {
         self.link(id, LOW);
         self.objects.push((id, 0));
     }
-    fn method(&mut self, id: u32, place: u32, kind: u32, answers: u32, size: u32) {
-        self.methods.push((id, place, kind, answers, size));
+    fn method(&mut self, id: u32, place: u32, kind: u32, answers: u32, size: u32, arguments: u32) {
+        self.methods.push((id, place, kind, answers, size, arguments));
     }
-    fn answers<T: Layout>(&mut self, id: u32, place: u32, answers: &[T]) {
-        let at = self.take(T::SIZE * answers.len() as u32);
-        for (n, x) in answers.iter().enumerate() { x.store(self, at + T::SIZE * n as u32); }
-        self.method(id, place, 1, at, T::SIZE);
+    fn answers<T: Layout>(&mut self, id: u32, place: u32, answers: &[T], arguments: u32) {
+        // Each can have methods itself.
+        let size = if REACH == 0 { T::SIZE } else { (T::SIZE + REACH + 15) & !15 };
+        let at = self.take(size * answers.len() as u32);
+        for (n, x) in answers.iter().enumerate() { x.store(self, at + size * n as u32); }
+        self.method(id, place, 1, at, size, arguments);
     }
 }
 
@@ -236,7 +254,7 @@ impl Memory for Mem {
                 return if rest & 15 == 15 { Ok(self.imported) } else { Err(()) };
             }
             for n in 0..self.methods.len() {
-                let (id, place, kind, answers, size) = self.methods[n];
+                let (id, place, kind, answers, size, arguments) = self.methods[n];
                 if (at - MARK).checked_sub(id + place) != Some(15) { continue; }
                 let now = self.objects.iter().find(|o| o.0 == id).map_or(0, |o| o.1);
                 return match kind {
@@ -246,7 +264,11 @@ impl Memory for Mem {
                         self.calls.push((id + place + 15, MADE));
                         Ok(value)
                     }
-                    _ => Err(()),
+                    // Without an argument this is all there is of the call.
+                    _ => {
+                        if arguments == 0 { self.calls.push((id + place + 15, MADE)); }
+                        Ok(0)
+                    }
                 };
             }
             return Err(());
@@ -275,9 +297,9 @@ impl Memory for Mem {
                 return Ok(());
             }
             for n in 0..self.methods.len() {
-                let (id, place, ..) = self.methods[n];
+                let (id, place, .., arguments) = self.methods[n];
                 let Some(word) = (at - MARK).checked_sub(id + place) else { continue };
-                if word >= CALL { continue; }
+                if word >= arguments { continue; }
                 if word == 0 {
                     for o in self.objects.iter_mut().filter(|o| o.0 == id) { o.1 = value & 3; }
                 }
@@ -300,7 +322,7 @@ impl Memory for Mem {
 /// Draws the values of a case. Each value takes one entry of `tape`, so a kept
 /// tape gives the same case again, and changing an entry changes one value.
 /// Small words come mostly from `pool`, so that indices agree.
-pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32, passed: Vec<usize> }
+pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32, passed: Vec<usize>, depth: u32 }
 
 fn step(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -312,7 +334,7 @@ fn pick(state: &mut u64, n: usize) -> usize { (step(state) >> 32) as usize % n }
 
 impl Rng {
     fn new(tape: Vec<u64>, fresh: u64) -> Self {
-        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0, passed: Vec::new() };
+        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0, passed: Vec::new(), depth: 0 };
         r.value();
         r.pool = [r.next() % 8, r.next() % 8];
         r
@@ -349,6 +371,15 @@ impl Rng {
         let from = r.at;
         draw(&mut r);
         r.at - from
+    }
+    /// The answers of a method. They can have methods that lead back here, so
+    /// those of the second round have none.
+    fn few<T: Layout>(&mut self) -> Vec<T> {
+        if self.quiet || self.depth == 2 { return Vec::new(); }
+        self.depth += 1;
+        let all = (0..4).map(|_| T::random(self)).collect();
+        self.depth -= 1;
+        all
     }
     fn next(&mut self) -> u32 { (step(&mut self.state) >> 32) as u32 }
     /// A kind of payload: half of the time the one that fits the tag's group.

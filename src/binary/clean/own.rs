@@ -7,7 +7,7 @@ use super::bind::{Global, Parent};
 use super::closed::{Closed, LENT};
 use super::flow::{leaves, text};
 use super::surface::{bare, ident, number, path_name, place_key};
-use crate::binary::methods::{BASE, CALL, Declared};
+use crate::binary::methods::{BASE, CALL, Declared, IMPORTS, IMPORTS_OWNER};
 use crate::owners::{Kind, Table};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
@@ -38,6 +38,64 @@ pub(super) struct Tables<'a> {
     pub closed: &'a Closed,
     /// Functions that were refused before. Their bodies say nothing.
     pub stubs: BTreeSet<u32>,
+    /// Owners with virtual methods that have fields or functions too. Each is
+    /// a struct that holds its methods as a trait object.
+    pub split: BTreeSet<String>,
+    /// Owners that are nothing but their virtual methods.
+    pub traits: BTreeSet<String>,
+}
+
+/// The field that holds the virtual methods, in place of the table's address.
+pub(super) const METHODS: &str = "methods";
+/// What the name of their trait ends with.
+pub(super) const INTERFACE: &str = "Methods";
+
+/// The trait with the virtual methods of an owner that is a struct.
+pub(super) fn interface(ty: &str) -> String {
+    format!("{ty}{INTERFACE}")
+}
+
+/// Which owners with virtual methods are structs, and which are only traits.
+pub(super) fn split(
+    binding: &super::Binding,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let (mut split, mut traits) = (BTreeSet::new(), BTreeSet::new());
+    let all: BTreeSet<&String> = binding.methods.values().map(|m| &m.owner).collect();
+    for ty in all {
+        // The word that holds the address of the table is no field.
+        let table = |f: &&crate::owners::Field| (f.offset, f.width) == (0, 4);
+        let owner = binding.owners.types.get(ty);
+        let fields = owner.map_or(&[][..], |o| &o.fields).iter();
+        let fields: Vec<_> = fields
+            .filter(|f| !table(f) && !f.name.starts_with("pad_"))
+            .collect();
+        let functions = binding.tree.places.values().any(|p| p.owner == *ty);
+        // These have a form of their own.
+        let other = ty == IMPORTS_OWNER
+            || binding.variants.contains_key(ty)
+            || binding.globals.iter().any(|g| g.owner == *ty);
+        if other || fields.is_empty() && !functions {
+            traits.insert(ty.clone());
+            continue;
+        }
+        let first = fields.iter().find(|f| f.offset < 4);
+        let why = if let Some(f) = first {
+            format!("its field `{}` is where the table's address is", f.name)
+        } else if fields.iter().any(|f| f.name == METHODS) {
+            format!("it has another field `{METHODS}`")
+        } else if binding.owners.types.contains_key(&interface(ty)) {
+            format!("{} is another type", interface(ty))
+        } else {
+            split.insert(ty.clone());
+            continue;
+        };
+        if functions {
+            return Err(format!("{ty} has functions and virtual methods, but {why}"));
+        }
+        // What uses its fields is refused.
+        traits.insert(ty.clone());
+    }
+    Ok((split, traits))
 }
 
 /// `constant + Σ factor * term`, modulo 2^32.
@@ -232,6 +290,22 @@ pub(super) fn element(ty: &str) -> Option<&str> {
     ty.strip_prefix('[')?.strip_suffix(']')
 }
 
+/// The element of a row that an offset leads to. Leaves the offset in it.
+fn element_at(path: &Expr, size: u32, at: &mut u32, terms: &mut Vec<(u32, Expr)>) -> Expr {
+    let (whole, part): (Vec<_>, Vec<_>) = std::mem::take(terms)
+        .into_iter()
+        .partition(|(n, _)| (*n as i32) % size as i32 == 0);
+    let whole: Vec<_> = whole
+        .into_iter()
+        .map(|(n, e)| ((n as i32 / size as i32) as u32, e))
+        .collect();
+    let first = (*at as i32).div_euclid(size as i32);
+    let i = index(first, &whole);
+    *at = (*at as i32).rem_euclid(size as i32) as u32;
+    *terms = part;
+    parse_quote!(#path[#i])
+}
+
 /// An element and all that follow it.
 fn from_here(path: &Expr) -> Expr {
     match path {
@@ -328,6 +402,9 @@ struct Value {
 }
 
 type Outcome<T> = Result<T, String>;
+
+/// What a sum starts from, and the constant and terms that are left.
+type Start = (Pointer, u32, Vec<(u32, Expr)>);
 
 fn size_of(owners: &Table, kind: &Kind) -> Option<u32> {
     Some(match kind {
@@ -506,7 +583,7 @@ impl<'a> Walk<'a> {
         if let Some(element) = element(&ty) {
             return To::Many(element.into());
         }
-        if self.tables.methods.values().any(|m| m.owner == ty) {
+        if self.tables.traits.contains(&ty) {
             To::Methods(ty)
         } else {
             To::One(ty)
@@ -655,8 +732,39 @@ impl<'a> Walk<'a> {
         Sum::term(self.expr(e.clone()))
     }
 
-    /// Where a sum starts, and what is left of it.
-    fn base(&mut self, sum: Sum) -> Outcome<(Pointer, u32, Vec<(u32, Expr)>)> {
+    /// Where a sum starts, and what is left of it. Notes what an address
+    /// without a known start says about others.
+    fn base(&mut self, sum: Sum) -> Outcome<Start> {
+        if let Some(start) = self.start(&sum)? {
+            return Ok(start);
+        }
+        let var = |t: &(u32, String, Expr)| (t.0 == 1).then(|| path_name(&t.2)).flatten();
+        let open: Vec<_> = sum
+            .terms
+            .iter()
+            .filter_map(|t| self.vars.get(&var(t)?)?.origin.clone())
+            .collect();
+        for (name, offset) in open {
+            let uses = self.next.open.entry((self.id, name)).or_default();
+            uses.insert((offset, 4, true));
+        }
+        let given = sum
+            .terms
+            .iter()
+            .find_map(|t| self.vars.get(&var(t)?)?.given);
+        if let Some(id) = given {
+            return Err(format!("follows the result of {id:08x}, which is refused"));
+        }
+        let terms: Vec<_> = sum.terms.iter().map(|t| t.1.as_str()).collect();
+        Err(format!(
+            "no typed base in {:#x} + {}",
+            sum.constant,
+            terms.join(" + ")
+        ))
+    }
+
+    /// The pointer or global that a sum starts from, if it has one.
+    fn start(&self, sum: &Sum) -> Outcome<Option<Start>> {
         let var = |t: &(u32, String, Expr)| (t.0 == 1).then(|| path_name(&t.2)).flatten();
         let found: Vec<_> = sum
             .terms
@@ -673,7 +781,7 @@ impl<'a> Walk<'a> {
                 .collect::<Vec<_>>()
         };
         match &found[..] {
-            [(i, p)] => Ok((p.clone(), sum.constant, rest(Some(*i)))),
+            [(i, p)] => Ok(Some((p.clone(), sum.constant, rest(Some(*i))))),
             [] => {
                 let at = |g: &&Global| {
                     sum.constant
@@ -681,28 +789,7 @@ impl<'a> Walk<'a> {
                         .is_some_and(|n| n < g.bytes)
                 };
                 let Some(g) = self.tables.globals.iter().find(at) else {
-                    let open: Vec<_> = sum
-                        .terms
-                        .iter()
-                        .filter_map(|t| self.vars.get(&var(t)?)?.origin.clone())
-                        .collect();
-                    for (name, offset) in open {
-                        let uses = self.next.open.entry((self.id, name)).or_default();
-                        uses.insert((offset, 4, true));
-                    }
-                    let given = sum
-                        .terms
-                        .iter()
-                        .find_map(|t| self.vars.get(&var(t)?)?.given);
-                    if let Some(id) = given {
-                        return Err(format!("follows the result of {id:08x}, which is refused"));
-                    }
-                    let terms: Vec<_> = sum.terms.iter().map(|t| t.1.as_str()).collect();
-                    return Err(format!(
-                        "no typed base in {:#x} + {}",
-                        sum.constant,
-                        terms.join(" + ")
-                    ));
+                    return Ok(None);
                 };
                 let root = snake(&g.owner);
                 let (owner, field) = (ident(&root), ident(&g.field));
@@ -717,7 +804,7 @@ impl<'a> Walk<'a> {
                     root,
                     held: (g.kind == "pointer").then(|| (g.owner.clone(), g.field.clone())),
                 };
-                Ok((pointer, sum.constant - g.address, rest(None)))
+                Ok(Some((pointer, sum.constant - g.address, rest(None))))
             }
             _ => Err("adds two pointers".into()),
         }
@@ -790,18 +877,7 @@ impl<'a> Walk<'a> {
                 Kind::Array(element, _) => {
                     let size = size_of(self.tables.owners, &element)
                         .ok_or_else(|| format!("no size for the elements of {}", text(&path)))?;
-                    let (whole, part): (Vec<_>, Vec<_>) = terms
-                        .into_iter()
-                        .partition(|(n, _)| (*n as i32) % size as i32 == 0);
-                    let whole: Vec<_> = whole
-                        .into_iter()
-                        .map(|(n, e)| ((n as i32 / size as i32) as u32, e))
-                        .collect();
-                    let first = (at as i32).div_euclid(size as i32);
-                    let i = index(first, &whole);
-                    at = (at as i32).rem_euclid(size as i32) as u32;
-                    terms = part;
-                    path = parse_quote!(#path[#i]);
+                    path = element_at(&path, size, &mut at, &mut terms);
                     kind = *element;
                 }
                 Kind::Owner(ty) => {
@@ -814,6 +890,12 @@ impl<'a> Walk<'a> {
                             held: from,
                             part: None,
                         });
+                    }
+                    if self.tables.traits.contains(&ty) {
+                        return Err(format!("{ty} is known only by its virtual methods"));
+                    }
+                    if at < 4 && self.tables.split.contains(&ty) {
+                        return Err(format!("uses the table of functions of {ty} as a word"));
                     }
                     let owner = self.tables.owners.types.get(&ty);
                     let owner = owner.ok_or_else(|| format!("{ty} has no table"))?;
@@ -932,21 +1014,135 @@ impl<'a> Walk<'a> {
             })
     }
 
-    /// `[object] + slot`, as [crate::binary::methods] marks it.
-    fn method(&mut self, sum: &Sum) -> Option<(Pointer, u32, u32)> {
-        let split = |rest: u32| (rest >> 4, rest & 15);
-        if let [(1, name, _)] = &sum.terms[..] {
-            let p = self.vars.get(name)?.pointer.clone()?;
-            let (slot, n) = split(sum.constant.checked_sub(BASE)?);
-            let methods = self.tables.methods;
-            return matches!(&p.to, To::Methods(o) if methods.contains_key(&(slot, o.clone())))
-                .then_some((p, slot, n));
+    /// The object that is a struct with virtual methods at exactly this
+    /// address, and its type. Learns nothing, so any sum can be tried.
+    fn object(&self, sum: &Sum) -> Option<(String, Pointer)> {
+        let split = &self.tables.split;
+        if split.is_empty() {
+            return None;
         }
+        let (p, mut at, mut terms) = self.start(sum).ok()??;
+        let leads = |t: &(u32, String, Expr)| {
+            self.vars.get(&t.1).is_some_and(|v| v.pointer.is_some())
+        };
+        if p.held.is_some() && !sum.terms.iter().any(leads) {
+            // The global is only a pointer to it.
+            return None;
+        }
+        let owners = self.tables.owners;
+        let mut kind = match &p.to {
+            To::One(ty) => {
+                if at == 0 && terms.is_empty() && split.contains(ty) {
+                    return Some((ty.clone(), p.clone()));
+                }
+                let kind = named(ty);
+                let beyond = |n: u32| !terms.is_empty() || at >= n;
+                let input = path_name(&p.path)
+                    .is_some_and(|name| self.signatures[&self.id].contains(&name));
+                if (p.held.is_some() || input) && size_of(owners, &kind).is_some_and(beyond) {
+                    // It leads to a row, which [Self::place] notes.
+                    return None;
+                }
+                kind
+            }
+            To::Many(ty) => Kind::Array(Box::new(named(ty)), u32::MAX),
+            To::Methods(_) | To::Functions => return None,
+        };
+        let mut path = p.path.clone();
+        loop {
+            match kind {
+                Kind::Array(element, _) => {
+                    if (at as i32) < 0 && terms.is_empty() {
+                        return None;
+                    }
+                    let size = size_of(owners, &element).filter(|n| *n != 0)?;
+                    path = element_at(&path, size, &mut at, &mut terms);
+                    kind = *element;
+                }
+                Kind::Owner(ty) => {
+                    if at == 0 && terms.is_empty() && split.contains(&ty) {
+                        let pointer = Pointer {
+                            to: To::One(ty.clone()),
+                            path,
+                            reference: false,
+                            root: p.root,
+                            held: None,
+                        };
+                        return Some((ty, pointer));
+                    }
+                    let inside = |f: &&crate::owners::Field| {
+                        at.checked_sub(f.offset).is_some_and(|n| n < f.width)
+                    };
+                    let fields = owners.types.get(&ty)?.fields.iter();
+                    let fields: Vec<_> = fields.filter(inside).collect();
+                    let [f] = fields[..] else { return None };
+                    at -= f.offset;
+                    let name = ident(&f.name);
+                    path = parse_quote!(#path.#name);
+                    kind = f.kind.clone();
+                }
+                Kind::Scalar(_) | Kind::Unknown => return None,
+            }
+        }
+    }
+
+    /// `[object] + slot`, as [crate::binary::methods] marks it. None if the
+    /// address could stand for methods of several objects.
+    fn method(&self, sum: &Sum) -> Option<(Pointer, u32, u32)> {
+        let at = sum.constant.checked_sub(BASE)?;
+        if let [(1, name, _)] = &sum.terms[..]
+            && let Some(p) = self.vars.get(name).and_then(|v| v.pointer.as_ref())
+            && let To::Methods(owner) = &p.to
+        {
+            let (slot, n) = (at >> 4, at & 15);
+            let known = self.tables.methods.contains_key(&(slot, owner.clone()));
+            return known.then(|| (p.clone(), slot, n));
+        }
+        let mut found: Vec<_> = self.global_method(sum).into_iter().collect();
+        // No object is as far up as the imports. A small negative offset is,
+        // and that is no method.
+        if !self.tables.split.is_empty() && at < IMPORTS + 0x2_0000 {
+            for ((slot, owner), m) in self.tables.methods {
+                if !self.tables.split.contains(owner) {
+                    continue;
+                }
+                for n in (0..m.arguments).chain([15]) {
+                    let rest = at.checked_sub(slot * 16 + n);
+                    let Some(constant) = rest.filter(|rest| *rest < IMPORTS) else {
+                        continue;
+                    };
+                    let terms = sum.terms.clone();
+                    let Some((ty, p)) = self.object(&Sum { constant, terms }) else {
+                        continue;
+                    };
+                    if ty != *owner {
+                        continue;
+                    }
+                    let (path, field) = (&p.path, ident(METHODS));
+                    let pointer = Pointer {
+                        to: To::Methods(ty),
+                        path: parse_quote!(#path.#field),
+                        reference: false,
+                        root: p.root.clone(),
+                        held: None,
+                    };
+                    found.push((pointer, *slot, n));
+                }
+            }
+        }
+        let one = found.pop()?;
+        found.is_empty().then_some(one)
+    }
+
+    /// The same for an object at a fixed address that is only its methods.
+    fn global_method(&self, sum: &Sum) -> Option<(Pointer, u32, u32)> {
+        let split = |rest: u32| (rest >> 4, rest & 15);
         if !sum.terms.is_empty() {
             return None;
         }
         let at = sum.constant.checked_sub(BASE)?;
-        self.tables.globals.iter().find_map(|g| {
+        let traits = |g: &&Global| self.tables.traits.contains(&g.rust_type);
+        self.tables.globals.iter().filter(traits).find_map(|g| {
             let (slot, n) = split(at.checked_sub(g.address)?);
             let m = self.tables.methods.get(&(slot, g.rust_type.clone()))?;
             // The next object can be closer than one slot.
@@ -1080,6 +1276,10 @@ impl<'a> Walk<'a> {
                 if let Some(result) = self.returned.take() {
                     // The word that the import just returned.
                     return vec![parse_quote!(let #x = #result;)];
+                }
+                if m.result.is_none() {
+                    self.fail(format!("uses the result of {}, which has none", m.name));
+                    return Vec::new();
                 }
                 let scalar = m.result.as_deref() == Some("u32");
                 let call = ident(&m.name);
@@ -1295,6 +1495,24 @@ impl<'a> Walk<'a> {
         vec![parse_quote!(let #x = #value;)]
     }
 
+    /// The call that reads its result, where nothing uses that.
+    fn unread(&mut self, p: &Pointer, slot: u32) -> Option<Stmt> {
+        if self.returned.take().is_some() {
+            // An import. Its call is written already.
+            return None;
+        }
+        let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
+        if m.result.is_none() && m.arguments != 0 {
+            // Its last argument made the call.
+            return None;
+        }
+        let args = std::mem::take(&mut self.pushed);
+        let pure = m.result.as_deref().is_some_and(|r| r != "u32") && args.is_empty();
+        self.touch(&p.root, !pure);
+        let (path, call) = (&p.path, ident(&m.name));
+        Some(parse_quote!(#path.#call(#(#args),*);))
+    }
+
     /// Whether a word is the table of functions of an object.
     fn functions(&self, sum: &Sum, width: u32) -> bool {
         if width != 4 {
@@ -1302,17 +1520,17 @@ impl<'a> Walk<'a> {
         }
         if let [(1, name, _)] = &sum.terms[..] {
             let pointer = self.vars.get(name).and_then(|v| v.pointer.as_ref());
-            return match pointer.map(|p| &p.to) {
-                Some(To::Methods(_)) => sum.constant == 0,
-                Some(To::Functions) => true,
-                _ => false,
-            };
+            match pointer.map(|p| &p.to) {
+                Some(To::Methods(_)) => return sum.constant == 0,
+                Some(To::Functions) => return true,
+                _ => {}
+            }
         }
-        let methods = &self.tables.methods;
+        let traits = &self.tables.traits;
+        let mut globals = self.tables.globals.iter();
         sum.terms.is_empty()
-            && self.tables.globals.iter().any(|g| {
-                g.address == sum.constant && methods.values().any(|m| m.owner == g.rust_type)
-            })
+            && globals.any(|g| g.address == sum.constant && traits.contains(&g.rust_type))
+            || self.object(sum).is_some()
     }
 
     /// Note a read through a word that itself came from a pointer of an open
@@ -1809,7 +2027,9 @@ impl<'a> Walk<'a> {
                         Pat::Wild(_) => {
                             if let Some((address, width)) = Self::read(&init.expr) {
                                 let sum = self.linear(address);
-                                if !self.functions(&sum, width) {
+                                if let Some((p, slot, 15)) = self.method(&sum) {
+                                    out.extend(self.unread(&p, slot));
+                                } else if !self.functions(&sum, width) {
                                     if let Some(Err(why)) = self.open(&sum, width) {
                                         self.fail(why);
                                     } else if let Err(why) = self.place(sum, Some(width)) {
@@ -2498,5 +2718,154 @@ pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
             .iter()
             .map(|(k, t)| ((*k).into(), (*t).into()))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Binding, bind::globals, closed::Closed, group, tree::Tree};
+    use super::*;
+
+    const OWNERS: &str = "type\toriginal\tsize\tcrate\tside\tsource
+Bell\tbell\t4\ta\tb\tt
+Door\tdoor\t64\ta\tb\tt
+Hall\thall\t136\ta\tb\tt
+";
+    const FIELDS: &str = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Door\ttable\t0\t4\tu32\t\tt
+Door\tstate\t4\t4\tu32\t\tt
+Hall\tsize\t0\t4\tu32\t\tt
+Hall\tfront\t8\t64\tDoor\t\tt
+Hall\tback\t72\t64\tDoor\t\tt
+";
+    const METHODS: &str = "owner\tslot\tname\targuments\tresult
+Bell\t4\tring\t1\t
+Door\t8\tcheck\t1\tu32
+Door\t12\tclose\t0\t
+";
+
+    fn binding(fields: &str, methods: &str, inputs: &[(&str, &str)]) -> Binding {
+        let inputs = inputs.iter();
+        let inputs = inputs.map(|(name, ty)| ((1, (*name).into()), (*ty).into()));
+        Binding {
+            owners: Table::from_tsv(OWNERS, fields).unwrap(),
+            methods: crate::binary::methods::from_tsv(methods).unwrap(),
+            inputs: inputs.collect(),
+            ..Binding::default()
+        }
+    }
+
+    /// The bound text of a function that takes `x` and `n`.
+    fn bound(binding: &Binding, body: &str) -> Result<String, String> {
+        let source = format!(
+            "fn f<M: Memory>(memory: &mut M, x: u32, n: u32) -> Result<u32, M::Error> {{ {body} }}"
+        );
+        let functions = [(1, syn::parse_str(&source).unwrap())].into();
+        let closed = Closed::default();
+        let tables = group::tables(binding, &closed).unwrap();
+        let (_, mut all) = bind(&tables, &BTreeMap::new(), &functions);
+        let out = all.remove(&1).unwrap()?;
+        Ok(text(&out.block).replace(char::is_whitespace, ""))
+    }
+
+    /// The mark of a word of a method, on an object at an offset from `x`.
+    fn mark(offset: u32, slot: u32, word: u32) -> String {
+        format!("x.wrapping_add({}u32)", BASE + offset + slot * 16 + word)
+    }
+
+    #[test]
+    fn an_owner_with_fields_or_functions_is_a_struct() {
+        let names = |all: &[&str]| all.iter().map(|n| (*n).to_owned()).collect::<BTreeSet<_>>();
+        let mut b = binding(FIELDS, METHODS, &[]);
+        assert_eq!(split(&b).unwrap(), (names(&["Door"]), names(&["Bell"])));
+        // The address of the table alone is no field.
+        let bare = FIELDS.replace("Door\tstate\t4\t4\tu32\t\tt\n", "");
+        let only = binding(&bare, METHODS, &[]);
+        assert_eq!(split(&only).unwrap(), (names(&[]), names(&["Bell", "Door"])));
+        let places = "entry\tfile\towner\tname\n00000001\thall\tBell\tmute\n";
+        b.tree = Tree::from_tsv(places, "", "", "").unwrap();
+        assert_eq!(split(&b).unwrap(), (names(&["Bell", "Door"]), names(&[])));
+    }
+
+    #[test]
+    fn something_else_in_place_of_the_table_keeps_a_trait() {
+        let wide = FIELDS.replace("Door\ttable\t0\t4\tu32", "Door\tsides\t0\t2\tu16");
+        let mut b = binding(&wide, METHODS, &[("x", "Door")]);
+        assert!(split(&b).unwrap().1.contains("Door"));
+        let why = bound(&b, "let v = memory.read(x.wrapping_add(4u32), 4u32)?; Ok(v)");
+        assert!(why.unwrap_err().contains("only by its virtual methods"));
+        let places = "entry\tfile\towner\tname\n00000001\thall\tDoor\topen\n";
+        b.tree = Tree::from_tsv(places, "", "", "").unwrap();
+        assert!(split(&b).unwrap_err().contains("`sides`"));
+    }
+
+    #[test]
+    fn a_struct_calls_through_its_methods_and_keeps_its_fields() {
+        let b = binding(FIELDS, METHODS, &[("x", "Door")]);
+        let body = format!(
+            "let t = memory.read(x, 4u32)?;
+            let _ = memory.read(t.wrapping_add(8u32), 4u32)?;
+            memory.write({}, 4u32, n)?;
+            let v = memory.read({}, 4u32)?;
+            memory.write(x.wrapping_add(4u32), 4u32, v)?;
+            let _ = memory.read({}, 4u32)?;
+            Ok(0u32)",
+            mark(0, 8, 0),
+            mark(0, 8, 15),
+            mark(0, 12, 15)
+        );
+        let out = bound(&b, &body).unwrap();
+        assert!(out.contains("letv=x.methods.check(n);x.state=v;"), "{out}");
+        assert!(out.contains("x.methods.close();"), "{out}");
+    }
+
+    #[test]
+    fn a_result_that_nothing_reads_still_has_its_call() {
+        let b = binding(FIELDS, METHODS, &[("x", "Door")]);
+        let body = format!(
+            "memory.write({}, 4u32, n)?; let _ = memory.read({}, 4u32)?; Ok(0u32)",
+            mark(0, 8, 0),
+            mark(0, 8, 15)
+        );
+        let out = bound(&b, &body).unwrap();
+        assert!(out.contains("x.methods.check(n);"), "{out}");
+        // A method without a result has none to use.
+        let body = format!("let v = memory.read({}, 4u32)?; Ok(v)", mark(0, 12, 15));
+        let why = bound(&b, &body).unwrap_err();
+        assert!(why.contains("close, which has none"), "{why}");
+    }
+
+    #[test]
+    fn a_struct_inside_another_is_found_unless_two_fit() {
+        let b = binding(FIELDS, METHODS, &[("x", "Hall")]);
+        let body = format!(
+            "memory.write({}, 4u32, n)?; let _ = memory.read({}, 4u32)?; Ok(0u32)",
+            mark(8, 8, 0),
+            mark(8, 8, 15)
+        );
+        let out = bound(&b, &body).unwrap();
+        assert!(out.contains("x.front.methods.check(n);"), "{out}");
+        // The second object is 64 bytes on, as far as one place of the table.
+        let more = METHODS.replace("\t12\tclose", "\t4\tclose");
+        let b = binding(FIELDS, &more, &[("x", "Hall")]);
+        assert!(bound(&b, &body).is_err());
+    }
+
+    #[test]
+    fn a_struct_at_a_fixed_address_is_a_field_of_its_global() {
+        let mut b = binding(FIELDS, METHODS, &[]);
+        let row = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t64\tHouse\tdoor\tscalar\t\t\tDoor\tt\n";
+        b.globals = globals(row).unwrap();
+        let at = BASE + 0x46_0000 + 12 * 16 + 15;
+        let body = format!("let _ = memory.read({at}u32, 4u32)?; Ok(0u32)");
+        let out = bound(&b, &body).unwrap();
+        assert!(out.contains("house.door.methods.close();"), "{out}");
+    }
+
+    #[test]
+    fn the_table_of_a_struct_is_no_word() {
+        let b = binding(FIELDS, METHODS, &[("x", "Door")]);
+        let why = bound(&b, "memory.write(x, 4u32, 4096u32)?; Ok(0u32)").unwrap_err();
+        assert!(why.contains("table of functions of Door"), "{why}");
     }
 }
