@@ -417,6 +417,10 @@ struct Workspace {
     crates: BTreeSet<String>,
     /// The crate for a file and the type or free function in it.
     places: BTreeMap<(String, String), String>,
+    refused_files: BTreeMap<String, String>,
+    refused_items: BTreeMap<(String, String), String>,
+    refused_methods: BTreeMap<(String, String, String), String>,
+    refused_types: BTreeMap<String, String>,
 }
 
 /// `files` has the text of each file by its path below `src` without `.rs`,
@@ -430,11 +434,38 @@ fn workspace(
     let mut parsed = Vec::new();
     let mut nodes = Vec::<Node>::new();
     let mut declared = BTreeMap::<(&str, String), usize>::new();
+    let mut bad = BTreeMap::<usize, String>::new();
+    let mut types = BTreeSet::new();
+    let mut out = Workspace::default();
     for (path, source) in files {
-        let file = syn::parse_file(source).map_err(|e| format!("cannot parse {path}: {e}"))?;
+        if !path
+            .split('/')
+            .all(|part| syn::parse_str::<syn::Ident>(part).is_ok())
+        {
+            out.refused_files
+                .insert(path.clone(), format!("{path} is not a module path"));
+            continue;
+        }
+        let file = match syn::parse_file(source) {
+            Ok(file) => file,
+            Err(error) => {
+                out.refused_files
+                    .insert(path.clone(), format!("cannot parse {path}: {error}"));
+                continue;
+            }
+        };
         for (name, ty) in file.items.iter().filter_map(named) {
-            if (declared.insert((path.as_str(), name.clone()), nodes.len())).is_some() {
-                return Err(format!("{path} declares {name} twice"));
+            let key = (path.as_str(), name.clone());
+            if let Some(&node) = declared.get(&key) {
+                bad.insert(node, format!("{path} declares {name} twice"));
+                if ty {
+                    types.insert(node);
+                }
+                continue;
+            }
+            declared.insert(key, nodes.len());
+            if ty {
+                types.insert(nodes.len());
             }
             let row = match ty {
                 true => table.get(&name),
@@ -475,9 +506,14 @@ fn workspace(
     for (path, items) in parsed {
         let mut file = File::default();
         let mut taken = Vec::new();
+        let mut missing = BTreeMap::new();
+        let mut invalid = None;
         for item in &items {
-            if let Item::Use(u) = item {
-                imports(&u.tree, &[], &mut taken)?;
+            if let Item::Use(u) = item
+                && let Err(why) = imports(&u.tree, &[], &mut taken)
+            {
+                invalid = Some(why);
+                break;
             }
         }
         for (from, name) in taken {
@@ -489,11 +525,23 @@ fn workspace(
                     let within = format!("{home}/{name}");
                     let to = declared.get(&(home.as_str(), name.clone()));
                     let to = to.or_else(|| declared.get(&(within.as_str(), name.clone())));
-                    let to = to.ok_or_else(|| format!("{path}: {home} has no {name}"))?;
-                    file.scope.insert(name, *to);
+                    if let Some(&to) = to {
+                        file.scope.insert(name, to);
+                    } else {
+                        let why = format!("{path}: {home} has no {name}");
+                        missing.insert(name, why);
+                    }
                 }
                 None if inside => {
                     let home = from[1..].join("/");
+                    if let Some(why) = out.refused_files.get(&home) {
+                        invalid = Some(format!("{path}: needs {home}: {why}"));
+                        break;
+                    }
+                    if !files.contains_key(&home) {
+                        invalid = Some(format!("{path}: no module {home} to import"));
+                        break;
+                    }
                     let all = declared.iter().filter(|((f, _), _)| *f == home);
                     file.scope.extend(all.map(|((_, n), &to)| (n.clone(), to)));
                 }
@@ -501,14 +549,24 @@ fn workspace(
                     let whole = format!("{}::{name}", from.join("::"));
                     file.outside.insert(name, whole);
                 }
-                None => return Err(format!("{path}: imports all of {}", from.join("::"))),
+                None => {
+                    invalid = Some(format!("{path}: imports all of {}", from.join("::")));
+                    break;
+                }
             }
+        }
+        if let Some(why) = invalid {
+            for (_, node) in declared.iter().filter(|((file, _), _)| *file == path) {
+                bad.insert(*node, why.clone());
+            }
+            out.refused_files.insert(path.clone(), why);
+            continue;
         }
         // Its own items come before what it imports.
         let own = declared.iter().filter(|((f, _), _)| f == path);
         file.scope.extend(own.map(|((_, n), &to)| (n.clone(), to)));
 
-        for item in items {
+        for mut item in items {
             let last = |p: &syn::Path| p.segments.last().map(|s| s.ident.to_string());
             let of = |name: Option<String>| name.and_then(|n| file.scope.get(&n).copied());
             let node = match &item {
@@ -523,23 +581,72 @@ fn workspace(
                 }
                 item => of(named(item).map(|(name, _)| name)),
             };
-            let node = node.ok_or_else(|| {
-                let source: String = text(&item).chars().take(80).collect();
-                format!("{path}: no crate can have `{source}`")
-            })?;
-            let known =
-                |name: &str| file.scope.contains_key(name) || file.outside.contains_key(name);
-            let mut uses = Uses {
+            let Some(node) = node else {
+                if let Item::Impl(i) = &item
+                    && let Some(owner) = super::whole::self_name(&i.self_ty)
+                {
+                    let why = format!("{path}: no declaration for {owner}");
+                    for part in &i.items {
+                        if let ImplItem::Fn(f) = part {
+                            let key = (path.clone(), owner.clone(), f.sig.ident.to_string());
+                            out.refused_methods.insert(key, why.clone());
+                        }
+                    }
+                }
+                continue;
+            };
+            let known = |name: &str| {
+                file.scope.contains_key(name)
+                    || file.outside.contains_key(name)
+                    || missing.contains_key(name)
+            };
+            let scan = || Uses {
                 known: &known,
                 traits: &traits,
                 bound: BTreeSet::new(),
                 found: BTreeSet::new(),
                 stray: false,
             };
+            let problem = |uses: &Uses<'_>| {
+                if uses.stray {
+                    return Some(format!("{path}: names another module by its path"));
+                }
+                if missing.is_empty() {
+                    return None;
+                }
+                uses.found
+                    .iter()
+                    .find_map(|name| missing.get(name))
+                    .cloned()
+            };
+            let mut uses = scan();
             uses.visit_item(&item);
-            if uses.stray {
-                let name = &nodes[node].name;
-                return Err(format!("{path}: {name} names another module by its path"));
+            if problem(&uses).is_some()
+                && let Item::Impl(i) = &mut item
+                && i.trait_.is_none()
+            {
+                let owner = super::whole::self_name(&i.self_ty);
+                i.items.retain(|part| {
+                    let (Some(owner), ImplItem::Fn(f)) = (&owner, part) else {
+                        return true;
+                    };
+                    let mut uses = scan();
+                    uses.visit_impl_item_fn(f);
+                    let Some(why) = problem(&uses) else {
+                        return true;
+                    };
+                    let key = (path.clone(), owner.clone(), f.sig.ident.to_string());
+                    out.refused_methods.insert(key, why);
+                    false
+                });
+                if i.items.is_empty() {
+                    continue;
+                }
+                uses = scan();
+                uses.visit_item(&item);
+            }
+            if let Some(why) = problem(&uses) {
+                bad.entry(node).or_insert(why);
             }
             let found = uses.found;
             nodes[node].size += match &item {
@@ -555,8 +662,39 @@ fn workspace(
         read.insert(path, file);
     }
 
+    if !bad.is_empty() {
+        let mut used_by = BTreeMap::<usize, Vec<usize>>::new();
+        for (n, node) in nodes.iter().enumerate() {
+            for &to in &node.uses {
+                used_by.entry(to).or_default().push(n);
+            }
+        }
+        let mut pending: Vec<_> = bad.keys().copied().collect();
+        while let Some(n) = pending.pop() {
+            for &user in used_by.get(&n).into_iter().flatten() {
+                if let std::collections::btree_map::Entry::Vacant(slot) = bad.entry(user) {
+                    slot.insert(format!("needs refused declaration {}", nodes[n].name));
+                    pending.push(user);
+                }
+            }
+        }
+        for file in read.values_mut() {
+            file.items.retain(|(_, node, _)| !bad.contains_key(node));
+        }
+        for (n, why) in bad {
+            let node = &mut nodes[n];
+            out.refused_items
+                .insert((node.file.clone(), node.name.clone()), why.clone());
+            if types.contains(&n) {
+                out.refused_types.insert(node.name.clone(), why);
+            }
+            node.krate = None;
+            node.size = 0;
+            node.uses.clear();
+        }
+    }
+
     let (homes, merged) = assign(&nodes);
-    let mut out = Workspace::default();
     let mut texts = BTreeMap::<&str, BTreeMap<&str, String>>::new();
     let mut needs = Edges::new();
     let modules = |krate: &str| -> BTreeMap<String, BTreeSet<String>> {
@@ -713,20 +851,33 @@ pub fn split(export: &mut Export, binding: &Binding) -> Result<(), String> {
         .collect();
     let made = workspace(&files, &table, &free)?;
     let place = |file: &str, owner: &str, name: &str| {
+        let module = file.trim_end_matches(".rs");
+        if let Some(why) = made.refused_files.get(module) {
+            return Err(why.clone());
+        }
+        if let Some(why) = made
+            .refused_methods
+            .get(&(module.into(), owner.into(), name.into()))
+        {
+            return Err(why.clone());
+        }
         let of = if owner.is_empty() { name } else { owner };
-        let key = (file.trim_end_matches(".rs").to_owned(), of.to_owned());
+        let key = (module.to_owned(), of.to_owned());
+        if let Some(why) = made.refused_items.get(&key) {
+            return Err(why.clone());
+        }
         let krate = (made.places.get(&key)).ok_or_else(|| format!("{name} is in no crate"))?;
         Ok::<_, String>(format!("crates/{krate}/src/{file}"))
     };
-    let functions: Vec<_> = (export.functions.iter())
-        .map(|f| place(&f.file, &f.owner, &f.name))
-        .collect::<Result<_, _>>()?;
-    let lifted: Vec<_> = (export.lifted.iter())
-        .filter(|f| !f.file.is_empty())
-        .map(|f| place(&f.file, &f.owner, &f.name))
-        .collect::<Result<_, _>>()?;
     let whole = !export.lifted.is_empty();
-    for (f, file) in export.functions.iter_mut().zip(functions) {
+    export.functions.retain_mut(|f| {
+        let file = match place(&f.file, &f.owner, &f.name) {
+            Ok(file) => file,
+            Err(why) => {
+                export.refused.insert(f.entry, why);
+                return false;
+            }
+        };
         f.file = file;
         // A copy for each function is too much if the files have everything.
         if whole {
@@ -735,10 +886,22 @@ pub fn split(export: &mut Export, binding: &Binding) -> Result<(), String> {
             f.source.clone_from(&made.files[&f.file]);
         }
         f.placed = true;
+        true
+    });
+    for f in export.lifted.iter_mut().filter(|f| !f.file.is_empty()) {
+        match place(&f.file, &f.owner, &f.name) {
+            Ok(file) => f.file = file,
+            Err(why) => {
+                f.why = format!("{}. Cannot place the lifted body: {why}", f.why);
+                f.file.clear();
+                export.refused.insert(f.entry, f.why.clone());
+            }
+        }
     }
-    let written = export.lifted.iter_mut().filter(|f| !f.file.is_empty());
-    for (f, file) in written.zip(lifted) {
-        f.file = file;
+    for (name, why) in &made.refused_types {
+        let prior = binding.tree.types.iter().find(|(_, (ty, _))| ty == name);
+        let name = prior.map_or(name, |(old, _)| old);
+        export.refused_types.insert(name.clone(), why.clone());
     }
     for (path, text) in &mut export.extra {
         // The replay has to run even if a lifted function does not compile.
@@ -954,6 +1117,53 @@ pub struct Yard<'a> { pub barn: &'a mut Barn, pub hen: &'a Hen, }
         let a = made.files["crates/main/src/a.rs"].replace(' ', "");
         assert!(a.contains("use::tools::a::tools::{Tool};"), "{a}");
         assert!(a.contains("pubmodtools;"), "{a}");
+    }
+
+    #[test]
+    fn a_bad_item_leaves_the_other_items_in_the_workspace() {
+        let files = BTreeMap::from([
+            ("broken".into(), "pub struct Broken {".into()),
+            (
+                "bench".into(),
+                r#"
+                use crate::broken::Broken;
+                pub struct Bench;
+                pub struct Twin;
+                pub struct Twin;
+                pub fn broken_input(_: Broken) {}
+                pub fn twin_input(_: Twin) {}
+                pub fn healthy() -> u32 { 4 }
+                impl Bench {
+                    pub fn qualified(&self) -> u32 { crate::bench::healthy() }
+                    pub fn safe(&self) -> u32 { healthy() }
+                }
+            "#
+                .into(),
+            ),
+        ]);
+        let made = workspace(&files, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let output = &made.files["crates/shared/src/bench.rs"];
+        assert!(
+            output.contains("pub fn healthy") && output.contains("pub fn safe"),
+            "{output}"
+        );
+        for gone in ["Broken", "Twin", "broken_input", "twin_input", "qualified"] {
+            assert!(!output.contains(gone), "{output}");
+        }
+        assert!(made.refused_files.contains_key("broken"));
+        assert!(made.refused_types.contains_key("Twin"));
+        assert!(
+            made.refused_items[&("bench".into(), "broken_input".into())].contains("has no Broken")
+        );
+        assert!(
+            made.refused_items[&("bench".into(), "twin_input".into())]
+                .contains("needs refused declaration Twin")
+        );
+        assert!(made.refused_methods.contains_key(&(
+            "bench".into(),
+            "Bench".into(),
+            "qualified".into()
+        )));
     }
 
     #[test]

@@ -333,6 +333,7 @@ fn guest(used: &BTreeSet<String>) -> Result<Vec<Item>, String> {
 #[derive(Default)]
 struct Files {
     parsed: BTreeMap<String, Vec<Item>>,
+    invalid: BTreeMap<String, String>,
     types: BTreeMap<String, Declared>,
     /// File and name of everything that is no method.
     free: BTreeSet<(String, String)>,
@@ -345,19 +346,27 @@ struct Files {
 }
 
 impl Files {
-    fn new(extra: &[(String, String)]) -> Result<Self, String> {
+    fn new(extra: &[(String, String)]) -> Self {
         let mut out = Self::default();
         for (path, source) in extra {
             let file = path
                 .strip_prefix("src/")
                 .and_then(|p| p.strip_suffix(".rs"));
             let Some(file) = file else { continue };
-            let parsed = syn::parse_file(source).map_err(|e| format!("{path}: {e}"))?;
+            let parsed = match syn::parse_file(source) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    out.invalid.insert(file.into(), format!("{path}: {error}"));
+                    continue;
+                }
+            };
             let mut taken = Vec::new();
             for item in &parsed.items {
                 out.note(file, item);
-                if let Item::Use(u) = item {
-                    crates::imports(&u.tree, &[], &mut taken)?;
+                if let Item::Use(u) = item
+                    && let Err(why) = crates::imports(&u.tree, &[], &mut taken)
+                {
+                    out.invalid.insert(file.into(), why);
                 }
             }
             // A new function of that name would hide what the file imports.
@@ -365,7 +374,7 @@ impl Files {
             out.free.extend(taken.map(|name| (file.to_owned(), name)));
             out.parsed.insert(file.to_owned(), parsed.items);
         }
-        Ok(out)
+        out
     }
 
     fn note(&mut self, file: &str, item: &Item) {
@@ -404,6 +413,14 @@ impl Files {
         self.note(file, &item);
         self.parsed.entry(file.to_owned()).or_default().push(item);
         self.added.entry(file.to_owned()).or_default();
+    }
+
+    fn type_home<'a>(&self, preferred: &'a str, fallback: &'a str) -> &'a str {
+        if self.invalid.contains_key(preferred) {
+            fallback
+        } else {
+            preferred
+        }
     }
 
     fn need(&mut self, file: &str, name: &str) {
@@ -490,7 +507,24 @@ pub(super) fn write(
 ) -> Result<(), String> {
     let tree = &binding.tree;
     let modules = modules(&binding.modules)?;
-    let mut files = Files::new(&export.extra)?;
+    let mut files = Files::new(&export.extra);
+    let unreadable = |file: &str| {
+        let module = file.trim_end_matches(".rs");
+        files
+            .invalid
+            .get(module)
+            .filter(|_| !files.parsed.contains_key(module))
+    };
+    export
+        .extra
+        .retain(|(path, _)| path.strip_prefix("src/").and_then(unreadable).is_none());
+    export.functions.retain(|f| {
+        let Some(why) = unreadable(&f.file) else {
+            return true;
+        };
+        export.refused.insert(f.entry, why.clone());
+        false
+    });
 
     let mut used = BTreeSet::new();
     for f in bodies.values() {
@@ -525,7 +559,19 @@ pub(super) fn write(
         files.parsed.entry(GUEST.into()).or_default().push(item);
     }
 
+    let mut aliases = String::new();
+    let mut unnamed = String::new();
     for (&id, why) in wanted {
+        let Some((module, old)) = homes.get(&id) else {
+            let why = format!("{why}. No module or name for the lifted body");
+            export.refused.insert(id, why.clone());
+            export.lifted.push(Lifted {
+                entry: id,
+                why,
+                ..Lifted::default()
+            });
+            continue;
+        };
         let place = place(id, binding, signatures, &homes[&id]);
         let owner = tree.rename(&place.owner);
         let krate = match binding.owners.types.get(&place.owner) {
@@ -554,21 +600,35 @@ pub(super) fn write(
             continue;
         }
         let file = &place.file;
+        if let Some(reason) = files.invalid.get(file) {
+            out.why = format!("{why}. Cannot place the lifted body in {file}: {reason}");
+            export.refused.insert(id, out.why.clone());
+            export.lifted.push(out);
+            continue;
+        }
         let home = |ty: &str| {
             tree.types
                 .get(ty)
                 .map(|(_, file)| file.clone())
-                .filter(|f| !f.is_empty())
+                .filter(|f| !f.is_empty() && f.split('/').all(is_name))
         };
-        if !is_name(&out.name) || !owner.is_empty() && !is_name(&owner) {
-            let why = format!("{why}. Invalid name for lifted function {}", out.name);
+        if !is_name(&out.name)
+            || !owner.is_empty() && !is_name(&owner)
+            || !file.split('/').all(is_name)
+        {
+            let why = format!(
+                "{why}. Invalid placement for lifted function {} in {file}",
+                out.name
+            );
             export.refused.insert(id, why.clone());
             out.why = why;
             export.lifted.push(out);
             continue;
         }
         if !owner.is_empty() {
-            files.declare(&owner, &home(&place.owner).unwrap_or_else(|| file.clone()));
+            let preferred = home(&place.owner);
+            let home = files.type_home(preferred.as_deref().unwrap_or(file), file);
+            files.declare(&owner, home);
             files.need(file, &owner);
         }
         out.name = distinct(id, &out.name, |name| {
@@ -625,7 +685,9 @@ pub(super) fn write(
             let whole = if PRIMITIVES.contains(&old) {
                 of.clone()
             } else if is_name(&of) && of.starts_with(|c: char| c.is_ascii_uppercase()) {
-                files.declare(&of, &home(old).unwrap_or_else(|| "owners".into()));
+                let preferred = home(old);
+                let home = files.type_home(preferred.as_deref().unwrap_or("owners"), file);
+                files.declare(&of, home);
                 let ty = &files.types[&of];
                 if ty.object && element.is_some() {
                     continue;
@@ -674,32 +736,29 @@ pub(super) fn write(
         blocks.entry(owner).or_default().push(function);
         out.signature = signature;
         out.file = format!("{file}.rs");
-        let (module, old) = &homes[&id];
         let path = file.replace('/', "::");
         let owner = if out.owner.is_empty() {
             String::new()
         } else {
             format!("{}::", out.owner)
         };
-        report(
-            export,
-            "aliases.tsv",
-            "entry\told\tpath\n",
-            &format!("{id:08x}\t{module}::{old}\t{path}::{owner}{}\n", out.name),
+        _ = writeln!(
+            aliases,
+            "{id:08x}\t{module}::{old}\t{path}::{owner}{}",
+            out.name
         );
         if place.name != out.name {
-            report(
-                export,
-                "unnamed.tsv",
-                "entry\tfunction\tname\n",
-                &format!("{id:08x}\t{0}\t{0}\n", out.name),
-            );
+            _ = writeln!(unnamed, "{id:08x}\t{0}\t{0}", out.name);
         }
         export.lifted.push(out);
     }
 
     if files.added.is_empty() {
         return Ok(());
+    }
+    report(export, "aliases.tsv", "entry\told\tpath\n", &aliases);
+    if !unnamed.is_empty() {
+        report(export, "unnamed.tsv", "entry\tfunction\tname\n", &unnamed);
     }
     files.added.entry(GUEST.into()).or_default();
     for (file, source) in files.texts()? {
