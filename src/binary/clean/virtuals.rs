@@ -146,7 +146,10 @@ pub(super) fn settle(binding: &Binding, signatures: Option<&Table>) -> Result<Vi
         // The word that holds the address of the table is no field. One that
         // holds a function is.
         let table = |f: &&crate::owners::Field| {
+            // A generated field with no name of its own that lies in that word is
+            // a guess about the table word, not a field.
             (f.offset, f.width) == (0, 4) && binding.callbacks.field(ty, &f.name).is_none()
+                || f.offset < 4 && super::unnamed::index(&f.name).is_some()
         };
         let owner = binding.owners.types.get(ty);
         let fields = owner.map_or(&[][..], |o| &o.fields).iter();
