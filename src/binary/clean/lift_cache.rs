@@ -6,10 +6,13 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+const CHECKSUM_BYTES: usize = 32;
+const KEY_BYTES: usize = 64;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct State {
@@ -110,6 +113,14 @@ fn part(hash: &mut Sha256, name: &str, bytes: &[u8]) {
     hash.update(bytes);
 }
 
+fn entry_key(entries: &BTreeSet<u32>) -> String {
+    let mut hash = Sha256::new();
+    for entry in entries {
+        hash.update(entry.to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
 impl LiftCache {
     pub fn from_env() -> Option<Self> {
         let directory = std::env::var_os("OXIDISE_LIFT_CACHE")?.into();
@@ -138,10 +149,40 @@ impl LiftCache {
         key: &str,
         entries: &BTreeSet<u32>,
     ) -> Option<(BTreeSet<u32>, State)> {
-        let mut file = BufReader::new(File::open(self.directory.join(key)).ok()?);
-        let saved = read_state(&mut file, key, entries)?;
-        eprintln!("lift cache: loaded {key}");
-        Some(saved)
+        let prefix = format!("{key}-");
+        let mut candidates = Vec::new();
+        for item in fs::read_dir(&self.directory).ok()?.flatten() {
+            let name = item.file_name();
+            let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+                continue;
+            };
+            if suffix.len() != KEY_BYTES || !item.file_type().is_ok_and(|ty| ty.is_file()) {
+                continue;
+            }
+            let path = item.path();
+            let Some(covered) = File::open(&path).ok().and_then(|file| {
+                let mut file = BufReader::new(file);
+                file.seek(SeekFrom::Start(CHECKSUM_BYTES as u64)).ok()?;
+                read_coverage(&mut file, key)
+            }) else {
+                continue;
+            };
+            if entries.is_subset(&covered) && entry_key(&covered) == suffix {
+                candidates.push((covered.len(), path));
+            }
+        }
+        // Prefer the most complete context, with a stable tie break.
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, path) in candidates {
+            let saved = File::open(path)
+                .ok()
+                .and_then(|file| read_state(&mut BufReader::new(file), key, entries));
+            if saved.is_some() {
+                eprintln!("lift cache: loaded {key}");
+                return saved;
+            }
+        }
+        None
     }
 
     pub(super) fn save(&self, key: &str, entries: &BTreeSet<u32>, state: &State) {
@@ -154,30 +195,29 @@ impl LiftCache {
         }
     }
 
-    fn write(&self, key: &str, entries: &BTreeSet<u32>, state: &State) -> Option<usize> {
+    fn write(&self, key: &str, entries: &BTreeSet<u32>, state: &State) -> Option<u64> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(&self.directory).ok()?;
-        let (path, file) = loop {
+        let (path, mut file) = loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = self
                 .directory
                 .join(format!(".{key}.{}.{n}", std::process::id()));
-            match OpenOptions::new().create_new(true).write(true).open(&path) {
+            match OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
                 Ok(file) => break (path, file),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(_) => return None,
             }
         };
-        let mut file = BufWriter::new(file);
-        let size = bincode::serde::encode_into_std_write(
-            (key, entries, state),
-            &mut file,
-            bincode::config::standard(),
-        )
-        .ok();
-        let size = size.filter(|_| file.flush().is_ok());
+        let size = write_state(&mut file, key, entries, state);
         drop(file);
-        if size.is_some() && fs::rename(&path, self.directory.join(key)).is_ok() {
+        let destination = self.directory.join(format!("{key}-{}", entry_key(entries)));
+        if size.is_some() && fs::rename(&path, destination).is_ok() {
             return size;
         }
         let _ = fs::remove_file(path);
@@ -185,18 +225,81 @@ impl LiftCache {
     }
 }
 
+fn checksum(file: &mut impl Read) -> io::Result<[u8; CHECKSUM_BYTES]> {
+    let mut hash = Sha256::new();
+    io::copy(file, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+// The checksum covers the entire payload: input key, little-endian coverage
+// count and entries, then the bincode state.
+fn write_state(
+    file: &mut (impl Read + Write + Seek),
+    key: &str,
+    entries: &BTreeSet<u32>,
+    state: &State,
+) -> Option<u64> {
+    if key.len() != KEY_BYTES {
+        return None;
+    }
+    let count = u32::try_from(entries.len()).ok()?;
+    {
+        let mut out = BufWriter::new(&mut *file);
+        out.write_all(&[0; CHECKSUM_BYTES]).ok()?;
+        out.write_all(key.as_bytes()).ok()?;
+        out.write_all(&count.to_le_bytes()).ok()?;
+        for id in entries {
+            out.write_all(&id.to_le_bytes()).ok()?;
+        }
+        bincode::serde::encode_into_std_write(state, &mut out, bincode::config::standard()).ok()?;
+        out.flush().ok()?;
+    }
+    let size = file.stream_position().ok()?;
+    file.seek(SeekFrom::Start(CHECKSUM_BYTES as u64)).ok()?;
+    let digest = checksum(file).ok()?;
+    file.rewind().ok()?;
+    file.write_all(&digest).ok()?;
+    file.flush().ok()?;
+    Some(size)
+}
+
+fn read_coverage(file: &mut impl Read, key: &str) -> Option<BTreeSet<u32>> {
+    let mut stored = [0; KEY_BYTES];
+    file.read_exact(&mut stored).ok()?;
+    if stored.as_slice() != key.as_bytes() {
+        return None;
+    }
+    let mut word = [0; 4];
+    file.read_exact(&mut word).ok()?;
+    let count = u32::from_le_bytes(word);
+    let mut covered = BTreeSet::new();
+    for _ in 0..count {
+        file.read_exact(&mut word).ok()?;
+        let id = u32::from_le_bytes(word);
+        if covered.last().is_some_and(|&last| last >= id) {
+            return None;
+        }
+        covered.insert(id);
+    }
+    Some(covered)
+}
+
 fn read_state(
-    file: &mut impl Read,
+    file: &mut (impl Read + Seek),
     key: &str,
     entries: &BTreeSet<u32>,
 ) -> Option<(BTreeSet<u32>, State)> {
-    let config = bincode::config::standard();
-    let (stored, covered): (String, BTreeSet<u32>) =
-        bincode::serde::decode_from_std_read(file, config).ok()?;
-    if stored != key || !entries.is_subset(&covered) {
+    let mut expected = [0; CHECKSUM_BYTES];
+    file.read_exact(&mut expected).ok()?;
+    if checksum(file).ok()? != expected {
         return None;
     }
-    let state = bincode::serde::decode_from_std_read(file, config).ok()?;
+    file.seek(SeekFrom::Start(CHECKSUM_BYTES as u64)).ok()?;
+    let covered = read_coverage(file, key)?;
+    if !entries.is_subset(&covered) {
+        return None;
+    }
+    let state = bincode::serde::decode_from_std_read(file, bincode::config::standard()).ok()?;
     (file.read(&mut [0]).ok()? == 0).then_some((covered, state))
 }
 
@@ -204,6 +307,40 @@ fn read_state(
 mod tests {
     use super::*;
     use crate::ir::{Block, Function, Type, Value};
+    use std::io::Cursor;
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("oxidise-lift-test-{}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+
+        fn cache(&self) -> LiftCache {
+            LiftCache {
+                directory: self.0.clone(),
+                inputs: RefCell::new(Sha256::new()),
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn changing_an_input_changes_the_lift_key() {
@@ -293,13 +430,13 @@ mod tests {
         state.dependencies.direct.insert(1, BTreeSet::from([2]));
         state.dependencies.virtuals.insert(2, BTreeSet::from([4]));
         let covered = BTreeSet::from([1, 3, 4, 7]);
-        let bytes =
-            bincode::serde::encode_to_vec(("key", &covered, &state), bincode::config::standard())
-                .unwrap();
-
-        assert!(read_state(&mut bytes.as_slice(), "key", &BTreeSet::from([6])).is_none());
+        let mut file = Cursor::new(Vec::new());
+        write_state(&mut file, KEY, &covered, &state).unwrap();
+        file.rewind().unwrap();
+        assert!(read_state(&mut file, KEY, &BTreeSet::from([6])).is_none());
         let requested = BTreeSet::from([1, 7]);
-        let (saved, mut state) = read_state(&mut bytes.as_slice(), "key", &requested).unwrap();
+        file.rewind().unwrap();
+        let (saved, mut state) = read_state(&mut file, KEY, &requested).unwrap();
         assert_eq!(saved, covered);
         state.restrict(&requested);
         assert_eq!(state.tree, BTreeSet::from([1, 2, 4, 5]));
@@ -314,5 +451,74 @@ mod tests {
         assert_eq!(state.batch.external_readers[&(2, "edx")], 8);
         assert_eq!(state.batch.abi_results[&8].clobbers, ["ecx"]);
         assert_eq!(state.batch.skipped[&7], "invented refusal");
+    }
+
+    #[test]
+    fn smaller_saves_coexist_and_corrupt_saves_are_skipped() {
+        let scratch = Scratch::new();
+        let cache = scratch.cache();
+        let full = BTreeSet::from([1, 2, 3]);
+        let small = BTreeSet::from([1, 4]);
+        let mut state = State::default();
+        state.batch.results = "full".into();
+        assert!(cache.write(KEY, &full, &state).is_some());
+        state.batch.results = "small".into();
+        assert!(cache.write(KEY, &small, &state).is_some());
+        assert_eq!(
+            cache
+                .load(KEY, &BTreeSet::from([4]))
+                .unwrap()
+                .1
+                .batch
+                .results,
+            "small"
+        );
+        assert_eq!(
+            cache
+                .load(KEY, &BTreeSet::from([1]))
+                .unwrap()
+                .1
+                .batch
+                .results,
+            "full"
+        );
+
+        let path = scratch.0.join(format!("{KEY}-{}", entry_key(&full)));
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert!(cache.load(KEY, &BTreeSet::from([2])).is_none());
+        assert_eq!(
+            cache
+                .load(KEY, &BTreeSet::from([1]))
+                .unwrap()
+                .1
+                .batch
+                .results,
+            "small"
+        );
+    }
+
+    #[test]
+    fn an_invalid_state_with_a_valid_checksum_is_a_miss() {
+        let mut file = Cursor::new(Vec::new());
+        write_state(&mut file, KEY, &BTreeSet::new(), &State::default()).unwrap();
+        let mut bytes = file.into_inner();
+        bytes.truncate(CHECKSUM_BYTES + KEY_BYTES + 4);
+        let digest = Sha256::digest(&bytes[CHECKSUM_BYTES..]);
+        bytes[..CHECKSUM_BYTES].copy_from_slice(&digest);
+        assert!(read_state(&mut Cursor::new(bytes), KEY, &BTreeSet::new()).is_none());
+    }
+
+    #[test]
+    fn a_failed_rename_removes_the_temporary_file() {
+        let scratch = Scratch::new();
+        let cache = scratch.cache();
+        let entries = BTreeSet::from([1]);
+        let destination = scratch.0.join(format!("{KEY}-{}", entry_key(&entries)));
+        fs::create_dir(&destination).unwrap();
+        assert!(cache.write(KEY, &entries, &State::default()).is_none());
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+        assert!(destination.is_dir());
     }
 }

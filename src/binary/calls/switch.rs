@@ -25,12 +25,12 @@ fn entry<'a>(image: &'a Image<'_>, base: u32, offset: u32, size: usize) -> Optio
 
 // Treat the compare and fallthrough as one edge. A jump directly into the
 // dispatch sequence must still fail unless it independently proves a bound.
-pub(in crate::binary) struct Table {
+pub(in crate::binary) struct Table<C = u32> {
     pub before_guard: Vec<Instruction>,
     pub guard: Instruction,
     pub setup: Vec<Instruction>,
     pub jump: Instruction,
-    pub cases: Vec<u32>,
+    pub cases: Vec<C>,
 }
 
 pub(super) fn plain(i: &Instruction) -> bool {
@@ -78,6 +78,31 @@ pub(in crate::binary) fn table(
     cmp: &Instruction,
     budget: &mut usize,
 ) -> Option<Table> {
+    let mut table = table_with_cases(image, cmp, budget, |pc| {
+        let pc = pc?;
+        image.section(pc)?.code.then_some(pc)
+    })?;
+    table.cases.sort_unstable();
+    table.cases.dedup();
+    Some(table)
+}
+
+/// Keep every slot in the bounded table for the plain listing, including
+/// unreadable slots and addresses that do not name code.
+pub(in crate::binary) fn table_slots(
+    image: &Image<'_>,
+    cmp: &Instruction,
+    budget: &mut usize,
+) -> Option<Table<Option<u32>>> {
+    table_with_cases(image, cmp, budget, Some)
+}
+
+fn table_with_cases<C>(
+    image: &Image<'_>,
+    cmp: &Instruction,
+    budget: &mut usize,
+    mut case: impl FnMut(Option<u32>) -> Option<C>,
+) -> Option<Table<C>> {
     let mut last = match cmp.code() {
         Code::Cmp_rm32_imm8 => cmp.immediate8to32() as u32,
         Code::Cmp_rm32_imm32 | Code::Cmp_EAX_imm32 => cmp.immediate32(),
@@ -137,19 +162,16 @@ pub(in crate::binary) fn table(
     let left = budget.checked_sub(cost)?.checked_sub(count)?;
     let mut cases = Vec::with_capacity(count);
     for n in 0..=last {
-        let slot = match map {
-            Some(base) => u32::from(entry(image, base, n, 1)?[0]),
-            None => n,
-        };
-        let raw = entry(image, jump.memory_displacement32(), slot.checked_mul(4)?, 4)?;
-        let pc = u32::from_le_bytes(raw.try_into().ok()?);
-        if !image.section(pc)?.code {
-            return None;
-        }
-        cases.push(pc);
+        let pc = (|| {
+            let slot = match map {
+                Some(base) => u32::from(entry(image, base, n, 1)?[0]),
+                None => n,
+            };
+            let raw = entry(image, jump.memory_displacement32(), slot.checked_mul(4)?, 4)?;
+            Some(u32::from_le_bytes(raw.try_into().ok()?))
+        })();
+        cases.push(case(pc)?);
     }
-    cases.sort_unstable();
-    cases.dedup();
     *budget = left;
     Some(Table {
         before_guard,

@@ -98,9 +98,9 @@ An error from the rewrite matches only a division fault in the original. A case 
 | `--all yes` | With `--owners` and a `places.tsv`, also write the functions that are refused, [each in its final place](#every-function-in-its-final-place). |
 | `--plain 0xADDR` | Print one function's original decoded instructions to stdout, with their addresses and bytes. Use the same lift options as the export. This mode does not need `--out`. |
 
-Set `OXIDISE_LIFT_CACHE=DIR` to reuse lifting and frame recovery between runs. The cache also supplies the instruction listing for `--plain`. Edits confined to the downstream export can reuse it.
+Set `OXIDISE_LIFT_CACHE=DIR` to reuse lifting and frame recovery between runs. The cache also supplies the instruction listing for `--plain`, including notes on switch targets outside a function's bounds or cases it could not decode. Source changes anywhere under `src/` invalidate the cache.
 
-Populate the cache with the full entry list, then use a smaller `--entries` file with the same lifting inputs. The cache records its covered entries. A request contained in that list exports from the saved lift, selecting the requested roots and their callees. A request with an uncovered root lifts and saves its own set.
+Populate the cache with the full entry list, then use a smaller `--entries` file with the same lifting inputs. A request uses the largest valid save that covers it, selecting the requested roots and their callees. A request with an uncovered root saves its own set alongside existing saves. A checksum mismatch or decode error causes that file to be skipped.
 
 A saved full lift keeps its original discovery, caller evidence, register results, frame and argument recovery, and symbol checks. A fresh subset can infer different interfaces or refusals from the code it reaches. Use the full lift to preserve the calling contracts seen across the image. A fresh lift answers what the isolated subset alone can establish.
 
