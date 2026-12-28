@@ -188,7 +188,7 @@ pub(super) fn preserved(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Cont
                         return 0;
                     }
                     // Unlinked helpers and opaque calls have no summary.
-                    let Some(callee) = cx.callees.get(&target) else {
+                    let Some(callee) = cx.callee(target) else {
                         return 0;
                     };
                     mask &= callee.xmm_preserved;

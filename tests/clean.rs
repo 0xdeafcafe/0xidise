@@ -241,6 +241,57 @@ fn compared(export: &Export, name: &str) -> String {
     text
 }
 
+#[test]
+fn replay_detects_a_wrong_write_through_a_borrowed_local() {
+    use quote::ToTokens;
+    use syn::visit_mut::VisitMut;
+
+    let caller = [
+        0x83, 0xec, 8, // sub esp,8
+        0x8d, 0x4c, 0x24, 4, // lea ecx,[esp+4]
+        0xe8, 0x34, 0, 0, 0, // call 1040
+        0x83, 0xc4, 8, // add esp,8
+        0x31, 0xc0, 0xc3, // xor eax,eax; ret
+    ];
+    let writer = [0xc6, 0x41, 1, 37, 0x31, 0xc0, 0xc3]; // mov byte [ecx+1],37; xor eax,eax; ret
+    let image = image(&[(0, &caller), (0x40, &writer)]);
+    let mut export = clean(
+        &image,
+        &[0x1000, 0x1040].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let caller = export.functions.iter().find(|f| f.entry == 0x1000).unwrap();
+    let writer = export.functions.iter().find(|f| f.entry == 0x1040).unwrap();
+    let caller_name = caller.name.clone();
+    assert!(caller.source.contains("&mut"), "{}", caller.source);
+    all_equal(&export, "borrowed-local");
+
+    struct WrongWrite(usize);
+    impl VisitMut for WrongWrite {
+        fn visit_lit_int_mut(&mut self, n: &mut syn::LitInt) {
+            if n.base10_parse::<u32>().ok() == Some(37) {
+                *n = syn::LitInt::new(&format!("38{}", n.suffix()), n.span());
+                self.0 += 1;
+            }
+        }
+    }
+    let path = format!("replay/src/{}.rs", writer.name);
+    let (_, source) = export.extra.iter_mut().find(|(name, _)| *name == path).unwrap();
+    let mut file = syn::parse_file(source).unwrap();
+    let mut wrong = WrongWrite(0);
+    wrong.visit_file_mut(&mut file);
+    assert_eq!(wrong.0, 1, "{source}");
+    *source = file.into_token_stream().to_string();
+    let text = compared(&export, "borrowed-local-wrong");
+    let case = format!("  {caller_name} case ");
+    assert!(text.lines().any(|line| line.starts_with(&case) && line.contains("Memory(")), "{text}");
+}
+
 // Takes the next of eight rows of 12 bytes, or returns null, at 0x10a0.
 const TAKE: &[u8] = &[
     0xa1, 0, 0, 0x46, 0, // mov eax,[460000]
@@ -837,6 +888,260 @@ fn bound(name: &str, image: &[u8], entries: &[u32], files: &[(&str, &str)]) -> E
     let entries = entries.iter().copied().collect();
     let names = BTreeMap::new();
     clean(image, &entries, &profile(), None, &names, Some(&binding)).unwrap()
+}
+
+#[test]
+fn a_recursive_owner_method_calls_itself_in_the_export_and_replay() {
+    // At most five calls. Each increments a field and returns the final value.
+    let image = image(&[(
+        0,
+        &[
+            0x83, 0xf9, 5, // cmp ecx,5
+            0x77, 17, // ja base
+            0x85, 0xc9, // test ecx,ecx
+            0x74, 13, // jz base
+            0xff, 0x05, 0, 0, 0x46, 0,    // inc dword [460000]
+            0x49, // dec ecx
+            0xe8, 0xeb, 0xff, 0xff, 0xff, // call 1000
+            0xc3, 0xa1, 0, 0, 0x46, 0, // base: mov eax,[460000]
+            0xc3,
+        ],
+    )]);
+    let globals = "address\tbytes\towner\tfield\tkind\tstride\tcount\ttrust_type\tsource
+00460000\t4\tGauge\tcount\tscalar\t\t\tu32\tt
+";
+    let tree = oxidise::binary::clean::tree::Tree::from_tsv(
+        "entry\tfile\towner\tname\n00001000\tgauge/count\tGauge\twalk\n",
+        "",
+        "",
+        "",
+    )
+    .unwrap();
+    let binding = Binding {
+        globals: oxidise::binary::clean::bind::globals(globals).unwrap(),
+        tree,
+        ..Binding::default()
+    };
+    let export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&binding),
+    )
+    .unwrap();
+    let [walk] = &export.functions[..] else {
+        panic!("{:?}", export.refused)
+    };
+    assert_eq!(walk.owner, "Gauge");
+    assert!(walk.source.contains("self.walk("), "{}", walk.source);
+    all_equal(&export, "recursive-method");
+}
+
+#[test]
+fn mutual_recursion_passes_a_stack_argument_as_a_value() {
+    let count = |offset: i32, base| {
+        let mut code = [
+            0x8b, 0x4c, 0x24, 4, // mov ecx,[esp+4]
+            0x83, 0xf9, 5, // cmp ecx,5
+            0x77, 15, // ja base
+            0x85, 0xc9, // test ecx,ecx
+            0x74, 11, // jz base
+            0x49, 0x51, // dec ecx; push ecx
+            0xe8, 0, 0, 0, 0, // call the other function
+            0x40, // inc eax
+            0xc2, 4, 0, // ret 4
+            0xb8, base, 0, 0, 0, // base: mov eax,base
+            0xc2, 4, 0,
+        ];
+        code[16..20].copy_from_slice(&offset.to_le_bytes());
+        code
+    };
+    let image = image(&[(0, &count(44, 3)), (0x40, &count(-84, 5))]);
+    let names = [(0x1000, "odd_step".into()), (0x1040, "even_step".into())].into();
+    let export = clean(
+        &image,
+        &[0x1000].into(),
+        &Profile::default(),
+        None,
+        &names,
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    assert_eq!(export.functions.len(), 2);
+    assert!(export.functions[0].source.contains("even_step("));
+    assert!(export.functions[1].source.contains("odd_step("));
+    all_equal(&export, "mutual-recursion");
+}
+
+#[test]
+fn replay_leaves_deep_recursion_out_and_continues() {
+    // Recursion consumes only a register. The large case cannot return
+    // within the replay budget, even without any reads of guest memory.
+    let recursive = [
+        0x85, 0xc9, // test ecx,ecx
+        0x74, 8,    // jz base
+        0x49, // dec ecx
+        0xe8, 0xf6, 0xff, 0xff, 0xff, // call itself
+        0x40, 0xc3, // inc eax; ret
+        0x31, 0xc0, 0xc3, // base: return 0
+    ];
+    let image = image(&[(0, &recursive), (0x40, &[0xb8, 7, 0, 0, 0, 0xc3])]);
+    let names = [(0x1000, "countdown".into())].into();
+    let mut export = clean(
+        &image,
+        &[0x1000, 0x1040].into(),
+        &profile(),
+        None,
+        &names,
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let source = &mut export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/countdown.rs")
+        .unwrap()
+        .1;
+    let at = source.find('{').unwrap() + 1;
+    source.insert_str(
+        at,
+        "\ncrate::CLEAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);",
+    );
+
+    let main = &mut export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/main.rs")
+        .unwrap()
+        .1;
+    *main = main.replacen("fn main()", "fn run_all()", 1);
+    main.push_str(
+        r#"
+static CLEAN_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn main() {
+    use lifted::replay_limit::{Limit, run};
+    use std::sync::atomic::Ordering::Relaxed;
+    let why = run(|| countdown::countdown(u32::MAX)).unwrap_err();
+    assert_eq!(why.downcast_ref::<Limit>(), Some(&Limit::Depth));
+    assert_ne!(CLEAN_CALLS.swap(0, Relaxed), 0);
+
+    let seed = (1..).find(|&seed| Rng::new(vec![seed; 8], 1).word() == u32::MAX).unwrap();
+    let mut r = Rng::new(vec![seed; 8], 1);
+    let (mut original, mut clean) = (Mem::new(), Mem::new());
+    let verdict = case_00001000(&mut r, &mut original, &mut clean);
+    assert!(matches!(verdict, Verdict::Limit(Limit::Depth)), "{verdict:?}");
+    assert_eq!(CLEAN_CALLS.load(Relaxed), 0);
+
+    original.reset();
+    clean.reset();
+    assert!(matches!(case_00001040(&mut r, &mut original, &mut clean), Verdict::Same));
+}
+"#,
+    );
+    compared(&export, "deep-recursion");
+}
+
+#[test]
+fn a_clean_only_recursion_limit_counts_as_a_failed_comparison() {
+    let image = image(&[(0, &[0xb8, 7, 0, 0, 0, 0xc3])]);
+    let names = [(0x1000, "seven".into())].into();
+    let mut export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &names,
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let source = &mut export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/seven.rs")
+        .unwrap()
+        .1;
+    *source = r#"
+pub fn seven() -> u32 {
+    let _call = lifted::replay_limit::enter();
+    std::hint::black_box(seven())
+}
+"#
+    .into();
+
+    let main = &mut export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/main.rs")
+        .unwrap()
+        .1;
+    *main = main.replacen("fn main()", "fn run_all()", 1);
+    main.push_str(
+        r#"
+fn main() {
+    on_replay_stack(|| run(&[], "00001000", 0x1000, 0, case_00001000));
+}
+"#,
+    );
+    let report = compared(&export, "clean-recursion-difference");
+    let summary = report
+        .lines()
+        .find(|line| line.starts_with("00001000\t"))
+        .unwrap();
+    let (equal, total) = summary.split('\t').nth(1).unwrap().split_once('/').unwrap();
+    assert_eq!(equal, "0", "{report}");
+    assert!(total.parse::<usize>().unwrap() > 0, "{report}");
+    assert!(report.contains("LimitDifference(Depth)"), "{report}");
+    assert!(!report.contains("left out at replay limits"), "{report}");
+}
+
+#[test]
+fn unavailable_direct_targets_get_their_own_refusal() {
+    let image = image(&[(0, &[0xe8, 0xfb, 0xf, 0, 0, 0xc3])]); // call 2000; ret
+    let export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!(export.functions.is_empty());
+    assert_eq!(export.refused[&0x2000], "call target is outside the image");
+    assert_eq!(
+        export.refused[&0x1000],
+        "calls 00002000, which could not be lowered: call target is outside the image"
+    );
+}
+
+#[test]
+fn an_import_with_no_guest_body_is_listed_in_refusals() {
+    let image = image(&[(0, &[0xff, 0x15, 0, 0x20, 0, 0, 0xc3])]); // call [2000]; ret
+    let binding = Binding {
+        externals: "[[external]]\nname = 'sample_hook'\nslot = 0x2000\nabi = 'cdecl'\nargs = []\nresult = 'u32'\n".into(),
+        ..Binding::default()
+    };
+    let export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&binding),
+    )
+    .unwrap();
+    assert!(export.functions.is_empty());
+    assert_eq!(export.refused[&0x2000], "import has no guest body");
+    assert_eq!(
+        export.refused[&0x1000],
+        "calls 00002000 through the host: import has no guest body"
+    );
 }
 
 /// Every case of every function has to end the same on both sides.

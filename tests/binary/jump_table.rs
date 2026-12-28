@@ -19,6 +19,56 @@ fn switch(dispatch: &[u8]) -> Vec<u8> {
 const DIRECT: &[u8] = &[0xff, 0x24, 0x8d, 0xc0, 0x10, 0, 0]; // jmp [ecx*4+10c0]
 
 #[test]
+fn a_direct_callee_of_a_private_arm_is_lowered_with_the_batch() {
+    let mut image = switch(DIRECT);
+    // The discovery walk stops at the jump table. Only its first case calls
+    // this function, and neither the case nor its callee is initially a seed.
+    image[0x140..0x146].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0xc3]);
+    image[0x160..0x166].copy_from_slice(&[0xb8, 37, 0, 0, 0, 0xc3]);
+    let t = translate(&image).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert!(t.graph.boundaries.is_empty());
+    assert!(t.graph.functions[&0x1000].linked_targets.contains(&0x1060));
+    assert!(t.graph.functions.contains_key(&0x1060));
+    assert!(!t.graph.functions.contains_key(&0x1040));
+}
+
+#[test]
+fn explicit_stack_recovery_can_add_a_private_callee() {
+    // At entry only the explicit-stack form can receive the flags for JZ.
+    let mut image = switch(DIRECT);
+    image[0x100..0x107].copy_from_slice(&[0x74, 30, 0x83, 0xf9, 2, 0x77, 25]);
+    image[0x107..0x10e].copy_from_slice(DIRECT);
+    image[0x140..0x146].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0xc3]);
+    image[0x160..0x166].copy_from_slice(&[0xb8, 37, 0, 0, 0, 0xc3]);
+    let profile = oxidise::binary::Profile::from_toml("[analysis]\nstack_results=true").unwrap();
+    let t = oxidise::binary::translate_with_profile(&image, &profile).unwrap();
+    assert!(t.stack_results.contains(&0x1000), "{:?}", t.skipped);
+    assert!(t.graph.functions[&0x1000].linked_targets.contains(&0x1060));
+    assert!(t.graph.functions.contains_key(&0x1060));
+}
+
+#[test]
+fn a_private_call_cannot_claim_an_arm_or_code_without_a_return() {
+    for (target, why) in [
+        (0x1050, "call target is inside another function's body"),
+        (0x1052, "call target is inside a decoded instruction"),
+        (
+            0x1060,
+            "call target has no proven return within the instruction limit",
+        ),
+    ] {
+        let mut image = switch(DIRECT);
+        let offset = (target - 0x1045) as u8;
+        image[0x140..0x146].copy_from_slice(&[0xe8, offset, 0, 0, 0, 0xc3]);
+        image[0x160..0x162].copy_from_slice(&[0xeb, 0xfe]); // jump to itself
+        let t = translate(&image).unwrap();
+        assert_eq!(t.skipped[&target], why);
+        assert!(t.graph.functions.is_empty());
+    }
+}
+
+#[test]
 fn dispatch_reads_the_live_target_once_and_never_guesses_an_unknown_case() {
     let t = translate(&switch(DIRECT)).unwrap();
     assert!(t.skipped.is_empty(), "{:?}", t.skipped);
@@ -500,7 +550,7 @@ fn main(){
         &(bare.source() + &test.replace("ROOT", &f.symbol)),
     );
     image[0x150..0x156].copy_from_slice(&[0xe8, 0x2b, 0, 0, 0, 0xc3]);
-    image[0x180..0x183].copy_from_slice(&[0xb0, 0, 0xc3]);
+    image[0x180..0x183].copy_from_slice(&[0x0f, 0x33, 0xc3]); // rdpmc; ret
     assert!(translate(&image).unwrap().skipped.contains_key(&0x1000));
     let profile = oxidise::binary::Profile::from_toml("[analysis]\nbridge_calls=true").unwrap();
     let host = oxidise::binary::translate_with_profile(&image, &profile).unwrap();

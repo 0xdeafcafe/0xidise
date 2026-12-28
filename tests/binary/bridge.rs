@@ -129,23 +129,54 @@ fn a_lane_overwritten_by_one_linked_call_reaches_the_next() {
 }
 
 #[test]
-fn recursive_edges_require_a_checked_host_contract() {
-    // A calls B, B calls A. The generated definitions remain acyclic.
+fn recursive_edges_link_when_their_frames_are_known() {
+    // A calls B, B calls A. The same definitions link in either profile.
     let a = [0xe8, 27, 0, 0, 0, 0xc3];
     let b = [0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3];
-    let strict = profiled("", &a, &b);
-    assert!(strict.graph.functions.is_empty());
-    let t = profiled(OPT_IN, &a, &b);
-    assert_eq!(t.graph.functions[&0x1000].linked_targets, [0x1020]);
-    assert!(t.graph.functions[&0x1020].linked_targets.is_empty());
-    assert!(
-        t.bridge_report()
-            .contains("00001020\t00001000\t0\trecursive call")
-    );
-    assert!(t.graph.functions.values().all(|f| f.calls_word_host));
+    for profile in ["", OPT_IN] {
+        let t = profiled(profile, &a, &b);
+        assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+        assert!(t.graph.boundaries.is_empty());
+        assert_eq!(t.graph.functions[&0x1000].linked_targets, [0x1020]);
+        assert_eq!(t.graph.functions[&0x1020].linked_targets, [0x1000]);
+    }
     // A has no statically known continuation after B returns.
     let bad = profiled(OPT_IN, &[0xe8, 27, 0, 0, 0, 0xff, 0xe0], &b);
     assert!(!bad.bridges.contains_key(&0x1000));
+}
+
+#[test]
+fn a_recursive_edge_with_inconsistent_cleanup_is_refused() {
+    // A calls B and returns, or drops a word on the other exit. B calls A.
+    let a = [0x85, 0xc0, 0x74, 6, 0xe8, 23, 0, 0, 0, 0xc3, 0xc2, 4, 0];
+    let b = [0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3];
+    let strict = profiled("", &a, &b);
+    assert!(strict.graph.functions.is_empty());
+    assert_eq!(strict.skipped[&0x1020], "recursive call");
+    let bridged = profiled(OPT_IN, &a, &b);
+    assert!(!bridged.bridges.contains_key(&0x1000));
+}
+
+#[test]
+fn a_recursive_edge_cannot_pass_a_live_x87_stack_as_integer_state() {
+    let a = [0xe8, 27, 0, 0, 0, 0xc3]; // call B; ret
+    let b = [
+        0xd9, 0xe8, // fld1
+        0xe8, 0xd9, 0xff, 0xff, 0xff, // call A while ST(0) is live
+        0xdd, 0xd8, // fstp st(0)
+        0xc3,
+    ];
+    let strict = profiled("", &a, &b);
+    assert!(strict.graph.functions.is_empty());
+    assert_eq!(strict.skipped[&0x1020], "recursive call");
+    let bridged = profiled(OPT_IN, &a, &b);
+    assert!(
+        bridged
+            .graph
+            .functions
+            .get(&0x1020)
+            .is_none_or(|f| !f.linked_targets.contains(&0x1000))
+    );
 }
 
 #[test]

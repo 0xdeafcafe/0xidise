@@ -1071,11 +1071,7 @@ fn memory_leaf(f: &Function, plan: &mut Plan) -> Option<&'static str> {
 
 // Summarise known effects. These templates keep the guest
 // address in the symbol and leave arbitrary or mixed calls unnamed.
-pub(super) fn function(
-    function: &Function,
-    plan: &mut Plan,
-    defs: &BTreeMap<u32, link::Signature>,
-) -> &'static str {
+pub(super) fn function(function: &Function, plan: &mut Plan) -> &'static str {
     #[derive(Default)]
     struct Effects {
         reads: usize,
@@ -1085,12 +1081,7 @@ pub(super) fn function(
         counter: bool,
         flags: bool,
     }
-    fn visit(b: &Block, p: &mut Plan, defs: &BTreeMap<u32, link::Signature>, e: &mut Effects) {
-        if let Some(link) = &mut p.link {
-            let callee = &defs[&link.target];
-            link.symbol.clone_from(&callee.symbol);
-            link.nominal.clone_from(&callee.nominal);
-        }
+    fn visit(b: &Block, p: &mut Plan, e: &mut Effects) {
         for (i, &op) in b.ops.iter().enumerate() {
             let (Op::Load { address, .. } | Op::Store { address, .. }) = op else {
                 continue;
@@ -1114,13 +1105,13 @@ pub(super) fn function(
                 e.reads += 1;
             }
         }
-        views::children(b, p, |b, p| visit(b, p, defs, e));
+        views::children(b, p, |b, p| visit(b, p, e));
     }
     if let Some(transform) = &plan.transform {
         return transform.name;
     }
     let mut e = Effects::default();
-    visit(&function.body, plan, defs, &mut e);
+    visit(&function.body, plan, &mut e);
     // Both models can abstain. A descriptive name for a numeric function
     // needs an independent check of its result over the entire input domain.
     if !plan.calls

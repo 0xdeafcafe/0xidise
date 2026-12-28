@@ -107,6 +107,9 @@ pub(super) struct Context<'a> {
     external_sites: BTreeSet<u32>,
     pub external_failure: Option<(u32, &'static str)>,
     profile: &'a Profile,
+    pub private_entry: bool,
+    pub private_code: BTreeMap<u32, u32>,
+    pub recursive: Option<&'a BTreeMap<u32, Abi>>,
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
     pub missing_lanes: Option<u32>,
@@ -233,6 +236,9 @@ impl<'a> Context<'a> {
             external_sites: BTreeSet::new(),
             external_failure: None,
             profile,
+            private_entry: false,
+            private_code: BTreeMap::new(),
+            recursive: None,
             callees,
             missing: None,
             missing_lanes: None,
@@ -273,7 +279,13 @@ impl<'a> Context<'a> {
             .or_else(|| super::calls::switch::decode(self.image?, pc))
     }
 
-    /// The guest function linked at this call. None means that a host runs it.
+    fn callee(&self, target: u32) -> Option<&'a Abi> {
+        self.recursive
+            .and_then(|abis| abis.get(&target))
+            .or_else(|| self.callees.get(&target))
+    }
+
+    /// The established callee whose state can be refined during recovery.
     pub fn linked_at(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> Option<u32> {
         let i = self.fetch(code, pc)?;
         let target = i.near_branch32();
@@ -383,7 +395,7 @@ impl<'a> Context<'a> {
             return None;
         }
         self.bridge(pc, target)
-            .or_else(|| self.callees.get(&target)?.cleanup)
+            .or_else(|| self.callee(target)?.cleanup)
     }
 
     // No cleanup means an exit through a target that nobody has inspected.
@@ -601,6 +613,9 @@ impl Context<'_> {
         let leaf_outputs = self.abi.leaf_outputs;
         *self = Context {
             image: self.image,
+            private_entry: self.private_entry,
+            private_code: std::mem::take(&mut self.private_code),
+            recursive: self.recursive,
             frame_bytes: self.frame_bytes,
             // A rejected attempt also depended on the callees it saw.
             linked: std::mem::take(&mut self.linked),
@@ -631,6 +646,30 @@ impl Context<'_> {
 }
 
 impl Abi {
+    /// A back edge forwards all integer registers and assumes no SIMD or x87
+    /// value survives. The matching definition must confirm this frame ABI.
+    pub(super) fn recursive(cleanup: u16, direction: Direction) -> Self {
+        Self {
+            compared: true,
+            fp_peak: 8,
+            cleanup: Some(cleanup),
+            direction,
+            outputs: [true; 7],
+            changed: [true; 7],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn accepts_recursion(&self, assumed: &Self) -> bool {
+        self.cleanup == assumed.cleanup
+            && !self.diverges
+            && self.extra_inputs.is_none()
+            && self.fp_contract == (0, 0)
+            && self.xmm_outputs == 0
+            && self.volatile == 0
+            && (assumed.direction == Direction::Unknown || self.direction == assumed.direction)
+    }
+
     pub(super) fn cleanup(&self) -> Option<u16> {
         self.cleanup
     }
@@ -674,6 +713,7 @@ fn lower(
     extended: bool,
 ) -> Result<Function> {
     cx.entry = entry;
+    cx.in_case = cx.private_entry;
     let mut inputs: Vec<_> = INPUTS.map(|name| (name.into(), Type::U32)).into();
     let mut xmm = [[None; 4]; VECTORS];
     let mut segment_bases = [None; 2];
@@ -973,7 +1013,16 @@ impl State {
             if self.volatile & bit == 0 {
                 continue;
             }
-            if used.access() == iced_x86::OpAccess::Write {
+            if matches!(i.code(), Code::And_rm32_imm8 | Code::And_rm32_imm32)
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register() == used.register()
+                && i.immediate(1) == 0
+            {
+                // A zero mask defines the whole word and the defined flags without
+                // consuming any of the value an import left behind.
+                self.regs[bit as usize >> 1] = 0u32.into();
+                defined |= bit;
+            } else if used.access() == iced_x86::OpAccess::Write {
                 if !used.register().is_gpr32() {
                     // The part that stays is undefined, and says so.
                     self.regs[bit as usize >> 1] = super::methods::CLOBBERED.into();
@@ -1042,6 +1091,7 @@ impl State {
                         .image
                         .and_then(|image| super::calls::switch::decode(image, pc))
                         .ok_or("missing instruction")?;
+                    cx.private_code.insert(pc, decoded.next_ip32());
                     &decoded
                 }
                 None => return Err("missing instruction"),
@@ -1196,8 +1246,7 @@ impl State {
                 let thunk = if cx.indirect
                     && i.code() == Code::Call_rel32_32
                     && cx
-                        .callees
-                        .get(&i.near_branch32())
+                        .callee(i.near_branch32())
                         .is_none_or(|abi| abi.cleanup.is_none())
                 {
                     thunk::forwarder(code, i.near_branch32(), cx)
@@ -1336,7 +1385,7 @@ impl State {
                         next: Box::new(next),
                     };
                 }
-                let Some(callee) = cx.callees.get(&target) else {
+                let Some(callee) = cx.callee(target) else {
                     cx.missing = Some(target);
                     return Err("unavailable callee");
                 };
@@ -1359,6 +1408,9 @@ impl State {
                 if expected != Direction::Unknown && b.state.direction != expected {
                     return Err("callee direction assumption differs");
                 }
+                // A recursive call must establish the same entry direction
+                // as any other direct call. Its return direction is checked
+                // once the definition has been lowered.
                 b.state.direction = callee.direction;
                 b.state.volatile = callee.volatile;
                 let cleanup = callee.cleanup.ok_or(OPEN_CALLEE)?;
@@ -1753,6 +1805,12 @@ impl Builder {
             }
             _ => return Ok(None),
         };
+        let overlap = cell.saturating_sub(3)..=cell.saturating_add(3);
+        if cx.slots.is_some_and(|slots| {
+            slots.range(overlap.clone()).any(|(_, sig)| sig.entry.is_none())
+        }) {
+            return Ok(None);
+        }
         let Some((target, section)) = cx.image.and_then(|image| {
             let section = image.section(cell)?;
             let offset = (cell - section.base) as usize;
@@ -1766,7 +1824,7 @@ impl Builder {
         };
         let fixed = !section.writable && cx.image.is_some_and(|image| {
             image.imports().is_ok_and(|slots| {
-                slots.range(cell.saturating_sub(3)..=cell.saturating_add(3)).next().is_none()
+                slots.range(overlap).next().is_none()
             })
         });
         if !fixed {

@@ -256,7 +256,7 @@ fn helper(name: &str) -> Option<Interface> {
 /// Why a body cannot stand alone, if it cannot.
 fn obstacle(
     f: &Function,
-    known: &BTreeMap<u32, Function>,
+    known: &BTreeSet<u32>,
     refused: &BTreeMap<u32, String>,
     bound: bool,
 ) -> Option<String> {
@@ -271,7 +271,7 @@ fn obstacle(
 
 struct Obstacles<'a> {
     f: &'a Function,
-    known: &'a BTreeMap<u32, Function>,
+    known: &'a BTreeSet<u32>,
     refused: &'a BTreeMap<u32, String>,
     bound: bool,
 }
@@ -337,8 +337,7 @@ impl Obstacles<'_> {
     ) -> Option<String> {
         match *target {
             Value::Literal(_, id)
-                if self.known.contains_key(&(id as u32))
-                    && !ir::reserved_arity(arguments.len()) =>
+                if self.known.contains(&(id as u32)) && !ir::reserved_arity(arguments.len()) =>
             {
                 None
             }
@@ -492,12 +491,18 @@ fn narrow_inputs(f: &mut Function, kinds: &[(usize, Scalar)]) {
 
 /// What a function still needs its frame for, in the order of how much it
 /// takes to do without.
-fn frame_use(f: &Function) -> String {
+fn frame_use(f: &Function, id: u32, binding: Option<&Binding>) -> String {
     // The input that holds ESP.
     const POINTER: usize = 4;
     // The distance from the entry stack pointer, or none if it is computed.
     type Slots = Vec<Option<Option<i32>>>;
-    fn walk(b: &Block, slots: &mut Slots, note: &mut dyn FnMut(usize, String)) {
+    fn walk(
+        b: &Block,
+        slots: &mut Slots,
+        defs: &mut BTreeMap<usize, Op>,
+        destination: &impl Fn(&BTreeMap<usize, Op>, Value) -> String,
+        note: &mut dyn FnMut(usize, String),
+    ) {
         let at = |slots: &Slots, v: Value| match v {
             Value::Slot(i) => slots[i],
             Value::Literal(..) => None,
@@ -512,7 +517,7 @@ fn frame_use(f: &Function) -> String {
                         })),
                         (None, None, _) => None,
                         _ => {
-                            note(1, "indexes its frame".into());
+                            note(2, "indexes its frame".into());
                             Some(None)
                         }
                     }
@@ -525,7 +530,8 @@ fn frame_use(f: &Function) -> String {
                 }
                 Op::Store { address, value } => {
                     if at(slots, value).is_some() {
-                        note(2, "stores the address of a local".into());
+                        let to = destination(defs, address);
+                        note(0, format!("stores the address of a local into {to}"));
                     }
                     if at(slots, address).is_some() {
                         note(5, "keeps a slot of its frame in memory".into());
@@ -545,29 +551,34 @@ fn frame_use(f: &Function) -> String {
                 }
             };
             if op.produces_value() {
+                defs.insert(slots.len(), *op);
                 slots.push(kind);
             }
         }
         let inner = slots.len();
-        let go =
-            |b: &Block, extra: usize, slots: &mut Slots, note: &mut dyn FnMut(usize, String)| {
-                slots.resize(inner + extra, None);
-                walk(b, slots, note);
-                slots.truncate(inner);
-            };
+        let go = |b: &Block,
+                  extra: usize,
+                  slots: &mut Slots,
+                  defs: &mut BTreeMap<usize, Op>,
+                  note: &mut dyn FnMut(usize, String)| {
+            slots.resize(inner + extra, None);
+            walk(b, slots, defs, destination, note);
+            slots.truncate(inner);
+            defs.split_off(&inner);
+        };
         match &b.exit {
             Exit::Join { yes, no, next, .. } => {
-                go(yes, 0, slots, note);
-                go(no, 0, slots, note);
-                go(next, b.exit.child_slots(), slots, note);
+                go(yes, 0, slots, defs, note);
+                go(no, 0, slots, defs, note);
+                go(next, b.exit.child_slots(), slots, defs, note);
             }
             Exit::Branch { yes, no, .. } => {
-                go(yes, 0, slots, note);
-                go(no, 0, slots, note);
+                go(yes, 0, slots, defs, note);
+                go(no, 0, slots, defs, note);
             }
             Exit::Loop { initial, body } => {
                 slots.extend(initial.iter().map(|&v| at(slots, v)).collect::<Vec<_>>());
-                walk(body, slots, note);
+                walk(body, slots, defs, destination, note);
                 slots.truncate(inner);
             }
             Exit::Call {
@@ -587,13 +598,13 @@ fn frame_use(f: &Function) -> String {
                     if n == POINTER {
                         note(4, format!("shares its frame with {id:08x}"));
                     } else {
-                        note(0, format!("passes the address of a local to {id:08x}"));
+                        note(1, format!("passes the address of a local to {id:08x}"));
                     }
                 }
                 let (Exit::Call { next, .. } | Exit::CallMany { next, .. }) = &b.exit else {
                     unreachable!()
                 };
-                go(next, b.exit.child_slots(), slots, note);
+                go(next, b.exit.child_slots(), slots, defs, note);
             }
             _ => {}
         }
@@ -601,11 +612,48 @@ fn frame_use(f: &Function) -> String {
     let mut best: Option<(usize, String)> = None;
     let mut slots = vec![None; f.inputs.len()];
     slots[POINTER] = Some(Some(0));
-    walk(&f.body, &mut slots, &mut |rank, why| {
-        if best.as_ref().is_none_or(|b| rank < b.0) {
-            best = Some((rank, why));
+    let destination = |defs: &BTreeMap<usize, Op>, address| {
+        let (base, offset) = methods::root(defs, address);
+        match base {
+            Value::Literal(_, n) => {
+                let at = (n as u32).wrapping_add(offset);
+                if let Some(g) = binding.and_then(|b| b.globals.iter().find(|g| g.holds(at))) {
+                    let inside = at - g.address;
+                    return if inside == 0 {
+                        format!("{}.{}", g.owner, g.field)
+                    } else {
+                        format!("{}.{} + {inside:#x}", g.owner, g.field)
+                    };
+                }
+                format!("the word at {at:#x}")
+            }
+            Value::Slot(i) => {
+                let Some((name, _)) = f.inputs.get(i) else {
+                    return format!("a computed destination at slot {i} + {offset:#x}");
+                };
+                if let Some(b) = binding
+                    && let Some(ty) = b.inputs.get(&(id, name.clone()))
+                    && let Some(owner) = b.owners.types.get(ty)
+                    && let Some(field) = owner.fields.iter().find(|f| f.offset == offset)
+                {
+                    format!("{ty}.{} through `{name}`", field.name)
+                } else {
+                    format!("`{name}` + {offset:#x}")
+                }
+            }
         }
-    });
+    };
+    walk(
+        &f.body,
+        &mut slots,
+        &mut BTreeMap::new(),
+        &destination,
+        &mut |rank, why| {
+            if best.as_ref().is_none_or(|b| rank < b.0) {
+                best = Some((rank, why));
+            }
+        },
+    );
     let why = best.map_or("moves it".to_owned(), |b| b.1);
     format!("uses the stack pointer: {why}")
 }
@@ -981,6 +1029,7 @@ fn run(
     for sig in slots.values_mut() {
         sig.clean = true;
     }
+    let imports = image.imports().unwrap_or_default();
     if let Some(survey) = &mut survey {
         survey.wanted.retain(|id| !external.contains(id));
         survey.calls = direct(&discovery, &external);
@@ -995,6 +1044,18 @@ fn run(
     lowering.analysis.recover_frames = false;
     crate::tick("lower");
     let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
+    if !slots.is_empty() || !imports.is_empty() {
+        for f in batch.functions.values() {
+            for target in regions::targets(&f.body) {
+                if !batch.functions.contains_key(&target)
+                    && super::externals::entry_at(&slots, target).is_none()
+                    && (slots.contains_key(&target) || imports.contains_key(&target))
+                {
+                    batch.skipped.insert(target, "import has no guest body");
+                }
+            }
+        }
+    }
     // Code before a loop comes out of it first, or the loop keeps the frame.
     for f in batch.functions.values_mut() {
         super::peel::settle(f);
@@ -1161,6 +1222,7 @@ fn run(
         batch.floats = floats.collect();
     }
     let mut passed = Passed::new();
+    let mut result_bodies = ir::ResultBodies::default();
     if let Some(binding) = binding {
         // Callers outside the tree would still expect today's interface.
         batch.functions.retain(|id, _| tree.contains(id));
@@ -1185,7 +1247,7 @@ fn run(
                 Some((id, methods::Direct::new(f, &names)?))
             })
             .collect();
-        // The linker needs callees first, so a cycle stays with the host.
+        // Unproven recursive edges still use a checked host contract.
         let cyclic: BTreeSet<_> = batch
             .host_reasons
             .iter()
@@ -1226,7 +1288,14 @@ fn run(
             .collect();
         for _ in 0..ROUNDS {
             rewrite(&mut batch, &passed);
-            calls::recover_frames(&mut batch, profile, &pinned, true)?;
+            // This round's recovered bodies will be replaced by the originals.
+            calls::recover_frames(
+                &mut batch,
+                profile,
+                &pinned,
+                true,
+                &mut ir::ResultBodies::default(),
+            )?;
             let typed = |id: u32, name: &str| binding.inputs.contains_key(&(id, name.to_owned()));
             let mut found = passed::find(&batch.functions, typed);
             // Calls in a cycle keep the form of the host.
@@ -1261,9 +1330,16 @@ fn run(
         }
         rewrite(&mut batch, &passed);
         // Shows which registers come back unchanged. The one below uses it.
-        calls::recover_frames(&mut batch, profile, &pinned, true)?;
+        calls::recover_frames(&mut batch, profile, &pinned, true, &mut result_bodies)?;
     }
-    calls::recover_frames(&mut batch, profile, &pinned, binding.is_some())?;
+    calls::recover_frames(
+        &mut batch,
+        profile,
+        &pinned,
+        binding.is_some(),
+        &mut result_bodies,
+    )?;
+    drop(result_bodies);
     let mut singles = singles::Singles::new();
     if binding.is_some() {
         let calls::Batch {
@@ -1297,7 +1373,49 @@ fn run(
     crate::tick("done");
     let mut done = BTreeMap::<u32, Function>::new();
     let mut faces = BTreeMap::<u32, Interface>::new();
-    let mut keep = BTreeMap::new();
+    let extra_of = |id| {
+        batch
+            .extra_registers
+            .get(&id)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    let returns_of = |id| match declared(&id) {
+        _ if singles.contains_key(&id) => Some(Some(Scalar::Float)),
+        _ if record(&id) => None,
+        returns => returns,
+    };
+    let flags = |id| {
+        let extra = extra_of(id);
+        let wide = helpers
+            .get(&id)
+            .filter(|_| extra.contains(&"edx"))
+            .map(|face| face.result.words())
+            .or_else(|| returns_of(id).flatten().map(Scalar::words));
+        let result = |name| match wide {
+            Some(words) => words == 2 && name == "edx",
+            None => name == "edx" && extra.len() == 1,
+        };
+        let keep: Vec<_> = std::iter::once(true)
+            .chain(
+                extra
+                    .iter()
+                    .map(|&name| name.starts_with("out_") || result(name)),
+            )
+            .collect();
+        if wide.is_none() && keep.contains(&false) {
+            return Err(format!("also returns {}", extra.join(", ")));
+        }
+        if wide == Some(2) && keep.iter().filter(|f| **f).count() != 2 {
+            return Err("never sets the high half of its result".into());
+        }
+        Ok(keep)
+    };
+    let checks: BTreeMap<_, _> = order.iter().map(|&id| (id, flags(id))).collect();
+    let mut keep: BTreeMap<_, _> = checks
+        .iter()
+        .filter_map(|(&id, result)| Some((id, result.as_ref().ok()?.clone())))
+        .collect();
+    let mut available = tree.clone();
     // What each finished function does behind its inputs, and the locals that
     // some pass to one.
     let mut callees = BTreeMap::<u32, locals::Callee>::new();
@@ -1306,17 +1424,9 @@ fn run(
     for id in order {
         let mut f = batch.functions[&id].clone();
         let mut held = Vec::new();
-        let extra = batch
-            .extra_registers
-            .get(&id)
-            .map_or(&[][..], Vec::as_slice);
-        // Without a reader the high half may never have been lifted.
+        let extra = extra_of(id);
         let known = helpers.remove(&id).filter(|_| extra.contains(&"edx"));
-        let returns = match declared(&id) {
-            _ if singles.contains_key(&id) => Some(Some(Scalar::Float)),
-            _ if record(&id) => None,
-            returns => returns,
-        };
+        let returns = returns_of(id);
         let made = (|| {
             if let Some(why) = batch.failed.get(&id) {
                 return Err(why.clone());
@@ -1339,36 +1449,13 @@ fn run(
             if binding.is_some() {
                 machine::settle(&mut f, &read_of(returns.flatten(), extra), &reads);
             }
-            if let Some(why) = obstacle(&f, &done, &export.refused, binding.is_some()) {
+            if let Some(why) = obstacle(&f, &available, &export.refused, binding.is_some()) {
                 return Err(why);
             }
             // Results the interface leaves out must not matter to a caller.
             let face = {
-                let mut probe = f.clone();
-                let all = 1 + extra.len();
-                let wide = match &known {
-                    Some(face) => Some(face.result.words()),
-                    None => returns.flatten().map(Scalar::words),
-                };
-                let flags: Vec<_> = (0..all)
-                    .map(|n| {
-                        n == 0
-                            || extra[n - 1].starts_with("out_")
-                            || match wide {
-                                Some(words) => words == 2 && extra[n - 1] == "edx",
-                                None => extra[n - 1] == "edx" && all == 2,
-                            }
-                    })
-                    .collect();
-                if wide.is_none() && flags.contains(&false) {
-                    return Err(format!("also returns {}", extra.join(", ")));
-                }
-                if wide == Some(2) && flags.iter().filter(|f| **f).count() != 2 {
-                    return Err("never sets the high half of its result".into());
-                }
-                keep.insert(id, flags);
-                frames::drop_results(&mut probe, id, &keep);
-                f = probe;
+                checks[&id].as_ref().map_err(Clone::clone)?;
+                frames::shorten_returns(&mut f.body, &keep[&id]);
                 let mut lost = None;
                 calls_read(&f, &mut |callee, index| {
                     if keep
@@ -1381,10 +1468,15 @@ fn run(
                 if let Some(callee) = lost {
                     return Err(format!("reads another register from {callee:08x}"));
                 }
+                let env = (0..f.inputs.len()).map(Value::Slot).collect();
+                frames::renumber(&mut f.body, env, f.inputs.len(), &keep);
                 if binding.is_some()
-                    && let Some((new, locals)) = locals::settle(&f, &callees, &mut taken)
+                    && let Some(settled) = locals::settle(&f, &callees, &mut taken)
                 {
-                    (f, held) = (new, locals);
+                    if let Some(why) = settled.uninitialized {
+                        return Err(why);
+                    }
+                    (f, held) = (settled.function, settled.locals);
                 }
                 let contract = contracts.get(&id).map(|c| &**c);
                 let contract = contract.filter(|_| !record(&id));
@@ -1401,7 +1493,7 @@ fn run(
                         if std::env::var("OXIDISE_PEEK").ok().and_then(|s| u32::from_str_radix(&s, 16).ok()) == Some(id) {
                             eprintln!("FRAME {:#?}", f);
                         }
-                        frame_use(&f)
+                        frame_use(&f, id, binding)
                     }
                     _ => why,
                 })?
@@ -1448,6 +1540,9 @@ fn run(
                     keep.insert(id, flags);
                     done.insert(id, stand_in(&batch.functions[&id]));
                 }
+                if survey.is_none() && !outside {
+                    available.remove(&id);
+                }
                 if outside && survey.is_none() {
                     export.outside.insert(id, why);
                 } else {
@@ -1455,6 +1550,18 @@ fn run(
                 }
             }
         }
+    }
+
+    // A definition in the same cycle may have been refused after its caller.
+    if survey.is_none() {
+        let edges = done.iter().map(|(&id, f)| {
+            let targets = regions::targets(&f.body);
+            (id, targets.intersection(&tree).copied().collect::<Vec<_>>())
+        });
+        let mut ready = done.keys().copied().collect();
+        refuse_callers(&mut ready, edges, &mut export.refused);
+        done.retain(|id, _| ready.contains(id));
+        faces.retain(|id, _| ready.contains(id));
     }
 
     // Nothing here needs a frame, so the bodies link as plain functions.
@@ -1524,13 +1631,7 @@ fn run(
         };
         let refused: BTreeSet<_> = survey.own.keys().copied().collect();
         (survey.own).retain(|_, why| shares(why).is_none_or(|id| !refused.contains(&id)));
-        for id in survey.calls.keys() {
-            if let Some(why) = batch.skipped.get(id) {
-                let why = batch.failed.get(id).cloned()
-                    .unwrap_or_else(|| format!("calls {id:08x} through the host: {why}"));
-                survey.own.insert(*id, why);
-            }
-        }
+        missing(&mut survey.own, entries, &batch);
         return Ok(());
     }
     let named = |id: u32| {
@@ -1645,7 +1746,7 @@ fn run(
         export.extra.extend(written.extra);
         export.refused.extend(written.refused);
         export.refused_types.extend(written.refused_types);
-        missing(export, entries, &batch);
+        missing(&mut export.refused, entries, &batch);
         grouped?;
         // What nobody asked for and nothing here calls is no loss.
         let mentioned: BTreeSet<u32> = (export.refused.values())
@@ -1685,6 +1786,7 @@ fn run(
         return Ok(());
     }
     // The simplified body may no longer read everything it was given.
+    let mut fallback_inputs = BTreeMap::new();
     for (id, face) in &mut faces {
         let inputs = &done[id].inputs;
         let used = graph.functions[id].used_inputs.iter();
@@ -1703,15 +1805,19 @@ fn run(
         }
         if !contracts.contains_key(id) && face.parameters.iter().all(|p| p.name.is_empty()) {
             face.parameters.retain(|p| p.words[0].is_some());
-            let count = face.parameters.len();
+            let single = face.parameters.len() == 1;
             for (n, p) in face.parameters.iter_mut().enumerate() {
-                p.name = if count == 1 {
+                p.name = if single {
                     "value".into()
                 } else {
-                    // Nothing in the image names them.
-                    char::from(b'a' + n as u8).to_string()
+                    names::position(n)
                 };
             }
+        } else {
+            fallback_inputs.insert(
+                *id,
+                face.parameters.iter().map(|p| p.name.clone()).collect(),
+            );
         }
     }
     let symbols: BTreeMap<String, u32> = graph
@@ -1728,8 +1834,9 @@ fn run(
         };
         if !contracts.contains_key(&id)
             && !export.refused.contains_key(&id)
-            && let Ok((_, source, _)) = surface::finish(id, &f.source, &world)
+            && let Ok(f) = surface::finish(id, &f.source, &world)
         {
+            let source = f.source(&homes[&id].0);
             tighter.push((id, surface::tighter(&source, &faces[&id])));
         }
     }
@@ -1738,35 +1845,53 @@ fn run(
             faces.get_mut(&id).unwrap().parameters[n].kind = kind;
         }
     }
+    // Give unresolved inputs temporary names for the final naming pass after
+    // the same type probes as before.
+    for face in faces.values_mut() {
+        for (n, p) in face.parameters.iter_mut().enumerate() {
+            p.name = format!("argument_{}", n + 1);
+        }
+    }
     let world = surface::World {
         symbols: &symbols,
         faces: &faces,
         homes: &homes,
     };
+    let mut finished = BTreeMap::new();
     for (&id, f) in &graph.functions {
         if export.refused.contains_key(&id) {
             continue;
         }
         match surface::finish(id, &f.source, &world) {
-            Ok((signature, source, idioms)) => {
-                let (module, name) = &homes[&id];
-                let symbol = contracts.contains_key(&id);
-                export.functions.push(Clean {
-                    entry: id,
-                    name: name.clone(),
-                    signature,
-                    file: format!("{module}/{name}.rs"),
-                    source,
-                    adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
-                    idioms,
-                    placed: false,
-                    owner: String::new(),
-                });
-            }
+            Ok(f) => _ = finished.insert(id, f),
             Err(why) => {
                 export.refused.insert(id, why);
             }
         }
+    }
+    let mut ready = finished.keys().copied().collect();
+    let edges = graph
+        .functions
+        .iter()
+        .map(|(&id, f)| (id, f.linked_targets.clone()));
+    refuse_callers(&mut ready, edges, &mut export.refused);
+    finished.retain(|id, _| ready.contains(id));
+    surface::spell(&mut finished, &homes, &fallback_inputs);
+    for (id, f) in finished {
+        let (module, name) = &homes[&id];
+        let (signature, source, idioms) = f.write(module);
+        let symbol = contracts.contains_key(&id);
+        export.functions.push(Clean {
+            entry: id,
+            name: name.clone(),
+            signature,
+            file: format!("{module}/{name}.rs"),
+            source,
+            adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
+            idioms,
+            placed: false,
+            owner: String::new(),
+        });
     }
     // A callee comes along only for an exported caller.
     let mut wanted = BTreeSet::new();
@@ -1782,53 +1907,103 @@ fn run(
         }
     }
     export.functions.retain(|f| wanted.contains(&f.entry));
-    missing(export, entries, &batch);
+    missing(&mut export.refused, entries, &batch);
     Ok(())
 }
 
-fn missing(export: &mut Export, entries: &BTreeSet<u32>, batch: &calls::Batch) {
-    // Say why the callee has no converted form, when lowering knows.
-    for why in export.refused.values_mut() {
-        let callee = (why.strip_prefix("calls "))
-            .and_then(|rest| rest.strip_suffix(" through the host"))
-            .and_then(|id| u32::from_str_radix(id, 16).ok());
-        let reason = callee.and_then(|id| batch.failed.get(&id).map(String::as_str)
-            .or_else(|| batch.skipped.get(&id).copied()));
-        if let Some(reason) = reason {
-            *why = format!("{why}: {reason}");
+/// A refused definition takes its callers with it, including within a cycle.
+fn refuse_callers(
+    ready: &mut BTreeSet<u32>,
+    edges: impl Iterator<Item = (u32, Vec<u32>)>,
+    refused: &mut BTreeMap<u32, String>,
+) {
+    let mut callers = BTreeMap::<u32, Vec<u32>>::new();
+    for (caller, targets) in edges.filter(|(id, _)| ready.contains(id)) {
+        for target in targets {
+            callers.entry(target).or_default().push(caller);
         }
     }
+    let mut work: Vec<_> = callers
+        .keys()
+        .copied()
+        .filter(|id| !ready.contains(id))
+        .collect();
+    while let Some(id) = work.pop() {
+        for &caller in callers.get(&id).into_iter().flatten() {
+            if ready.remove(&caller) {
+                refused.insert(caller, format!("calls {id:08x}, which is refused"));
+                work.push(caller);
+            }
+        }
+    }
+}
+
+fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: &calls::Batch) {
+    let skipped = |id: &u32| {
+        batch.skipped.get(id).map(|why| {
+            batch.failed.get(id).map_or(*why, String::as_str)
+        })
+    };
     for id in entries {
-        if let Some(why) = batch.failed.get(id).filter(|_| batch.skipped.contains_key(id)) {
-            export.refused.insert(*id, why.clone());
-        } else if let Some(why) = batch.skipped.get(id) {
-            export.refused.insert(*id, why.to_string());
+        if let Some(why) = skipped(id) {
+            refused.insert(*id, why.to_string());
         } else if !batch.functions.contains_key(id) {
-            export.refused.insert(*id, "no function starts here".into());
+            refused.insert(*id, "no function starts here".into());
+        }
+    }
+    let mut work: Vec<_> = refused.keys().copied().collect();
+    while let Some(id) = work.pop() {
+        let why = refused.get_mut(&id).unwrap();
+        let host = why
+            .strip_prefix("calls ")
+            .and_then(|rest| rest.strip_suffix(" through the host"))
+            .and_then(|target| u32::from_str_radix(target, 16).ok());
+        let target = if let Some(target) = host {
+            if let Some(reason) = skipped(&target) {
+                *why = format!("{why}: {reason}");
+            } else if let Some(reason) = batch.host_reasons.get(&(id, target)) {
+                *why = format!("{why}: {reason}");
+            }
+            target
+        } else if let Some(cause) = batch.blocked_by.get(&id) {
+            let target = cause.target;
+            if let Some(reason) = skipped(&target) {
+                *why = format!("calls {target:08x}, which could not be lowered: {reason}");
+            }
+            target
+        } else {
+            continue;
+        };
+        if let Some(reason) = skipped(&target)
+            && let std::collections::btree_map::Entry::Vacant(slot) = refused.entry(target)
+        {
+            slot.insert(reason.to_string());
+            work.push(target);
         }
     }
 }
 
 /// Every call result that some later operation reads.
 fn calls_read(f: &Function, seen: &mut dyn FnMut(u32, usize)) {
-    let mut from = BTreeMap::<usize, (u32, usize)>::new();
+    let mut work = vec![(&f.body, vec![None; f.inputs.len()])];
     let mut reads = BTreeSet::new();
-    let mut work = vec![(&f.body, f.inputs.len())];
-    while let Some((b, mut slots)) = work.pop() {
-        let mut read = |v: Value| {
-            if let Value::Slot(i) = v {
-                reads.insert((i, from.get(&i).copied()));
-            }
-        };
+    let mut read = |v, from: &[Option<(u32, usize)>]| {
+        if let Value::Slot(i) = v {
+            reads.extend(from[i]);
+        }
+    };
+    while let Some((b, mut from)) = work.pop() {
         for &op in &b.ops {
             let mut op = op;
             op.map_values(&mut |v| {
-                read(v);
+                read(v, &from);
                 v
             });
-            slots += usize::from(op.produces_value());
+            if op.produces_value() {
+                from.push(None);
+            }
         }
-        let after = slots + b.exit.child_slots();
+        let count = b.exit.child_slots();
         match &b.exit {
             Exit::Join {
                 condition,
@@ -1836,16 +2011,19 @@ fn calls_read(f: &Function, seen: &mut dyn FnMut(u32, usize)) {
                 no,
                 next,
             } => {
-                read(*condition);
-                work.extend([(&**next, after), (&**no, slots), (&**yes, slots)]);
+                read(*condition, &from);
+                work.extend([(&**no, from.clone()), (&**yes, from.clone())]);
+                from.extend(std::iter::repeat_n(None, count));
+                work.push((next, from));
             }
             Exit::Branch { condition, yes, no } => {
-                read(*condition);
-                work.extend([(&**no, slots), (&**yes, slots)]);
+                read(*condition, &from);
+                work.extend([(&**no, from.clone()), (&**yes, from)]);
             }
             Exit::Loop { initial, body } => {
-                initial.iter().copied().for_each(&mut read);
-                work.push((body, after));
+                initial.iter().for_each(|&v| read(v, &from));
+                from.extend(std::iter::repeat_n(None, count));
+                work.push((body, from));
             }
             Exit::Call {
                 target,
@@ -1858,24 +2036,30 @@ fn calls_read(f: &Function, seen: &mut dyn FnMut(u32, usize)) {
                 next,
                 ..
             } => {
-                arguments.iter().copied().for_each(&mut read);
-                if let Value::Literal(_, id) = target {
-                    for i in slots..after {
-                        from.insert(i, (*id as u32, i - slots));
+                read(*target, &from);
+                arguments.iter().for_each(|&v| read(v, &from));
+                let callee = match target {
+                    Value::Literal(_, id) if !ir::reserved_arity(arguments.len()) => {
+                        Some(*id as u32)
                     }
-                }
-                work.push((next, after));
+                    _ => None,
+                };
+                from.extend((0..count).map(|i| callee.map(|id| (id, i))));
+                work.push((next, from));
             }
-            Exit::TailCall { arguments, .. } => arguments.iter().copied().for_each(&mut read),
-            Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => read(*v),
+            Exit::TailCall {
+                target, arguments, ..
+            } => {
+                read(*target, &from);
+                arguments.iter().for_each(|&v| read(v, &from));
+            }
+            Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => read(*v, &from),
             Exit::ReturnMany { values, .. } | Exit::Yield(values) | Exit::Continue(values) => {
-                values.iter().copied().for_each(&mut read);
+                values.iter().for_each(|&v| read(v, &from));
             }
         }
     }
-    for (_, origin) in reads {
-        if let Some((id, index)) = origin {
-            seen(id, index);
-        }
+    for (id, index) in reads {
+        seen(id, index);
     }
 }

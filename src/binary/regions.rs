@@ -529,6 +529,18 @@ pub(super) fn targets(b: &Block) -> BTreeSet<u32> {
     out
 }
 
+/// The direct edges whose definitions are present in the batch.
+pub(super) fn call_graph(functions: &BTreeMap<u32, Function>) -> BTreeMap<u32, BTreeSet<u32>> {
+    functions
+        .iter()
+        .map(|(&id, f)| {
+            let mut to = Vec::new();
+            callees(&f.body, functions, &mut to);
+            (id, to.into_iter().collect())
+        })
+        .collect()
+}
+
 /// Every function after the ones it calls. A back edge is left unresolved.
 pub(super) fn callee_first(functions: &BTreeMap<u32, Function>) -> Vec<u32> {
     let (mut seen, mut order) = (BTreeSet::new(), Vec::new());

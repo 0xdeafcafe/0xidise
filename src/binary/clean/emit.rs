@@ -395,11 +395,26 @@ impl Emit<'_> {
             .collect()
     }
 
-    pub fn replay_locals(&self, b: &mut syn::Block, references: &BTreeSet<&str>) {
-        super::locals::addresses(b, |name, ty, at| {
-            if references.is_empty() {
-                return Vec::new();
+    pub fn replay_locals(
+        &self,
+        id: u32,
+        b: &mut syn::Block,
+        references: &BTreeSet<&str>,
+    ) -> BTreeMap<u32, (u32, String)> {
+        let all = self.tables.locals.get(&id).map_or(&[][..], Vec::as_slice);
+        let mut observe = Vec::new();
+        let mut initializers = BTreeMap::new();
+        let end = super::locals::addresses(b, |name, init, at| {
+            let ty = super::locals::cleared(init);
+            if let Some(l) = all.iter().find(|l| l.address == at) {
+                let bytes = l.bytes;
+                initializers.insert(at, (bytes, text(init)));
+                *init = parse_quote!(crate::random_local(#at, || #init));
+                observe.push(parse_quote!(crate::observe_local(#at, #bytes, &#name);));
             }
+            let Some(ty) = ty.filter(|_| !references.is_empty()) else {
+                return Vec::new();
+            };
             let guards = quote::format_ident!("__oxidise_local_{at}");
             let base = quote::format_ident!("__oxidise_base_{at}");
             let kind = Kind::Owner(ty.into());
@@ -419,6 +434,8 @@ impl Emit<'_> {
             ];
             start.into_iter().chain(records).collect()
         });
+        super::locals::on_return(b, end, observe);
+        initializers
     }
 
     fn local_addresses(
@@ -1263,7 +1280,7 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "fn main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
+            "fn main() {{ on_replay_stack(replay_main); }}\nfn replay_main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
         );
         for (id, f) in group {
             let blocks = blocks(&f.block);
@@ -1402,6 +1419,7 @@ impl Emit<'_> {
                 continue;
             }
             if let Some(inner) = ty.strip_prefix('&') {
+                let name = format!("object_{n}");
                 let inner = inner.trim_start_matches("mut ");
                 let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
                 if let Some(element) = super::own::element(inner) {
@@ -1415,7 +1433,7 @@ impl Emit<'_> {
                 _ = writeln!(
                     out,
                     "let mut {name} = {inner}::random(r); {} let {raw_name} = a.take({inner}::SIZE); {name}.store(a, {raw_name});",
-                    self.tables.closed.lend(inner, name, &available)
+                    self.tables.closed.lend(inner, &name, &available)
                 );
                 // The original takes the object that this one owns.
                 let given = raw_name.trim_start_matches("raw_").to_owned();
@@ -1457,10 +1475,17 @@ impl Emit<'_> {
         if fallible {
             raw_args.push("a".into());
         }
-        _ = writeln!(out, "a.arm(strict);");
+        _ = writeln!(out, "r.value(); a.local_seed = u64::from(r.next()); LOCAL_SEED.with(|seed| seed.set(a.local_seed)); a.arm(strict);");
         _ = writeln!(
             out,
-            "let raw = {open}lifted::{}({}){close};\nif a.deep {{ return Verdict::Skip; }}",
+            "let raw = match lifted::replay_limit::run(|| {open}lifted::{}({}){close}) {{
+                Ok(raw) => raw,
+                Err(why) => match why.downcast::<lifted::replay_limit::Limit>() {{
+                    Ok(limit) => return Verdict::Limit(*limit),
+                    Err(other) => std::panic::resume_unwind(other),
+                }},
+            }};
+            if let Some(limit) = a.limit {{ return Verdict::Limit(limit); }}",
             raw.sig.ident,
             raw_args.join(", ")
         );
@@ -1482,14 +1507,12 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
+            "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); LOCAL_RESULTS.with(|r| r.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
         );
         if reference_arguments {
             out.push_str("virtual_arguments::start(&a.placed);\n");
         }
-        let wrap = |body: &str| {
-            format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
-        };
+        let wrap = |body: &str| format!("lifted::replay_limit::run(|| {body})");
         let call = match self.placed {
             Some(placed) => placed.world_call(id, f, &args[f.owners..]),
             None => format!("{name}::{name}({})", args.join(", ")),
@@ -1597,10 +1620,11 @@ impl Emit<'_> {
         // No input may end in a panic, whether or not there is a result to
         // compare with.
         let mut stores = String::from("w.store(b);");
-        for (name, ty) in f.inputs.iter().skip(f.owners) {
+        for (n, (_, ty)) in f.inputs.iter().enumerate().skip(f.owners) {
             let Some(inner) = ty.strip_prefix('&') else {
                 continue;
             };
+            let name = format!("object_{n}");
             let inner = inner.trim_start_matches("mut ");
             stores += &match super::own::element(inner) {
                 Some(_) => format!("store_row(&{name}, b);"),
@@ -1623,7 +1647,7 @@ impl Emit<'_> {
         };
         _ = writeln!(
             out,
-            "let own = match {call} {{ Ok(own) => own, Err(why) => return ended(why) }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
+            "let own = match {call} {{ Ok(own) => own, Err(why) => return ended(why, raw.is_some()) }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
         );
         _ = writeln!(out, "let mut same = {same}; _ = (&raw, &own);");
         for n in 0..outs {
@@ -1718,6 +1742,8 @@ pub trait Memory {
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
     /// A function starts, and these are its locals.
     fn clear(&mut self, at: u32, bytes: u32);
+    /// Record a local after its callees have run.
+    fn observe_local(&mut self, _at: u32, _bytes: u32) {}
 }
 
 /// A jump through a table led somewhere the lifted code does not go.
@@ -1731,6 +1757,8 @@ impl From<TargetError> for () {
 }
 
 "#,
+    include_str!("replay/limits.rs"),
+    "\n",
     include_str!("../../ir/float32.rs"),
     "\n",
     include_str!("../../ir/extended.rs"),
