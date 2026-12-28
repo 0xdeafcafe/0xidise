@@ -92,6 +92,8 @@ struct Find<'a> {
     answers: &'a BTreeMap<u32, String>,
     from: BTreeMap<String, String>,
     to: BTreeMap<String, String>,
+    /// What a variable is compared with or counted with.
+    like: BTreeMap<String, String>,
     /// What the object is called whose field a variable goes to.
     within: BTreeMap<String, String>,
     passed: Vec<(String, (u32, usize))>,
@@ -99,6 +101,17 @@ struct Find<'a> {
     taken: Vec<(String, (u32, usize))>,
     /// Expressions that callers give for an input.
     given: BTreeMap<(u32, usize), BTreeSet<String>>,
+}
+
+impl Find<'_> {
+    /// The field a value is, also through a variable that holds it.
+    fn seen(&self, e: &Expr) -> Option<String> {
+        let mut e = bare(e);
+        while let Expr::Cast(c) = e {
+            e = bare(&c.expr);
+        }
+        field(e).or_else(|| self.from.get(&path_name(e)?).cloned())
+    }
 }
 
 impl<'a> Visit<'a> for Find<'_> {
@@ -158,6 +171,29 @@ impl<'a> Visit<'a> for Find<'_> {
             self.to.entry(x).or_insert(f);
         }
     }
+    fn visit_expr_binary(&mut self, b: &'a syn::ExprBinary) {
+        syn::visit::visit_expr_binary(self, b);
+        if !matches!(b.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            return;
+        }
+        // What is compared with a field is one of those.
+        for (x, f) in [(&b.left, &b.right), (&b.right, &b.left)] {
+            if let (Some(x), Some(f)) = (path_name(x), self.seen(f)) {
+                self.like.entry(x).or_insert(f);
+            }
+        }
+    }
+    fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
+        syn::visit::visit_expr_method_call(self, m);
+        // What is added to a count of things is some more of them.
+        if m.method == "wrapping_add"
+            && let Some(x) = m.args.first().and_then(|a| path_name(a))
+            && let Some(f) = self.seen(&m.receiver)
+            && let Some(things) = f.strip_suffix("_count")
+        {
+            self.like.entry(x).or_insert(format!("{things}s"));
+        }
+    }
     fn visit_expr_call(&mut self, c: &'a syn::ExprCall) {
         syn::visit::visit_expr_call(self, c);
         let Some(id) = callee(&Expr::Call(c.clone()), self.symbols) else {
@@ -203,6 +239,7 @@ pub(super) fn choose(
             answers,
             from: BTreeMap::new(),
             to: BTreeMap::new(),
+            like: BTreeMap::new(),
             within: BTreeMap::new(),
             passed: Vec::new(),
             taken: Vec::new(),
@@ -221,6 +258,8 @@ pub(super) fn choose(
             } else if !made_up(name) {
                 names.insert((id, n), name.clone());
             } else if let Some(new) = found[&id].to.get(name) {
+                names.insert((id, n), new.clone());
+            } else if let Some(new) = found[&id].like.get(name) {
                 names.insert((id, n), new.clone());
             }
         }
