@@ -36,7 +36,7 @@ impl Linker {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Signature {
     pub target: u32,
     pub symbol: String,
@@ -45,6 +45,7 @@ pub(super) struct Signature {
     pub nominal: BTreeMap<usize, String>,
     pub outputs: Vec<Type>,
     pub depth: usize,
+    pub recursive: bool,
     pub reads: bool,
     pub writes: bool,
     pub calls: bool,
@@ -58,6 +59,45 @@ pub(super) struct Signature {
 }
 
 impl Signature {
+    fn of(id: u32, body: &Function, plan: &validate::Plan, recursive: bool) -> Result<Self, Error> {
+        if plan.outputs[0] != Type::U32
+            || body
+                .inputs
+                .iter()
+                .any(|(_, ty)| !matches!(ty, Type::Bool | Type::U32 | Type::F80))
+        {
+            return Err(link_error(
+                "linked functions require bool, u32 or extended inputs and a u32 result",
+            ));
+        }
+        Ok(Self {
+            target: id,
+            nominal: BTreeMap::new(),
+            symbol: format!("sub_{id:08x}"),
+            from_module: false,
+            outputs: plan.outputs.clone(),
+            depth: if recursive { 0 } else { plan.link_depth() },
+            recursive,
+            parameters: body
+                .inputs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| plan.uses[*i] != 0)
+                .map(|(i, (_, ty))| (i, *ty))
+                .collect(),
+            reads: plan.reads,
+            writes: plan.writes,
+            calls: plan.calls,
+            word_calls: plan.word_calls,
+            wide: plan.wide,
+            machine: plan.machine,
+            divides: plan.divides,
+            checks_frame: plan.checks_frame,
+            checks_target: plan.checks_target,
+            arity: body.inputs.len(),
+        })
+    }
+
     pub fn name(&self) -> String {
         self.symbol.clone()
     }
@@ -292,7 +332,7 @@ impl Linker {
 
     /// Treat a direct tail jump back to this function as a loop. Enable
     /// only when re-entry needs no host effects. Limited to non-stack
-    /// definitions with word inputs. All other back edges retain dispatch.
+    /// definitions with word inputs.
     pub fn with_tail_loops(mut self) -> Self {
         self.tail_loops = true;
         self
@@ -342,9 +382,8 @@ impl Linker {
         })
     }
 
-    /// Link a batch by guest address. Follow direct calls after simplification,
-    /// cutting scalar recursive back edges at the host boundary. On error the
-    /// original definitions remain unchanged.
+    /// Link a batch by guest address, following direct calls after simplification.
+    /// On error the original definitions remain unchanged.
     pub fn define_all(
         &mut self,
         batch: &BTreeMap<u32, (Function, Option<StackLayout>)>,
@@ -363,140 +402,109 @@ impl Linker {
         style: Style,
         mut resolve: impl FnMut(u32) -> Result<Option<Definition<'a>>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
-        enum Work {
-            Visit(u32),
-            Emit(u32, Function, Option<StackLayout>, Vec<Edge>),
-        }
         let roots: BTreeSet<_> = roots.into_iter().collect();
-        let error = |id, message| {
-            (
-                id,
-                Error {
-                    path: vec![],
-                    operation: None,
-                    message,
-                },
-            )
-        };
         let mut pending = self.clone();
-        // Callees are visited after their first caller. The definitions pass
-        // below checks every argument again against the actual signature.
         let mut first = self.clone();
         first.unresolved = true;
         let mut graph = LinkedGraph::default();
         let mut bodies = Vec::new();
+        let mut definitions = BTreeMap::new();
+        let mut calls = BTreeMap::new();
+        let mut edges = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        let mut missing = BTreeSet::new();
-        // Keep the guest call chain off the compiler's own call stack.
-        let mut work: Vec<_> = roots.iter().rev().copied().map(Work::Visit).collect();
-        while let Some(step) = work.pop() {
-            match step {
-                Work::Visit(id) => {
-                    if !seen.insert(id) {
-                        continue;
-                    }
-                    if self.definitions.contains_key(&id) {
-                        if roots.contains(&id) {
-                            return Err(error(id, "duplicate link target"));
-                        }
-                        continue;
-                    }
-                    let Some((function, layout)) = resolve(id).map_err(|e| (id, e))? else {
-                        if roots.contains(&id) {
-                            return Err(error(id, "missing link root"));
-                        }
-                        missing.insert(id);
-                        continue;
-                    };
-                    let plan =
-                        validate::analyse(&function, layout, &first, false).map_err(|e| (id, e))?;
-                    let body = simplify::run(&function, &plan);
-                    let mut edges = Vec::new();
-                    transfers(&body.body, &mut edges);
-                    let targets: Vec<_> = edges
-                        .iter()
-                        .rev()
-                        .filter_map(
-                            |&Edge {
-                                 target: v, arity, ..
-                             }| match v {
-                                Value::Literal(Type::U32, n)
-                                    if !pending.is_host(n as u32, arity) =>
-                                {
-                                    Some(Work::Visit(n as u32))
-                                }
-                                _ => None,
-                            },
-                        )
-                        .collect();
-                    work.push(Work::Emit(id, body, layout, edges));
-                    work.extend(targets);
+        let mut work: Vec<_> = roots.iter().rev().copied().collect();
+        while let Some(id) = work.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if self.definitions.contains_key(&id) {
+                if roots.contains(&id) {
+                    return Err((id, link_error("duplicate link target")));
                 }
-                Work::Emit(id, body, layout, edges) => {
-                    // At postorder emission every direct target has been visited.
-                    // An available but unfinished definition is an ancestor.
-                    for Edge {
-                        kind,
-                        target: v,
-                        arity,
-                        many,
-                        last,
-                    } in edges
-                    {
-                        let target = match v {
-                            Value::Literal(_, n)
-                                if many
-                                    && state_arity(arity)
-                                    && pending.reserved(arity)
-                                    && last == Some(0u32.into()) =>
-                            {
-                                HostTarget::Explicit(n as u32)
+                continue;
+            }
+            let Some((function, layout)) = resolve(id).map_err(|e| (id, e))? else {
+                if roots.contains(&id) {
+                    return Err((id, link_error("missing link root")));
+                }
+                continue;
+            };
+            let plan = validate::analyse(&function, layout, &first, false).map_err(|e| (id, e))?;
+            let body = simplify::run(&function, &plan);
+            let mut transfers_from = Vec::new();
+            transfers(&body.body, &mut transfers_from);
+            let loop_tail = pending.can_loop(&body, layout);
+            let targets: BTreeSet<_> = transfers_from
+                .iter()
+                .filter(|edge| {
+                    !(loop_tail && edge.kind == Transfer::Tail && pending.direct(edge) == Some(id))
+                })
+                .filter_map(|edge| pending.direct(edge))
+                .collect();
+            work.extend(targets.iter().rev().copied());
+            calls.insert(id, targets);
+            edges.insert(id, transfers_from);
+            definitions.insert(id, (body, layout));
+        }
+        let nodes = definitions.keys().copied().collect();
+        for group in super::components(&calls, &nodes) {
+            let recursive = group.len() > 1 || calls[&group[0]].contains(&group[0]);
+            let plans = pending.settle_group(
+                &group,
+                recursive,
+                |id| {
+                    let (f, layout) = &definitions[&id];
+                    (f, *layout)
+                },
+                |linker, id, f, layout| linker.plan(id, f, layout),
+            )?;
+            for (id, plan) in group.into_iter().zip(plans) {
+                let (body, layout) = definitions.remove(&id).unwrap();
+                for edge in edges.remove(&id).unwrap() {
+                    let target = match edge.target {
+                        Value::Literal(_, n)
+                            if edge.many
+                                && state_arity(edge.arity)
+                                && pending.reserved(edge.arity)
+                                && edge.last == Some(0u32.into()) =>
+                        {
+                            HostTarget::Explicit(n as u32)
+                        }
+                        _ if edge.many && pending.reserved(edge.arity) => {
+                            if let Some(Value::Literal(Type::U32, site)) = edge.last {
+                                graph.host_sites.insert((id, site as u32));
                             }
-                            _ if many && pending.reserved(arity) => {
-                                if let Some(Value::Literal(Type::U32, site)) = last {
-                                    graph.host_sites.insert((id, site as u32));
-                                }
-                                HostTarget::Indirect
-                            }
-                            Value::Slot(_) => HostTarget::Indirect,
-                            Value::Literal(_, n) if pending.is_host(n as u32, arity) => {
-                                HostTarget::Explicit(n as u32)
-                            }
-                            Value::Literal(_, n) => {
-                                let t = n as u32;
-                                if t == id
-                                    && kind == Transfer::Tail
+                            HostTarget::Indirect
+                        }
+                        Value::Slot(_) => HostTarget::Indirect,
+                        Value::Literal(_, n) if pending.is_host(n as u32, edge.arity) => {
+                            HostTarget::Explicit(n as u32)
+                        }
+                        Value::Literal(_, n) => {
+                            let to = n as u32;
+                            if pending.definitions.contains_key(&to)
+                                || to == id
+                                    && edge.kind == Transfer::Tail
                                     && pending.can_loop(&body, layout)
-                                {
-                                    continue;
-                                }
-                                if pending.definitions.contains_key(&t) {
-                                    continue;
-                                }
-                                if missing.contains(&t) {
-                                    HostTarget::Missing(t)
-                                } else {
-                                    HostTarget::Recursive(t)
-                                }
+                            {
+                                continue;
                             }
-                        };
-                        graph.boundaries.push(HostBoundary {
-                            caller: id,
-                            kind,
-                            target,
-                        });
-                    }
-                    // Recompute liveness with the resolved signatures, using
-                    // the very same simplified body that supplied the edges.
-                    let plan = pending.register(id, &body, layout).map_err(|e| (id, e))?;
-                    if style != Style::Raw {
-                        bodies.push((id, body, plan));
-                    } else {
-                        graph.functions.insert(
-                            id,
-                            emit::render(&body, &plan, &pending.definitions[&id].name()),
-                        );
-                    }
+                            HostTarget::Missing(to)
+                        }
+                    };
+                    graph.boundaries.push(HostBoundary {
+                        caller: id,
+                        kind: edge.kind,
+                        target,
+                    });
+                }
+                if style == Style::Raw {
+                    graph.functions.insert(
+                        id,
+                        emit::render(&body, &plan, &pending.definitions[&id].name()),
+                    );
+                } else {
+                    bodies.push((id, body, plan));
                 }
             }
         }
@@ -529,9 +537,7 @@ impl Linker {
                 let mut used: BTreeSet<_> =
                     self.definitions.values().map(Signature::name).collect();
                 for (id, body, plan) in &mut bodies {
-                    // Signatures are copied into plans in callee-first order.
-                    // Keep the registered names in sync for later compilations.
-                    let prefix = naming::function(body, plan, &pending.definitions);
+                    let prefix = naming::function(body, plan);
                     let path = pending.symbols.path(*id, body, plan, prefix);
                     let symbol = match path {
                         Some(path) if used.insert(path.clone()) => path,
@@ -580,6 +586,8 @@ impl Linker {
                 }
             }
             for (id, body, mut plan) in bodies {
+                // In a cycle a caller can precede its callee during naming.
+                pending.name_links(&mut plan);
                 if self.trace_views {
                     let mut out = Vec::new();
                     accesses::list(&body.body, &mut plan, &mut out);
@@ -621,77 +629,113 @@ impl Linker {
         body: &Function,
         layout: Option<StackLayout>,
     ) -> Result<validate::Plan, Error> {
-        let error = |message| Error {
-            path: vec![],
-            operation: None,
-            message,
-        };
         if self.definitions.contains_key(&target) {
-            return Err(error("duplicate link target"));
+            return Err(link_error("duplicate link target"));
         }
-        let mut plan = validate::analyse(body, layout, self, true)?;
-        plan.transform = transforms::recover(body, &plan).map(Box::new);
-        if self.can_loop(body, layout) {
-            flow::tail_loops(&body.body, &mut plan, target, body.inputs.len())?;
-        }
-        if plan.outputs[0] != Type::U32
-            || body
-                .inputs
-                .iter()
-                .any(|(_, ty)| !matches!(ty, Type::Bool | Type::U32 | Type::F80))
-        {
-            return Err(error(
-                "linked functions require bool, u32 or extended inputs and a u32 result",
-            ));
-        }
-        let signature = Signature {
-            target,
-            nominal: BTreeMap::new(),
-            symbol: format!("sub_{target:08x}"),
-            from_module: false,
-            outputs: plan.outputs.clone(),
-            depth: plan.link_depth(),
-            parameters: body
-                .inputs
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| plan.uses[*i] != 0)
-                .map(|(i, (_, ty))| (i, *ty))
-                .collect(),
-            reads: plan.reads,
-            writes: plan.writes,
-            calls: plan.calls,
-            word_calls: plan.word_calls,
-            wide: plan.wide,
-            machine: plan.machine,
-            divides: plan.divides,
-            checks_frame: plan.checks_frame,
-            checks_target: plan.checks_target,
-            arity: body.inputs.len(),
-        };
+        let plan = self.plan(target, body, layout)?;
+        let signature = Signature::of(target, body, &plan, false)?;
         self.definitions.insert(target, signature);
         Ok(plan)
     }
 
-    /// Analyse a provisional ABI in callee-first order. Keep the full
-    /// result slots for callers, but only propagate arguments needed by
-    /// observable effects and requested outputs. Use a fresh linker per pass.
-    pub(crate) fn track_results(
-        &mut self,
+    fn name_links(&self, plan: &mut validate::Plan) {
+        if let Some(link) = &mut plan.link {
+            let callee = &self.definitions[&link.target];
+            link.symbol.clone_from(&callee.symbol);
+            link.nominal.clone_from(&callee.nominal);
+        }
+        for child in &mut plan.children {
+            self.name_links(child);
+        }
+    }
+
+    fn direct(&self, edge: &Edge) -> Option<u32> {
+        let Value::Literal(Type::U32, target) = edge.target else {
+            return None;
+        };
+        let target = target as u32;
+        (!self.is_host(target, edge.arity)).then_some(target)
+    }
+
+    fn plan(
+        &self,
         id: u32,
         f: &Function,
-        layout: impl Into<Option<StackLayout>>,
-        outputs: &[bool],
+        layout: Option<StackLayout>,
+    ) -> Result<validate::Plan, Error> {
+        let mut plan = validate::analyse(f, layout, self, true)?;
+        plan.transform = transforms::recover(f, &plan).map(Box::new);
+        if self.can_loop(f, layout) {
+            flow::tail_loops(&f.body, &mut plan, id, f.inputs.len())?;
+        }
+        Ok(plan)
+    }
+
+    /// The result types of a cycle are available before its inputs and effects.
+    /// Start those empty and propagate uses and effects to every caller in the
+    /// cycle. Depth counts finite links into or out of a cycle, so it cannot
+    /// grow as the group is checked.
+    fn settle_group<'a>(
+        &mut self,
+        group: &[u32],
+        recursive: bool,
+        definition: impl Fn(u32) -> (&'a Function, Option<StackLayout>),
+        plan: impl Fn(&Self, u32, &Function, Option<StackLayout>) -> Result<validate::Plan, Error>,
+    ) -> Result<Vec<validate::Plan>, (u32, Error)> {
+        if recursive {
+            let mut first = Self::unresolved();
+            first.word_calls = self.word_calls;
+            for &id in group {
+                let (f, layout) = definition(id);
+                let mut shape = validate::analyse(f, layout, &first, false).map_err(|e| (id, e))?;
+                shape.uses.fill(0);
+                shape.reads = false;
+                shape.writes = false;
+                shape.calls = false;
+                shape.word_calls = false;
+                shape.wide = false;
+                shape.machine = false;
+                shape.divides = false;
+                shape.checks_frame = false;
+                shape.checks_target = false;
+                let signature = Signature::of(id, f, &shape, true).map_err(|e| (id, e))?;
+                self.definitions.insert(id, signature);
+            }
+        }
+        loop {
+            let mut changed = false;
+            let mut plans = Vec::with_capacity(group.len());
+            for &id in group {
+                let (f, layout) = definition(id);
+                let mut checked = plan(self, id, f, layout).map_err(|e| (id, e))?;
+                checked.recursive = recursive;
+                let signature = Signature::of(id, f, &checked, recursive).map_err(|e| (id, e))?;
+                let old = self.definitions.insert(id, signature);
+                changed |= old.as_ref() != self.definitions.get(&id);
+                plans.push(checked);
+            }
+            if !recursive || !changed {
+                return Ok(plans);
+            }
+        }
+    }
+
+    /// Keep full result slots for callers, propagating only arguments needed
+    /// by observable effects and requested outputs.
+    pub(crate) fn track_batch_results(
+        &mut self,
+        functions: &BTreeMap<u32, Function>,
+        layout: impl Fn(u32) -> Option<StackLayout>,
+        outputs: impl Fn(u32) -> Vec<bool>,
         mut demand: impl FnMut(u32, usize),
-    ) -> Result<(), Error> {
-        fn visit(
-            b: &Block,
-            p: &mut validate::Plan,
-            outputs: &[bool],
-            demand: &mut dyn FnMut(u32, usize),
-        ) {
-            views::children(b, p, |child, plan| visit(child, plan, outputs, demand));
+    ) -> Result<(), (u32, Error)> {
+        fn count(b: &Block, p: &mut validate::Plan, outputs: &[bool]) {
+            views::children(b, p, |child, plan| count(child, plan, outputs));
             p.count_live(b, outputs);
+        }
+
+        fn used(b: &Block, p: &mut validate::Plan, demand: &mut dyn FnMut(u32, usize)) {
+            views::children(b, p, |child, plan| used(child, plan, demand));
             if let Some(link) = &p.link {
                 for i in 0..b.exit.call_results().len() {
                     if p.children[0].uses[p.types.len() + i] != 0 {
@@ -700,13 +744,32 @@ impl Linker {
                 }
             }
         }
-        let mut plan = self.register(id, f, layout.into())?;
-        visit(&f.body, &mut plan, outputs, &mut demand);
-        self.definitions
-            .get_mut(&id)
-            .unwrap()
-            .parameters
-            .retain(|&(i, _)| plan.uses[i] != 0);
+
+        let calls: BTreeMap<_, BTreeSet<_>> = functions
+            .iter()
+            .map(|(&id, f)| {
+                let mut edges = Vec::new();
+                transfers(&f.body, &mut edges);
+                (id, edges.iter().filter_map(|e| self.direct(e)).collect())
+            })
+            .collect();
+        let nodes = functions.keys().copied().collect();
+        for group in super::components(&calls, &nodes) {
+            let recursive = group.len() > 1 || calls[&group[0]].contains(&group[0]);
+            let plans = self.settle_group(
+                &group,
+                recursive,
+                |id| (&functions[&id], layout(id)),
+                |linker, id, f, layout| {
+                    let mut plan = linker.plan(id, f, layout)?;
+                    count(&f.body, &mut plan, &outputs(id));
+                    Ok(plan)
+                },
+            )?;
+            for (id, mut plan) in group.into_iter().zip(plans) {
+                used(&functions[&id].body, &mut plan, &mut demand);
+            }
+        }
         Ok(())
     }
 
@@ -739,6 +802,14 @@ impl Linker {
             return Err("linked call argument count differs from callee inputs");
         }
         Ok(signature)
+    }
+}
+
+fn link_error(message: &'static str) -> Error {
+    Error {
+        path: vec![],
+        operation: None,
+        message,
     }
 }
 

@@ -92,7 +92,7 @@ fn main(){
 }
 
 #[test]
-fn distinguishes_recursion_indirection_and_missing_static_targets() {
+fn recursion_keeps_only_indirect_and_missing_calls_on_the_host() {
     let mut misses = 0;
     let graph = Linker::default()
         .link_from([1], |id| {
@@ -134,14 +134,15 @@ fn distinguishes_recursion_indirection_and_missing_static_targets() {
         .unwrap();
     assert_eq!(misses, 1);
     assert_eq!(graph.functions[&1].linked_targets, [2]);
+    assert_eq!(graph.functions[&2].linked_targets, [1]);
     assert!(graph.functions.values().all(|f| f.calls_host));
     assert_eq!(
         graph.boundaries,
         [
             HostBoundary {
-                caller: 2,
+                caller: 1,
                 kind: Transfer::Tail,
-                target: HostTarget::Recursive(1)
+                target: HostTarget::Missing(9)
             },
             HostBoundary {
                 caller: 2,
@@ -153,12 +154,64 @@ fn distinguishes_recursion_indirection_and_missing_static_targets() {
                 kind: Transfer::Tail,
                 target: HostTarget::Indirect
             },
-            HostBoundary {
-                caller: 1,
-                kind: Transfer::Tail,
-                target: HostTarget::Missing(9)
-            },
         ]
+    );
+}
+
+#[test]
+fn recursive_readers_share_the_same_callback() {
+    let graph = Linker::default()
+        .link_from([1], |id| {
+            let f = match id {
+                1 => node(
+                    vec![Op::Binary(Eq, Slot(0), 0u32.into())],
+                    Exit::Branch {
+                        condition: Slot(1),
+                        yes: Box::new(Block {
+                            ops: vec![Op::Load {
+                                address: 16u32.into(),
+                                ty: U32,
+                            }],
+                            exit: Exit::Return(Slot(2)),
+                        }),
+                        no: Box::new(Block {
+                            ops: vec![Op::Binary(oxidise::ir::Binary::Sub, Slot(0), 1u32.into())],
+                            exit: Exit::TailCall {
+                                arguments: vec![Slot(2)],
+                                target: 2u32.into(),
+                                pointer: None,
+                            },
+                        }),
+                    },
+                ),
+                2 => edge(1),
+                _ => panic!(),
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    assert!(graph.boundaries.is_empty());
+    assert!(
+        graph
+            .functions
+            .values()
+            .all(|f| f.reads_memory && !f.calls_host)
+    );
+    common::compile_and_run(
+        "recursive-read",
+        &(graph.source()
+            + r#"
+fn main() {
+    let mut reads = 0;
+    let mut reader = |address, width| {
+        assert_eq!((address, width), (16, 4));
+        reads += 1;
+        Ok::<_, ()>(42)
+    };
+    assert_eq!(sub_00000002(5, &mut reader), Ok(42));
+    assert_eq!(reads, 1);
+}
+"#),
     );
 }
 

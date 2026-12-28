@@ -19,6 +19,21 @@ fn switch(dispatch: &[u8]) -> Vec<u8> {
 const DIRECT: &[u8] = &[0xff, 0x24, 0x8d, 0xc0, 0x10, 0, 0]; // jmp [ecx*4+10c0]
 
 #[test]
+fn a_direct_callee_of_a_private_arm_is_lowered_with_the_batch() {
+    let mut image = switch(DIRECT);
+    // The discovery walk stops at the jump table. Only its first case calls
+    // this function, and neither the case nor its callee is initially a seed.
+    image[0x140..0x146].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0xc3]);
+    image[0x160..0x166].copy_from_slice(&[0xb8, 37, 0, 0, 0, 0xc3]);
+    let t = translate(&image).unwrap();
+    assert!(t.skipped.is_empty(), "{:?}", t.skipped);
+    assert!(t.graph.boundaries.is_empty());
+    assert!(t.graph.functions[&0x1000].linked_targets.contains(&0x1060));
+    assert!(t.graph.functions.contains_key(&0x1060));
+    assert!(!t.graph.functions.contains_key(&0x1040));
+}
+
+#[test]
 fn dispatch_reads_the_live_target_once_and_never_guesses_an_unknown_case() {
     let t = translate(&switch(DIRECT)).unwrap();
     assert!(t.skipped.is_empty(), "{:?}", t.skipped);

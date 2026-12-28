@@ -215,14 +215,20 @@ fn signatures_require_exact_slots_abi_and_defined_registers() {
             "unavailable volatile register after external call"
         );
     }
-    let reset = [CALL, &[0xb9, 1, 0, 0, 0, 0x03, 0xc1, 0xc3]].concat();
-    assert!(
-        compile(&reset, CONFIG)
-            .unwrap()
-            .graph
-            .functions
-            .contains_key(&0x401000)
-    );
+    for reset in [
+        &[0xb9, 1, 0, 0, 0][..],       // mov ecx,1
+        &[0x83, 0xe1, 0][..],          // and ecx,0
+        &[0x81, 0xe1, 0, 0, 0, 0][..], // and ecx,0 with an imm32
+    ] {
+        let code = [CALL, reset, &[0x03, 0xc1, 0xc3]].concat();
+        assert!(
+            compile(&code, CONFIG)
+                .unwrap()
+                .graph
+                .functions
+                .contains_key(&0x401000)
+        );
+    }
 }
 
 #[test]

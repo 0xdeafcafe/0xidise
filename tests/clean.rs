@@ -839,6 +839,136 @@ fn bound(name: &str, image: &[u8], entries: &[u32], files: &[(&str, &str)]) -> E
     clean(image, &entries, &profile(), None, &names, Some(&binding)).unwrap()
 }
 
+#[test]
+fn a_recursive_owner_method_calls_itself_in_the_export_and_replay() {
+    // At most five calls. Each increments a field and returns the final value.
+    let image = image(&[(
+        0,
+        &[
+            0x83, 0xf9, 5, // cmp ecx,5
+            0x77, 17, // ja base
+            0x85, 0xc9, // test ecx,ecx
+            0x74, 13, // jz base
+            0xff, 0x05, 0, 0, 0x46, 0,    // inc dword [460000]
+            0x49, // dec ecx
+            0xe8, 0xeb, 0xff, 0xff, 0xff, // call 1000
+            0xc3, 0xa1, 0, 0, 0x46, 0, // base: mov eax,[460000]
+            0xc3,
+        ],
+    )]);
+    let globals = "address\tbytes\towner\tfield\tkind\tstride\tcount\ttrust_type\tsource
+00460000\t4\tGauge\tcount\tscalar\t\t\tu32\tt
+";
+    let tree = oxidise::binary::clean::tree::Tree::from_tsv(
+        "entry\tfile\towner\tname\n00001000\tgauge/count\tGauge\twalk\n",
+        "",
+        "",
+        "",
+    )
+    .unwrap();
+    let binding = Binding {
+        globals: oxidise::binary::clean::bind::globals(globals).unwrap(),
+        tree,
+        ..Binding::default()
+    };
+    let export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&binding),
+    )
+    .unwrap();
+    let [walk] = &export.functions[..] else {
+        panic!("{:?}", export.refused)
+    };
+    assert_eq!(walk.owner, "Gauge");
+    assert!(walk.source.contains("self.walk("), "{}", walk.source);
+    all_equal(&export, "recursive-method");
+}
+
+#[test]
+fn mutual_recursion_passes_a_stack_argument_as_a_value() {
+    let count = |offset: i32, base| {
+        let mut code = [
+            0x8b, 0x4c, 0x24, 4, // mov ecx,[esp+4]
+            0x83, 0xf9, 5, // cmp ecx,5
+            0x77, 15, // ja base
+            0x85, 0xc9, // test ecx,ecx
+            0x74, 11, // jz base
+            0x49, 0x51, // dec ecx; push ecx
+            0xe8, 0, 0, 0, 0, // call the other function
+            0x40, // inc eax
+            0xc2, 4, 0, // ret 4
+            0xb8, base, 0, 0, 0, // base: mov eax,base
+            0xc2, 4, 0,
+        ];
+        code[16..20].copy_from_slice(&offset.to_le_bytes());
+        code
+    };
+    let image = image(&[(0, &count(44, 3)), (0x40, &count(-84, 5))]);
+    let names = [(0x1000, "odd_step".into()), (0x1040, "even_step".into())].into();
+    let export = clean(
+        &image,
+        &[0x1000].into(),
+        &Profile::default(),
+        None,
+        &names,
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    assert_eq!(export.functions.len(), 2);
+    assert!(export.functions[0].source.contains("even_step("));
+    assert!(export.functions[1].source.contains("odd_step("));
+    all_equal(&export, "mutual-recursion");
+}
+
+#[test]
+fn unavailable_direct_targets_get_their_own_refusal() {
+    let image = image(&[(0, &[0xe8, 0xfb, 0xf, 0, 0, 0xc3])]); // call 2000; ret
+    let export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!(export.functions.is_empty());
+    assert_eq!(export.refused[&0x2000], "call target is outside the image");
+    assert_eq!(
+        export.refused[&0x1000],
+        "calls 00002000, which could not be lowered: call target is outside the image"
+    );
+}
+
+#[test]
+fn an_import_with_no_guest_body_is_listed_in_refusals() {
+    let image = image(&[(0, &[0xff, 0x15, 0, 0x20, 0, 0, 0xc3])]); // call [2000]; ret
+    let binding = Binding {
+        externals: "[[external]]\nname = 'sample_hook'\nslot = 0x2000\nabi = 'cdecl'\nargs = []\nresult = 'u32'\n".into(),
+        ..Binding::default()
+    };
+    let export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&binding),
+    )
+    .unwrap();
+    assert!(export.functions.is_empty());
+    assert_eq!(export.refused[&0x2000], "import has no guest body");
+    assert_eq!(
+        export.refused[&0x1000],
+        "calls 00002000 through the host: import has no guest body"
+    );
+}
+
 /// Every case of every function has to end the same on both sides.
 fn all_equal(export: &Export, name: &str) {
     let text = compared(export, name);

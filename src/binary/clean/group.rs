@@ -445,7 +445,8 @@ pub(super) fn group(
         let (module, name) = &homes[&id];
         names.insert(id, name.clone());
         let mut block = f.block.clone();
-        let to = emit::call_by_name(&mut block, &symbols, homes);
+        let mut to = emit::call_by_name(&mut block, &symbols, homes);
+        to.remove(&id);
         let mut plain = block.clone();
         super::locals::addresses(&mut plain, |_, _, _| Vec::new());
         let mut lost = None;
