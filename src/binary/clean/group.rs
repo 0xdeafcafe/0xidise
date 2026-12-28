@@ -839,6 +839,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lifted_store_fence_compiles_in_replay() {
+        use crate::ir::{Block, Exit, Function, Op};
+
+        let code = Function {
+            inputs: vec![],
+            body: Block {
+                ops: vec![Op::StoreFence],
+                exit: Exit::Return(0u32.into()),
+            },
+        }
+        .compile()
+        .unwrap();
+        let mut export = Export::default();
+        group(
+            &Binding::default(),
+            &Closed::default(),
+            &[(1, ("candidate", code.source.as_str()))].into(),
+            &Around {
+                signatures: None,
+                homes: &[(1, ("workshop".into(), "candidate".into()))].into(),
+                program: &BTreeMap::new(),
+                results: &BTreeMap::new(),
+                edx_eax: &BTreeSet::new(),
+                locals: &BTreeMap::new(),
+                extra: &BTreeSet::new(),
+            },
+            &mut export,
+        )
+        .unwrap();
+
+        let replay: BTreeMap<_, _> = export
+            .extra
+            .into_iter()
+            .filter_map(|(path, source)| Some((path.strip_prefix("replay/")?.to_owned(), source)))
+            .collect();
+        assert!(replay["lifted/src/lib.rs"].contains("memory . store_fence () ?"));
+        super::super::crates::check_workspace("replay-store-fence", &replay);
+    }
+
+    #[test]
     fn a_bad_lifted_function_leaves_an_unrelated_function_in_the_group() {
         let homes = ["read", "ask", "weigh"]
             .into_iter()

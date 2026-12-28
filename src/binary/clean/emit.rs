@@ -2055,6 +2055,10 @@ pub trait Memory {
     type Error;
     fn read(&mut self, at: u32, width: u32) -> Result<u32, Self::Error>;
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
+    /// Replay applies stores immediately.
+    fn store_fence(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
     /// A function starts, and these are its locals.
     fn clear(&mut self, at: u32, bytes: u32);
     /// Record a local after its callees have run.
