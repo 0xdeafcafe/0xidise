@@ -8,7 +8,7 @@ use super::{
     handles, hoist, idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
     unnamed, virtuals,
 };
-use crate::signatures::{Table, snake};
+use crate::signatures::{Place, Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -225,7 +225,26 @@ pub(super) fn group(
         ..tables(binding, closed, around.signatures)?
     };
     crate::tick("own-group");
-    let (mut known, bound) = own::group(&tables, &symbols, &mut functions, results);
+    let mut given = tables.names.clone();
+    if let Some(signatures) = around.signatures {
+        for (&id, contract) in &signatures.contracts {
+            if !functions.contains_key(&id) {
+                continue;
+            }
+            for p in &contract.parameters {
+                let name = match p.place {
+                    Place::Register(n) => super::INPUTS[n].to_owned(),
+                    Place::Stack(n) => format!("arg_{n}"),
+                };
+                given.entry((id, name)).or_insert_with(|| p.name.clone());
+            }
+        }
+    }
+    let called = homes
+        .iter()
+        .map(|(&id, (_, name))| (id, name.clone()))
+        .collect();
+    let (mut known, bound) = own::group(&tables, &symbols, &mut functions, results, &given, &called);
     let mut good = BTreeMap::new();
     for (id, result) in bound {
         match result {
@@ -362,7 +381,7 @@ pub(super) fn group(
     let groups = tidy::groups(&mut good, &emit.groups());
     good.values_mut().for_each(|f| closed.name(&mut f.block));
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
-    polish::settle(&mut good, &symbols);
+    polish::settle(&mut good, &symbols, &called);
     peek("polish", &good);
     let found_by = handles.declare(&found)
         + &context::methods(&found, &handles, |owner, field| emit.element(owner, field));
@@ -446,6 +465,18 @@ pub(super) fn group(
         names.insert(id, name.clone());
         let mut block = f.block.clone();
         let to = emit::call_by_name(&mut block, &symbols, homes);
+        let inputs = match (&placed, f.context) {
+            (Some(p), _) => p.placed[&id]
+                .inputs(f)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
+            (None, true) => std::iter::once(context::NAME.to_owned())
+                .chain(f.inputs[f.owners..].iter().map(|(name, _)| name.clone()))
+                .collect::<Vec<_>>(),
+            (None, false) => f.inputs.iter().map(|(name, _)| name.clone()).collect(),
+        };
+        super::names::finish(&mut block, inputs);
         let mut plain = block.clone();
         super::locals::addresses(&mut plain, |_, _, _| Vec::new());
         let mut lost = None;

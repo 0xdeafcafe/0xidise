@@ -3104,6 +3104,8 @@ pub(super) fn group(
     symbols: &BTreeMap<String, u32>,
     functions: &mut BTreeMap<u32, syn::ItemFn>,
     results: &BTreeMap<u32, String>,
+    given: &BTreeMap<(u32, String), String>,
+    called: &BTreeMap<u32, String>,
 ) -> (Known, BTreeMap<u32, Result<Owned, String>>) {
     ready(functions, symbols);
     let (known, bound) = bind(tables, symbols, functions);
@@ -3158,6 +3160,7 @@ pub(super) fn group(
             id,
             super::words::Typed {
                 block: b.block,
+                owners: known.roots[&id].len(),
                 inputs,
                 types: b.types,
                 results,
@@ -3199,12 +3202,19 @@ pub(super) fn group(
         };
         Some((id, snake(ty)))
     });
-    super::names::choose(&mut typed, symbols, &answers.collect(), tables.names);
+    super::names::choose(
+        &mut typed,
+        |_| symbols,
+        &answers.collect(),
+        given,
+        called,
+        &tables.arguments,
+    );
     for (id, mut f) in typed {
         let mutable = f.inputs.iter().filter(|(_, t)| t.starts_with("&mut"));
         let mutable = mutable.map(|(n, _)| n.clone()).collect();
         super::names::inline(&mut f.block, &mutable);
-        super::names::renumber(&mut f);
+        super::names::renumber(&mut f, symbols, called);
         let mut types = f.types.clone();
         types.extend(f.inputs.iter().cloned());
         super::surface::tidy(&mut f.block, &types);

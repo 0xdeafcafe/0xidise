@@ -16,7 +16,11 @@ use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{BinOp, Block, Expr, Pat, Stmt, parse_quote};
 
-pub(super) fn settle(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
+pub(super) fn settle(
+    group: &mut BTreeMap<u32, Owned>,
+    symbols: &BTreeMap<String, u32>,
+    called: &BTreeMap<u32, String>,
+) {
     // What each function returns, where that is one number.
     let returns: BTreeMap<u32, String> = (group.iter())
         .filter_map(|(&id, f)| match &f.results[..] {
@@ -24,7 +28,7 @@ pub(super) fn settle(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String
             _ => None,
         })
         .collect();
-    same(group, symbols);
+    same(group, symbols, called);
     for f in group.values_mut() {
         let types: BTreeMap<String, String> = super::context::locals(f);
         Casts { symbols, returns: &returns }.visit_block_mut(&mut f.block);
@@ -38,7 +42,11 @@ pub(super) fn settle(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String
 }
 
 /// A function with the body of another calls it.
-fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
+fn same(
+    group: &mut BTreeMap<u32, Owned>,
+    symbols: &BTreeMap<String, u32>,
+    called: &BTreeMap<u32, String>,
+) {
     struct Plain<'a>(&'a BTreeMap<String, String>);
     impl VisitMut for Plain<'_> {
         fn visit_ident_mut(&mut self, i: &mut syn::Ident) {
@@ -71,12 +79,17 @@ fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
     for mut all in bodies.into_values().filter(|all| all.len() > 1) {
         // The one the others call already, else the first.
         all.sort_by_key(|id| (std::cmp::Reverse(calls.get(id).copied().unwrap_or(0)), *id));
-        let Some(name) = names.get(&all[0]) else {
+        let target = all[0];
+        let Some(name) = names.get(&target) else {
             continue;
         };
+        let shown = called.get(&target).map_or(name.as_str(), String::as_str);
         let name = super::surface::ident(name);
         for id in &all[1..] {
             let f = group.get_mut(id).unwrap();
+            if f.inputs.iter().any(|(input, _)| input == shown) {
+                continue;
+            }
             let args = f.inputs.iter().map(|(name, _)| super::surface::ident(name));
             f.block = parse_quote!({ #name(#(#args),*) });
         }
@@ -561,8 +574,19 @@ mod tests {
         let before = text(&x.block);
         let mut group = BTreeMap::from([(0, x), (1, rows)]);
         let symbols = BTreeMap::from([("x".to_owned(), 0), ("rows".to_owned(), 1)]);
-        same(&mut group, &symbols);
+        same(&mut group, &symbols, &BTreeMap::new());
         assert_eq!(text(&group[&0].block), before);
         assert_eq!(text(&group[&1].block), "{ x (value) }");
+    }
+
+    #[test]
+    fn a_parameter_does_not_hide_a_new_forwarding_call() {
+        let x = example("fn x(item: u32) { let n = item + 1; let _ = n; }", &[]);
+        let rows = example("fn rows(a: u32) { let n = a + 1; let _ = n; }", &[]);
+        let before = text(&rows.block);
+        let mut group = BTreeMap::from([(0, x), (1, rows)]);
+        let symbols = BTreeMap::from([("x".to_owned(), 0), ("rows".to_owned(), 1)]);
+        same(&mut group, &symbols, &[(0, "a".to_owned())].into());
+        assert_eq!(text(&group[&1].block), before);
     }
 }
