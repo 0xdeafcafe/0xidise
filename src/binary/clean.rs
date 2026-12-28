@@ -136,6 +136,8 @@ pub struct Export {
     pub functions: Vec<Clean>,
     /// Types of a bound group and a program that replays it: path, text.
     pub extra: Vec<(String, String)>,
+    /// File-backed bytes for the replay, stored as replay/image.bin.
+    pub replay_image: Vec<u8>,
     pub refused: BTreeMap<u32, String>,
     /// Declarations omitted from the export, by their original name.
     pub refused_types: BTreeMap<String, String>,
@@ -1392,6 +1394,7 @@ fn run(
         crate::tick("group-sources");
     }
     if let Some(binding) = binding {
+        let image = Image::parse(bytes)?;
         let sources = graph.functions.iter().filter(|(id, _)| {
             let why = export.refused.get(id);
             why.is_none_or(|w| w.starts_with("reads a register"))
@@ -1422,6 +1425,7 @@ fn run(
             .collect();
         let around = group::Around {
             signatures: signatures.as_ref(),
+            image: Some(&image),
             homes: &homes,
             program: names,
             results: &results,
@@ -1438,6 +1442,7 @@ fn run(
         }
         export.functions.extend(written.functions);
         export.extra.extend(written.extra);
+        export.replay_image = written.replay_image;
         export.refused.extend(written.refused);
         export.refused_types.extend(written.refused_types);
         missing(&mut export.refused, entries, &batch);

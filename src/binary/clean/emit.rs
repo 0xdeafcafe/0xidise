@@ -926,7 +926,7 @@ impl Emit<'_> {
             }
             if g.address < low {
                 // One more page, as the first one stands for something else.
-                low = (g.address & !0xffff) - 0x1_0000;
+                low = (g.address & !0xffff).saturating_sub(0x1_0000);
             }
             end = end.max(g.address + g.bytes);
         }
@@ -2037,6 +2037,59 @@ fn blocks(b: &syn::Block) -> usize {
     text(&b).matches("crate :: hit").count()
 }
 
+/// Mark the entry and each branch arm of the lifted body, before it is bound.
+pub(super) fn instrument_original(entry: u32, body: &mut syn::Block) -> usize {
+    struct Marks {
+        entry: u32,
+        next: usize,
+    }
+
+    impl VisitMut for Marks {
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            visit_mut::visit_expr_mut(self, expr);
+            if matches!(expr, Expr::While(_)) {
+                let (entry, n) = (self.entry, self.next);
+                self.next += 1;
+                *expr = parse_quote!({ #expr; crate::replay_limit::mark(#entry, #n); });
+            }
+        }
+
+        fn visit_block_mut(&mut self, block: &mut syn::Block) {
+            let (entry, n) = (self.entry, self.next);
+            self.next += 1;
+            visit_mut::visit_block_mut(self, block);
+            block
+                .stmts
+                .insert(0, parse_quote!(crate::replay_limit::mark(#entry, #n);));
+        }
+
+        fn visit_expr_if_mut(&mut self, branch: &mut syn::ExprIf) {
+            match &mut branch.else_branch {
+                None => {
+                    branch.else_branch = Some((Default::default(), Box::new(parse_quote!({}))));
+                }
+                Some((_, arm)) if !matches!(**arm, Expr::Block(_)) => {
+                    **arm = parse_quote!({ #arm });
+                }
+                Some(_) => {}
+            }
+            visit_mut::visit_expr_if_mut(self, branch);
+        }
+
+        fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
+            if !matches!(*arm.body, Expr::Block(_)) {
+                let body = &arm.body;
+                *arm.body = parse_quote!({ #body });
+            }
+            visit_mut::visit_arm_mut(self, arm);
+        }
+    }
+
+    let mut marks = Marks { entry, next: 0 };
+    marks.visit_block_mut(body);
+    marks.next
+}
+
 const HARNESS: &str = include_str!("replay.rs.txt");
 
 const RECORD_ARGUMENT: &str = "m.placed.insert(place(self), at);\n";
@@ -2148,6 +2201,32 @@ pub(super) fn call_by_name(
 mod tests {
     use super::super::{Binding, closed::Closed, group};
     use super::*;
+
+    #[test]
+    fn replay_harness_instruments_original_branch_arms() {
+        let mut original: syn::ItemFn = parse_quote! {
+            fn choose(x: u32) -> u32 {
+                if x == 0 { return 7; }
+                while x == 3 { break; }
+                match x {
+                    1 => 8,
+                    _ => if x == 2 { 9 } else { 10 },
+                }
+            }
+        };
+        assert_eq!(instrument_original(1, &mut original.block), 9);
+        let source = text(&original);
+        syn::parse_str::<syn::ItemFn>(&source).unwrap();
+        for n in 0..9 {
+            assert_eq!(
+                source
+                    .matches(&format!("replay_limit :: mark (1u32 , {n}usize)"))
+                    .count(),
+                1
+            );
+        }
+        assert!(source.contains("else { crate :: replay_limit :: mark (1u32 , 2usize) ; }"));
+    }
 
     const OWNERS: &str = "type\toriginal\tsize\tcrate\tside\tsource
 Bell\tbell\t4\ta\tb\tt

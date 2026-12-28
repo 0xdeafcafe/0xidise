@@ -1148,6 +1148,7 @@ Hen\tage\t0\t4\tu32\t\tt
         ].into();
         let around = group::Around {
             signatures: None,
+            image: None,
             homes: &homes,
             program: &BTreeMap::new(),
             results: &BTreeMap::new(),

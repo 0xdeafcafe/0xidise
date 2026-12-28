@@ -1191,11 +1191,15 @@ fn clean() -> Result<(), String> {
     Ok(())
 }
 
-fn write_clean_file(path: &Path, text: &str) -> Result<(), String> {
+fn write_clean_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir)
-        .and_then(|()| std::fs::write(path, text))
+        .and_then(|()| std::fs::write(path, bytes))
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn write_clean_file(path: &Path, text: &str) -> Result<(), String> {
+    write_clean_bytes(path, text.as_bytes())
 }
 
 fn write_clean_reports(
@@ -1391,6 +1395,9 @@ fn write_clean_sources(
     // Every folder lists what is in it, however deep the file is.
     let mut below = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
     let mut top = std::collections::BTreeSet::<String>::new();
+    if !export.replay_image.is_empty() {
+        write_clean_bytes(&out.join("replay/image.bin"), &export.replay_image)?;
+    }
     for (path, text) in &export.extra {
         if path == "lifted-all.txt" {
             continue;

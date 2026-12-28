@@ -1,6 +1,7 @@
 //! Write a closed group on the program's own types, with a crate that replays
 //! it against the lifted code.
 
+use super::super::image::Image;
 use super::closed::Closed;
 use super::locals::Local;
 use super::{
@@ -23,6 +24,7 @@ pub(super) fn words(source: &str) -> Vec<&str> {
 /// What is known about the functions of a group beside their code.
 pub(super) struct Around<'a> {
     pub signatures: Option<&'a Table>,
+    pub image: Option<&'a Image<'a>>,
     /// Module and name of each function.
     pub homes: &'a BTreeMap<u32, (String, String)>,
     /// The names of all functions of the program.
@@ -35,6 +37,54 @@ pub(super) struct Around<'a> {
     pub locals: &'a BTreeMap<u32, Vec<Local>>,
     /// Functions that are only wanted if another one calls them.
     pub extra: &'a BTreeSet<u32>,
+}
+
+/// Pack file bytes once, skipping the ranges simulated by declared objects.
+fn replay_image(binding: &Binding, image: Option<&Image<'_>>, main: &mut String) -> Vec<u8> {
+    let globals = binding.globals.iter().map(|g| (g.address, g.bytes));
+    let dispatch = binding.held.tables.iter().map(|t| (t.address, t.bytes()));
+    let mut objects: Vec<_> = globals
+        .chain(dispatch)
+        .filter(|&(_, size)| size != 0)
+        .collect();
+    objects.sort_unstable();
+    let mut ranges: Vec<(u32, u32, usize)> = Vec::new();
+    let mut bytes = Vec::new();
+    for section in image.into_iter().flat_map(|image| &image.sections) {
+        if section.writable && !section.code {
+            continue;
+        }
+        let mut start = section.base;
+        let end = section.base + section.bytes.len() as u32;
+        let mut copy = |start, stop| {
+            if start >= stop {
+                return;
+            }
+            if let Some(last) = ranges.last_mut() && last.1 == start {
+                last.1 = stop;
+            } else {
+                ranges.push((start, stop, bytes.len()));
+            }
+            bytes.extend_from_slice(
+                &section.bytes[(start - section.base) as usize..(stop - section.base) as usize],
+            );
+        };
+        for &(at, size) in objects.iter().take_while(|&&(at, _)| at < end) {
+            copy(start, at);
+            start = start.max(at.saturating_add(size)).min(end);
+        }
+        copy(start, end);
+    }
+    let contents = if bytes.is_empty() {
+        "&[]"
+    } else {
+        "include_bytes!(\"../image.bin\")"
+    };
+    _ = writeln!(
+        main,
+        "const IMAGE_BYTES: &[u8] = {contents};\nconst IMAGE_RANGES: &[(u32, u32, usize)] = &{ranges:?};"
+    );
+    bytes
 }
 
 /// What a file that imports the owners can name: their types, constants and
@@ -121,8 +171,7 @@ pub(super) fn tables<'a>(
 }
 
 /// A lifted function starts with the same local bytes as the typed replay.
-fn started(f: &syn::ItemFn, locals: &[Local]) -> syn::ItemFn {
-    let mut f = f.clone();
+fn started(mut f: syn::ItemFn, locals: &[Local]) -> syn::ItemFn {
     let memory =
         |a: &syn::FnArg| matches!(a, syn::FnArg::Typed(t) if flow::text(&t.pat) == "memory");
     if f.sig.inputs.iter().any(memory) {
@@ -280,6 +329,7 @@ pub(super) fn group(
     let mut raw = BTreeMap::new();
     let mut symbols = BTreeMap::new();
     let mut lifted = String::from(emit::LIFTED);
+    let mut original_blocks = BTreeMap::new();
     crate::tick("parse");
     for (&id, &(symbol, source)) in sources {
         let mut f: syn::ItemFn = match syn::parse_str(source) {
@@ -295,7 +345,9 @@ pub(super) fn group(
         };
         super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
-        let mut start = started(&f, locals.get(&id).map_or(&[][..], Vec::as_slice));
+        let mut start = f.clone();
+        original_blocks.insert(id, emit::instrument_original(id, &mut start.block));
+        let mut start = started(start, locals.get(&id).map_or(&[][..], Vec::as_slice));
         start.block.stmts.insert(
             0,
             syn::parse_quote! {
@@ -770,6 +822,12 @@ pub(super) fn group(
         noted.push_str(total::OUTSIDE);
     }
     let mut main = emit.replay(&names, &raw, &good, &export.refused_types);
+    let original_blocks: Vec<_> = good.keys().map(|&id| (id, original_blocks[&id])).collect();
+    _ = writeln!(
+        main,
+        "const ORIGINAL_BLOCKS: &[(u32, usize)] = &{original_blocks:?};"
+    );
+    export.replay_image = replay_image(binding, around.image, &mut main);
     let mut local_initializers: BTreeMap<_, _> = local_initializers
         .into_iter()
         .filter(|(id, _)| good.contains_key(id))
@@ -839,6 +897,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_harness_packs_file_backed_image_bytes_around_globals() {
+        use super::super::super::image::Section;
+
+        let section = |base, bytes, size, code, writable| Section {
+            base,
+            bytes,
+            size,
+            code,
+            writable,
+        };
+        let image = Image::new(
+            "fixture",
+            vec![
+                section(0x1000, &[1, 2, 3, 4, 5, 6], 8, true, false),
+                section(0x1008, &[7, 8], 2, false, false),
+                section(0x100a, &[9, 10], 2, false, false),
+                section(0x100c, &[11, 12], 2, false, true),
+            ],
+        )
+        .unwrap();
+        let binding = Binding {
+            globals: vec![super::super::bind::Global {
+                address: 0x1002,
+                bytes: 2,
+                owner: "World".into(),
+                field: "counter".into(),
+                kind: String::new(),
+                array: None,
+                rust_type: "u16".into(),
+            }],
+            ..Binding::default()
+        };
+        let mut main = String::new();
+        assert_eq!(
+            replay_image(&binding, Some(&image), &mut main),
+            [1, 2, 5, 6, 7, 8, 9, 10]
+        );
+        assert!(
+            main.contains("&[(4096, 4098, 0), (4100, 4102, 2), (4104, 4108, 4)]"),
+            "{main}"
+        );
+    }
+
+    #[test]
     fn a_lifted_store_fence_compiles_in_replay() {
         use crate::ir::{Block, Exit, Function, Op};
 
@@ -858,6 +960,7 @@ mod tests {
             &[(1, ("candidate", code.source.as_str()))].into(),
             &Around {
                 signatures: None,
+                image: None,
                 homes: &[(1, ("workshop".into(), "candidate".into()))].into(),
                 program: &BTreeMap::new(),
                 results: &BTreeMap::new(),
@@ -887,6 +990,7 @@ mod tests {
             .collect();
         let around = Around {
             signatures: None,
+            image: None,
             homes: &homes,
             program: &BTreeMap::new(),
             results: &BTreeMap::new(),
@@ -964,6 +1068,7 @@ Valve\topen\t0\t4\tu32\t\tt
             &sources,
             &Around {
                 signatures: None,
+                image: None,
                 homes: &homes,
                 program: &BTreeMap::new(),
                 results: &BTreeMap::new(),
@@ -1034,6 +1139,7 @@ Pocket\tserial\t0\t8\tu64\t\tt
             &sources,
             &Around {
                 signatures: None,
+                image: None,
                 homes: &homes,
                 program: &BTreeMap::new(),
                 results: &BTreeMap::new(),
@@ -1109,6 +1215,7 @@ Filter\tselection\titem\targ_1
             &sources,
             &Around {
                 signatures: None,
+                image: None,
                 homes: &homes,
                 program: &BTreeMap::new(),
                 results: &BTreeMap::new(),
@@ -1157,6 +1264,7 @@ Filter\tselection\titem\targ_1
         ].into();
         let around = Around {
             signatures: None,
+            image: None,
             homes: &homes,
             program: &BTreeMap::new(),
             results: &BTreeMap::new(),

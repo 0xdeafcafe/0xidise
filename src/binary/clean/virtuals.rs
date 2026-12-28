@@ -405,6 +405,7 @@ mod tests {
             .collect();
         let around = Around {
             signatures: None,
+            image: None,
             homes: &homes.collect(),
             program: &BTreeMap::new(),
             results: &BTreeMap::new(),

@@ -248,6 +248,9 @@ fn compared(export: &Export, name: &str) -> String {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
+    if !export.replay_image.is_empty() {
+        std::fs::write(root.join("replay/image.bin"), &export.replay_image).unwrap();
+    }
     let program = root.join("replay.exe");
     let library = root.join("liblifted.rlib");
     let rustc = |from: &str, to: &std::path::Path, more: &[&str]| {
@@ -270,6 +273,134 @@ fn compared(export: &Export, name: &str) -> String {
     let text = String::from_utf8(output.stdout).unwrap();
     std::fs::remove_dir_all(root).unwrap();
     text
+}
+
+#[test]
+fn replay_harness_reports_original_marks_from_skipped_cases() {
+    let image = image(&[(
+        0,
+        &[
+            0x85, 0xc9, 0x74, 6, // test ecx,ecx; je zero
+            0xb8, 7, 0, 0, 0, 0xc3, // mov eax,7; ret
+            0xb8, 9, 0, 0, 0, 0xc3, // zero: mov eax,9; ret
+        ],
+    )]);
+    let mut export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &[(0x1000, "choose".into())].into(),
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let (_, main) = export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/main.rs")
+        .unwrap();
+    *main = main.replacen("fn main()", "fn run_all()", 1);
+    main.push_str(r#"
+fn exercise(_: &mut Rng, a: &mut Mem, b: &mut Mem) -> Verdict {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    if FIRST.swap(false, Ordering::Relaxed) {
+        let mut r = Rng::new(Vec::new(), 1);
+        assert!(matches!(case_00001000(&mut r, a, b), Verdict::Same));
+        Verdict::Skip
+    } else {
+        Verdict::Same
+    }
+}
+
+fn main() {
+    on_replay_stack(|| run(&[], "choose", 0x1000, 0, exercise));
+}
+"#);
+    let report = compared(&export, "original-coverage");
+    let result = report
+        .lines()
+        .find(|line| line.starts_with("choose\t"))
+        .unwrap();
+    let fields: Vec<_> = result.split('\t').collect();
+    assert_eq!(fields.len(), 6, "{report}");
+    assert!(fields[3].starts_with("original left memory 1,"), "{report}");
+    assert_eq!(fields[5], "original 2/3", "{report}");
+    assert!(
+        report.contains("  choose original missed [1]\n")
+            || report.contains("  choose original missed [2]\n"),
+        "{report}"
+    );
+}
+
+#[test]
+fn replay_harness_reads_the_same_immutable_image_in_both_memories() {
+    let mut image = with_data(
+        image(&[
+            (0, &[0xb8, 7, 0, 0, 0, 0xc3]),
+            (0x80, &[0x78, 0x56, 0x34, 0x12]),
+        ]),
+        &[0x8877_6655],
+    );
+    // Put the read-only segment inside the harness's low memory.
+    for at in [92, 96] {
+        image[at..at + 4].copy_from_slice(&0x45_0100u32.to_le_bytes());
+    }
+    // A second read-only segment occupies the address of the first heap object.
+    let heap = 0x1000_0000;
+    let segment = [1, image.len() as u32, heap, heap, 4, 4, 4, 4];
+    image[44..46].copy_from_slice(&3u16.to_le_bytes());
+    for (n, word) in segment.into_iter().enumerate() {
+        let at = 116 + 4 * n;
+        image[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    image.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+    let mut export = clean(
+        &image,
+        &[0x1000].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    for (path, text) in &mut export.extra {
+        if path == "replay/lifted/src/lib.rs" {
+            text.push_str(r#"
+pub fn read_choices(memory: &mut impl Memory<Error = ()>) -> Result<(u32, u32, u32), ()> {
+    Ok((memory.read(0x1080, 4)?, memory.read(0x1081, 2)?, memory.read(0x45_0101, 1)?))
+}
+"#);
+        }
+        if path == "replay/src/main.rs" {
+            *text = text.replacen("fn main()", "fn run_all()", 1);
+            text.push_str(r#"
+fn main() {
+    let (mut original, mut rewritten) = (Mem::new(), Mem::new());
+    for memory in [&mut original, &mut rewritten] {
+        memory.arm(true);
+        let expected = Ok((0x1234_5678, 0x3456, 0x66));
+        assert_eq!(lifted::read_choices(memory), expected);
+        assert_eq!(memory.write(0x1080, 4, 0), Err(()));
+        assert_eq!(memory.write(0x45_00ff, 2, 0), Err(()));
+        assert_eq!(memory.read(0x11ff, 2), Err(()));
+        assert_eq!(memory.read(0x1200, 1), Err(()));
+        assert_eq!(memory.read(HEAP, 4), Ok(0xdead_beef));
+        assert_eq!(memory.take(4), HEAP);
+        assert_eq!(memory.read(HEAP, 4), Ok(0));
+        assert_eq!(memory.write(HEAP, 4, 123), Ok(()));
+        assert_eq!(memory.read(HEAP, 4), Ok(123));
+        memory.reset();
+        assert_eq!(memory.read(HEAP, 4), Ok(0xdead_beef));
+        assert_eq!(lifted::read_choices(memory), expected);
+    }
+    assert!(matches!(original.compare(&mut rewritten), Verdict::Same));
+}
+"#);
+        }
+    }
+    compared(&export, "original-image");
 }
 
 #[test]

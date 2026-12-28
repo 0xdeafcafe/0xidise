@@ -249,7 +249,7 @@ fn made(key: u32) -> u32 {
 /// A lifted function on the object at an address, with its arguments.
 type Lifted = fn(&mut Mem, u32, &[u32]) -> Result<u32, ()>;
 
-/// Memory of the original program: its globals and one heap.
+/// Memory of the original program: its globals, one heap and shared image bytes.
 pub struct Mem {
     low: Vec<u8>,
     heap: Vec<u8>,
@@ -355,6 +355,35 @@ impl Mem {
         let from = at.checked_sub(from)? as usize;
         bytes.get_mut(from..from.checked_add(width as usize)?)
     }
+    /// An image access must fit a file-backed range outside the heap objects.
+    /// A partial overlap also prevents a write into the immutable bytes.
+    fn image(&self, at: u32, width: u32) -> Option<Result<&'static [u8], ()>> {
+        let end = at.checked_add(width)?;
+        if at >= LOCALS && (end - LOCALS) as usize <= self.locals.len() { return None; }
+        let (from, to) = if at >= HEAP && at < self.next {
+            (self.next, end)
+        } else if at < HEAP && self.next > HEAP {
+            (at, end.min(HEAP))
+        } else {
+            (at, end)
+        };
+        if from >= to { return None; }
+        let index = IMAGE_RANGES.partition_point(|&(_, end, _)| end <= from);
+        let &(base, limit, offset) = IMAGE_RANGES.get(index).filter(|&&(base, _, _)| base < to)?;
+        if from != at || to != end || at < base || end > limit { return Some(Err(())); }
+        let start = offset + (at - base) as usize;
+        Some(Ok(&IMAGE_BYTES[start..start + width as usize]))
+    }
+    fn data(&mut self, at: u32, width: u32) -> Result<&[u8], ()> {
+        if let Some(image) = self.image(at, width) { return image; }
+        if self.strict && at >= self.next { return Err(()); }
+        self.span(at, width).map(|bytes| &*bytes).ok_or(())
+    }
+    fn load_word(data: &[u8]) -> u32 {
+        let mut bytes = [0; 4];
+        bytes[..data.len()].copy_from_slice(data);
+        u32::from_le_bytes(bytes)
+    }
     fn take(&mut self, size: u32) -> u32 {
         let at = self.next;
         self.next += (size + REACH + 63) & !15;
@@ -376,7 +405,10 @@ impl Mem {
         if std::env::var_os("REPLAY_SHOW").is_none() { return; }
         for r in self.reads.clone().iter().rev().take(16).rev() {
             let what = if self.links.contains(r) { "link" } else if self.leaves.contains(r) { "value" } else { "nothing" };
-            println!("    read {:x} {} = {:x}, {what}", r.0, r.1, self.peek(r.0));
+            match self.data(r.0, r.1).map(Self::load_word) {
+                Ok(value) => println!("    read {:x} {} = {value:x}, {what}", r.0, r.1),
+                Err(()) => println!("    read {:x} {} failed, {what}", r.0, r.1),
+            }
         }
         println!("    kinds {:?}", KINDS.with(|k| k.borrow().clone()));
     }
@@ -465,6 +497,15 @@ impl Memory for Mem {
         self.local_results.entry(at).or_default().push(snapshot);
     }
     fn read(&mut self, at: u32, width: u32) -> Result<u32, ()> {
+        if at < ARGUMENT || self.image(at, width).is_some() {
+            // No case needs nearly as many. It loops through memory of others.
+            if self.reads.len() >= 20_000 {
+                self.limit = Some(lifted::replay_limit::Limit::Reads);
+                return Err(());
+            }
+            self.reads.push((at, width));
+            return self.data(at, width).map(Self::load_word);
+        }
         if at >= MARK {
             if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
                 let (_, word, _, result) = external_word(rest);
@@ -495,25 +536,15 @@ impl Memory for Mem {
             return Err(());
         }
         if at >= LOCALS {
-            let mut bytes = [0; 4];
-            bytes[..width as usize].copy_from_slice(self.local(at, width)?);
-            return Ok(u32::from_le_bytes(bytes));
+            return self.local(at, width).map(|bytes| Self::load_word(bytes));
         }
-        if at >= ARGUMENT {
-            return if at & 0xe000_0000 == ANSWER { Ok(self.imported) } else { Err(()) };
-        }
-        // No case needs nearly as many. It loops through memory of others.
-        if self.reads.len() >= 20_000 {
-            self.limit = Some(lifted::replay_limit::Limit::Reads);
-            return Err(());
-        }
-        self.reads.push((at, width));
-        if self.strict && at >= self.next { return Err(()); }
-        let mut bytes = [0; 4];
-        bytes[..width as usize].copy_from_slice(self.span(at, width).ok_or(())?);
-        Ok(u32::from_le_bytes(bytes))
+        if at & 0xe000_0000 == ANSWER { Ok(self.imported) } else { Err(()) }
     }
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), ()> {
+        if self.image(at, width).is_some() {
+            self.writes.push((at, width));
+            return Err(());
+        }
         if at >= MARK {
             if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
                 let (method, word, call, _) = external_word(rest);
@@ -783,7 +814,9 @@ fn stopped(why: Outside, both: bool, a: &mut Mem, b: &mut Mem) -> Verdict {
         let fields: std::collections::HashSet<(u32, u32)> = a.leaves.iter().chain(&a.links).copied().collect();
         // A table of functions is read at the start of memory.
         let known = |at: &(u32, u32)| fields.contains(at) || (LOW..LOW + 1024).contains(&at.0);
-        if a.reads.iter().chain(&a.writes).all(known) {
+        if a.reads.iter().all(|&(at, width)| known(&(at, width)) || matches!(a.image(at, width), Some(Ok(_))))
+            && a.writes.iter().all(known)
+        {
             return match why {
                 Outside::Tag | Outside::Null => Verdict::Error,
                 // It landed exactly on a field of another object.
@@ -821,6 +854,9 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
     let mut limits = std::collections::BTreeMap::new();
     let mut refused = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
+    let original_blocks = ORIGINAL_BLOCKS.binary_search_by_key(&id, |&(entry, _)| entry)
+        .map_or(0, |index| ORIGINAL_BLOCKS[index].1);
+    let mut original_seen = vec![false; original_blocks];
     // For each path: equal cases, those that end there, and the first one.
     let mut reached = std::collections::BTreeMap::<usize, (usize, usize, u64)>::new();
     let mut shown = 0;
@@ -900,7 +936,10 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
             }
         }
         let mut r = Rng::new(tape, step(&mut state));
-        match case(&mut r, &mut a, &mut b) {
+        lifted::replay_limit::reset_marks(id, original_blocks);
+        let verdict = case(&mut r, &mut a, &mut b);
+        lifted::replay_limit::collect_marks(&mut original_seen);
+        match verdict {
             Verdict::Skip => { skipped += 1; continue; }
             Verdict::Limit(limit) => { *limits.entry(limit).or_insert(0) += 1; continue; }
             Verdict::Stopped(why) => {
@@ -960,7 +999,10 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         std::fs::write(at, text.join("\n")).expect("the kept cases can be written");
     }
     if !limits.is_empty() { println!("  {name} left out at replay limits: {limits:?}"); }
-    println!("{name}	{same}/{total}\t{}/{blocks}\toriginal left memory {skipped}, errors {refused:?}\tmissed {missed:?}", seen.len());
+    let original_missed: Vec<_> = (0..original_blocks).filter(|&n| !original_seen[n]).collect();
+    let original = original_blocks - original_missed.len();
+    if !original_missed.is_empty() { println!("  {name} original missed {original_missed:?}"); }
+    println!("{name}\t{same}/{total}\t{}/{blocks}\toriginal left memory {skipped}, errors {refused:?}\tmissed {missed:?}\toriginal {original}/{original_blocks}", seen.len());
 }
 
 

@@ -100,6 +100,8 @@ An error from the rewrite matches only a division fault in the original. A case 
 
 Set `OXIDISE_LIFT_CACHE=DIR` to reuse lifting and frame recovery between runs. The cache also supplies the instruction listing for `--plain`, including notes on switch targets outside a function's bounds or cases it could not decode. Changes to the lifter, its input readers or the saved format invalidate the cache. Ownership inference and export run after loading.
 
+The replay result line ends with a tab-separated `original k/n` field. It counts lifted branch marks reached in all cases for that function, including cases left out of comparison. An `original missed [..]` line lists any unreached mark numbers. Both replay memories share `replay/image.bin`, which holds the file-backed bytes of executable and read-only sections outside the declared globals and dispatch tables. Allocated heap objects take precedence over the image.
+
 Populate the cache with the full entry list, then use a smaller `--entries` file with the same lifting inputs. A request uses the largest valid save that covers it, selecting the requested roots and their callees. A request with an uncovered root saves its own set alongside existing saves. A checksum mismatch or decode error causes that file to be skipped.
 
 A saved full lift keeps its original discovery, caller evidence, register results, frame and argument recovery, and symbol checks. A fresh subset can infer different interfaces or refusals from the code it reaches. Use the full lift to preserve the calling contracts seen across the image. A fresh lift answers what the isolated subset alone can establish.
