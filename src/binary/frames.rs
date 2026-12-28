@@ -29,7 +29,8 @@ use super::STACK;
 use super::lift::{INPUTS, RESULTS};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value};
 pub(super) use extent::{Reach, reaches};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::{Entry, OccupiedEntry};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Bytes behind an input, by function and name of the input, as a table gives
 /// them. Whoever gets such a pointer uses nothing beyond.
@@ -1255,6 +1256,45 @@ const ATTEMPTS: usize = 200;
 
 type Recovered = (Function, Summary, Vec<Option<usize>>);
 
+#[derive(PartialEq, Eq, Hash)]
+struct CheckedBody {
+    function: Function,
+    layout: Option<ir::StackLayout>,
+}
+
+type InputCheck = Result<Vec<usize>, ir::Error>;
+
+#[derive(Default)]
+struct InputChecks {
+    previous: HashMap<CheckedBody, InputCheck>,
+    current: HashMap<CheckedBody, InputCheck>,
+}
+
+impl InputChecks {
+    fn check(
+        &mut self,
+        function: Function,
+        layout: Option<ir::StackLayout>,
+    ) -> OccupiedEntry<'_, CheckedBody, InputCheck> {
+        match self.current.entry(CheckedBody { function, layout }) {
+            Entry::Occupied(entry) => entry,
+            Entry::Vacant(entry) => {
+                let key = entry.key();
+                let used = self
+                    .previous
+                    .remove(key)
+                    .unwrap_or_else(|| ir::checked_inputs(&key.function, key.layout));
+                entry.insert_entry(used)
+            }
+        }
+    }
+
+    fn next_pass(&mut self) {
+        // Discard candidates the last pass no longer produced.
+        self.previous = std::mem::take(&mut self.current);
+    }
+}
+
 /// `registers` has the register of each result, `extents` what a table says of
 /// its inputs. Saved slots are kept in a second round, for the registers that
 /// the first one finds only in memory.
@@ -1269,6 +1309,7 @@ fn recover(
     whole: bool,
     layout: Option<ir::StackLayout>,
     extents: &Extents,
+    checks: &mut InputChecks,
 ) -> Option<Recovered> {
     let mut facts = Facts::new(arguments && !whole);
     facts.whole = whole;
@@ -1367,7 +1408,8 @@ fn recover(
                 }
             }
         });
-        let used = match ir::checked_inputs(&bare, layout) {
+        let checked = checks.check(bare, layout);
+        let used = match checked.get() {
             Ok(used) => used,
             Err(e) => {
                 if cfg!(test) {
@@ -1379,7 +1421,7 @@ fn recover(
         let summary = Summary {
             reach: reaches(
                 id,
-                &bare,
+                &checked.key().function,
                 &|id| done.get(&id).map(|s| &s.reach[..]),
                 extents,
             ),
@@ -1403,8 +1445,9 @@ fn recover(
 
 /// Rewrite every function it can, callees first. `fixed` functions run inside
 /// another frame and keep it. Of those, `unbalanced` ones return ESP. For each
-/// access left, `accesses` gets its original position. Returns how many never
-/// settled and kept their frame.
+/// access left, `accesses` gets its original position. `replacing` sees both
+/// versions of each rewritten function. Returns how many never settled and
+/// kept their frame.
 pub(super) fn run(
     functions: &mut BTreeMap<u32, Function>,
     fixed: &BTreeSet<u32>,
@@ -1412,9 +1455,13 @@ pub(super) fn run(
     names: &BTreeMap<u32, Vec<&'static str>>,
     extents: &Extents,
     accesses: &mut BTreeMap<u32, Vec<Option<usize>>>,
+    mut replacing: impl FnMut(u32, &Function, &Function),
 ) -> usize {
     // Called by a body that cannot be rewritten, so the interface stays.
     let mut closed = BTreeSet::new();
+    // A later pass may recover the same candidate body with a different
+    // set of closed interfaces. Its standalone input check is still valid.
+    let mut checks = InputChecks::default();
     loop {
         let before = closed.len();
         let mut attempt = accesses.clone();
@@ -1426,15 +1473,22 @@ pub(super) fn run(
             extents,
             &mut attempt,
             &mut closed,
+            &mut checks,
         );
         if closed.len() == before {
             *accesses = attempt;
-            functions.extend(result);
+            for (id, next) in result {
+                let previous = functions.get_mut(&id).unwrap();
+                replacing(id, previous, &next);
+                *previous = next;
+            }
             return stuck;
         }
+        checks.next_pass();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pass(
     functions: &BTreeMap<u32, Function>,
     fixed: &BTreeSet<u32>,
@@ -1443,6 +1497,7 @@ fn pass(
     extents: &Extents,
     accesses: &mut BTreeMap<u32, Vec<Option<usize>>>,
     closed: &mut BTreeSet<u32>,
+    checks: &mut InputChecks,
 ) -> (BTreeMap<u32, Function>, usize) {
     let mut done = BTreeMap::new();
     let mut result = BTreeMap::new();
@@ -1454,7 +1509,7 @@ fn pass(
         let extra = names.get(&id).into_iter().flatten().map_while(register);
         std::iter::once(0).chain(extra).collect::<Vec<_>>()
     };
-    let attempt = |id, done: &BTreeMap<u32, Summary>, open, whole| {
+    let mut attempt = |id, done: &BTreeMap<u32, Summary>, open, whole| {
         let layout = (!unbalanced.contains(&id)).then_some(STACK);
         let registers = registers(id);
         let (f, mut summary, kept) = recover(
@@ -1467,6 +1522,7 @@ fn pass(
             whole,
             layout,
             extents,
+            checks,
         )?;
         summary.registers = registers;
         Some((f, summary, kept))
@@ -1598,13 +1654,15 @@ pub(super) fn unchanged_results(b: &Block) -> Vec<Option<usize>> {
 }
 
 /// Remove results that no caller reads. `keep` has one flag per result.
-pub(super) fn drop_results(f: &mut Function, id: u32, keep: &BTreeMap<u32, Vec<bool>>) {
-    if let Some(keep) = keep.get(&id) {
-        shorten_returns(&mut f.body, keep);
+/// Reports when a return or a call uses a shortened result list.
+pub(super) fn drop_results(f: &mut Function, id: u32, keep: &BTreeMap<u32, Vec<bool>>) -> bool {
+    let flags = keep.get(&id);
+    if let Some(flags) = flags {
+        shorten_returns(&mut f.body, flags);
     }
     let env = (0..f.inputs.len()).map(Value::Slot).collect();
     let next = f.inputs.len();
-    renumber(&mut f.body, env, next, keep);
+    renumber(&mut f.body, env, next, keep) || flags.is_some()
 }
 
 pub(super) fn shorten_returns(b: &mut Block, keep: &[bool]) {
@@ -1632,12 +1690,14 @@ pub(super) fn shorten_returns(b: &mut Block, keep: &[bool]) {
     }
 }
 
+/// Remap slots and report whether any call used a shortened result list.
 pub(super) fn renumber(
     mut b: &mut Block,
     mut env: Vec<Value>,
     mut next: usize,
     keep: &BTreeMap<u32, Vec<bool>>,
-) {
+) -> bool {
+    let mut shortened = false;
     let push = |env: &mut Vec<Value>, next: &mut usize| {
         env.push(Value::Slot(*next));
         *next += 1;
@@ -1677,6 +1737,7 @@ pub(super) fn renumber(
                 _ => None,
             };
             if let Some(flags) = flags {
+                shortened = true;
                 for &kept in flags {
                     if kept {
                         push(&mut env, &mut next);
@@ -1712,16 +1773,16 @@ pub(super) fn renumber(
             continue;
         }
         match &mut b.exit {
-            Exit::Return(v) => return map(v),
+            Exit::Return(v) => map(v),
             Exit::ReturnWithStack { value, pointer } => {
                 map(value);
-                return map(pointer);
+                map(pointer);
             }
             Exit::ReturnMany { values, pointer } => {
                 values.iter_mut().for_each(map);
-                return pointer.iter_mut().for_each(map);
+                pointer.iter_mut().for_each(map);
             }
-            Exit::Continue(values) | Exit::Yield(values) => return values.iter_mut().for_each(map),
+            Exit::Continue(values) | Exit::Yield(values) => values.iter_mut().for_each(map),
             Exit::TailCall {
                 target,
                 arguments,
@@ -1729,12 +1790,13 @@ pub(super) fn renumber(
             } => {
                 map(target);
                 arguments.iter_mut().for_each(map);
-                return pointer.iter_mut().for_each(map);
+                pointer.iter_mut().for_each(map);
             }
             Exit::Branch { condition, yes, no } => {
                 map(condition);
-                renumber(yes, env.clone(), next, keep);
+                shortened |= renumber(yes, env.clone(), next, keep);
                 b = no;
+                continue;
             }
             Exit::Join {
                 condition,
@@ -1743,15 +1805,17 @@ pub(super) fn renumber(
                 next: after,
             } => {
                 map(condition);
-                renumber(yes, env.clone(), next, keep);
-                renumber(no, env.clone(), next, keep);
+                shortened |= renumber(yes, env.clone(), next, keep);
+                shortened |= renumber(no, env.clone(), next, keep);
                 (0..added).for_each(|_| push(&mut env, &mut next));
                 b = after;
+                continue;
             }
             Exit::Loop { initial, body } => {
                 initial.iter_mut().for_each(map);
                 (0..added).for_each(|_| push(&mut env, &mut next));
                 b = body;
+                continue;
             }
             Exit::Call {
                 target,
@@ -1762,9 +1826,11 @@ pub(super) fn renumber(
                 arguments.iter_mut().for_each(map);
                 push(&mut env, &mut next);
                 b = after;
+                continue;
             }
             Exit::CallMany { .. } => unreachable!("handled above"),
         }
+        return shortened;
     }
 }
 
@@ -1775,6 +1841,120 @@ mod tests {
     use replay::{Event, Machine, World, differs, mix, word};
 
     const STACK: u32 = 0x7000_0000;
+
+    #[test]
+    fn result_demand_follows_a_callee_whose_inputs_grow() {
+        let word = 0u32.into();
+        let stack = Value::Slot(4);
+        let function = |body| Function {
+            inputs: ["left", "right", "count", "base", "stack"]
+                .map(|name| (name.into(), Type::U32))
+                .into(),
+            body,
+        };
+        let call = |target: u32, first, next| Block {
+            ops: vec![],
+            exit: Exit::CallMany {
+                target: target.into(),
+                arguments: vec![first, word, word, word, stack],
+                results: vec![Type::U32; 3],
+                next: Box::new(next),
+            },
+        };
+        let returns = |extra| Block {
+            ops: vec![],
+            exit: Exit::ReturnMany {
+                values: vec![word, extra, word],
+                pointer: Some(stack),
+            },
+        };
+        let root = Block {
+            ops: vec![],
+            exit: Exit::ReturnWithStack {
+                value: Value::Slot(6),
+                pointer: stack,
+            },
+        };
+        // The root keeps the relay's second result. The relay then needs
+        // the second result from 3, making 3 read its argument from 4.
+        let relay = call(4, word, call(3, Value::Slot(6), returns(Value::Slot(9))));
+        let mut batch = Batch {
+            functions: BTreeMap::from([
+                (1, function(call(2, word, root))),
+                (2, function(relay)),
+                (3, function(returns(Value::Slot(0)))),
+                (4, function(returns(7u32.into()))),
+            ]),
+            extra_registers: (2..=4).map(|id| (id, vec!["ecx", "edx"])).collect(),
+            ..Batch::default()
+        };
+        calls::drop_results(
+            &mut batch,
+            &super::super::Profile::default(),
+            &BTreeSet::new(),
+            false,
+            &BTreeMap::new(),
+            &mut ir::ResultBodies::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            batch.extra_registers,
+            (2..=4).map(|id| (id, vec!["ecx"])).collect()
+        );
+        assert_eq!(results(&batch.functions[&4].body), Some(2));
+    }
+
+    #[test]
+    fn a_blanked_function_keeps_its_first_result_error() {
+        let callee = Function {
+            inputs: vec![],
+            body: Block::returning(Value::Slot(0)),
+        };
+        let caller = Function {
+            inputs: ["left", "right", "count", "base", "stack"]
+                .map(|name| (name.into(), Type::U32))
+                .into(),
+            body: Block {
+                ops: vec![],
+                exit: Exit::CallMany {
+                    target: 2u32.into(),
+                    arguments: vec![],
+                    results: vec![Type::U32; 2],
+                    next: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::ReturnWithStack {
+                            value: Value::Slot(5),
+                            pointer: Value::Slot(4),
+                        },
+                    }),
+                },
+            },
+        };
+        let mut batch = Batch {
+            functions: BTreeMap::from([(1, caller), (2, callee)]),
+            stack_results: BTreeSet::from([2]),
+            extra_registers: BTreeMap::from([(2, vec!["ecx"])]),
+            tolerant: true,
+            ..Batch::default()
+        };
+        calls::drop_results(
+            &mut batch,
+            &super::super::Profile::default(),
+            &BTreeSet::new(),
+            false,
+            &BTreeMap::new(),
+            &mut ir::ResultBodies::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            batch.failed[&1],
+            "result analysis at 0x1: entry: tuple call requires a linked target"
+        );
+        assert_eq!(
+            batch.failed[&2],
+            "result analysis at 0x2: entry: slot is not defined on this path"
+        );
+    }
 
     /// Stack traffic is what the pass removes. Compare everything else.
     fn visible(trace: Vec<Event>) -> Vec<Event> {
@@ -2110,10 +2290,19 @@ mod tests {
         };
         let before = world(batch);
         let none = BTreeSet::new();
+        let mut result_bodies = ir::ResultBodies::default();
         if std::env::var_os("OXIDISE_RESULTS").is_some() {
-            calls::drop_results(batch, profile, &none, false, &BTreeMap::new()).unwrap();
+            calls::drop_results(
+                batch,
+                profile,
+                &none,
+                false,
+                &BTreeMap::new(),
+                &mut result_bodies,
+            )
+            .unwrap();
         } else {
-            calls::recover_frames(batch, profile, &none, false).unwrap();
+            calls::recover_frames(batch, profile, &none, false, &mut result_bodies).unwrap();
         }
         [before, world(batch)]
     }
@@ -2172,7 +2361,15 @@ mod tests {
         let names = BTreeMap::from([(1, vec!["ebp"])]);
         let extents = Extents::new();
         let mut kept = BTreeMap::new();
-        let stuck = super::run(&mut functions, &none, &none, &names, &extents, &mut kept);
+        let stuck = super::run(
+            &mut functions,
+            &none,
+            &none,
+            &names,
+            &extents,
+            &mut kept,
+            |_, _, _| {},
+        );
         assert_eq!(stuck, 0);
         let Exit::CallMany { next, .. } = &functions[&1].body.exit else {
             panic!("the call stays");
@@ -2256,7 +2453,15 @@ mod tests {
         let none = BTreeSet::new();
         let names = BTreeMap::new();
         let mut kept = BTreeMap::new();
-        let stuck = super::run(&mut functions, &none, &none, &names, extents, &mut kept);
+        let stuck = super::run(
+            &mut functions,
+            &none,
+            &none,
+            &names,
+            extents,
+            &mut kept,
+            |_, _, _| {},
+        );
         assert_eq!(stuck, 0);
         let mut b = &functions[&last].body;
         loop {
@@ -2407,7 +2612,15 @@ mod tests {
             let none = BTreeSet::new();
             let (names, extents) = (BTreeMap::new(), Extents::new());
             let mut kept = BTreeMap::new();
-            super::run(&mut functions, &none, &none, &names, &extents, &mut kept);
+            super::run(
+                &mut functions,
+                &none,
+                &none,
+                &names,
+                &extents,
+                &mut kept,
+                |_, _, _| {},
+            );
             let ops = functions[&1].body.ops.iter();
             assert_eq!(ops.filter(|op| matches!(op, Op::Store { .. })).count(), 1);
         }

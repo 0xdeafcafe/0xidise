@@ -73,7 +73,7 @@ pub(crate) fn checked_inputs(
 pub(crate) use components::components;
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
-pub(crate) use link::{reserved_arity, state_arity};
+pub(crate) use link::{ResultBodies, reserved_arity, state_arity};
 pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};
@@ -541,7 +541,7 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Exit {
     /// Evaluate just the selected arm. Both arms must end in Yield (possibly after nested joins),
     /// with the same result types. The continuation sees the enclosing slots
@@ -655,7 +655,7 @@ impl Exit {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Block {
     pub ops: Vec<Op>,
     pub exit: Exit,
@@ -686,13 +686,13 @@ impl Block {
 
 /// The adapter supplies the input names and the projection to return.
 /// Names are checked before emission and never treated as expressions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Function {
     pub inputs: Vec<(String, Type)>,
     pub body: Block,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     /// Path from the root, with true for the yes child and false for the no child.
     pub path: Vec<bool>,

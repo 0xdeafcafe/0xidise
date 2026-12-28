@@ -81,9 +81,10 @@ impl Signature {
             parameters: body
                 .inputs
                 .iter()
+                .zip(&plan.uses)
                 .enumerate()
-                .filter(|(i, _)| plan.uses[*i] != 0)
-                .map(|(i, (_, ty))| (i, *ty))
+                .filter(|(_, (_, uses))| **uses != 0)
+                .map(|(i, ((_, ty), _))| (i, *ty))
                 .collect(),
             reads: plan.reads,
             writes: plan.writes,
@@ -98,8 +99,78 @@ impl Signature {
         })
     }
 
+    fn provisional(id: u32, body: &Function, shape: &validate::Plan) -> Result<Self, Error> {
+        let mut signature = Self::of(id, body, shape, true)?;
+        signature.parameters.clear();
+        signature.reads = false;
+        signature.writes = false;
+        signature.calls = false;
+        signature.word_calls = false;
+        signature.wide = false;
+        signature.machine = false;
+        signature.divides = false;
+        signature.checks_frame = false;
+        signature.checks_target = false;
+        Ok(signature)
+    }
+
     pub fn name(&self) -> String {
         self.symbol.clone()
+    }
+}
+
+pub(crate) struct ResultGroup {
+    pub members: Vec<u32>,
+    recursive: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ResultBodies(BTreeMap<u32, CachedBody>);
+
+struct CachedBody {
+    layout: Option<StackLayout>,
+    analysis: validate::BodyAnalysis,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ResultBody<'a> {
+    function: &'a Function,
+    analysis: &'a validate::BodyAnalysis,
+}
+
+impl ResultBodies {
+    /// The caller invalidates an entry when its function is edited or replaced.
+    pub(crate) fn prepare<'a>(
+        &'a mut self,
+        id: u32,
+        f: &'a Function,
+        layout: Option<StackLayout>,
+    ) -> ResultBody<'a> {
+        let analyse = || CachedBody {
+            layout,
+            analysis: validate::BodyAnalysis::new(f, layout),
+        };
+        let cached = self.0.entry(id).or_insert_with(&analyse);
+        if cached.layout != layout {
+            *cached = analyse();
+        }
+        ResultBody {
+            function: f,
+            analysis: &cached.analysis,
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, id: u32) {
+        self.0.remove(&id);
+    }
+
+    /// Both bodies are available at replacement, so a cache entry needs no copy.
+    pub(crate) fn replacing(&mut self, id: u32, previous: &Function, next: &Function) {
+        if let std::collections::btree_map::Entry::Occupied(entry) = self.0.entry(id)
+            && previous != next
+        {
+            entry.remove();
+        }
     }
 }
 
@@ -819,18 +890,8 @@ impl Linker {
             first.word_calls = self.word_calls;
             for &id in group {
                 let (f, layout) = definition(id);
-                let mut shape = validate::analyse(f, layout, &first, false).map_err(|e| (id, e))?;
-                shape.uses.fill(0);
-                shape.reads = false;
-                shape.writes = false;
-                shape.calls = false;
-                shape.word_calls = false;
-                shape.wide = false;
-                shape.machine = false;
-                shape.divides = false;
-                shape.checks_frame = false;
-                shape.checks_target = false;
-                let signature = Signature::of(id, f, &shape, true).map_err(|e| (id, e))?;
+                let shape = validate::analyse(f, layout, &first, false).map_err(|e| (id, e))?;
+                let signature = Signature::provisional(id, f, &shape).map_err(|e| (id, e))?;
                 self.definitions.insert(id, signature);
             }
         }
@@ -852,67 +913,152 @@ impl Linker {
         }
     }
 
-    /// Keep full result slots for callers, propagating only arguments needed
-    /// by observable effects and requested outputs.
-    pub(crate) fn track_batch_results(
-        &mut self,
-        functions: &BTreeMap<u32, Function>,
-        layout: impl Fn(u32) -> Option<StackLayout>,
-        outputs: impl Fn(u32) -> Vec<bool>,
-        mut demand: impl FnMut(u32, usize),
-        mut failed: impl FnMut(u32, Error) -> Result<(), (u32, Error)>,
-    ) -> Result<(), (u32, Error)> {
+    /// Rebind call sites to the current signatures before narrowing inputs
+    /// to the results that this pass needs. The cached body has no links.
+    fn result_plan(
+        &self,
+        id: u32,
+        body: ResultBody<'_>,
+        outputs: &[bool],
+        recursive: bool,
+        visible: impl Fn(u32) -> bool,
+    ) -> Result<(Signature, validate::Plan), Error> {
         fn count(b: &Block, p: &mut validate::Plan, outputs: &[bool]) {
             views::children(b, p, |child, plan| count(child, plan, outputs));
             p.count_live(b, outputs);
         }
 
-        fn used(b: &Block, p: &mut validate::Plan, demand: &mut dyn FnMut(u32, usize)) {
-            views::children(b, p, |child, plan| used(child, plan, demand));
-            if let Some(link) = &p.link {
-                for i in 0..b.exit.call_results().len() {
-                    if p.children[0].uses[p.types.len() + i] != 0 {
-                        demand(link.target, i);
-                    }
+        let f = body.function;
+        let mut plan = body.analysis.link(&f.body, self, visible)?;
+        // The signature keeps the full-output effects.
+        let mut signature = Signature::of(id, f, &plan, recursive)?;
+        count(&f.body, &mut plan, outputs);
+        signature.parameters.retain(|&(i, _)| plan.uses[i] != 0);
+        Ok((signature, plan))
+    }
+
+    fn result_demands(
+        body: &Block,
+        plan: &mut validate::Plan,
+        demand: &mut impl FnMut(u32, usize),
+    ) {
+        views::children(body, plan, |b, p| Self::result_demands(b, p, demand));
+        if let Some(link) = &plan.link {
+            for i in 0..body.exit.call_results().len() {
+                if plan.children[0].uses[plan.slots + i] != 0 {
+                    demand(link.target, i);
                 }
             }
         }
+    }
 
+    /// Track a callee whose dependencies already have their signatures.
+    pub(crate) fn track_results(
+        &mut self,
+        id: u32,
+        body: ResultBody<'_>,
+        outputs: &[bool],
+        visible: impl Fn(u32) -> bool,
+        mut demand: impl FnMut(u32, usize),
+    ) -> Result<bool, Error> {
+        let (signature, mut plan) = self.result_plan(id, body, outputs, false, visible)?;
+        let changed = self.definitions.get(&id) != Some(&signature);
+        self.definitions.insert(id, signature);
+        Self::result_demands(&body.function.body, &mut plan, &mut demand);
+        Ok(changed)
+    }
+
+    /// Components of the result graph, with each external callee before its callers.
+    pub(crate) fn result_groups(&self, functions: &BTreeMap<u32, Function>) -> Vec<ResultGroup> {
         let calls: BTreeMap<_, BTreeSet<_>> = functions
             .iter()
             .map(|(&id, f)| {
                 let mut edges = Vec::new();
                 transfers(&f.body, &mut edges);
-                (id, edges.iter().filter_map(|e| e.direct(self)).collect())
+                (
+                    id,
+                    edges.iter().filter_map(|edge| edge.direct(self)).collect(),
+                )
             })
             .collect();
         let nodes = functions.keys().copied().collect();
-        for group in super::components(&calls, &nodes) {
-            let recursive = group.len() > 1 || calls[&group[0]].contains(&group[0]);
-            let plans = match self.settle_group(
-                &group,
-                recursive,
-                |id| (&functions[&id], layout(id)),
-                |linker, id, f, layout| {
-                    let mut plan = linker.plan(id, f, layout)?;
-                    count(&f.body, &mut plan, &outputs(id));
-                    Ok(plan)
-                },
-            ) {
-                Ok(plans) => plans,
-                Err((id, error)) => {
-                    failed(id, error)?;
-                    for id in group {
-                        self.definitions.remove(&id);
-                    }
-                    continue;
-                }
+        super::components(&calls, &nodes)
+            .into_iter()
+            .map(|members| {
+                let recursive = members.len() > 1 || calls[&members[0]].contains(&members[0]);
+                ResultGroup { members, recursive }
+            })
+            .collect()
+    }
+
+    /// Recompute a component against the live signatures of its callees.
+    /// Recursive signatures start with just the return shape so a removed
+    /// use cannot be kept alive solely by a back edge.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn track_result_group<'a>(
+        &mut self,
+        group: &ResultGroup,
+        functions: &BTreeMap<u32, Function>,
+        bodies: &mut ResultBodies,
+        layout: impl Fn(u32) -> Option<StackLayout>,
+        outputs: impl Fn(u32) -> &'a [bool],
+        mut demand: impl FnMut(u32, usize),
+    ) -> (bool, Vec<(u32, Error)>) {
+        if !group.recursive {
+            let id = group.members[0];
+            let body = bodies.prepare(id, &functions[&id], layout(id));
+            return match self.track_results(id, body, outputs(id), |_| true, demand) {
+                Ok(changed) => (changed, Vec::new()),
+                Err(error) => (self.definitions.remove(&id).is_some(), vec![(id, error)]),
             };
-            for (id, mut plan) in group.into_iter().zip(plans) {
-                used(&functions[&id].body, &mut plan, &mut demand);
+        }
+
+        let before: Vec<_> = group
+            .members
+            .iter()
+            .map(|id| self.definitions.remove(id))
+            .collect();
+        for &id in &group.members {
+            let body = bodies.prepare(id, &functions[&id], layout(id));
+            if let Some(shape) = body.analysis.shape()
+                && let Ok(signature) = Signature::provisional(id, body.function, shape)
+            {
+                self.definitions.insert(id, signature);
             }
         }
-        Ok(())
+        loop {
+            let mut changed = false;
+            let mut errors = Vec::new();
+            let mut plans = Vec::with_capacity(group.members.len());
+            for &id in &group.members {
+                let body = bodies.prepare(id, &functions[&id], layout(id));
+                match self.result_plan(id, body, outputs(id), true, |_| true) {
+                    Ok((signature, plan)) => {
+                        changed |= self.definitions.get(&id) != Some(&signature);
+                        self.definitions.insert(id, signature);
+                        plans.push(plan);
+                    }
+                    Err(error) => errors.push((id, error)),
+                }
+            }
+            if !errors.is_empty() {
+                for id in &group.members {
+                    self.definitions.remove(id);
+                }
+                return (before.iter().any(Option::is_some), errors);
+            }
+            if !changed {
+                for (&id, mut plan) in group.members.iter().zip(plans) {
+                    Self::result_demands(&functions[&id].body, &mut plan, &mut demand);
+                }
+                let changed = group
+                    .members
+                    .iter()
+                    .zip(&before)
+                    .any(|(id, old)| self.definitions.get(id) != old.as_ref());
+                return (changed, errors);
+            }
+        }
     }
 
     /// Compile a root against the definitions in this linker without exporting it.
@@ -932,11 +1078,12 @@ impl Linker {
         &self,
         target: Value,
         arity: usize,
+        visible: impl Fn(u32) -> bool,
     ) -> Result<Option<&Signature>, &'static str> {
         let Value::Literal(Type::U32, n) = target else {
             return Ok(None);
         };
-        if self.is_host(n as u32, arity) {
+        if self.is_host(n as u32, arity) || !visible(n as u32) {
             return Ok(None);
         }
         let signature = self.definitions.get(&(n as u32));
@@ -970,21 +1117,159 @@ mod tests {
         bad.inputs.push(("return".into(), Type::U32));
         let functions = BTreeMap::from([(1, bad.clone()), (2, good), (3, bad)]);
         let mut linker = Linker::default();
+        let mut bodies = ResultBodies::default();
         let mut failed = Vec::new();
-        linker
-            .track_batch_results(
+        for group in linker.result_groups(&functions) {
+            let (_, errors) = linker.track_result_group(
+                &group,
                 &functions,
+                &mut bodies,
                 |_| None,
-                |_| vec![true],
+                |_| &[true],
                 |_, _| unreachable!(),
-                |id, _| {
-                    failed.push(id);
-                    Ok(())
-                },
-            )
-            .unwrap();
+            );
+            failed.extend(errors.into_iter().map(|(id, _)| id));
+        }
         assert_eq!(failed, [1, 3]);
         assert!(linker.definitions.contains_key(&2));
+    }
+
+    #[test]
+    fn result_cache_refreshes_after_body_and_layout_changes() {
+        let mut f = Function {
+            inputs: vec![("word".into(), Type::U32)],
+            body: Block::returning(0u32.into()),
+        };
+        let mut bodies = ResultBodies::default();
+        let mut links = Linker::default();
+        let mut track = |bodies: &mut ResultBodies, f: &Function, layout| {
+            let body = bodies.prepare(1, f, layout);
+            links.track_results(1, body, &[true], |_| true, |_, _| {})
+        };
+        assert!(track(&mut bodies, &f, None).unwrap());
+
+        let next = Function {
+            inputs: f.inputs.clone(),
+            body: Block::returning(Slot(0)),
+        };
+        bodies.replacing(1, &f, &next);
+        f = next;
+        assert!(track(&mut bodies, &f, None).unwrap());
+        assert!(!track(&mut bodies, &f, None).unwrap());
+
+        let layout = StackLayout {
+            pointer: 0,
+            first_argument: 4,
+            argument_stride: 4,
+        };
+        let error = track(&mut bodies, &f, Some(layout)).unwrap_err();
+        assert_eq!(error.message, "return requires a stack pointer");
+        assert_eq!(track(&mut bodies, &f, Some(layout)).unwrap_err(), error);
+        assert!(!track(&mut bodies, &f, None).unwrap());
+    }
+
+    #[test]
+    fn cached_result_plans_rebind_after_a_cycle_member_changes() {
+        let back = |target, word| Exit::TailCall {
+            target: Value::from(target),
+            arguments: vec![word],
+            pointer: None,
+        };
+        let f = |target| Function {
+            inputs: vec![("word".into(), Type::U32)],
+            body: Block {
+                ops: Vec::new(),
+                exit: back(target, Slot(0)),
+            },
+        };
+        let mut functions = BTreeMap::from([(1, f(2u32)), (2, f(1u32))]);
+        let mut linker = Linker::default();
+        let mut bodies = ResultBodies::default();
+        let groups = linker.result_groups(&functions);
+        let [group] = &groups[..] else {
+            panic!("expected one cycle")
+        };
+        let track = |linker: &mut Linker, bodies: &mut ResultBodies, functions: &BTreeMap<_, _>| {
+            let (changed, errors) = linker.track_result_group(
+                group,
+                functions,
+                bodies,
+                |_| None,
+                |_| &[true],
+                |_, _| unreachable!(),
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            changed
+        };
+        assert!(track(&mut linker, &mut bodies, &functions));
+        assert!(linker.definitions[&1].parameters.is_empty());
+
+        let next = Function {
+            inputs: vec![("flag".into(), Type::Bool)],
+            body: Block {
+                ops: Vec::new(),
+                exit: Exit::Branch {
+                    condition: Slot(0),
+                    yes: Box::new(Block::returning(7u32.into())),
+                    no: Box::new(Block {
+                        ops: Vec::new(),
+                        exit: back(1u32, 0u32.into()),
+                    }),
+                },
+            },
+        };
+        bodies.replacing(2, &functions[&2], &next);
+        functions.insert(2, next);
+        assert!(track(&mut linker, &mut bodies, &functions));
+        assert_eq!(linker.definitions[&1].parameters, [(0, Type::U32)]);
+        assert_eq!(linker.definitions[&2].parameters, [(0, Type::Bool)]);
+        assert!(!track(&mut linker, &mut bodies, &functions));
+    }
+
+    #[test]
+    fn cached_body_checks_keep_the_first_error_in_call_order() {
+        let caller = Function {
+            inputs: vec![],
+            body: Block {
+                ops: vec![],
+                exit: Exit::CallMany {
+                    target: 2u32.into(),
+                    arguments: vec![],
+                    results: vec![Type::U32; 2],
+                    next: Box::new(Block::returning(Slot(2))),
+                },
+            },
+        };
+        let callee = Function {
+            inputs: vec![],
+            body: Block {
+                ops: vec![],
+                exit: Exit::ReturnMany {
+                    values: vec![0u32.into(), 0u32.into()],
+                    pointer: None,
+                },
+            },
+        };
+        let mut bodies = ResultBodies::default();
+        let mut links = Linker::default();
+        links
+            .track_results(
+                2,
+                bodies.prepare(2, &callee, None),
+                &[true; 2],
+                |_| true,
+                |_, _| {},
+            )
+            .unwrap();
+        let caller = bodies.prepare(1, &caller, None);
+        let mut error = |visible| {
+            links
+                .track_results(1, caller, &[true], |_| visible, |_, _| {})
+                .unwrap_err()
+                .message
+        };
+        assert_eq!(error(false), "tuple call requires a linked target");
+        assert_eq!(error(true), "slot is not defined on this path");
     }
 
     #[test]

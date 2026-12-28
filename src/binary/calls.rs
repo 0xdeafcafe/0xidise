@@ -18,7 +18,7 @@ use super::{
     profile::ResultRegisters,
     workers,
 };
-use crate::ir::{self, Function, Linker};
+use crate::ir::{self, Function, Linker, ResultBodies};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[rustfmt::skip]
@@ -966,33 +966,39 @@ fn lower_batch(
             }
         }
     }
+    let mut result_bodies = ResultBodies::default();
+    let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
+    let groups = links.result_groups(&batch.functions);
     loop {
-        let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
-        let mut demands = BTreeSet::new();
-        links
-            .track_batch_results(
+        let mut changed = false;
+        for group in &groups {
+            let mut demands = Vec::new();
+            let (_, errors) = links.track_result_group(
+                group,
                 &batch.functions,
+                &mut result_bodies,
                 |id| (!explicit_outputs.contains_key(&id)).then_some(STACK),
-                |id| needed[&id].to_vec(),
+                |id| needed[&id].as_slice(),
                 |callee, index| {
                     if index < lift::RESULTS.len() {
-                        demands.insert((callee, index));
+                        demands.push((callee, index));
                     }
                 },
-                |id, error| Err((id, error)),
-            )
-            .map_err(|(id, e)| format!("call analysis at {id:#x}: {e}"))?;
-        let mut changed = false;
-        for (callee, index) in demands {
-            let slot = &mut needed.get_mut(&callee).unwrap()[index];
-            changed |= !*slot;
-            *slot = true;
+            );
+            if let Some((id, error)) = errors.into_iter().next() {
+                return Err(format!("call analysis at {id:#x}: {error}"));
+            }
+            for (callee, index) in demands {
+                let slot = &mut needed.get_mut(&callee).unwrap()[index];
+                changed |= !*slot;
+                *slot = true;
+            }
         }
         if !changed {
             break;
         }
     }
-
+    drop(result_bodies);
     // Rebuild with compact result slots. No dead register plumbing and no
     // assumption that a non-EAX register is preserved by a calling convention.
     for (&id, outputs) in &needed {
@@ -1158,18 +1164,26 @@ fn lower_batch(
     });
     batch.bridges.extend(bridges);
     let none = BTreeSet::new();
+    let mut result_bodies = ResultBodies::default();
     if !profile.analysis.bridge_calls {
         batch.outside = outside(d, &batch, None);
         if profile.analysis.recover_frames {
-            recover_frames(&mut batch, profile, &none, false)?;
+            recover_frames(&mut batch, profile, &none, false, &mut result_bodies)?;
         } else if profile.analysis.drop_results {
-            drop_results(&mut batch, profile, &none, false, &BTreeMap::new())?;
+            drop_results(
+                &mut batch,
+                profile,
+                &none,
+                false,
+                &BTreeMap::new(),
+                &mut result_bodies,
+            )?;
         }
         return Ok(Some(batch));
     }
     let mut same = restored(&batch);
     if profile.analysis.recover_frames {
-        recover_frames(&mut batch, profile, &none, false)?;
+        recover_frames(&mut batch, profile, &none, false, &mut result_bodies)?;
     }
     // Without either option only the proven registers go.
     let trim = profile.analysis.drop_results || profile.analysis.recover_frames;
@@ -1177,7 +1191,14 @@ fn lower_batch(
     let pinned = if trim { &none } else { &every };
     // A register that comes back unchanged is no result, whoever calls.
     same.retain(|id, _| batch.outside.contains(id));
-    drop_results(&mut batch, profile, pinned, false, &same)?;
+    drop_results(
+        &mut batch,
+        profile,
+        pinned,
+        false,
+        &same,
+        &mut result_bodies,
+    )?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
     Ok(Some(batch))
@@ -1191,6 +1212,7 @@ pub(super) fn recover_frames(
     profile: &Profile,
     pinned: &BTreeSet<u32>,
     closed: bool,
+    result_bodies: &mut ResultBodies,
 ) -> Result<(), String> {
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -1203,6 +1225,7 @@ pub(super) fn recover_frames(
         &batch.extra_registers,
         &batch.extents,
         &mut kept,
+        |id, previous, next| result_bodies.replacing(id, previous, next),
     );
     if cfg!(test) {
         println!("{stuck} frames never settled");
@@ -1217,7 +1240,14 @@ pub(super) fn recover_frames(
                 .collect();
         }
     }
-    drop_results(batch, profile, pinned, closed, &BTreeMap::new())
+    drop_results(
+        batch,
+        profile,
+        pinned,
+        closed,
+        &BTreeMap::new(),
+        result_bodies,
+    )
 }
 
 /// Extra registers that always equal their input at the return, by the rules
@@ -1233,6 +1263,7 @@ fn restored(batch: &Batch) -> Restored {
         &batch.extra_registers,
         &batch.extents,
         &mut BTreeMap::new(),
+        |_, _, _| {},
     );
     let mut out = Restored::new();
     for (id, names) in &batch.extra_registers {
@@ -1295,18 +1326,22 @@ pub(super) fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -
 
 /// Give a function that is reported as failed a body that says nothing, but
 /// returns as many words, so that its callers still link.
-fn blank(batch: &mut Batch, id: u32) {
+fn blank(batch: &mut Batch, id: u32, result_bodies: &mut ResultBodies) {
     use crate::ir::{Block, Exit, Value};
     let Some(f) = batch.functions.get_mut(&id) else {
         return;
     };
     let more = batch.extra_registers.get(&id).map_or(0, Vec::len);
-    f.body = Block::returning(0u32.into());
+    let mut body = Block::returning(0u32.into());
     if more != 0 {
-        f.body.exit = Exit::ReturnMany {
+        body.exit = Exit::ReturnMany {
             values: vec![Value::from(0u32); 1 + more],
             pointer: None,
         };
+    }
+    if f.body != body {
+        result_bodies.invalidate(id);
+        f.body = body;
     }
 }
 
@@ -1319,9 +1354,12 @@ pub(super) fn drop_results(
     pinned: &BTreeSet<u32>,
     closed: bool,
     restored: &Restored,
+    result_bodies: &mut ResultBodies,
 ) -> Result<(), String> {
     let failed: Vec<_> = batch.failed.keys().copied().collect();
-    failed.into_iter().for_each(|id| blank(batch, id));
+    for id in failed {
+        blank(batch, id, result_bodies);
+    }
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
     fixed.extend(batch.frame_blocks.keys());
@@ -1348,48 +1386,76 @@ pub(super) fn drop_results(
         flags.extend((names.iter()).map(|name| odd || keeps(name) && !same(name)));
         keep.insert(id, flags);
     }
-    loop {
-        let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
-        let mut demands = BTreeSet::new();
+    let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
+    let groups = links.result_groups(&batch.functions);
+    let positions: BTreeMap<_, _> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(i, group)| group.members.iter().map(move |&id| (id, i)))
+        .collect();
+    let mut callers = vec![BTreeSet::new(); groups.len()];
+    for (&id, f) in &batch.functions {
+        let i = positions[&id];
+        for callee in super::regions::targets(&f.body) {
+            if let Some(&j) = positions.get(&callee)
+                && j < i
+            {
+                callers[j].insert(i);
+            }
+        }
+    }
+    // Visit only groups whose output demands or callee signatures changed.
+    // The members of a cycle settle together before other callers see them.
+    let mut work: BTreeSet<_> = (0..groups.len()).map(|i| (0, i)).collect();
+    while let Some(&(round, _)) = work.first() {
         let mut errors = Vec::new();
-        links
-            .track_batch_results(
+        while let Some(&(next, i)) = work.first() {
+            if next != round {
+                break;
+            }
+            work.pop_first();
+            let mut demands = Vec::new();
+            let (changed, failed) = links.track_result_group(
+                &groups[i],
                 &batch.functions,
+                result_bodies,
                 |id| (!batch.stack_results.contains(&id)).then_some(STACK),
-                |id| keep[&id].clone(),
-                |callee, index| {
-                    demands.insert((callee, index));
-                },
-                |id, error| {
-                    if !batch.tolerant {
-                        return Err((id, error));
-                    }
-                    errors.push((id, error));
-                    Ok(())
-                },
-            )
-            .map_err(|(id, error)| format!("result analysis at {id:#x}: {error}"))?;
-        let mut changed = false;
+                |id| keep[&id].as_slice(),
+                |callee, index| demands.push((callee, index)),
+            );
+            if !batch.tolerant
+                && let Some((id, error)) = failed.first()
+            {
+                return Err(format!("result analysis at {id:#x}: {error}"));
+            }
+            errors.extend(failed);
+            for (callee, index) in demands {
+                if let Some(slot) = keep.get_mut(&callee).and_then(|f| f.get_mut(index))
+                    && !*slot
+                {
+                    *slot = true;
+                    work.insert((round + 1, positions[&callee]));
+                }
+            }
+            if changed {
+                work.extend(callers[i].iter().map(|&j| (round, j)));
+            }
+        }
+        // Keep the first reason and replace every newly failed body from
+        // this pass. A repeat failure leaves the existing refusal in place.
         for (id, error) in errors {
             if let std::collections::btree_map::Entry::Vacant(slot) = batch.failed.entry(id) {
                 slot.insert(format!("result analysis at {id:#x}: {error}"));
-                blank(batch, id);
-                changed = true;
+                blank(batch, id, result_bodies);
+                work.insert((round + 1, positions[&id]));
             }
-        }
-        for (callee, index) in demands {
-            if let Some(slot) = keep.get_mut(&callee).and_then(|f| f.get_mut(index)) {
-                changed |= !*slot;
-                *slot = true;
-            }
-        }
-        if !changed {
-            break;
         }
     }
     keep.retain(|_, flags| flags.contains(&false));
     for (&id, f) in &mut batch.functions {
-        super::frames::drop_results(f, id, &keep);
+        if super::frames::drop_results(f, id, &keep) {
+            result_bodies.invalidate(id);
+        }
         if let Some(flags) = keep.get(&id)
             && let Some(names) = batch.extra_registers.get_mut(&id)
         {
