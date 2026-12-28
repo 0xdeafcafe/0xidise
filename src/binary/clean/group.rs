@@ -6,7 +6,7 @@ use super::locals::Local;
 use super::{
     Binding, Clean, Export, absent, callbacks, context, declared, emit, flags, floats, flow,
     handles, hoist, idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
-    unnamed, virtuals,
+    unnamed, virtuals, wide,
 };
 use crate::signatures::{Place, Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +29,8 @@ pub(super) struct Around<'a> {
     pub program: &'a BTreeMap<u32, String>,
     /// The declared integers, and every function that returns a float.
     pub results: &'a BTreeMap<u32, String>,
+    /// Functions with exactly EAX and EDX as integer results.
+    pub edx_eax: &'a BTreeSet<u32>,
     /// What each function passes from its frame.
     pub locals: &'a BTreeMap<u32, Vec<Local>>,
     /// Functions that are only wanted if another one calls them.
@@ -57,9 +59,15 @@ pub(super) fn reasons(
     floats: BTreeSet<u32>,
 ) -> Result<BTreeMap<u32, String>, String> {
     let (mut symbols, mut functions) = (BTreeMap::new(), BTreeMap::new());
+    let mut refused = BTreeMap::new();
     for (&id, source) in sources {
-        let mut f: syn::ItemFn =
-            syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
+        let mut f: syn::ItemFn = match syn::parse_str(source) {
+            Ok(f) => f,
+            Err(error) => {
+                refused.insert(id, format!("cannot parse {id:#x}: {error}"));
+                continue;
+            }
+        };
         super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
         flow::simplify(&mut f);
@@ -73,6 +81,7 @@ pub(super) fn reasons(
     };
     let mut out = own::reasons(&tables, &symbols, &mut functions);
     out.retain(|id, _| !tables.stubs.contains(id));
+    out.extend(refused);
     Ok(out)
 }
 
@@ -191,23 +200,60 @@ fn taken(binding: &Binding, ty: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Remove callers and functions that store a refused function in a field.
+pub(super) fn refuse_callers<T>(
+    functions: &mut BTreeMap<u32, T>,
+    links: &BTreeMap<u32, BTreeSet<u32>>,
+    refused: &mut BTreeMap<u32, String>,
+) {
+    let mut lost: Vec<_> = (links.keys().copied())
+        .filter(|id| !functions.contains_key(id))
+        .collect();
+    if lost.is_empty() {
+        return;
+    }
+    let mut callers = BTreeMap::<u32, Vec<u32>>::new();
+    for (&id, links) in links {
+        for &to in links {
+            callers.entry(to).or_default().push(id);
+        }
+    }
+    while let Some(to) = lost.pop() {
+        for &id in callers.get(&to).into_iter().flatten() {
+            if functions.remove(&id).is_some() {
+                refused.insert(id, format!("depends on {to:08x}, which is refused"));
+                lost.push(id);
+            }
+        }
+    }
+}
+
 /// `sources` holds the lifted function of each entry.
 pub(super) fn group(
     binding: &Binding,
     closed: &Closed,
-    sources: &BTreeMap<u32, String>,
+    sources: &BTreeMap<u32, (&str, &str)>,
     around: &Around<'_>,
-) -> Result<Export, String> {
+    export: &mut Export,
+) -> Result<(), String> {
     let (homes, program, results) = (around.homes, around.program, around.results);
     let locals = around.locals;
-    let mut export = Export::default();
     let mut raw = BTreeMap::new();
     let mut symbols = BTreeMap::new();
     let mut lifted = String::from(emit::LIFTED);
     crate::tick("parse");
-    for (&id, source) in sources {
-        let mut f: syn::ItemFn =
-            syn::parse_str(source).map_err(|e| format!("cannot parse {id:#x}: {e}"))?;
+    for (&id, &(symbol, source)) in sources {
+        let mut f: syn::ItemFn = match syn::parse_str(source) {
+            Ok(f) => f,
+            Err(error) => {
+                let name = symbol.rsplit("::").next().unwrap();
+                symbols.insert(name.to_owned(), id);
+                export
+                    .refused
+                    .insert(id, format!("cannot parse {id:#x}: {error}"));
+                continue;
+            }
+        };
         super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
         let start = started(&f, locals.get(&id).map_or(&[][..], Vec::as_slice));
@@ -290,8 +336,10 @@ pub(super) fn group(
         .filter(|id| !around.extra.contains(id))
         .collect();
     while let Some(id) = work.pop() {
-        if called.insert(id) {
-            let block = &good[&id].block;
+        if let Some(f) = good.get(&id)
+            && called.insert(id)
+        {
+            let block = &f.block;
             work.extend(emit::callees(block, &symbols));
             work.extend(callbacks::kept(block).into_iter().map(|(_, to)| to));
         }
@@ -381,10 +429,20 @@ pub(super) fn group(
     let groups = tidy::groups(&mut good, &emit.groups());
     good.values_mut().for_each(|f| closed.name(&mut f.block));
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
-    polish::settle(&mut good, &symbols, &called);
+    let local_aliases = polish::settle(&mut good, &symbols, &called);
     peek("polish", &good);
-    let found_by = handles.declare(&found)
-        + &context::methods(&found, &handles, |owner, field| emit.element(owner, field));
+    let mut spoken = spoken(binding, &tables, around, &raw, &good);
+    wide::settle(
+        &mut good,
+        &symbols,
+        &raw,
+        around.edx_eax,
+        &mut spoken.inputs,
+    );
+    let handles_declared = handles.declare(&found);
+    let find_methods =
+        context::methods(&found, &handles, |owner, field| emit.element(owner, field));
+    let kind_methods = kinds::methods(&readers, false);
     virtuals::retain_called(&mut tables.boxes, good.values_mut().map(|f| &mut f.block));
     // The trait of an owner is named after it, and goes to the same file.
     for ty in &tables.boxes {
@@ -396,23 +454,30 @@ pub(super) fn group(
     let tree = Some(&tree).filter(|t| !t.is_empty());
     // The fields without a name get one from the finished code.
     let fields = {
-        let spoken = spoken(binding, &tables, around, &raw, &good);
         let uses = unnamed::uses(&good, &symbols, &spoken);
         let mut written: Vec<_> = good.values().map(|f| flow::text(&f.block)).collect();
-        written.push(found_by.clone());
-        written.push(kinds::methods(&readers, false));
+        written.push(handles_declared.source() + &find_methods.source());
+        written.push(kind_methods.source());
         if !closed.is_empty() {
             written.extend(closed.fields().map(str::to_owned));
         }
         let written = written.iter().map(String::as_str);
         unnamed::Names::new(&binding.unnamed, &uses, written, |ty| taken(binding, ty))
     };
-    let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
+    // Placement can turn a named call into a method call.
+    let links: BTreeMap<_, BTreeSet<_>> = good
+        .iter()
+        .map(|(&id, f)| {
+            let mut to = emit::callees(&f.block, &symbols);
+            to.extend(callbacks::kept(&f.block).into_iter().map(|(_, to)| to));
+            (id, to)
+        })
+        .collect();
     crate::tick("emit2");
     let emit = emit::Emit {
         tables: &tables,
         known: &known,
-        placed: placed.as_ref(),
+        placed: None,
         options: Some(&options),
         states: Some(&states),
         shared: shared.as_ref(),
@@ -422,47 +487,42 @@ pub(super) fn group(
     };
     let mut owners = emit.owners(good.values().any(|f| f.stops));
     if !sums.is_empty() {
-        owners.push_str(floats::DECLARED);
+        owners.push("SseFloat", floats::DECLARED);
     }
     for (name, source) in floats::ORIGINAL {
         if good.values().any(|f| flow::names(&f.block, name)) {
-            _ = writeln!(owners, "\n{source}");
+            owners.push(name, format!("\n{source}\n"));
         }
     }
-    owners.push_str(&states.declare());
-    owners.push_str(&closed.declare());
-    owners.push_str(&groups);
-    owners.push_str(&emit.cleared(&good));
-    owners.push_str(&handles.declare(&found));
-    owners.push_str(&context::methods(&found, &handles, |owner, field| {
-        emit.element(owner, field)
-    }));
+    owners.extend(states.declare());
+    owners.extend(closed.declare());
+    owners.extend(groups);
+    let placed = tree.map(|t| {
+        let source = owners.source()
+            + &handles_declared.source()
+            + &find_methods.source()
+            + &kind_methods.source();
+        tree::settle(t, closed, &mut good, &symbols, homes, &declared(&source))
+    });
+    let emit = emit::Emit {
+        placed: placed.as_ref(),
+        ..emit
+    };
+    owners.extend(emit.cleared(&good));
+    owners.extend(handles_declared);
+    owners.extend(find_methods);
     if let Some(placed) = &placed {
-        owners.push_str(&placed.declare());
-        let more = placed.missing(&declared(&owners));
-        owners.push_str(&more);
+        owners.extend(placed.declare());
+        let more = placed.missing(&declared(&owners.source()));
+        owners.extend(more);
     }
-    // The replay counts what is found, to tell how far a case got.
-    let mut noted = owners
-        .replace(
-            ".ok_or(Outside::Index)",
-            ".inspect(|_| crate::step_on()).ok_or(Outside::Index)",
-        )
-        .replace("=> Ok(it)", "=> { crate::step_on(); Ok(it) }")
-        + &kinds::methods(&readers, true);
-    if !noted.contains("pub enum Outside") {
-        // The replay names it also when no function here can stop.
-        noted.push_str(total::OUTSIDE);
-    }
-    owners.push_str(&kinds::methods(&readers, false));
-    let declared = declared(&owners);
-    let mut list = String::new();
-    let mut names = BTreeMap::new();
+    let owner_source = owners.source() + &kind_methods.source();
+    let declared = declared(&owner_source);
+    let mut replay = BTreeMap::new();
     let mut functions = BTreeMap::new();
     let reference_arguments = emit.reference_arguments();
     for (&id, f) in &good {
         let (module, name) = &homes[&id];
-        names.insert(id, name.clone());
         let mut block = f.block.clone();
         let to = emit::call_by_name(&mut block, &symbols, homes);
         let inputs = match (&placed, f.context) {
@@ -479,8 +539,7 @@ pub(super) fn group(
         super::names::finish(&mut block, inputs);
         let mut plain = block.clone();
         super::locals::addresses(&mut plain, |_, _, _| Vec::new());
-        let mut lost = None;
-        binding.callbacks.fill(&mut plain, &mut |c, id| {
+        let filled = binding.callbacks.try_fill(&mut plain, |c, id| {
             let given = |name: &str, ty: &str, word: &str| emit.given(id, name, ty, word);
             let call = |args: &[String]| match &placed {
                 Some(placed) => {
@@ -488,13 +547,11 @@ pub(super) fn group(
                 }
                 None => format!("{}({})", homes[&id].1, args.join(", ")),
             };
-            callbacks::closure(c, &raw[&id], &good[&id], given, call).unwrap_or_else(|why| {
-                lost.get_or_insert(why);
-                syn::parse_quote!(())
-            })
+            callbacks::closure(c, &raw[&id], &good[&id], given, call)
         });
-        if let Some(why) = lost {
-            return Err(format!("{id:08x}: {why}"));
+        if let Err(why) = filled {
+            export.refused.insert(id, why);
+            continue;
         }
         // It names the functions that it keeps as well.
         let kept = callbacks::kept(&f.block).into_iter().map(|(_, to)| to);
@@ -514,14 +571,11 @@ pub(super) fn group(
             None => closed.signature(&head, false),
         };
         let body = flow::text(&plain);
-        let owned = words(&format!("{head} {body}"))
-            .iter()
-            .any(|word| declared.contains(word));
+        let function = format!("{head} {body}");
+        let owned = words(&function).iter().any(|word| declared.contains(word));
         let owned = if owned { "use crate::owners::*;\n" } else { "" };
         let source = format!("{owned}{uses}\n{head} {body}\n");
-        if placed.is_some() {
-            functions.insert(id, format!("{head} {body}"));
-        }
+        functions.insert(id, function);
         // The replay has to know which function a field holds.
         binding.callbacks.fill(&mut block, &mut |c, id| {
             let held = quote::format_ident!("Held{}", c.interface);
@@ -530,23 +584,26 @@ pub(super) fn group(
         closed.note(&mut block);
         emit::instrument(id, &mut block);
         emit.replay_locals(&mut block, &reference_arguments);
+        if !reference_arguments.is_empty() && let Some(addresses) = local_aliases.get(&id) {
+            let pairs = addresses.iter().map(|(from, to)| quote::quote!((#from, #to)));
+            let scope = syn::parse_quote! {
+                let __oxidise_frame = crate::virtual_arguments::alias_frame(&[#(#pairs),*]);
+            };
+            block.stmts.insert(0, scope);
+        }
         let uses: String = to
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
             .collect();
-        export.extra.push((format!("replay/src/{name}.rs"), {
+        replay.insert(id, {
             let function = format!("{head} {}", flow::text(&block));
             let function = match &placed {
                 Some(placed) => placed.wrap(id, &function),
                 None => function,
             };
             format!("use crate::owners::*;\n{uses}\n{function}\n")
-        }));
-        _ = writeln!(list, "mod {name};");
-        // A function of no owner is called by its name alone.
-        if placed.as_ref().is_some_and(|p| p.placed[&id].place.owner.is_empty()) {
-            _ = writeln!(list, "use {name}::*;");
-        }
+        });
+        export.refused.remove(&id);
         export.functions.push(Clean {
             entry: id,
             name: name.clone(),
@@ -559,36 +616,42 @@ pub(super) fn group(
             owner: String::new(),
         });
     }
+    let replay_at = export.extra.len();
     if !binding.enums.is_empty() {
         let report = states.report(&binding.enums);
         // For whoever makes the tables, so with the names there.
         let report = binding.unnamed.original(&report);
         export.extra.push(("states.tsv".into(), report));
     }
-    // `layout.tsv` says where the functions are.
-    let layout = emit.layout();
-    let layout = tree.map_or_else(|| layout.clone(), |t| t.rename(&layout));
-    export.extra.push(("types-layout.tsv".into(), layout));
-    let mut main = emit.replay(&names, &raw, &good);
+    let layout_at = export.extra.len();
+    refuse_callers(&mut functions, &links, &mut export.refused);
+    export.functions.retain(|f| functions.contains_key(&f.entry));
+    let mut declarations = owners.clone();
+    declarations.extend(kind_methods);
     if let (Some(placed), Some(tree)) = (&placed, tree) {
-        let files = placed.files(&functions, &owners)?;
         for f in &mut export.functions {
             let p = &placed.placed[&f.entry].place;
             f.file = format!("{}.rs", p.file);
-            let path = format!("src/{}", f.file);
-            let whole = files.iter().find(|(name, _)| *name == path);
-            f.source = whole.map(|(_, text)| text.clone()).unwrap_or_default();
             f.name = p.name.clone();
             f.signature = tree.rename(&f.signature);
             f.owner = tree.rename(&p.owner);
             f.placed = true;
         }
-        main = tree.rename(&main);
-        noted = tree.rename(&noted);
-        for (path, text) in &mut export.extra {
-            if path.starts_with("replay/src/") {
-                *text = tree.rename(text);
-            }
+        let files = placed.files(
+            &mut functions,
+            &mut declarations,
+            &mut export.refused_types,
+            &mut export.refused,
+            &links,
+        )?;
+        for f in export
+            .functions
+            .iter_mut()
+            .filter(|f| functions.contains_key(&f.entry))
+        {
+            let path = format!("src/{}", f.file);
+            let whole = files.iter().find(|(name, _)| *name == path);
+            f.source = whole.map(|(_, text)| text.clone()).unwrap_or_default();
         }
         export.extra.extend(files);
         export
@@ -601,9 +664,67 @@ pub(super) fn group(
             .extra
             .push(("unnamed.tsv".into(), tree::unnamed(&good, homes)));
     }
+    let layout = emit.layout(&export.refused_types);
+    let layout = match tree {
+        Some(tree) => tree.rename(&layout),
+        None => layout,
+    };
+    export
+        .extra
+        .insert(layout_at, ("types-layout.tsv".into(), layout));
+    export
+        .functions
+        .retain(|f| functions.contains_key(&f.entry));
+    good.retain(|id, _| functions.contains_key(id));
+    let mut list = String::new();
+    let mut names = BTreeMap::new();
+    let replay = replay
+        .into_iter()
+        .filter(|(id, _)| functions.contains_key(id));
+    let replay = replay.map(|(id, source)| {
+        let name = &homes[&id].1;
+        names.insert(id, name.clone());
+        _ = writeln!(list, "mod {name};");
+        // A function of no owner is called by its name alone.
+        if placed
+            .as_ref()
+            .is_some_and(|p| p.placed[&id].place.owner.is_empty())
+        {
+            _ = writeln!(list, "use {name}::*;");
+        }
+        let source = match tree {
+            Some(tree) => tree.rename(&source),
+            None => source,
+        };
+        (format!("replay/src/{name}.rs"), source)
+    });
+    export.extra.splice(replay_at..replay_at, replay);
+    // The replay counts what is found, to tell how far a case got.
+    let mut noted_methods = kinds::methods(&readers, true);
+    noted_methods.retain(&export.refused_types);
+    owners.retain(&export.refused_types);
+    let mut noted = owners
+        .source()
+        .replace(
+            ".ok_or(Outside::Index)",
+            ".inspect(|_| crate::step_on()).ok_or(Outside::Index)",
+        )
+        .replace("=> Ok(it)", "=> { crate::step_on(); Ok(it) }")
+        + &noted_methods.source();
+    if !noted.contains("pub enum Outside") && !export.refused_types.contains_key("Outside") {
+        // The replay names it also when no function here can stop.
+        noted.push_str(total::OUTSIDE);
+    }
+    let mut main = emit.replay(&names, &raw, &good, &export.refused_types);
+    if let Some(tree) = tree {
+        main = tree.rename(&main);
+        noted = tree.rename(&noted);
+    }
     let cargo = "[package]\nname = \"replay\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nlifted = { path = \"lifted\" }\n\n[workspace]\n\n[profile.dev]\ndebug = false\nopt-level = 1\n\n[profile.dev.package.lifted]\nopt-level = 0\n";
     if placed.is_none() {
-        export.extra.push(("src/owners.rs".into(), owners));
+        export
+            .extra
+            .push(("src/owners.rs".into(), declarations.source()));
     }
     for (path, text) in [
         ("replay/src/owners.rs", noted),
@@ -630,5 +751,197 @@ pub(super) fn group(
     for why in export.refused.values_mut() {
         *why = binding.unnamed.original(why);
     }
-    Ok(export)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_lifted_function_leaves_an_unrelated_function_in_the_group() {
+        let homes = ["read", "ask", "weigh"]
+            .into_iter()
+            .enumerate()
+            .map(|(n, name)| (n as u32 + 1, ("oven".into(), name.into())))
+            .collect();
+        let around = Around {
+            signatures: None,
+            homes: &homes,
+            program: &BTreeMap::new(),
+            results: &BTreeMap::new(),
+            edx_eax: &BTreeSet::new(),
+            locals: &BTreeMap::new(),
+            extra: &BTreeSet::new(),
+        };
+        let sources = [
+            (1, ("read", "fn read( {")),
+            (2, ("ask", "fn ask() -> u32 { read() }")),
+            (3, ("weigh", "fn weigh() -> u32 { 7u32 }")),
+        ]
+        .into();
+        let mut export = Export::default();
+        group(
+            &Binding::default(),
+            &Closed::default(),
+            &sources,
+            &around,
+            &mut export,
+        )
+        .unwrap();
+
+        assert!(export.refused[&1].contains("cannot parse"));
+        assert!(export.refused[&2].contains("00000001"));
+        assert_eq!(export.functions.len(), 1);
+        assert_eq!(export.functions[0].name, "weigh");
+    }
+
+    #[test]
+    fn a_bound_getter_and_setter_keep_one_value_in_the_method_signatures() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource
+Pocket\tpocket\t8\ta\tb\tt
+";
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Pocket\tserial\t0\t8\tu64\t\tt
+";
+        let places = "entry\tfile\towner\tname
+00000001\tpocket\tPocket\tget_serial
+00000002\tpocket\tPocket\tset_serial
+";
+        let binding = Binding {
+            owners: crate::owners::Table::from_tsv(owners, fields).unwrap(),
+            inputs: [(1, "ecx"), (2, "ecx")]
+                .map(|(id, name)| ((id, name.into()), "Pocket".into()))
+                .into(),
+            tree: tree::Tree::from_tsv(places, "", "", "").unwrap(),
+            ..Binding::default()
+        };
+        let getter = "pub fn get_serial<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<(u32, u32), E> {
+            let low = memory.read(ecx, 4u32)?;
+            let high = memory.read(ecx.wrapping_add(4u32), 4u32)?;
+            Ok((low, high))
+        }";
+        let setter = "pub fn set_serial<E>(ecx: u32, arg_1: u32, arg_2: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(ecx, 4u32, arg_1)?;
+            memory.write(ecx.wrapping_add(4u32), 4u32, arg_2)?;
+            Ok(0u32)
+        }";
+        let sources = [(1, ("get_serial", getter)), (2, ("set_serial", setter))].into();
+        let homes = [
+            (1, ("pocket".into(), "get_serial".into())),
+            (2, ("pocket".into(), "set_serial".into())),
+        ]
+        .into();
+        let mut export = Export::default();
+        group(
+            &binding,
+            &Closed::default(),
+            &sources,
+            &Around {
+                signatures: None,
+                homes: &homes,
+                program: &BTreeMap::new(),
+                results: &BTreeMap::new(),
+                edx_eax: &[1].into(),
+                locals: &BTreeMap::new(),
+                extra: &BTreeSet::new(),
+            },
+            &mut export,
+        )
+        .unwrap();
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        assert_eq!(export.functions[0].signature, "fn get_serial(&self) -> u64");
+        assert_eq!(
+            export.functions[1].signature,
+            "fn set_serial(&mut self, serial: u64)"
+        );
+        let source = export.functions[0].source.replace(char::is_whitespace, "");
+        assert!(source.contains("->u64{self.serial}"), "{source}");
+        assert!(source.contains("{self.serial=serial;}"), "{source}");
+    }
+
+    #[test]
+    fn a_wide_bundle_skips_the_name_of_an_unplaced_owner_type() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource
+Pocket\tpocket\t12\ta\tb\tt
+Filter2\tfilter2\t4\ta\tb\tt
+";
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Pocket\tserial\t0\t8\tu64\t\tt
+Pocket\tother\t8\t4\tFilter2\t\tt
+Filter2\ttag\t0\t4\tu32\t\tt
+";
+        let places = "entry\tfile\towner\tname
+00000001\tpocket\tPocket\tset_serial
+00000002\tpocket\tPocket\tset_tag
+";
+        let bundles = "struct\tinput\tfield\tparameter
+Filter\tselection\titem\tserial_low
+";
+        let binding = Binding {
+            owners: crate::owners::Table::from_tsv(owners, fields).unwrap(),
+            inputs: [(1, "ecx"), (2, "ecx")]
+                .map(|(id, name)| ((id, name.into()), "Pocket".into()))
+                .into(),
+            names: [
+                ((1, "arg_1".into()), "serial_low".into()),
+                ((1, "arg_2".into()), "serial_high".into()),
+                ((2, "arg_1".into()), "serial_low".into()),
+            ]
+            .into(),
+            tree: tree::Tree::from_tsv(places, "", "", bundles).unwrap(),
+            ..Binding::default()
+        };
+        let wide = "pub fn set_serial<E>(ecx: u32, arg_1: u32, arg_2: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(ecx, 4u32, arg_1)?;
+            memory.write(ecx.wrapping_add(4u32), 4u32, arg_2)?;
+            Ok(0u32)
+        }";
+        let narrow = "pub fn set_tag<E>(ecx: u32, arg_1: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(ecx.wrapping_add(8u32), 4u32, arg_1)?;
+            Ok(0u32)
+        }";
+        let homes = [
+            (1, ("pocket".into(), "set_serial".into())),
+            (2, ("pocket".into(), "set_tag".into())),
+        ]
+        .into();
+        let sources = [(1, ("set_serial", wide)), (2, ("set_tag", narrow))].into();
+        let mut export = Export::default();
+        group(
+            &binding,
+            &Closed::default(),
+            &sources,
+            &Around {
+                signatures: None,
+                homes: &homes,
+                program: &BTreeMap::new(),
+                results: &BTreeMap::new(),
+                edx_eax: &BTreeSet::new(),
+                locals: &BTreeMap::new(),
+                extra: &BTreeSet::new(),
+            },
+            &mut export,
+        )
+        .unwrap();
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        assert_eq!(
+            export.functions[0].signature,
+            "fn set_serial(&mut self, selection: Filter3)"
+        );
+        assert_eq!(
+            export.functions[1].signature,
+            "fn set_tag(&mut self, selection: Filter)"
+        );
+        let (_, owners) = export
+            .extra
+            .iter()
+            .find(|(path, _)| path == "replay/src/owners.rs")
+            .unwrap();
+        assert_eq!(owners.matches("pub struct Filter2 {").count(), 1);
+        assert!(
+            owners.contains("pub struct Filter3 {\npub item: u64,"),
+            "{owners}"
+        );
+    }
 }
