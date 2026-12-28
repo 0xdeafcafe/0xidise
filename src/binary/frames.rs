@@ -180,6 +180,8 @@ struct Repeat {
 struct Arm {
     types: Vec<Type>,
     known: Vec<Known>,
+    /// What it yields, in the new body.
+    values: Vec<Value>,
     cells: Cells,
 }
 
@@ -649,7 +651,17 @@ impl Walk<'_> {
                         (arm, self.arm.take().expect("both arms yield"))
                     });
                     for (i, &ty) in a.types.iter().enumerate() {
-                        env.push((Value::Slot(base + i), a.known[i].merge(b.known[i])));
+                        // Both arms yield one value from before the join: it is
+                        // that value, as a register that neither arm changes.
+                        let outside = match a.values[i] {
+                            Value::Slot(n) => n < base,
+                            Value::Literal(..) => true,
+                        };
+                        let value = match a.values[i] == b.values[i] && outside {
+                            true => a.values[i],
+                            false => Value::Slot(base + i),
+                        };
+                        env.push((value, a.known[i].merge(b.known[i])));
                         self.types.push(ty);
                     }
                     cells.clear();
@@ -789,6 +801,7 @@ impl Walk<'_> {
                     self.arm = Some(Arm {
                         types: values.iter().map(|v| self.ty(v.0)).collect(),
                         known: values.iter().map(|v| v.1).collect(),
+                        values: values.iter().map(|v| v.0).collect(),
                         cells: std::mem::take(&mut cells),
                     });
                     Exit::Yield(values.into_iter().map(|(v, _)| v).collect())
