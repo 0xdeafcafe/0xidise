@@ -359,7 +359,7 @@ mod tests {
             .map(|(id, name, _)| (*id, ("hall".into(), (*name).into())));
         let sources = sources
             .iter()
-            .map(|(id, _, source)| (*id, source.clone()))
+            .map(|(id, name, source)| (*id, (*name, source.as_str())))
             .collect();
         let around = Around {
             signatures: None,
@@ -368,9 +368,12 @@ mod tests {
             results: &BTreeMap::new(),
             locals,
             extra: &extra.iter().copied().collect(),
+            edx_eax: &BTreeSet::new(),
         };
         let closed = Closed::default();
-        group::group(binding, &closed, &sources, &around).unwrap()
+        let mut export = Export::default();
+        group::group(binding, &closed, &sources, &around, &mut export).unwrap();
+        export
     }
 
     fn file<'a>(export: &'a Export, path: &str) -> &'a str {
@@ -488,6 +491,7 @@ Door\t8\tclose\t0\t\t
         b.inputs.insert((1, "door".into()), "Door".into());
         b.inputs.insert((2, "door".into()), "Door".into());
         b.inputs.insert((2, "latch".into()), "Latch".into());
+        b.inputs.insert((3, "door".into()), "Door".into());
         let local = Local {
             name: "local_1".into(),
             address: LOCALS,
@@ -500,7 +504,9 @@ Door\t8\tclose\t0\t\t
                 bytes: 4,
             }],
         };
-        let locals = [(1, vec![local])].into();
+        let next = LOCALS + 16;
+        let copy = Local { address: next, ..local.clone() };
+        let locals = [(1, vec![local]), (3, vec![copy])].into();
         let mark = BASE + 4 * 16;
         let caller = format!("pub fn lifted_from_frame<E>(door: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {{
             let result = lifted_inspect(door, {LOCALS}u32, memory)?;
@@ -511,21 +517,36 @@ Door\t8\tclose\t0\t\t
             let result = memory.read(door.wrapping_add({}u32), 4u32)?;
             Ok(result)
         }}", mark + 15);
-        let export = export(&b, &[(1, "from_frame", caller), (2, "inspect", callee)], &[], &locals);
+        let duplicate = caller
+            .replace("lifted_from_frame", "lifted_twice")
+            .replace(&format!("{LOCALS}u32"), &format!("{next}u32"));
+        let sources = [
+            (1, "from_frame", caller),
+            (2, "inspect", callee),
+            (3, "twice", duplicate),
+        ];
+        let export = export(&b, &sources, &[], &locals);
         assert!(export.refused.is_empty(), "{:?}", export.refused);
         let f = export.functions.iter().find(|f| f.entry == 1).unwrap();
         assert!(f.source.contains("cleared"));
         assert!(!f.source.contains("__oxidise_address"));
         let replay = file(&export, "replay/src/from_frame.rs").replace(char::is_whitespace, "");
         assert!(replay.contains("crate::virtual_arguments::local(&"), "{replay}");
-        assert!(replay.contains(&format!(",{LOCALS}u32)")), "{replay}");
+        assert!(replay.contains(&format!("frame_address({LOCALS}u32)")), "{replay}");
         assert!(!replay.contains("__oxidise_address"));
+        let duplicate = export.functions.iter().find(|f| f.entry == 3).unwrap();
+        assert!(duplicate.source.replace(char::is_whitespace, "").contains("{from_frame(door)}"));
+        let replay = file(&export, "replay/src/twice.rs").replace(char::is_whitespace, "");
+        assert!(replay.contains(&format!("alias_frame(&[({LOCALS}u32,{next}u32)])")), "{replay}");
 
         replay::start(&Default::default());
         let latch = 7u32;
-        let local = replay::local(&latch, LOCALS);
-        assert_eq!(replay::word(&latch), LOCALS);
+        let alias = replay::alias_frame(&[(LOCALS, LOCALS + 16)]);
+        let local = replay::local(&latch, replay::frame_address(LOCALS));
+        assert_eq!(replay::word(&latch), next);
         drop(local);
+        drop(alias);
+        assert_eq!(replay::frame_address(LOCALS), LOCALS);
         let why = std::panic::catch_unwind(|| replay::word(&latch)).unwrap_err();
         assert!(why.is::<replay::UnrecordedArgument>());
     }
@@ -586,6 +607,39 @@ Door\t8\tclose\t0\t\t
         assert!(typed.contains("crate::observe_local("), "{typed}");
         assert!(lifted.contains("memory.observe_local("), "{lifted}");
         assert!(file(&out, "replay/src/main.rs").contains("self.local_results.get(at)"));
+    }
+
+    #[test]
+    fn a_direct_result_keeps_its_owner_borrowed_at_a_virtual_call() {
+        let mut b = binding("");
+        let owners = format!("{OWNERS}Latch\tlatch\t4\ta\tb\tt\n");
+        let fields = FIELDS.replace("state\t4\t4\tu32", "latch\t4\t4\tLatch");
+        b.owners = crate::owners::Table::from_tsv(&owners, &fields).unwrap();
+        let address = 0x46_0000u32;
+        let globals = format!(
+            "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n{address:08x}\t8\tHouse\tdoor\tscalar\t\t\tDoor\tt\n"
+        );
+        b.globals = super::super::bind::globals(&globals).unwrap();
+        let check = b.methods.get_mut(&(4, "Door".into())).unwrap();
+        check.arguments = 1;
+        check.parameters = vec![("latch".into(), "Latch".into())];
+        let mark = BASE + address + 4 * 16;
+        let caller = format!(
+            "pub fn lifted_inspect<E>(memory: &mut impl Memory<Error = E>) -> Result<u32, E> {{
+                let latch = lifted_find(memory)?;
+                memory.write({mark}u32, 4u32, latch)?;
+                let result = memory.read({}u32, 4u32)?;
+                Ok(result)
+            }}", mark + 15
+        );
+        let find = format!(
+            "pub fn lifted_find<E>(memory: &mut impl Memory<Error = E>) -> Result<u32, E> {{ Ok({}u32) }}",
+            address + 4
+        );
+        let sources = [(1, "inspect", caller), (2, "find", find)];
+        let export = export(&b, &sources, &[], &BTreeMap::new());
+        assert_eq!(export.refused[&1], "passes overlapping borrows to Door::check");
+        assert!(export.functions.iter().any(|f| f.entry == 2));
     }
 
     #[test]

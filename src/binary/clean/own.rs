@@ -1518,6 +1518,10 @@ impl<'a> Walk<'a> {
 
     fn call_with(&mut self, f: &Expr, id: u32, given: Vec<Given>) -> Expr {
         let signatures = self.signatures;
+        let Some(signature) = signatures.get(&id) else {
+            self.fail(format!("calls {id:08x}, which is refused"));
+            return parse_quote!(0u32);
+        };
         self.next.called.insert(id);
         let mut args: Vec<Expr> = Vec::new();
         let roots = self.known.roots.get(&id).cloned().unwrap_or_default();
@@ -1525,7 +1529,7 @@ impl<'a> Walk<'a> {
             self.touch(root, *mutable);
             args.push(ident_expr(root));
         }
-        for (name, a) in signatures[&id].iter().zip(given) {
+        for (name, a) in signature.iter().zip(given) {
             let key = (id, name.clone());
             let found = match a {
                 Given::Object(p) => Ok(Ok(p)),
@@ -1839,6 +1843,7 @@ impl<'a> Walk<'a> {
             return vec![parse_quote!(let #x = #call;)];
         }
         let answer = self.known.answers.get(&id).cloned().unwrap_or_default();
+        let mut borrowed_from = None;
         let (pointer, nullable) = match answer {
             Answer::Index {
                 owner,
@@ -1857,6 +1862,20 @@ impl<'a> Walk<'a> {
                 (pointer, nullable)
             }
             Answer::Object { ty, nullable, root } => {
+                if root != LENT && let Expr::Call(call) = call {
+                    // Hidden owners come first in the bound call, followed
+                    // by the original inputs in their signature order.
+                    let owners = self.known.roots.get(&id);
+                    let input = owners
+                        .and_then(|owners| owners.keys().position(|name| *name == root))
+                        .or_else(|| {
+                            let n = self.signatures[&id].iter().position(|name| *name == root)?;
+                            Some(owners.map_or(0, BTreeMap::len) + n)
+                        });
+                    borrowed_from = input
+                        .and_then(|n| call.args.iter().nth(n))
+                        .and_then(|arg| self.borrowed_place(arg));
+                }
                 let pointer = Pointer {
                     to: self.lead(ty.clone()),
                     path: parse_quote!(#x),
@@ -1878,6 +1897,7 @@ impl<'a> Walk<'a> {
             Answer::Word => return vec![parse_quote!(let #x = #call;)],
         };
         let var = self.vars.entry(name.into()).or_default();
+        var.borrowed_from = borrowed_from;
         if !nullable {
             var.pointer = Some(pointer);
             return vec![parse_quote!(let #x = #call;)];
@@ -3104,6 +3124,8 @@ pub(super) struct Owned {
     pub block: Block,
     /// Owners first, then the other inputs: name, type.
     pub inputs: Vec<(String, String)>,
+    /// Old input names for each parameter that now holds both words.
+    pub wide_inputs: BTreeMap<String, [String; 2]>,
     /// How many of them are owners.
     pub owners: usize,
     pub answer: Answer,
@@ -3264,6 +3286,7 @@ pub(super) fn group(
                 block: f.block,
                 owners: known.roots[&id].len(),
                 inputs: f.inputs,
+                wide_inputs: BTreeMap::new(),
                 answer: known.answers[&id].clone(),
                 results: f.results,
                 stops: false,
@@ -3286,6 +3309,7 @@ pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
     });
     Owned {
         inputs: inputs.collect(),
+        wide_inputs: BTreeMap::new(),
         block: *f.block,
         owners: 0,
         answer: Answer::Unit,
@@ -3631,7 +3655,7 @@ Door\t12\tclose\t0\t
         };
         let source = "fn f() { let mut local = Hall::cleared(); g(&mut local); }";
         let f = example(source, &[]);
-        let out = emit.cleared(&[(1, f)].into());
+        let out = emit.cleared(&[(1, f)].into()).source();
         assert!(out.contains("front: Door::cleared(),"), "{out}");
         assert!(out.contains("impl Door {"), "{out}");
         // Neither has the bytes that no field covers.

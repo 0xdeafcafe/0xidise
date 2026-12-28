@@ -94,22 +94,24 @@ fn record_address(
     decl: &mut syn::Local,
     record: &mut impl FnMut(&Ident, Option<&str>, u32) -> Vec<Stmt>,
 ) -> Option<Vec<Stmt>> {
+    let (mark, at) = address(decl)?;
+    decl.attrs.remove(mark);
+    let Pat::Ident(p) = &decl.pat else { return None };
+    let ty = cleared(&decl.init.as_ref()?.expr);
+    Some(record(&p.ident, ty.as_deref(), at))
+}
+
+pub(super) fn address(decl: &syn::Local) -> Option<(usize, u32)> {
     let mark = decl
         .attrs
         .iter()
         .position(|a| a.path().is_ident("__oxidise_address"))?;
-    let at = decl
-        .attrs
-        .remove(mark)
+    let at = decl.attrs[mark]
         .parse_args::<LitInt>()
         .ok()?
         .base10_parse()
         .ok()?;
-    let Pat::Ident(p) = &decl.pat else {
-        return None;
-    };
-    let ty = cleared(&decl.init.as_ref()?.expr);
-    Some(record(&p.ident, ty.as_deref(), at))
+    Some((mark, at))
 }
 
 /// Run statements after the function body, including its early returns.
