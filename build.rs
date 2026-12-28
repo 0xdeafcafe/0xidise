@@ -2,31 +2,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// These clean modules are also called while preparing the lift. The
-// standalone export and passes after the saved boundary are outside the key.
-const CLEAN_INPUTS: &[&str] = &[
-    "bind.rs",
-    "callbacks.rs",
-    "closed.rs",
-    "fixed.rs",
-    "lift_cache.rs",
-    "lifting.rs",
-    "machine.rs",
-    "own.rs",
-    "plain.rs",
-    "singles.rs",
-    "states.rs",
-    "surface.rs",
-    "tree.rs",
-    "unnamed.rs",
-    "virtuals.rs",
-    "walk.rs",
-];
-
 fn collect(path: &Path, files: &mut Vec<PathBuf>) {
-    if path == Path::new("src/binary/clean") || path == Path::new("src/binary/clean.rs") {
-        return;
-    }
     if path.is_dir() {
         for entry in fs::read_dir(path).unwrap() {
             collect(&entry.unwrap().path(), files);
@@ -51,11 +27,6 @@ fn main() {
         println!("cargo:rerun-if-changed={dir}");
         collect(Path::new(dir), &mut files);
     }
-    files.extend(
-        CLEAN_INPUTS
-            .iter()
-            .map(|name| Path::new("src/binary/clean").join(name)),
-    );
     files.sort_unstable();
     let mut hash = Sha256::new();
     for path in files {

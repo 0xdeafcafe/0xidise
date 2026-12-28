@@ -428,13 +428,44 @@ impl State {
     }
 }
 
-fn indexed(jump: &Instruction) -> bool {
+pub(in crate::binary) fn indexed(jump: &Instruction) -> bool {
     jump.code() == Code::Jmp_rm32
         && jump.op0_kind() == OpKind::Memory
         && jump.memory_base() == Register::None
         && jump.memory_index().is_gpr32()
         && jump.memory_index_scale() == 4
         && plain(jump)
+}
+
+/// List the slots of a bounded dispatch even when some targets cannot be
+/// used as control-flow edges. The lifter still requires a complete proof.
+pub(in crate::binary) fn slots(
+    image: &Image<'_>,
+    entry: u32,
+    jump: &Instruction,
+    end: u64,
+    budget: &mut usize,
+) -> Option<Vec<Option<u32>>> {
+    let read = |state: &State, instruction: &Instruction| {
+        Some(
+            state
+                .address(instruction)?
+                .values
+                .iter()
+                .map(|&address| constant(image, address, 4))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let state = walk(
+        image,
+        entry,
+        jump,
+        |to| to >= entry && u64::from(to) < end,
+        |state, i| Some(read(state, i)?.into_iter().flatten()),
+    )?;
+    let slots = read(&state, jump)?;
+    *budget = budget.checked_sub(slots.len())?;
+    Some(slots)
 }
 
 /// Every destination of an indexed jump in the function at `entry`. None
@@ -468,6 +499,28 @@ pub(in crate::binary) fn proven(
 
 /// The destinations and the count of table slots behind them.
 fn prove(image: &Image<'_>, entry: u32, jump: &Instruction) -> Option<(Vec<u32>, usize)> {
+    let state = walk(
+        image,
+        entry,
+        jump,
+        |to| to == entry || !image.is_start(to),
+        |state, i| Some(state.destinations(image, entry, i)?.0),
+    )?;
+    let (cases, slots) = state.destinations(image, entry, jump)?;
+    // One slot is not a switch.
+    if slots < 2 {
+        return None;
+    }
+    Some((cases.into_iter().collect(), slots))
+}
+
+fn walk<T: IntoIterator<Item = u32>>(
+    image: &Image<'_>,
+    entry: u32,
+    jump: &Instruction,
+    follow: impl Fn(u32) -> bool,
+    targets: impl Fn(&State, &Instruction) -> Option<T>,
+) -> Option<State> {
     let mut info = InstructionInfoFactory::new();
     let mut states = BTreeMap::from([(entry, (State::default(), 0))]);
     let mut work = BTreeSet::from([entry]);
@@ -504,8 +557,11 @@ fn prove(image: &Image<'_>, entry: u32, jump: &Instruction) -> Option<(Vec<u32>,
                 }
             }
             FlowControl::IndirectBranch if indexed(&i) => {
-                let (cases, _) = state.destinations(image, entry, &i)?;
-                edges.extend(cases.into_iter().map(|case| (case, state.clone())));
+                edges.extend(
+                    targets(&state, &i)?
+                        .into_iter()
+                        .map(|case| (case, state.clone())),
+                );
             }
             // A jump through one fixed slot or field is a tail call.
             FlowControl::IndirectBranch
@@ -518,7 +574,7 @@ fn prove(image: &Image<'_>, entry: u32, jump: &Instruction) -> Option<(Vec<u32>,
         }
         for (to, state) in edges {
             // Control has left for another function.
-            if to != entry && image.is_start(to) {
+            if !follow(to) {
                 continue;
             }
             match states.get_mut(&to) {
@@ -535,10 +591,5 @@ fn prove(image: &Image<'_>, entry: u32, jump: &Instruction) -> Option<(Vec<u32>,
             }
         }
     }
-    let (cases, slots) = (states.get(&jump.ip32())?.0).destinations(image, entry, jump)?;
-    // One slot is not a switch.
-    if slots < 2 {
-        return None;
-    }
-    Some((cases.into_iter().collect(), slots))
+    states.remove(&jump.ip32()).map(|(state, _)| state)
 }

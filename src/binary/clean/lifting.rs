@@ -331,8 +331,13 @@ pub(super) fn run(
             .filter(|id| !known.contains(*id))
             .copied()
             .collect();
-        known.extend(added.iter().copied());
-        listings.extend(super::plain::read(&image, &discovery, &known, &added));
+        let mut reread = added.clone();
+        for id in &added {
+            // A new start can also shorten the preceding listing.
+            reread.extend(known.range(..*id).next_back().copied());
+        }
+        known.extend(added);
+        listings.extend(super::plain::read(&image, &discovery, &known, &reread));
     }
     if !slots.is_empty() || !imports.is_empty() {
         for f in batch.functions.values() {
