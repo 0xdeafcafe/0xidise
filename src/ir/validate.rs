@@ -1,5 +1,6 @@
 use super::stack::Frame;
 use super::*;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 #[derive(Clone)]
@@ -115,10 +116,15 @@ pub(super) fn valid_name(s: &str) -> bool {
 
 #[derive(Clone, Copy)]
 struct Links<'a> {
-    linker: &'a Linker,
-    require_tuple_target: bool,
+    calls: Calls<'a>,
     loop_slots: Option<(usize, usize)>,
     join_arm: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Calls<'a> {
+    Linked(&'a Linker, bool),
+    Deferred(&'a RefCell<Vec<DeferredCall>>),
 }
 
 pub(super) const MAX_DEPTH: usize = 64;
@@ -128,6 +134,14 @@ pub(super) fn analyse(
     layout: Option<StackLayout>,
     linker: &Linker,
     require_tuple_target: bool,
+) -> Result<Plan, Error> {
+    analyse_body(f, layout, Calls::Linked(linker, require_tuple_target))
+}
+
+fn analyse_body(
+    f: &Function,
+    layout: Option<StackLayout>,
+    calls: Calls<'_>,
 ) -> Result<Plan, Error> {
     let mut names = BTreeSet::new();
     if !f
@@ -157,8 +171,7 @@ pub(super) fn analyse(
         frame,
         0,
         Links {
-            linker,
-            require_tuple_target,
+            calls,
             loop_slots: None,
             join_arm: false,
         },
@@ -168,6 +181,120 @@ pub(super) fn analyse(
         plan.outputs.push(Type::U32);
     }
     Ok(plan)
+}
+
+struct Call {
+    target: Value,
+    target_type: Check,
+    words: Vec<Type>,
+}
+
+struct DeferredCall {
+    path: Vec<bool>,
+    call: Call,
+    results: Option<Vec<Type>>,
+}
+
+type LinkedCall<'a> = (Option<&'a link::Signature>, bool);
+
+impl Call {
+    fn resolve<'a>(
+        &self,
+        linker: &'a Linker,
+        results: Option<&[Type]>,
+        require_tuple_target: bool,
+        visible: impl Fn(u32) -> bool,
+    ) -> Result<LinkedCall<'a>, &'static str> {
+        let signature = linker.resolve(self.target, self.words.len(), visible)?;
+        // Only a definition can declare an extended input.
+        let extended = |i: usize| {
+            signature.is_none() && linker.unresolved && self.words[i] == Type::F80
+                || signature.is_some_and(|s| s.parameters.contains(&(i, Type::F80)))
+                // Argument elimination drops an unused parameter's type.
+                || signature.is_some_and(|s| !s.parameters.iter().any(|&(n, _)| n == i))
+                    && self.words[i] == Type::F80
+        };
+        if self.target_type? != Type::U32
+            || self
+                .words
+                .iter()
+                .enumerate()
+                .any(|(i, &t)| t != if extended(i) { Type::F80 } else { Type::U32 })
+        {
+            return Err("call target and arguments must be u32");
+        }
+        let mut word_calls = false;
+        if let Some(results) = results {
+            if results.len() < 2 {
+                return Err("tuple call requires at least two results");
+            }
+            if let Some(sig) = signature {
+                if sig.outputs.as_slice() != results {
+                    return Err("linked result types differ from call");
+                }
+            } else if linker.word_calls && results.iter().all(|&t| t == Type::U32) {
+                word_calls = true;
+            } else if require_tuple_target {
+                return Err("tuple call requires a linked target");
+            }
+        }
+        Ok((signature, word_calls))
+    }
+}
+
+/// Body checks shared by result tracking passes with different callees.
+pub(super) struct BodyAnalysis {
+    calls: Vec<DeferredCall>,
+    plan: Result<Plan, Error>,
+}
+
+impl BodyAnalysis {
+    pub fn new(f: &Function, layout: Option<StackLayout>) -> Self {
+        let calls = RefCell::new(Vec::new());
+        let plan = analyse_body(f, layout, Calls::Deferred(&calls));
+        Self {
+            calls: calls.into_inner(),
+            plan,
+        }
+    }
+
+    pub fn link(
+        &self,
+        body: &Block,
+        linker: &Linker,
+        visible: impl Fn(u32) -> bool,
+    ) -> Result<Plan, Error> {
+        // Calls are recorded in validation order, up to the first body error.
+        // An earlier link error must still win over that body error.
+        let calls = self
+            .calls
+            .iter()
+            .map(|site| {
+                site.call
+                    .resolve(linker, site.results.as_deref(), true, &visible)
+                    .map_err(|message| Error {
+                        path: site.path.clone(),
+                        operation: None,
+                        message,
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut plan = self.plan.as_ref().map_err(Clone::clone)?.clone();
+        fn bind<'a>(
+            body: &Block,
+            plan: &mut Plan,
+            calls: &mut impl Iterator<Item = LinkedCall<'a>>,
+        ) {
+            let call = match body.exit {
+                Exit::Call { .. } | Exit::CallMany { .. } | Exit::TailCall { .. } => calls.next(),
+                _ => None,
+            };
+            views::children(body, plan, |b, p| bind(b, p, calls));
+            plan.count_linked(body, call);
+        }
+        bind(body, &mut plan, &mut calls.into_iter());
+        Ok(plan)
+    }
 }
 
 type Check = Result<Type, &'static str>;
@@ -437,16 +564,15 @@ fn block(
         (_, true) => return Err(error(None, "join arm must end in yield")),
     }
     let mut wide = false;
-    let mut machine = false;
-    let mut checks_frame = body
+    let checks_frame = body
         .ops
         .iter()
         .any(|op| matches!(op, Op::CheckFrame { .. }));
-    let mut checks_target = body
+    let checks_target = body
         .ops
         .iter()
         .any(|op| matches!(op, Op::CheckTarget { .. }));
-    let mut divides = body.ops.iter().any(|op| matches!(op, Op::Divide { .. }));
+    let divides = body.ops.iter().any(|op| matches!(op, Op::Divide { .. }));
     let mut next_group = 0;
     let mut types = outer.to_vec();
     for (i, &op) in body.ops.iter().enumerate() {
@@ -475,11 +601,7 @@ fn block(
             }
         }
     }
-    let mut reads = false;
-    let mut writes = false;
-    let mut calls = false;
-    let mut word_calls = false;
-    let mut link = None;
+    let mut call = None;
     if let Exit::Call {
         target, arguments, ..
     }
@@ -495,53 +617,27 @@ fn block(
             .map(|&v| ty(v, &types))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|why| error(None, why))?;
-        let signature = links
-            .linker
-            .resolve(*target, arguments.len())
-            .map_err(|why| error(None, why))?;
-        // Only a definition can declare an extended input.
-        let extended = |i: usize| {
-            signature.is_none() && links.linker.unresolved && words[i] == Type::F80
-                || signature.is_some_and(|s| s.parameters.contains(&(i, Type::F80)))
-                // Argument elimination drops an unused parameter's type.
-                || signature.is_some_and(|s| !s.parameters.iter().any(|&(n, _)| n == i))
-                    && words[i] == Type::F80
+        let site = Call {
+            target: *target,
+            target_type: ty(*target, &types),
+            words,
         };
-        if ty(*target, &types).map_err(|why| error(None, why))? != Type::U32
-            || words
-                .iter()
-                .enumerate()
-                .any(|(i, &t)| t != if extended(i) { Type::F80 } else { Type::U32 })
-        {
-            return Err(error(None, "call target and arguments must be u32"));
-        }
-        if let Exit::CallMany { results, .. } = &body.exit {
-            if results.len() < 2 {
-                return Err(error(None, "tuple call requires at least two results"));
+        let results = match &body.exit {
+            Exit::CallMany { results, .. } => Some(results.as_slice()),
+            _ => None,
+        };
+        match links.calls {
+            Calls::Linked(linker, require_tuple_target) => {
+                call = Some(
+                    site.resolve(linker, results, require_tuple_target, |_| true)
+                        .map_err(|why| error(None, why))?,
+                );
             }
-            if let Some(sig) = signature {
-                if sig.outputs != *results {
-                    return Err(error(None, "linked result types differ from call"));
-                }
-            } else if links.linker.word_calls && results.iter().all(|&t| t == Type::U32) {
-                word_calls = true;
-            } else if links.require_tuple_target {
-                return Err(error(None, "tuple call requires a linked target"));
-            }
-        }
-        if let Some(signature) = signature {
-            reads = signature.reads;
-            writes = signature.writes;
-            calls = signature.calls;
-            word_calls = signature.word_calls;
-            wide |= signature.wide;
-            machine |= signature.machine;
-            divides |= signature.divides;
-            checks_frame |= signature.checks_frame;
-            checks_target |= signature.checks_target;
-            link = Some(signature.clone());
-        } else {
-            calls = true;
+            Calls::Deferred(calls) => calls.borrow_mut().push(DeferredCall {
+                path: path.clone(),
+                call: site,
+                results: results.map(<[Type]>::to_vec),
+            }),
         }
     }
     let (outputs, children) = match &body.exit {
@@ -703,22 +799,15 @@ fn block(
             }
         }
     };
-    for child in &children {
-        reads |= child.reads;
-        writes |= child.writes;
-        calls |= child.calls;
-        word_calls |= child.word_calls;
-        wide |= child.wide;
-        machine |= child.machine;
-        divides |= child.divides;
-        checks_frame |= child.checks_frame;
-        checks_target |= child.checks_target;
-    }
+    let linker = match links.calls {
+        Calls::Linked(linker, _) => Some(linker),
+        Calls::Deferred(_) => None,
+    };
     let mut plan = Plan {
-        learned_cleanup: links.linker.learned_cleanup,
-        early_exits: links.linker.early_exits,
-        nested: links.linker.nested,
-        structure: links.linker.structure.is_some(),
+        learned_cleanup: linker.is_some_and(|l| l.learned_cleanup),
+        early_exits: linker.is_some_and(|l| l.early_exits),
+        nested: linker.is_some_and(|l| l.nested),
+        structure: linker.is_some_and(|l| l.structure.is_some()),
         lookups: Default::default(),
         transfer: None,
         restart: false,
@@ -732,27 +821,61 @@ fn block(
         contract: None,
         stack_words: None,
         nominal: Default::default(),
-        frame,
+        frame: frame.filter(|_| linker.is_some()),
         uses: vec![0; types.len()],
         types,
         outputs,
-        reads,
-        writes,
-        calls,
-        word_calls,
+        reads: false,
+        writes: false,
+        calls: false,
+        word_calls: false,
         wide,
-        machine,
+        machine: false,
         divides,
         checks_frame,
         checks_target,
-        link,
+        link: None,
         children,
     };
-    plan.count_uses(body);
+    if linker.is_some() {
+        plan.count_linked(body, call);
+    }
     Ok(plan)
 }
 
 impl Plan {
+    fn count_linked(&mut self, body: &Block, call: Option<LinkedCall<'_>>) {
+        if let Some((signature, word_calls)) = call {
+            self.word_calls = word_calls;
+            if let Some(s) = signature {
+                self.reads = s.reads;
+                self.writes = s.writes;
+                self.calls = s.calls;
+                self.word_calls = s.word_calls;
+                self.wide |= s.wide;
+                self.machine = s.machine;
+                self.divides |= s.divides;
+                self.checks_frame |= s.checks_frame;
+                self.checks_target |= s.checks_target;
+                self.link = Some(s.clone());
+            } else {
+                self.calls = true;
+            }
+        }
+        for child in &self.children {
+            self.reads |= child.reads;
+            self.writes |= child.writes;
+            self.calls |= child.calls;
+            self.word_calls |= child.word_calls;
+            self.wide |= child.wide;
+            self.machine |= child.machine;
+            self.divides |= child.divides;
+            self.checks_frame |= child.checks_frame;
+            self.checks_target |= child.checks_target;
+        }
+        self.count_uses(body);
+    }
+
     // Field accessors use the original base instead of an address temporary.
     // Recount from the leaves up after choosing views, keeping all effects.
     pub fn count_uses(&mut self, body: &Block) {

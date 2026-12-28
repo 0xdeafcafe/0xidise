@@ -71,7 +71,7 @@ pub(crate) fn checked_inputs(
 }
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
-pub(crate) use link::{reserved_arity, state_arity};
+pub(crate) use link::{ResultBodies, reserved_arity, state_arity};
 pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};
@@ -690,7 +690,7 @@ pub struct Function {
     pub body: Block,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     /// Path from the root, with true for the yes child and false for the no child.
     pub path: Vec<bool>,

@@ -1104,6 +1104,7 @@ fn run(
         batch.floats = floats.collect();
     }
     let mut passed = Passed::new();
+    let mut result_bodies = ir::ResultBodies::default();
     if let Some(binding) = binding {
         // Callers outside the tree would still expect today's interface.
         batch.functions.retain(|id, _| tree.contains(id));
@@ -1169,7 +1170,7 @@ fn run(
             .collect();
         for _ in 0..ROUNDS {
             rewrite(&mut batch, &passed);
-            calls::recover_frames(&mut batch, profile, &pinned, true)?;
+            calls::recover_frames(&mut batch, profile, &pinned, true, &mut result_bodies)?;
             let typed = |id: u32, name: &str| binding.inputs.contains_key(&(id, name.to_owned()));
             let mut found = passed::find(&batch.functions, typed);
             // Calls in a cycle keep the form of the host.
@@ -1204,9 +1205,16 @@ fn run(
         }
         rewrite(&mut batch, &passed);
         // Shows which registers come back unchanged. The one below uses it.
-        calls::recover_frames(&mut batch, profile, &pinned, true)?;
+        calls::recover_frames(&mut batch, profile, &pinned, true, &mut result_bodies)?;
     }
-    calls::recover_frames(&mut batch, profile, &pinned, binding.is_some())?;
+    calls::recover_frames(
+        &mut batch,
+        profile,
+        &pinned,
+        binding.is_some(),
+        &mut result_bodies,
+    )?;
+    drop(result_bodies);
     let mut singles = singles::Singles::new();
     if binding.is_some() {
         let calls::Batch {

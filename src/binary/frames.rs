@@ -1254,6 +1254,12 @@ const ATTEMPTS: usize = 200;
 
 type Recovered = (Function, Summary, Vec<Option<usize>>);
 
+struct CheckedBody {
+    function: Function,
+    layout: Option<ir::StackLayout>,
+    uses: Result<Vec<usize>, ir::Error>,
+}
+
 /// `registers` has the register of each result, `extents` what a table says of
 /// its inputs. Saved slots are kept in a second round, for the registers that
 /// the first one finds only in memory.
@@ -1268,6 +1274,7 @@ fn recover(
     whole: bool,
     layout: Option<ir::StackLayout>,
     extents: &Extents,
+    checks: &mut Vec<CheckedBody>,
 ) -> Option<Recovered> {
     let mut facts = Facts::new(arguments && !whole);
     facts.whole = whole;
@@ -1366,7 +1373,18 @@ fn recover(
                 }
             }
         });
-        let used = match ir::checked_inputs(&bare, layout) {
+        let at = checks.iter().position(|c| {
+            c.layout == layout && c.function.inputs == bare.inputs && c.function.body == bare.body
+        });
+        let at = at.unwrap_or_else(|| {
+            checks.push(CheckedBody {
+                uses: ir::checked_inputs(&bare, layout),
+                function: bare,
+                layout,
+            });
+            checks.len() - 1
+        });
+        let used = match &checks[at].uses {
             Ok(used) => used,
             Err(e) => {
                 if cfg!(test) {
@@ -1378,7 +1396,7 @@ fn recover(
         let summary = Summary {
             reach: reaches(
                 id,
-                &bare,
+                &checks[at].function,
                 &|id| done.get(&id).map(|s| &s.reach[..]),
                 extents,
             ),
@@ -1414,6 +1432,9 @@ pub(super) fn run(
 ) -> usize {
     // Called by a body that cannot be rewritten, so the interface stays.
     let mut closed = BTreeSet::new();
+    // A later pass may recover the same candidate body with a different
+    // set of closed interfaces. Its standalone input check is still valid.
+    let mut checks = BTreeMap::new();
     loop {
         let before = closed.len();
         let mut attempt = accesses.clone();
@@ -1425,6 +1446,7 @@ pub(super) fn run(
             extents,
             &mut attempt,
             &mut closed,
+            &mut checks,
         );
         if closed.len() == before {
             *accesses = attempt;
@@ -1434,6 +1456,7 @@ pub(super) fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pass(
     functions: &BTreeMap<u32, Function>,
     fixed: &BTreeSet<u32>,
@@ -1442,6 +1465,7 @@ fn pass(
     extents: &Extents,
     accesses: &mut BTreeMap<u32, Vec<Option<usize>>>,
     closed: &mut BTreeSet<u32>,
+    checks: &mut BTreeMap<u32, Vec<CheckedBody>>,
 ) -> (BTreeMap<u32, Function>, usize) {
     let mut done = BTreeMap::new();
     // Called before it was finished, so its interface can no longer change.
@@ -1459,9 +1483,10 @@ fn pass(
         let register = |name: &&str| INPUTS.iter().position(|n| n == name);
         let extra = names.get(&id).into_iter().flatten().map_while(register);
         let registers: Vec<_> = std::iter::once(0).chain(extra).collect();
-        let attempt = |whole| {
+        let checks = checks.entry(id).or_default();
+        let mut attempt = |whole| {
             recover(
-                id, f, functions, &done, &registers, open, whole, layout, extents,
+                id, f, functions, &done, &registers, open, whole, layout, extents, checks,
             )
         };
         let found = attempt(whole).or_else(|| {
@@ -1710,6 +1735,120 @@ mod tests {
     use replay::{Event, Machine, World, differs, mix, word};
 
     const STACK: u32 = 0x7000_0000;
+
+    #[test]
+    fn result_demand_follows_a_callee_whose_inputs_grow() {
+        let word = 0u32.into();
+        let stack = Value::Slot(4);
+        let function = |body| Function {
+            inputs: ["left", "right", "count", "base", "stack"]
+                .map(|name| (name.into(), Type::U32))
+                .into(),
+            body,
+        };
+        let call = |target: u32, first, next| Block {
+            ops: vec![],
+            exit: Exit::CallMany {
+                target: target.into(),
+                arguments: vec![first, word, word, word, stack],
+                results: vec![Type::U32; 3],
+                next: Box::new(next),
+            },
+        };
+        let returns = |extra| Block {
+            ops: vec![],
+            exit: Exit::ReturnMany {
+                values: vec![word, extra, word],
+                pointer: Some(stack),
+            },
+        };
+        let root = Block {
+            ops: vec![],
+            exit: Exit::ReturnWithStack {
+                value: Value::Slot(6),
+                pointer: stack,
+            },
+        };
+        // The root keeps the relay's second result. The relay then needs
+        // the second result from 3, making 3 read its argument from 4.
+        let relay = call(4, word, call(3, Value::Slot(6), returns(Value::Slot(9))));
+        let mut batch = Batch {
+            functions: BTreeMap::from([
+                (1, function(call(2, word, root))),
+                (2, function(relay)),
+                (3, function(returns(Value::Slot(0)))),
+                (4, function(returns(7u32.into()))),
+            ]),
+            extra_registers: (2..=4).map(|id| (id, vec!["ecx", "edx"])).collect(),
+            ..Batch::default()
+        };
+        calls::drop_results(
+            &mut batch,
+            &super::super::Profile::default(),
+            &BTreeSet::new(),
+            false,
+            &BTreeMap::new(),
+            &mut ir::ResultBodies::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            batch.extra_registers,
+            (2..=4).map(|id| (id, vec!["ecx"])).collect()
+        );
+        assert_eq!(results(&batch.functions[&4].body), Some(2));
+    }
+
+    #[test]
+    fn a_blanked_function_keeps_its_first_result_error() {
+        let callee = Function {
+            inputs: vec![],
+            body: Block::returning(Value::Slot(0)),
+        };
+        let caller = Function {
+            inputs: ["left", "right", "count", "base", "stack"]
+                .map(|name| (name.into(), Type::U32))
+                .into(),
+            body: Block {
+                ops: vec![],
+                exit: Exit::CallMany {
+                    target: 2u32.into(),
+                    arguments: vec![],
+                    results: vec![Type::U32; 2],
+                    next: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::ReturnWithStack {
+                            value: Value::Slot(5),
+                            pointer: Value::Slot(4),
+                        },
+                    }),
+                },
+            },
+        };
+        let mut batch = Batch {
+            functions: BTreeMap::from([(1, caller), (2, callee)]),
+            stack_results: BTreeSet::from([2]),
+            extra_registers: BTreeMap::from([(2, vec!["ecx"])]),
+            tolerant: true,
+            ..Batch::default()
+        };
+        calls::drop_results(
+            &mut batch,
+            &super::super::Profile::default(),
+            &BTreeSet::new(),
+            false,
+            &BTreeMap::new(),
+            &mut ir::ResultBodies::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            batch.failed[&1],
+            "result analysis at 0x1: entry: tuple call requires a linked target"
+        );
+        assert_eq!(
+            batch.failed[&2],
+            "result analysis at 0x2: entry: slot is not defined on this path"
+        );
+    }
 
     /// Stack traffic is what the pass removes. Compare everything else.
     fn visible(trace: Vec<Event>) -> Vec<Event> {
@@ -2045,10 +2184,19 @@ mod tests {
         };
         let before = world(batch);
         let none = BTreeSet::new();
+        let mut result_bodies = ir::ResultBodies::default();
         if std::env::var_os("OXIDISE_RESULTS").is_some() {
-            calls::drop_results(batch, profile, &none, false, &BTreeMap::new()).unwrap();
+            calls::drop_results(
+                batch,
+                profile,
+                &none,
+                false,
+                &BTreeMap::new(),
+                &mut result_bodies,
+            )
+            .unwrap();
         } else {
-            calls::recover_frames(batch, profile, &none, false).unwrap();
+            calls::recover_frames(batch, profile, &none, false, &mut result_bodies).unwrap();
         }
         [before, world(batch)]
     }
