@@ -24,6 +24,8 @@ pub enum Outside {
     Index,
     /// A tag of another kind than the one the code expects.
     Tag,
+    /// A handle that leads to no object.
+    Null,
 }
 
 /// Checked access to the elements of an array.

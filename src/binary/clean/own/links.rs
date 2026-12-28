@@ -20,8 +20,8 @@
 //! caller, as a parameter after all others. That is null as the handle can be:
 //!
 //! ```text
-//! let p = [x + 8]; [p + 4]        next.ok_or(Outside::Tag)?.size
-//! let p = [x + 8]; [p + 4] = n    next.as_deref_mut().ok_or(Outside::Tag)?.size = n
+//! let p = [x + 8]; [p + 4]        next.ok_or(Outside::Null)?.size
+//! let p = [x + 8]; [p + 4] = n    next.as_deref_mut().ok_or(Outside::Null)?.size = n
 //! ```
 //!
 //! with `next: Option<&Part>` or `mut next: Option<&mut Part>`. A handle of that
@@ -30,6 +30,20 @@
 //! is the caller outside the group that looks up which object the handle means.
 //! Every caller has to be able to say which one that is, so a [Link] is the way
 //! from an input or an owner to the field, over names and fixed places alone.
+//!
+//! An input can be a handle too. If a caller hands on a handle and the callee
+//! does not follow it on every way ([surely]), null has to get there: the input
+//! stays the word, and the callee has the object beside it, as if the input were
+//! a field. A callee that follows it for certain takes a reference, as the
+//! original fails on null there as well.
+//!
+//! What a handle leads to can be something that the function has already: `x`
+//! itself, what another handle leads to, or a part of a global. In Rust one of
+//! them could not change then. So of two such objects that may overlap, as they
+//! have one type or one has the type of the other inside, none may be written,
+//! here or in a callee ([Walk::apart]). Shared references can overlap, and the
+//! replay lets them. Two inputs that are references both say what they always
+//! did: whoever calls has two objects.
 //!
 //! Refused, each with its own reason:
 //!
@@ -40,10 +54,10 @@
 //! * a handle that is followed after the function changed it,
 //! * an address of an object that is stored in or compared with a handle, as a
 //!   reference does not tell which object it is,
-//! * the same object as two parameters of one call, if one of them changes it.
-//!
-//! Two parameters are two objects: a function that is given one object through
-//! two handles and changes it has no typed form, and no caller can write it.
+//! * the same object as two parameters of one call, if one of them changes it,
+//! * two objects that may overlap, if one of them is written,
+//! * a handle that can be null for an input that another caller gives an
+//!   object, as the input can only be one of both.
 
 use super::{
     BTreeMap, BTreeSet, Expr, Known, Outcome, Place, Pointer, Sum, Tables, To, Walk, bare,
@@ -147,6 +161,35 @@ impl Tables<'_> {
         self.handle(owner, f).is_none().then_some(ty)
     }
 
+    /// Every type that an object can have inside, its own among them.
+    fn inside(&self, many: &BTreeSet<(String, String)>, ty: &str) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut work = vec![ty.to_owned()];
+        while let Some(ty) = work.pop() {
+            if !seen.insert(ty.clone()) {
+                continue;
+            }
+            work.extend(self.variants.get(&ty).into_iter().flatten().cloned());
+            let globals = self.globals.iter().filter(|g| g.owner == ty);
+            work.extend(globals.map(|g| g.rust_type.clone()));
+            for f in self.owners.types.get(&ty).map_or(&[][..], |o| &o.fields) {
+                let mut kind = &f.kind;
+                while let Kind::Array(element, _) = kind {
+                    kind = element;
+                }
+                match kind {
+                    Kind::Owner(one) | Kind::Scalar(one) => work.push(one.clone()),
+                    _ => {}
+                }
+                let key = (ty.clone(), f.name.clone());
+                let row = f.pointee.as_ref().filter(|_| many.contains(&key));
+                work.extend(row.or(self.owned(&ty, f)).cloned());
+                work.extend(self.buffers.get(&key).map(|b| b.element.clone()));
+            }
+        }
+        seen
+    }
+
     /// The words that a field of handles is.
     pub fn word(f: &Field) -> Option<Kind> {
         let one = || Kind::Scalar("u32".into());
@@ -160,7 +203,178 @@ impl Tables<'_> {
     }
 }
 
-/// The parameter in `next.ok_or(Outside::Tag)?`, as [Walk::object_of] writes it.
+/// Inputs that a function follows on every way through it, so that the
+/// original fails if they are null. In doubt an input is not among them.
+pub(super) fn surely(
+    functions: &BTreeMap<u32, syn::ItemFn>,
+    symbols: &BTreeMap<String, u32>,
+    signatures: &BTreeMap<u32, Vec<String>>,
+) -> BTreeSet<(u32, String)> {
+    /// Whether something inside can leave what is around it.
+    struct Leaves(bool);
+    impl<'a> Visit<'a> for Leaves {
+        fn visit_expr_return(&mut self, _: &'a syn::ExprReturn) {
+            self.0 = true;
+        }
+        fn visit_expr_break(&mut self, _: &'a syn::ExprBreak) {
+            self.0 = true;
+        }
+    }
+    struct Find<'f> {
+        symbols: &'f BTreeMap<String, u32>,
+        signatures: &'f BTreeMap<u32, Vec<String>>,
+        /// Variables that still hold an input.
+        same: BTreeMap<String, String>,
+        /// Nothing from here on is certain to run.
+        left: bool,
+        followed: BTreeSet<String>,
+        /// Callee, its input, and the input here that it gets.
+        handed: Vec<(u32, String, String)>,
+    }
+    impl Find<'_> {
+        /// Skip what may not run.
+        fn maybe(&mut self, b: &Block) {
+            let mut leaves = Leaves(false);
+            leaves.visit_block(b);
+            self.left |= leaves.0;
+            for name in super::steps::assigned(b) {
+                self.same.remove(&name);
+            }
+        }
+        fn input(&self, e: &Expr) -> Option<String> {
+            let e = match bare(e) {
+                Expr::MethodCall(m)
+                    if (m.method == "wrapping_add" || m.method == "wrapping_sub")
+                        && m.args.first().is_some_and(|n| number(n).is_some()) =>
+                {
+                    &*m.receiver
+                }
+                e => e,
+            };
+            self.same.get(&path_name(e)?).cloned()
+        }
+    }
+    impl<'a> Visit<'a> for Find<'_> {
+        fn visit_expr_if(&mut self, i: &'a syn::ExprIf) {
+            self.visit_expr(&i.cond);
+            self.maybe(&i.then_branch);
+            if let Some((_, e)) = &i.else_branch {
+                self.maybe(&parse_quote!({ #e }));
+            }
+        }
+        fn visit_expr_while(&mut self, w: &'a syn::ExprWhile) {
+            self.maybe(&w.body);
+        }
+        fn visit_expr_loop(&mut self, l: &'a syn::ExprLoop) {
+            self.maybe(&l.body);
+        }
+        fn visit_expr_for_loop(&mut self, l: &'a syn::ExprForLoop) {
+            self.maybe(&l.body);
+        }
+        fn visit_expr_match(&mut self, m: &'a syn::ExprMatch) {
+            self.visit_expr(&m.expr);
+            for arm in &m.arms {
+                let e = &arm.body;
+                self.maybe(&parse_quote!({ #e }));
+            }
+        }
+        fn visit_expr_closure(&mut self, _: &'a syn::ExprClosure) {}
+        fn visit_expr_binary(&mut self, b: &'a syn::ExprBinary) {
+            self.visit_expr(&b.left);
+            if !matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
+                self.visit_expr(&b.right);
+            }
+        }
+        fn visit_expr_return(&mut self, r: &'a syn::ExprReturn) {
+            syn::visit::visit_expr_return(self, r);
+            self.left = true;
+        }
+        fn visit_expr_break(&mut self, _: &'a syn::ExprBreak) {
+            self.left = true;
+        }
+        fn visit_local(&mut self, l: &'a syn::Local) {
+            syn::visit::visit_local(self, l);
+            let Pat::Ident(p) = &l.pat else { return };
+            let name = p.ident.to_string();
+            let from = l.init.as_ref().and_then(|i| path_name(&i.expr));
+            match from.and_then(|from| self.same.get(&from).cloned()) {
+                Some(input) => _ = self.same.insert(name, input),
+                None => _ = self.same.remove(&name),
+            }
+        }
+        fn visit_expr_assign(&mut self, a: &'a syn::ExprAssign) {
+            self.visit_expr(&a.right);
+            self.visit_expr(&a.left);
+            let gone: Vec<_> = match &*a.left {
+                Expr::Tuple(t) => t.elems.iter().filter_map(path_name).collect(),
+                e => path_name(e).into_iter().collect(),
+            };
+            for name in gone {
+                self.same.remove(&name);
+            }
+        }
+        fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
+            syn::visit::visit_expr_method_call(self, m);
+            if !self.left
+                && path_name(&m.receiver).as_deref() == Some("memory")
+                && (m.method == "read" || m.method == "write")
+            {
+                let input = m.args.first().and_then(|at| self.input(at));
+                self.followed.extend(input);
+            }
+        }
+        fn visit_expr_call(&mut self, c: &'a syn::ExprCall) {
+            syn::visit::visit_expr_call(self, c);
+            let Expr::Path(p) = &*c.func else { return };
+            let last = p.path.segments.last().map(|s| s.ident.to_string());
+            let id = last.and_then(|name| self.symbols.get(&name));
+            let Some((id, names)) = id.and_then(|id| Some((*id, self.signatures.get(id)?))) else {
+                return;
+            };
+            if self.left {
+                return;
+            }
+            let args = c.args.iter();
+            let args = args.filter(|a| path_name(a).as_deref() != Some("memory"));
+            for (name, a) in names.iter().zip(args) {
+                if let Some(input) = path_name(a).and_then(|a| self.same.get(&a)) {
+                    self.handed.push((id, name.clone(), input.clone()));
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let mut handed = Vec::new();
+    for (&id, f) in functions {
+        let names = signatures.get(&id).into_iter().flatten();
+        let mut find = Find {
+            symbols,
+            signatures,
+            same: names.map(|n| (n.clone(), n.clone())).collect(),
+            left: false,
+            followed: BTreeSet::new(),
+            handed: Vec::new(),
+        };
+        find.visit_block(&f.block);
+        out.extend(find.followed.into_iter().map(|name| (id, name)));
+        handed.extend(
+            (find.handed.into_iter()).map(|(callee, input, own)| ((callee, input), (id, own))),
+        );
+    }
+    loop {
+        let before = out.len();
+        for (to, from) in &handed {
+            if out.contains(to) {
+                out.insert(from.clone());
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
+/// The parameter in `next.ok_or(Outside::Null)?`, as [Walk::object_of] writes it.
 pub(in crate::binary::clean) fn given(e: &Expr) -> Option<String> {
     let Expr::Try(t) = bare(e) else { return None };
     let Expr::MethodCall(m) = bare(&t.expr) else {
@@ -293,8 +507,17 @@ impl Walk<'_> {
     /// turned out to have a row is none.
     pub(super) fn relearn(&mut self) {
         let old = self.known.links.get(&self.id).cloned().unwrap_or_default();
+        let mut dropped = BTreeSet::new();
         for (name, link) in old {
-            if self.known.many.contains(&link.held) {
+            // An input is either a handle, which leads to an object, or that
+            // object. A link that took it for the other goes, with all after it.
+            let handle = self.known.hands(&(self.id, link.root.clone())).is_some();
+            let input = self.signatures[&self.id].contains(&link.root);
+            if self.known.many.contains(&link.held)
+                || dropped.contains(&link.root)
+                || input && handle != link.tail.is_empty()
+            {
+                dropped.insert(name.clone());
                 let key = (self.id, name);
                 self.next.inputs.remove(&key);
                 self.next.written.remove(&key);
@@ -307,9 +530,129 @@ impl Walk<'_> {
         }
     }
 
+    /// Start from an input that is a handle. True if it is one.
+    pub(super) fn handed(&mut self, name: &str, block: &Block) -> bool {
+        let key = (self.id, name.to_owned());
+        let Some(ty) = self.known.hands(&key).cloned() else {
+            return false;
+        };
+        // It may have been a reference before.
+        self.next.inputs.remove(&key);
+        self.next.written.remove(&key);
+        if let Some(all) = self.next.relinks.get_mut(&self.id) {
+            all.retain(|(root, ..)| root != name);
+        }
+        let held = (String::new(), name.to_owned());
+        let link = match super::steps::assigned(block).contains(name) {
+            true => Err(format!(
+                "`{name}` goes from one {ty} to the next, which needs the collection they are in"
+            )),
+            false => self.object_of(&ident_expr(name), &held, &ty),
+        };
+        self.vars.entry(name.to_owned()).or_default().link = Some(link);
+        true
+    }
+
+    /// Hand a word on to an input, if the input is a handle or has to become
+    /// one. None if the callee takes the object itself. Otherwise says what the
+    /// handle leads to, or None for the number 0.
+    pub(super) fn hand(
+        &mut self,
+        key: &(u32, String),
+        sum: &Sum,
+        typed: bool,
+    ) -> Option<Option<Pointer>> {
+        let (id, name) = key;
+        let handle = self.known.hands(key).cloned();
+        if self.address(sum) {
+            if self.next.handed.contains_key(key) {
+                self.next.addressed.insert(key.clone());
+            }
+            return None;
+        }
+        let to = match self.led(sum) {
+            true => self.handle_in(sum).map(|(_, p)| p),
+            false => None,
+        };
+        let Some(p) = to else {
+            handle.as_ref()?;
+            if sum.terms.is_empty() && sum.constant == 0 {
+                return Some(None);
+            }
+            let why = self.unled(sum);
+            self.fail(why.unwrap_or_else(|| {
+                format!("passes a word for `{name}` of {id:08x}, and nothing tells which object it means")
+            }));
+            return Some(None);
+        };
+        let ty = p.to.owner().to_owned();
+        if let Some(other) = handle.filter(|other| *other != ty) {
+            self.fail(format!(
+                "passes {ty} for `{name}` of {id:08x}, which takes {other}"
+            ));
+        }
+        if self.known.hands(key).is_none() {
+            if !typed || self.known.sure.contains(key) || self.known.raised.contains(key) {
+                return None;
+            }
+            self.next.handed.entry(key.clone()).or_insert(ty);
+            if self.known.addressed.contains(key) {
+                self.fail(format!(
+                    "passes a handle that can be null for `{name}` of {id:08x}, which others give an object"
+                ));
+            }
+        }
+        Some(Some(p))
+    }
+
+    /// Refuse to write one of two objects that may be the same or one inside
+    /// the other, if a handle leads to one of them. What callees reach is among
+    /// the inputs and owners here.
+    pub(super) fn apart(&mut self) {
+        let known: &Known = self.known;
+        let id = self.id;
+        let Some(links) = known.links.get(&id).filter(|links| !links.is_empty()) else {
+            return;
+        };
+        let mut all: Vec<(&str, &str, bool)> = Vec::new();
+        for (root, written) in known.roots.get(&id).into_iter().flatten() {
+            let mut globals = self.tables.globals.iter();
+            if let Some(g) = globals.find(|g| snake(&g.owner) == *root) {
+                all.push((root, &g.owner, *written));
+            }
+        }
+        let inputs = known.inputs.range((id, String::new())..);
+        for (key, ty) in inputs.take_while(|((of, _), _)| *of == id) {
+            let ty = super::element(ty).unwrap_or(ty);
+            all.push((&key.1, ty, known.written.contains(key)));
+        }
+        let inside: Vec<_> = (all.iter())
+            .map(|(_, ty, _)| self.tables.inside(&known.many, ty))
+            .collect();
+        let mut why = None;
+        for (n, (a, ty, first)) in all.iter().enumerate() {
+            for (m, (b, other, second)) in all.iter().enumerate().skip(n + 1) {
+                let handle = links.contains_key(*a) || links.contains_key(*b);
+                let overlap = inside[n].contains(*other) || inside[m].contains(*ty);
+                if handle && overlap && (*first || *second) {
+                    let changed = if *first { a } else { b };
+                    why.get_or_insert(format!(
+                        "changes `{changed}`, and `{a}` ({ty}) and `{b}` ({other}) can be the same object"
+                    ));
+                }
+            }
+        }
+        if let Some(why) = why {
+            self.fail(why);
+        }
+    }
+
     /// Note that a field leads to more than one object. Says so.
     pub(super) fn row_in(&mut self, held: &(String, String), ty: &str) -> String {
         let (owner, field) = held;
+        if owner.is_empty() {
+            return format!("`{field}` leads to a row");
+        }
         let has = |owner: &str, f: &Field| {
             let key = (owner.to_owned(), f.name.clone());
             self.known.many.contains(&key) || self.tables.owned(owner, f).is_some()
@@ -407,7 +750,10 @@ impl Walk<'_> {
     /// The object that the handle at a path leads to. The caller passes it, so
     /// the path has to start at something that the caller knows.
     fn object_of(&mut self, path: &Expr, held: &(String, String), ty: &str) -> Outcome<Pointer> {
-        let what = format!("{}.{}", held.0, held.1);
+        let what = match held.0.is_empty() {
+            true => format!("`{}`", held.1),
+            false => format!("{}.{}", held.0, held.1),
+        };
         let owner = |name: &str| self.tables.globals.iter().any(|g| snake(&g.owner) == name);
         let input = |name: &str| self.signatures[&self.id].iter().any(|n| n == name);
         let known = |t: &Trail| {
@@ -442,8 +788,8 @@ impl Walk<'_> {
         Ok(Pointer {
             to: self.lead(ty.to_owned()),
             path: match written {
-                true => parse_quote!(#x.as_deref_mut().ok_or(Outside::Tag)?),
-                false => parse_quote!(#x.ok_or(Outside::Tag)?),
+                true => parse_quote!(#x.as_deref_mut().ok_or(Outside::Null)?),
+                false => parse_quote!(#x.ok_or(Outside::Null)?),
             },
             reference: true,
             root: name,
@@ -557,20 +903,31 @@ impl Walk<'_> {
     }
 
     /// The objects behind handles that a callee follows. `objects` are what its
-    /// inputs get, and `used` the other roots that the call borrows, with
-    /// whether it changes them.
+    /// inputs get, `handed` what the handles among them lead to, and `used` the
+    /// other roots that the call borrows, with whether it changes them.
     pub(super) fn linked(
         &mut self,
         id: u32,
         objects: &BTreeMap<String, Pointer>,
+        handed: &BTreeMap<String, Option<Pointer>>,
         mut used: Vec<(String, bool)>,
     ) -> Vec<Expr> {
         let known: &Known = self.known;
-        let mut own = BTreeMap::<String, Pointer>::new();
+        // None for what a handle leads to that is always null.
+        let mut own = BTreeMap::<String, Option<Pointer>>::new();
         let mut args = Vec::new();
         for (name, link) in known.links.get(&id).into_iter().flatten() {
-            let from = own.get(&link.root).or_else(|| objects.get(&link.root));
-            let from = match from {
+            let direct = match link.tail.is_empty() {
+                true => handed.get(&link.root),
+                false => None,
+            };
+            if matches!(direct.or_else(|| own.get(&link.root)), Some(None)) {
+                own.insert(name.clone(), None);
+                args.push(parse_quote!(None));
+                continue;
+            }
+            let from = own.get(&link.root).and_then(Option::as_ref);
+            let from = match from.or_else(|| objects.get(&link.root)) {
                 Some(p) if !matches!(p.to, To::One(_)) => None,
                 Some(p) => Some(text(&p.path)),
                 None if self.is_owner(&link.root) => Some(link.root.clone()),
@@ -578,9 +935,10 @@ impl Walk<'_> {
             };
             let path =
                 from.and_then(|from| syn::parse_str::<Expr>(&format!("{from}{}", link.tail)).ok());
-            let found = match path {
-                Some(path) => self.object_of(&path, &link.held, &link.ty),
-                None => Err(format!(
+            let found = match (direct, path) {
+                (Some(Some(p)), _) => Ok(p.clone()),
+                (_, Some(path)) => self.object_of(&path, &link.held, &link.ty),
+                (_, None) => Err(format!(
                     "calls {id:08x}, which follows {}.{} of something else",
                     link.held.0, link.held.1
                 )),
@@ -609,10 +967,11 @@ impl Walk<'_> {
                 (false, true) => parse_quote!(#x.as_deref()),
                 (false, false) => x,
             });
-            own.insert(name.clone(), p);
+            own.insert(name.clone(), Some(p));
         }
         for (root, owner, field) in known.relinks.get(&id).into_iter().flatten() {
-            let p = own.get(root).or_else(|| objects.get(root));
+            let p = own.get(root).and_then(Option::as_ref);
+            let p = p.or_else(|| objects.get(root));
             let root = p.map_or(root, |p| &p.root).clone();
             self.relink(&root, &(owner.clone(), field.clone()));
         }

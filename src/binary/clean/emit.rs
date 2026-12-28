@@ -231,7 +231,34 @@ impl Emit<'_> {
     pub fn ways<'b>(&'b self, group: &'b BTreeMap<u32, Owned>) -> impl Iterator<Item = &'b str> {
         let links = self.known.links.iter();
         let links = links.filter(move |(id, _)| group.contains_key(*id));
-        links.flat_map(|(_, all)| all.values().map(|link| link.tail.as_str()))
+        let tails = links.flat_map(|(_, all)| all.values().map(|link| link.tail.as_str()));
+        // An input that is a handle itself has none.
+        tails.filter(|tail| !tail.is_empty())
+    }
+
+    /// Every place of a type inside an object of another, the object itself
+    /// among them: the way there and the offset.
+    fn within(&self, ty: &str, of: &str) -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        let mut work = vec![(String::new(), 0, of.to_owned())];
+        while let Some((way, at, one)) = work.pop() {
+            if one == ty {
+                out.push((way, at));
+                continue;
+            }
+            for f in self.fields(&one).into_iter().filter(|f| !f.pad) {
+                let types = &self.tables.owners.types;
+                // A field that owns what it leads to has the object elsewhere.
+                let own = types.get(&one).and_then(|o| o.fields.iter().find(|x| x.name == f.name));
+                let here = own.is_some_and(|own| own.pointee.is_none());
+                if here && types.contains_key(&f.rust) && !self.tables.variants.contains_key(&f.rust)
+                {
+                    let way = format!("{way}.{}", text(&ident(&f.name)));
+                    work.push((way, at + f.offset, f.rust));
+                }
+            }
+        }
+        out
     }
 
     fn is_handle(&self, ty: &str) -> bool {
@@ -1399,40 +1426,55 @@ impl Emit<'_> {
         reference_arguments: bool,
         available: impl Fn(&str) -> bool,
     ) {
-        // The objects behind handles are the last inputs, in this order. What a
-        // handle leads to has its address before the handle is stored.
+        // The objects behind handles are the last inputs, in this order. All
+        // objects have their addresses first, then the handles are set, and
+        // then everything is stored.
         let links = self.known.links.get(&id).into_iter().flatten();
-        let links: Vec<_> = links.collect();
-        let own = f.inputs.len() - links.len();
+        let own = f.inputs.len() - links.clone().count();
         let given = f.inputs[own..].iter().map(|(name, _)| name);
-        let links: Vec<_> = links.into_iter().zip(given).collect();
-        // Set the handles of an object that is made up already.
-        let lead = |root: &str, object: &str| -> String {
-            let here = links.iter().filter(|((_, link), _)| link.root == root);
-            let set = here.map(|((_, link), name)| {
-                format!("lead_to(&mut {object}{}, link_to_{name}); ", link.tail)
-            });
-            set.collect()
-        };
-        let mut leads = String::new();
+        let links: Vec<Behind> = links
+            .zip(given)
+            .map(|((key, link), name)| Behind {
+                key,
+                link,
+                name,
+                written: self.known.written.contains(&(id, key.clone())),
+            })
+            .collect();
+        // Every object that a handle could lead to: what it is, its type and
+        // its address, and what the function calls it.
+        let mut objects: Vec<Object> = Vec::new();
+        let roots = self.known.roots.get(&id).into_iter().flatten();
+        for (root, written) in roots {
+            let written = *written || self.placed.is_some_and(|p| p.changes(root));
+            for g in self.tables.globals.iter().filter(|g| snake(&g.owner) == *root) {
+                if g.kind != "pointer" && g.array.is_none() {
+                    objects.push(Object {
+                        path: format!("w.{root}.{}", text(&ident(&g.field))),
+                        ty: g.rust_type.clone(),
+                        at: format!("{:#x}", g.address),
+                        root: None,
+                        written,
+                    });
+                }
+            }
+        }
+        // Statements that run once the handles are set.
+        let mut stores = String::from("w.store(a);\n");
+        // The same for the other side.
         let mut again = String::new();
-        for ((_, link), name) in &links {
+        let mut stores_again = String::from("w.store(b);");
+        for Behind { link, name, .. } in &links {
             let ty = &link.ty;
-            _ = writeln!(
-                leads,
-                "let link_at_{name} = a.take({ty}::SIZE); let link_to_{name} = if r.below(4) == 0 {{ 0 }} else {{ link_at_{name} }};"
-            );
             _ = write!(again, "let link_at_{name} = b.take({ty}::SIZE); ");
         }
         _ = writeln!(
             out,
-            "fn case_{id:08x}(r: &mut Rng, a: &mut Mem, b: &mut Mem) -> Verdict {{\nlet strict = r.below(2) == 0;\n{leads}let mut w = World::random(r);"
+            "fn case_{id:08x}(r: &mut Rng, a: &mut Mem, b: &mut Mem) -> Verdict {{\nlet strict = r.below(2) == 0;\nlet mut w = World::random(r);"
         );
-        for o in self.roots() {
-            let name = snake(&o);
-            out.push_str(&lead(&name, &format!("w.{name}")));
+        for Behind { link, name, .. } in &links {
+            _ = writeln!(out, "let link_at_{name} = a.take({}::SIZE);", link.ty);
         }
-        _ = writeln!(out, "w.store(a);");
         let mut raw_args = Vec::new();
         for i in &raw.sig.inputs {
             let syn::FnArg::Typed(t) = i else { continue };
@@ -1481,18 +1523,32 @@ impl Emit<'_> {
                 if let Some(element) = super::own::element(inner) {
                     _ = writeln!(
                         out,
-                        "let mut {name}: Vec<{element}> = Layout::random(r); let {raw_name} = store_row(&{name}, a);"
+                        "let mut {name}: Vec<{element}> = Layout::random(r);"
                     );
+                    _ = writeln!(stores, "let {raw_name} = store_row(&{name}, a);");
+                    _ = write!(stores_again, "store_row(&{name}, b);");
                     args.push(format!("{by}{name}"));
                     continue;
                 }
                 let given = raw_name.trim_start_matches("raw_").to_owned();
                 _ = writeln!(
                     out,
-                    "let mut {name} = {inner}::random(r); {} {} let {raw_name} = a.take({inner}::SIZE); {name}.store(a, {raw_name});",
+                    "let mut {name} = {inner}::random(r); {} let at_{raw_name} = a.take({inner}::SIZE);",
                     self.tables.closed.lend(inner, name, &available),
-                    lead(&given, name)
                 );
+                _ = write!(again, "let at_{raw_name} = b.take({inner}::SIZE); ");
+                _ = writeln!(
+                    stores,
+                    "let {raw_name} = at_{raw_name}; {name}.store(a, {raw_name});"
+                );
+                _ = write!(stores_again, "{name}.store(b, at_{raw_name});");
+                objects.push(Object {
+                    path: name.clone(),
+                    ty: inner.to_owned(),
+                    at: format!("at_{raw_name}"),
+                    root: Some(given.clone()),
+                    written: ty.starts_with("&mut"),
+                });
                 // The original takes the object that this one owns.
                 let links = self.tables.parents.values();
                 let link = links.clone().find(|link| link.owner == inner);
@@ -1500,9 +1556,18 @@ impl Emit<'_> {
                     let fields = self.fields(inner);
                     let held = fields.iter().find(|f| f.name == link.through);
                     let at = held.map_or(0, |f| f.offset);
-                    _ = writeln!(out, "let {raw_name} = a.peek({raw_name} + {at});");
+                    _ = writeln!(stores, "let {raw_name} = a.peek({raw_name} + {at});");
                 }
                 args.push(format!("{by}{name}"));
+                continue;
+            }
+            // An input that is a handle has the address of its object.
+            let handle = |l: &&Behind| {
+                l.link.tail.is_empty() && raw_name.strip_prefix("raw_") == Some(l.link.root.as_str())
+            };
+            if let Some(l) = links.iter().find(handle) {
+                _ = writeln!(stores, "let {raw_name}: u32 = link_to_{};", l.name);
+                args.push(self.given(id, name, ty, &raw_name));
                 continue;
             }
             let from = if ty == "f32" {
@@ -1516,18 +1581,23 @@ impl Emit<'_> {
             }
             args.push(self.given(id, name, ty, &raw_name));
         }
-        for ((key, link), name) in &links {
-            let ty = &link.ty;
+        for l in &links {
+            let (name, ty) = (l.name, &l.link.ty);
             _ = writeln!(
                 out,
-                "let mut {name} = {ty}::random(r); {} {} {name}.store(a, link_at_{name});",
+                "let mut {name} = {ty}::random(r); {}",
                 self.tables.closed.lend(ty, name, &available),
-                lead(key, name)
             );
-            let written = self.known.written.contains(&(id, (*key).clone()));
-            let by = if written { "&mut " } else { "&" };
-            args.push(format!("(link_to_{name} != 0).then_some({by}{name})"));
+            _ = writeln!(stores, "{name}.store(a, link_at_{name});");
+            _ = write!(stores_again, "{name}.store(b, link_at_{name});");
+            args.push(match l.written {
+                true => format!("(link_to_{name} != 0).then_some(&mut {name})"),
+                false => format!("(link_to_{name} != 0).then_some(link_{name})"),
+            });
         }
+        let shared = self.lead(out, &links, &objects);
+        out.push_str(&stores);
+        out.push_str(&self.check(&links, &objects));
         // An index with the top bit of its half set is before the list.
         let high = high.iter().map(|raw| {
             format!(
@@ -1569,7 +1639,7 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
+            "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}{shared}"
         );
         if reference_arguments {
             out.push_str("virtual_arguments::start(&a.placed);\n");
@@ -1683,20 +1753,7 @@ impl Emit<'_> {
         };
         // No input may end in a panic, whether or not there is a result to
         // compare with.
-        let mut stores = format!("{again}w.store(b);");
-        for (name, ty) in &f.inputs[f.owners..own] {
-            let Some(inner) = ty.strip_prefix('&') else {
-                continue;
-            };
-            let inner = inner.trim_start_matches("mut ");
-            stores += &match super::own::element(inner) {
-                Some(_) => format!("store_row(&{name}, b);"),
-                None => format!("let at = b.take({inner}::SIZE); {name}.store(b, at);"),
-            };
-        }
-        for (_, name) in &links {
-            stores += &format!("{name}.store(b, link_at_{name});");
-        }
+        let stores = format!("{again}{stores_again}");
         // The original may only reckon the address, and never look there.
         let reckoned = match &f.answer {
             Answer::Object { ty, root, .. } if root == LENT => format!(
@@ -1729,6 +1786,166 @@ impl Emit<'_> {
             "{stores}\nif !same {{ return Verdict::Result }}\na.compare(b) }}"
         );
     }
+
+    /// Set every handle that a function follows. Now and then one leads to an
+    /// object that the function has already, if it writes neither. Returns the
+    /// statement that notes such a case.
+    fn lead(&self, out: &mut String, links: &[Behind], objects: &[Object]) -> String {
+        if links.is_empty() {
+            return String::new();
+        }
+        // Which handle leads to what else: the object and its address.
+        let mut shared: Vec<(usize, String, String)> = Vec::new();
+        for (n, l) in links.iter().enumerate().filter(|(_, l)| !l.written) {
+            let others = objects.iter().filter(|o| !o.written);
+            let others = others.map(|o| (o.path.clone(), &o.ty, o.at.clone()));
+            let before = links[..n].iter().filter(|l| !l.written);
+            let before =
+                before.map(|l| (l.name.clone(), &l.link.ty, format!("link_at_{}", l.name)));
+            for (path, ty, at) in others.chain(before) {
+                for (way, offset) in self.within(&l.link.ty, ty) {
+                    shared.push((n, format!("{path}{way}"), format!("{at} + {offset}")));
+                }
+            }
+        }
+        let count = shared.len();
+        let names = |head: &str| -> String {
+            links.iter().map(|l| format!("{head}{}, ", l.name)).collect()
+        };
+        _ = writeln!(out, "let twice_at = r.below({}) as usize;", 4 * count.max(1));
+        let mut sets = String::new();
+        let mut objects_of = String::new();
+        for n in (0..count).map(Some).chain([None]) {
+            let case = n.map_or("_".to_owned(), |n| n.to_string());
+            _ = write!(sets, "{case} => {{ ");
+            // The object that each handle leads to here, and the place of the
+            // handle, if it is in an object.
+            let mut paths: Vec<String> = Vec::new();
+            let mut places: Vec<Option<String>> = Vec::new();
+            for (i, l) in links.iter().enumerate() {
+                let root = links[..i].iter().position(|to| *to.key == l.link.root);
+                let root = match root {
+                    Some(to) => Some(paths[to].clone()),
+                    None => objects_path(objects, &l.link.root),
+                };
+                let place = match l.link.tail.is_empty() {
+                    true => None,
+                    false => root.map(|root| format!("{root}{}", l.link.tail)),
+                };
+                let twin = place
+                    .as_ref()
+                    .and_then(|p| places.iter().position(|other| other.as_ref() == Some(p)));
+                let other = n.map(|n| &shared[n]).filter(|other| other.0 == i);
+                let (path, to) = match (twin, other) {
+                    // It is one handle, found on two ways.
+                    (Some(m), _) => (paths[m].clone(), format!("link_to_{}", links[m].name)),
+                    (None, Some((_, path, at))) => (path.clone(), at.clone()),
+                    (None, None) => (
+                        l.name.clone(),
+                        format!("if r.below(4) == 0 {{ 0 }} else {{ link_at_{} }}", l.name),
+                    ),
+                };
+                _ = write!(sets, "let link_to_{}: u32 = {to}; ", l.name);
+                if let Some(place) = &place {
+                    _ = write!(sets, "lead_to(&mut {place}, link_to_{}); ", l.name);
+                }
+                paths.push(path);
+                places.push(place);
+            }
+            _ = writeln!(sets, "({}) }}", names("link_to_"));
+            let refs = links.iter().zip(&paths).filter(|(l, _)| !l.written);
+            let refs: String = refs.map(|(_, path)| format!("&{path}, ")).collect();
+            _ = writeln!(objects_of, "{case} => ({refs}),");
+        }
+        _ = writeln!(
+            out,
+            "let ({}) = match twice_at {{\n{sets}}};",
+            names("link_to_")
+        );
+        let read = links.iter().filter(|l| !l.written);
+        let read: String = read.map(|l| format!("link_{}, ", l.name)).collect();
+        if !read.is_empty() {
+            _ = writeln!(out, "let ({read}) = match twice_at {{\n{objects_of}}};");
+        }
+        match count {
+            0 => String::new(),
+            _ => format!("if twice_at < {count} {{ note(\"{SHARED}\"); }}"),
+        }
+    }
+
+    /// Check that each handle comes with the object that it leads to, by where
+    /// the objects are stored.
+    fn check(&self, links: &[Behind], objects: &[Object]) -> String {
+        if links.is_empty() {
+            return String::new();
+        }
+        let mut places = String::new();
+        let behind = links
+            .iter()
+            .map(|l| (l.name.clone(), &l.link.ty, format!("link_at_{}", l.name)));
+        let all = objects.iter().map(|o| (o.path.clone(), &o.ty, o.at.clone()));
+        let all: Vec<_> = all.chain(behind).collect();
+        let wanted: BTreeSet<&String> = links.iter().map(|l| &l.link.ty).collect();
+        for (path, ty, at) in &all {
+            for wanted in &wanted {
+                for (way, offset) in self.within(wanted, ty) {
+                    _ = write!(places, "((&raw const {path}{way}).cast(), {at} + {offset}), ");
+                }
+            }
+        }
+        let mut out = format!("let stored_places: Vec<(*const (), u32)> = vec![{places}];\n");
+        for l in links {
+            let name = l.name;
+            let object = match l.written {
+                true => format!("&{name}"),
+                false => format!("link_{name}"),
+            };
+            let root = links.iter().find(|to| *to.key == l.link.root);
+            let root = match root {
+                Some(to) if to.written => Some(to.name.clone()),
+                Some(to) => Some(format!("link_{}", to.name)),
+                None => objects_path(objects, &l.link.root),
+            };
+            let word = match root.filter(|_| !l.link.tail.is_empty()) {
+                Some(root) => format!("led_to(&{root}{})", l.link.tail),
+                None => format!("link_to_{name}"),
+            };
+            _ = writeln!(
+                out,
+                "goes_with({word}, (link_to_{name} != 0).then_some({object}), &stored_places);"
+            );
+        }
+        out
+    }
+}
+
+/// What the replay notes when a handle leads to an object that the function
+/// has already.
+const SHARED: &str = "one object twice";
+
+/// An object behind a handle of a function that is replayed.
+struct Behind<'a> {
+    key: &'a String,
+    link: &'a super::own::Link,
+    /// The parameter as it is written.
+    name: &'a String,
+    written: bool,
+}
+
+/// Another object of the function, or a part of a global.
+struct Object {
+    path: String,
+    ty: String,
+    at: String,
+    /// The input that it is.
+    root: Option<String>,
+    written: bool,
+}
+
+/// Where an input or owner is in a replay.
+fn objects_path(objects: &[Object], root: &str) -> Option<String> {
+    let input = objects.iter().find(|o| o.root.as_deref() == Some(root));
+    Some(input.map_or_else(|| format!("w.{root}"), |o| o.path.clone()))
 }
 
 pub(super) fn camel_or_empty(name: &str) -> String {
@@ -1993,7 +2210,7 @@ Door\t16\tlamp\t0\tLamp
             "",
             &mut Default::default(),
         ).unwrap();
-        closed.hold(&binding.owners, &binding.globals);
+        closed.hold(&binding.owners, &binding.globals, &binding.variants);
         let tables = group::tables(&binding, &closed, None).unwrap();
         let mut known = Known::default();
         known

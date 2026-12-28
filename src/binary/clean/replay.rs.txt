@@ -49,6 +49,18 @@ fn lead_to<T>(handle: &mut T, at: u32) {
     assert_eq!((size_of::<T>(), align_of::<T>()), (4, 4));
     unsafe { (&raw mut *handle).cast::<u32>().write(at) }
 }
+/// Where a handle leads.
+fn led_to<T>(handle: &T) -> u32 {
+    assert_eq!((size_of::<T>(), align_of::<T>()), (4, 4));
+    unsafe { (&raw const *handle).cast::<u32>().read() }
+}
+/// An object goes with a handle only if it is the one stored where that leads.
+fn goes_with<T>(word: u32, object: Option<&T>, places: &[(*const (), u32)]) {
+    match object {
+        None => assert_eq!(word, 0, "a handle without its object"),
+        Some(x) => assert!(places.contains(&((&raw const *x).cast(), word)), "a handle with another object"),
+    }
+}
 /// A payload of this kind was read before its kind was known.
 thread_local! {
     static STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -692,7 +704,7 @@ fn stopped(why: Outside, both: bool, a: &mut Mem, b: &mut Mem) -> Verdict {
         let known = |at: &(u32, u32)| fields.contains(at) || (LOW..LOW + 1024).contains(&at.0);
         if a.reads.iter().chain(&a.writes).all(known) {
             return match why {
-                Outside::Tag => Verdict::Error,
+                Outside::Tag | Outside::Null => Verdict::Error,
                 // It landed exactly on a field of another object.
                 Outside::Index => Verdict::Stopped("index, on another field"),
             };
@@ -701,8 +713,10 @@ fn stopped(why: Outside, both: bool, a: &mut Mem, b: &mut Mem) -> Verdict {
     Verdict::Stopped(match (why, both) {
         (Outside::Index, false) => "divergent index, the original went on",
         (Outside::Tag, false) => "divergent tag, the original went on",
+        (Outside::Null, false) => "divergent null, the original went on",
         (Outside::Index, true) => "index, the original faults too",
         (Outside::Tag, true) => "tag, the original faults too",
+        (Outside::Null, true) => "null, the original faults too",
     })
 }
 

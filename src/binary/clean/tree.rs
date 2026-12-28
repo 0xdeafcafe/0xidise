@@ -1035,6 +1035,12 @@ impl Placement<'_> {
         declarations
     }
 
+    /// Whether some function of the program changes this owner, so that the
+    /// replay borrows it for that.
+    pub fn changes(&self, owner: &str) -> bool {
+        self.changed.contains(owner)
+    }
+
     /// `w.owner` for the replay, where `w` holds every owner.
     pub fn world_call(&self, id: u32, f: &Owned, args: &[String]) -> String {
         let placed = &self.placed[&id];

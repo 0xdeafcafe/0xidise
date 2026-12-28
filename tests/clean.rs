@@ -1138,9 +1138,9 @@ const ABOVE: &[u8] = &[
     0x8b, 0x00, // mov eax,[eax]
     0xc3,
 ];
-// Gives that leaf its own size, if there is one, at 0x10b0.
+// Gives its stem its own size, if there is one, at 0x10b0.
 const GROW: &[u8] = &[
-    0x8b, 0x41, 4, // mov eax,[ecx+4]
+    0x8b, 0x41, 12, // mov eax,[ecx+12]
     0x85, 0xc0, // test eax,eax
     0x74, 4, // jz b
     0x8b, 0x11, // mov edx,[ecx]
@@ -1163,7 +1163,7 @@ const SAME: &[u8] = &[
     0x0f, 0xb6, 0xc0, // movzx eax,al
     0xc3,
 ];
-// Lets the leaf above it grow the one above that, at 0x10e0.
+// Lets the leaf above it grow its stem, at 0x10e0.
 const GROW_ABOVE: &[u8] = &[
     0x8b, 0x49, 4, // mov ecx,[ecx+4]
     0xe8, 0xc8, 0xff, 0xff, 0xff, // call 10b0
@@ -1183,11 +1183,62 @@ const LOOP_BACK: &[u8] = &[
     0xc3,
 ];
 
+// Adds the size of the leaf above it to that of the one beside it.
+const BOTH: &[u8] = &[
+    0x8b, 0x41, 4, // mov eax,[ecx+4]
+    0x8b, 0x51, 8, // mov edx,[ecx+8]
+    0x8b, 0x00, // mov eax,[eax]
+    0x03, 0x02, // add eax,[edx]
+    0xc3,
+];
+// Gives the leaf above it its own size, which can be itself.
+const GROW_LEAF: &[u8] = &[
+    0x8b, 0x41, 4, // mov eax,[ecx+4]
+    0x8b, 0x11, // mov edx,[ecx]
+    0x89, 0x10, // mov [eax],edx
+    0x33, 0xc0, // xor eax,eax
+    0xc3,
+];
+// Gives the left leaf of a twig the size of the right one.
+const EVEN: &[u8] = &[
+    0x8b, 0x01, // mov eax,[ecx]
+    0x8b, 0x51, 4, // mov edx,[ecx+4]
+    0x8b, 0x12, // mov edx,[edx]
+    0x89, 0x10, // mov [eax],edx
+    0x33, 0xc0, // xor eax,eax
+    0xc3,
+];
+// Gives the leaf at a fixed address the size of the one above.
+const GROW_FIRST: &[u8] = &[
+    0x8b, 0x41, 4, // mov eax,[ecx+4]
+    0x8b, 0x00, // mov eax,[eax]
+    0xa3, 0, 0, 0x46, 0, // mov [460000],eax
+    0x33, 0xc0, // xor eax,eax
+    0xc3,
+];
+// The size of a leaf, or 0 without one, at 0x1160.
+const SIZE_OF: &[u8] = &[
+    0x33, 0xc0, // xor eax,eax
+    0x85, 0xc9, // test ecx,ecx
+    0x74, 2, // jz b
+    0x8b, 0x01, // mov eax,[ecx]
+    0xc3,
+];
+// The same for the leaf above it, at 0x1170.
+const SIZE_ABOVE: &[u8] = &[
+    0x8b, 0x49, 4, // mov ecx,[ecx+4]
+    0xe8, 0xe8, 0xff, 0xff, 0xff, // call 1160
+    0xc3,
+];
+
 const LEAF: [(&str, &str); 2] = [
-    ("owners.tsv", "Leaf\tleaf\t12\ta\tb\tt\t\t\n"),
+    (
+        "owners.tsv",
+        "Leaf\tleaf\t16\ta\tb\tt\t\t\nStem\tstem\t4\ta\tb\tt\t\t\nTwig\ttwig\t8\ta\tb\tt\t\t\n",
+    ),
     (
         "fields.tsv",
-        "Leaf\tsize\t0\t4\tu32\t\tt\t\t\nLeaf\tparent\t4\t4\tu32\tLeaf\tt\t\t\nLeaf\tsibling\t8\t4\tu32\tLeaf\tt\t\t\n",
+        "Leaf\tsize\t0\t4\tu32\t\tt\t\t\nLeaf\tparent\t4\t4\tu32\tLeaf\tt\t\t\nLeaf\tsibling\t8\t4\tu32\tLeaf\tt\t\t\nLeaf\tstem\t12\t4\tu32\tStem\tt\t\t\nStem\twidth\t0\t4\tu32\t\tt\t\t\nTwig\tleft\t0\t4\tu32\tLeaf\tt\t\t\nTwig\tright\t4\t4\tu32\tLeaf\tt\t\t\n",
     ),
 ];
 
@@ -1221,14 +1272,14 @@ fn a_field_that_leads_to_another_object_is_a_handle() {
     // It reads through one, and writes through one that it tests first.
     let above = source(0x10a0);
     assert!(above.contains("parent:Option<&Leaf>"), "{above}");
-    assert!(above.contains("parent.ok_or(Outside::Tag)?.size"), "{above}");
+    assert!(above.contains("parent.ok_or(Outside::Null)?.size"), "{above}");
     let grow = source(0x10b0);
-    assert!(grow.contains("mutparent:Option<&mutLeaf>"), "{grow}");
-    assert!(grow.contains("LeafHandle::NULL"), "{grow}");
-    // Its caller has to know that leaf too.
+    assert!(grow.contains("mutstem:Option<&mutStem>"), "{grow}");
+    assert!(grow.contains("StemHandle::NULL"), "{grow}");
+    // Its caller has to know that stem too.
     let grow_above = source(0x10e0);
     assert!(
-        grow_above.contains("mutparent_parent:Option<&mutLeaf>"),
+        grow_above.contains("mutparent_stem:Option<&mutStem>"),
         "{grow_above}"
     );
     // The rest needs no other object.
@@ -1244,6 +1295,69 @@ fn a_field_that_leads_to_another_object_is_a_handle() {
     );
     compiles(&export, "handles-plain");
     all_equal(&export, "handles-replay");
+}
+
+/// Two handles can lead to one object, which nothing changes here.
+#[test]
+fn objects_that_are_only_read_can_be_one() {
+    let image = image(&[(0x120, BOTH)]);
+    let files = [LEAF[0], LEAF[1], ("params.tsv", "00001120\tecx\tLeaf\n")];
+    let export = bound("one-object", &image, &[0x1120], &files);
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let source = &export.functions[0].source;
+    assert!(source.contains("parent: Option<&Leaf>"), "{source}");
+    assert!(source.contains("sibling: Option<&Leaf>"), "{source}");
+    compiles(&export, "one-object-plain");
+    let text = compared(&export, "one-object-replay");
+    assert!(text.contains("one object twice"), "{text}");
+    all_equal(&export, "one-object-equal");
+}
+
+/// Nothing can change an object that the function may have a second time.
+#[test]
+fn an_object_that_may_be_another_stays_unchanged() {
+    let globals = "00460000\t16\tGrove\tfirst\tscalar\t\t\tLeaf\tt\n";
+    let refused = |name: &str, code: &[u8], ty: &str, pair: [&str; 2]| {
+        let image = image(&[(0x140, code)]);
+        let input = format!("00001140\tecx\t{ty}\n");
+        let files = [
+            LEAF[0],
+            LEAF[1],
+            ("globals.tsv", globals),
+            ("params.tsv", input.as_str()),
+        ];
+        let export = bound(name, &image, &[0x1140], &files);
+        assert!(export.functions.is_empty(), "{}", export.functions[0].source);
+        let why = &export.refused[&0x1140];
+        assert!(why.contains("can be the same object"), "{why}");
+        for one in pair {
+            assert!(why.contains(&format!("`{one}`")), "{why}");
+        }
+    };
+    refused("with-itself", GROW_LEAF, "Leaf", ["ecx", "parent"]);
+    refused("two-handles", EVEN, "Twig", ["left", "right"]);
+    refused("with-global", GROW_FIRST, "Leaf", ["grove", "parent"]);
+}
+
+/// A function that only hands a handle on does not stop where it is null.
+#[test]
+fn null_gets_to_the_function_that_tests_it() {
+    let image = image(&[(0x160, SIZE_OF), (0x170, SIZE_ABOVE)]);
+    let files = [LEAF[0], LEAF[1], ("params.tsv", "00001170\tecx\tLeaf\n")];
+    let export = bound("null", &image, &[0x1160, 0x1170], &files);
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let source = |entry: u32| {
+        let f = export.functions.iter().find(|f| f.entry == entry).unwrap();
+        f.source.replace(char::is_whitespace, "")
+    };
+    let size_of = source(0x1160);
+    assert!(size_of.contains(":LeafHandle,"), "{size_of}");
+    assert!(size_of.contains("leaf:Option<&Leaf>"), "{size_of}");
+    let above = source(0x1170);
+    assert!(above.contains("parent:Option<&Leaf>"), "{above}");
+    assert!(!above.contains("ok_or"), "{above}");
+    compiles(&export, "null-plain");
+    all_equal(&export, "null-replay");
 }
 
 /// A reference does not say which object it is.

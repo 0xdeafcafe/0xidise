@@ -256,6 +256,21 @@ pub(super) struct Known {
     relinks: BTreeMap<u32, BTreeSet<links::Changed>>,
     /// Inputs without a type that a function follows.
     based: BTreeSet<(u32, String)>,
+    /// Inputs that some caller gives a handle which can be null, with the type
+    /// that it leads to.
+    handed: BTreeMap<(u32, String), String>,
+    /// Those that another caller gives an object, so they cannot be handles.
+    addressed: BTreeSet<(u32, String)>,
+    /// Inputs that a function follows on every way. Known from the start.
+    sure: std::sync::Arc<BTreeSet<(u32, String)>>,
+}
+
+impl Known {
+    /// What an input leads to that is a handle.
+    fn hands(&self, key: &(u32, String)) -> Option<&String> {
+        let object = self.addressed.contains(key) || self.raised.contains(key);
+        self.handed.get(key).filter(|_| !object)
+    }
 }
 
 pub(super) struct Bound {
@@ -568,6 +583,9 @@ impl<'a> Walk<'a> {
         self.relearn();
         self.stepping = links::stepping(block);
         for name in &self.signatures[&self.id] {
+            if self.handed(name, block) {
+                continue;
+            }
             let key = (self.id, name.clone());
             let given = self.tables.inputs.get(&key);
             if let Some(ty) = given.or_else(|| self.known.inputs.get(&key)).cloned() {
@@ -632,6 +650,7 @@ impl<'a> Walk<'a> {
         let stmts = self.block(block, true);
         let answer = self.answer();
         self.next.answers.insert(self.id, answer);
+        self.apart();
         let mut block: Block = parse_quote!({ #(#stmts)* });
         links::prune(&mut block, &self.loose);
         Bound {
@@ -1561,15 +1580,25 @@ impl<'a> Walk<'a> {
         }
         // What each input gets, and everything that the call borrows.
         let mut objects = BTreeMap::new();
+        let mut handed = BTreeMap::new();
         let mut used: Vec<_> = roots.into_iter().collect();
         for (name, a) in signature.iter().zip(given) {
             let key = (id, name.clone());
             let found = match a {
-                Given::Object(p) => Ok(Ok(p)),
+                Given::Object(p) => {
+                    if self.next.handed.contains_key(&key) {
+                        self.next.addressed.insert(key.clone());
+                    }
+                    Ok(Ok(p))
+                }
                 Given::Word(a) => {
                     let sum = self.linear(&a);
                     let follows = self.known.based.contains(&key) && self.led(&sum);
-                    if self.address(&sum) || self.next.inputs.contains_key(&key) || follows {
+                    let typed = follows || self.next.inputs.contains_key(&key);
+                    if let Some(to) = self.hand(&key, &sum, typed) {
+                        handed.insert(name.clone(), to);
+                        Err(a)
+                    } else if self.address(&sum) || self.next.inputs.contains_key(&key) || follows {
                         Ok(self.pointer(sum))
                     } else {
                         Err(a)
@@ -1635,7 +1664,7 @@ impl<'a> Walk<'a> {
             };
             args.push(self.expr(word));
         }
-        args.extend(self.linked(id, &objects, used));
+        args.extend(self.linked(id, &objects, &handed, used));
         parse_quote!(#f(#(#args),*))
     }
 
@@ -3099,7 +3128,10 @@ pub(super) fn bind(
         .collect();
     let pairs = functions.iter().filter(|(_, f)| several(&f.sig.output));
     let pairs: BTreeSet<u32> = pairs.map(|(&id, _)| id).collect();
-    let mut known = Known::default();
+    let mut known = Known {
+        sure: links::surely(functions, symbols, &signatures).into(),
+        ..Known::default()
+    };
     let mut round = 0;
     // Each function sees what those before it showed. For a whole program that
     // is too much to hand over every time.
@@ -3547,11 +3579,11 @@ Door\t12\tclose\t0\t
         let read = "let p = memory.read(x.wrapping_add(8u32), 4u32)?;";
         let run = |body: &str| bound(&b, &format!("{read} {body}"));
         let out = run("let v = memory.read(p.wrapping_add(4u32), 4u32)?; Ok(v)").unwrap();
-        assert!(out.contains("next.ok_or(Outside::Tag)?.state"), "{out}");
+        assert!(out.contains("next.ok_or(Outside::Null)?.state"), "{out}");
         assert!(!out.contains("letp="), "{out}");
-        let out = run("memory.write(p.wrapping_add(4u32), 4u32, n)?; Ok(0u32)").unwrap();
-        let want = "next.as_deref_mut().ok_or(Outside::Tag)?.state=n;";
-        assert!(out.contains(want), "{out}");
+        // That door can be `x` itself, which nobody else may change then.
+        let why = run("memory.write(p.wrapping_add(4u32), 4u32, n)?; Ok(0u32)").unwrap_err();
+        assert!(why.contains("can be the same object"), "{why}");
         // As a word it needs nothing.
         let out = run("memory.write(x.wrapping_add(4u32), 4u32, p)?; Ok(0u32)").unwrap();
         assert!(out.contains("letp=x.next;x.state=p;"), "{out}");
