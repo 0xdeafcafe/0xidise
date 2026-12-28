@@ -1542,7 +1542,9 @@ fn pass(
                         reach: vec![
                             Reach {
                                 range: None,
-                                moves: true
+                                moves: true,
+                                // Unknown: with no range nothing reads it.
+                                width: 0,
                             };
                             count
                         ],
