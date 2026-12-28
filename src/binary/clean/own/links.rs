@@ -45,6 +45,15 @@
 //! replay lets them. Two inputs that are references both say what they always
 //! did: whoever calls has two objects.
 //!
+//! What the payload of a tag leads to is in the tag, by value. No table says
+//! that the program has no other way to that object, so the same goes for it:
+//! a function that follows such a field and writes something that may be the
+//! same object is refused, as is one that writes through one field what it
+//! reads through another. A field like that has no null either. The original
+//! fails if it follows null, so a function that follows the field on every way
+//! needs none. One that can go on without, or hands the address to something
+//! that can, is refused.
+//!
 //! Refused, each with its own reason:
 //!
 //! * a handle of an object that the function only finds itself: by an index
@@ -56,6 +65,7 @@
 //!   reference does not tell which object it is,
 //! * the same object as two parameters of one call, if one of them changes it,
 //! * two objects that may overlap, if one of them is written,
+//! * an address from the payload of a tag that the function may not follow,
 //! * a handle that can be null for an input that another caller gives an
 //!   object, as the input can only be one of both.
 
@@ -83,6 +93,11 @@ pub(in crate::binary::clean) struct Link {
     /// What the handle leads to.
     pub ty: String,
 }
+
+/// Something behind the payload of a tag that a function follows: what it
+/// starts at, the way as that function has it, its type, and whether the way
+/// goes through a tag of several kinds, which nothing can write through.
+pub(super) type Behind = (String, String, String, bool);
 
 /// A handle that something changed: where it starts, its type and field.
 pub(super) type Changed = (String, String, String);
@@ -161,8 +176,14 @@ impl Tables<'_> {
         self.handle(owner, f).is_none().then_some(ty)
     }
 
-    /// Every type that an object can have inside, its own among them.
-    fn inside(&self, many: &BTreeSet<(String, String)>, ty: &str) -> BTreeSet<String> {
+    /// Every type that an object can have inside, its own among them. `tagged`
+    /// says whether what a payload leads to counts.
+    fn inside(
+        &self,
+        many: &BTreeSet<(String, String)>,
+        ty: &str,
+        tagged: bool,
+    ) -> BTreeSet<String> {
         let mut seen = BTreeSet::new();
         let mut work = vec![ty.to_owned()];
         while let Some(ty) = work.pop() {
@@ -182,6 +203,9 @@ impl Tables<'_> {
                     _ => {}
                 }
                 let key = (ty.clone(), f.name.clone());
+                if !tagged && self.closed.tagged.contains(&key) {
+                    continue;
+                }
                 let row = f.pointee.as_ref().filter(|_| many.contains(&key));
                 work.extend(row.or(self.owned(&ty, f)).cloned());
                 work.extend(self.buffers.get(&key).map(|b| b.element.clone()));
@@ -203,6 +227,199 @@ impl Tables<'_> {
     }
 }
 
+/// Whether something inside can leave what is around it.
+struct Leaves(bool);
+impl<'a> Visit<'a> for Leaves {
+    fn visit_expr_return(&mut self, _: &'a syn::ExprReturn) {
+        self.0 = true;
+    }
+    fn visit_expr_break(&mut self, _: &'a syn::ExprBreak) {
+        self.0 = true;
+    }
+}
+
+/// Finds which of some variables the code follows for certain.
+struct Find<'f> {
+    symbols: &'f BTreeMap<String, u32>,
+    signatures: &'f BTreeMap<u32, Vec<String>>,
+    /// Variables that still hold one of them.
+    same: BTreeMap<String, String>,
+    /// Nothing from here on is certain to run.
+    left: bool,
+    followed: BTreeSet<String>,
+    /// Callee, its input, and the variable that it gets.
+    handed: Vec<(u32, String, String)>,
+}
+
+impl Find<'_> {
+    /// The same from here, with nothing found yet.
+    fn again(&self) -> Self {
+        Self {
+            same: self.same.clone(),
+            followed: BTreeSet::new(),
+            handed: Vec::new(),
+            ..*self
+        }
+    }
+    /// Skip what may not run.
+    fn maybe(&mut self, b: &Block) {
+        let mut leaves = Leaves(false);
+        leaves.visit_block(b);
+        self.left |= leaves.0;
+        for name in super::steps::assigned(b) {
+            self.same.remove(&name);
+        }
+    }
+    fn input(&self, e: &Expr) -> Option<String> {
+        match bare(e) {
+            Expr::MethodCall(m) if m.method == "wrapping_add" => {
+                let more = || m.args.first().and_then(|e| self.input(e));
+                self.input(&m.receiver).or_else(more)
+            }
+            Expr::MethodCall(m) if m.method == "wrapping_sub" => self.input(&m.receiver),
+            e => self.same.get(&path_name(e)?).cloned(),
+        }
+    }
+}
+impl<'a> Visit<'a> for Find<'_> {
+    fn visit_expr_if(&mut self, i: &'a syn::ExprIf) {
+        self.visit_expr(&i.cond);
+        if let Some((_, e)) = i.else_branch.as_ref().filter(|_| !self.left) {
+            // One of both runs.
+            let (mut yes, mut no) = (self.again(), self.again());
+            yes.visit_block(&i.then_branch);
+            no.visit_expr(e);
+            let both = yes.followed.intersection(&no.followed);
+            self.followed.extend(both.cloned());
+        }
+        self.maybe(&i.then_branch);
+        if let Some((_, e)) = &i.else_branch {
+            self.maybe(&parse_quote!({ #e }));
+        }
+    }
+    fn visit_expr_while(&mut self, w: &'a syn::ExprWhile) {
+        self.maybe(&w.body);
+    }
+    fn visit_expr_loop(&mut self, l: &'a syn::ExprLoop) {
+        self.maybe(&l.body);
+    }
+    fn visit_expr_for_loop(&mut self, l: &'a syn::ExprForLoop) {
+        self.maybe(&l.body);
+    }
+    fn visit_expr_match(&mut self, m: &'a syn::ExprMatch) {
+        self.visit_expr(&m.expr);
+        for arm in &m.arms {
+            let e = &arm.body;
+            self.maybe(&parse_quote!({ #e }));
+        }
+    }
+    fn visit_expr_closure(&mut self, _: &'a syn::ExprClosure) {}
+    fn visit_expr_binary(&mut self, b: &'a syn::ExprBinary) {
+        self.visit_expr(&b.left);
+        if !matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
+            self.visit_expr(&b.right);
+        }
+    }
+    fn visit_expr_return(&mut self, r: &'a syn::ExprReturn) {
+        syn::visit::visit_expr_return(self, r);
+        self.left = true;
+    }
+    fn visit_expr_break(&mut self, _: &'a syn::ExprBreak) {
+        self.left = true;
+    }
+    fn visit_local(&mut self, l: &'a syn::Local) {
+        syn::visit::visit_local(self, l);
+        let Pat::Ident(p) = &l.pat else { return };
+        let name = p.ident.to_string();
+        let from = l.init.as_ref().and_then(|i| path_name(&i.expr));
+        match from.and_then(|from| self.same.get(&from).cloned()) {
+            Some(input) => _ = self.same.insert(name, input),
+            None => _ = self.same.remove(&name),
+        }
+    }
+    fn visit_expr_assign(&mut self, a: &'a syn::ExprAssign) {
+        self.visit_expr(&a.right);
+        self.visit_expr(&a.left);
+        let gone: Vec<_> = match &*a.left {
+            Expr::Tuple(t) => t.elems.iter().filter_map(path_name).collect(),
+            e => path_name(e).into_iter().collect(),
+        };
+        for name in gone {
+            self.same.remove(&name);
+        }
+    }
+    fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
+        syn::visit::visit_expr_method_call(self, m);
+        if !self.left
+            && path_name(&m.receiver).as_deref() == Some("memory")
+            && (m.method == "read" || m.method == "write")
+        {
+            let input = m.args.first().and_then(|at| self.input(at));
+            self.followed.extend(input);
+        }
+    }
+    fn visit_expr_call(&mut self, c: &'a syn::ExprCall) {
+        syn::visit::visit_expr_call(self, c);
+        let Expr::Path(p) = &*c.func else { return };
+        let last = p.path.segments.last().map(|s| s.ident.to_string());
+        let id = last.and_then(|name| self.symbols.get(&name));
+        let Some((id, names)) = id.and_then(|id| Some((*id, self.signatures.get(id)?))) else {
+            return;
+        };
+        if self.left {
+            return;
+        }
+        let args = c.args.iter();
+        let args = args.filter(|a| path_name(a).as_deref() != Some("memory"));
+        for (name, a) in names.iter().zip(args) {
+            if let Some(input) = path_name(a).and_then(|a| self.same.get(&a)) {
+                self.handed.push((id, name.clone(), input.clone()));
+            }
+        }
+    }
+}
+
+/// Whether the original follows a variable on every way from where it is set.
+fn follows(
+    b: &Block,
+    name: &str,
+    symbols: &BTreeMap<String, u32>,
+    signatures: &BTreeMap<u32, Vec<String>>,
+    sure: &BTreeSet<(u32, String)>,
+) -> bool {
+    struct After<'n, 'a>(&'n str, Vec<&'a [Stmt]>);
+    impl<'a> Visit<'a> for After<'_, 'a> {
+        fn visit_block(&mut self, b: &'a Block) {
+            for (n, s) in b.stmts.iter().enumerate() {
+                if let Stmt::Local(l) = s
+                    && let Pat::Ident(p) = &l.pat
+                    && p.ident == self.0
+                {
+                    self.1.push(&b.stmts[n + 1..]);
+                }
+            }
+            syn::visit::visit_block(self, b);
+        }
+    }
+    let mut after = After(name, Vec::new());
+    after.visit_block(b);
+    let mut all = after.1.iter();
+    !after.1.is_empty()
+        && all.all(|stmts| {
+            let mut find = Find {
+                symbols,
+                signatures,
+                same: [(name.to_owned(), name.to_owned())].into(),
+                left: false,
+                followed: BTreeSet::new(),
+                handed: Vec::new(),
+            };
+            stmts.iter().for_each(|s| find.visit_stmt(s));
+            let mut handed = find.handed.into_iter();
+            !find.followed.is_empty() || handed.any(|(id, input, _)| sure.contains(&(id, input)))
+        })
+}
+
 /// Inputs that a function follows on every way through it, so that the
 /// original fails if they are null. In doubt an input is not among them.
 pub(super) fn surely(
@@ -210,139 +427,6 @@ pub(super) fn surely(
     symbols: &BTreeMap<String, u32>,
     signatures: &BTreeMap<u32, Vec<String>>,
 ) -> BTreeSet<(u32, String)> {
-    /// Whether something inside can leave what is around it.
-    struct Leaves(bool);
-    impl<'a> Visit<'a> for Leaves {
-        fn visit_expr_return(&mut self, _: &'a syn::ExprReturn) {
-            self.0 = true;
-        }
-        fn visit_expr_break(&mut self, _: &'a syn::ExprBreak) {
-            self.0 = true;
-        }
-    }
-    struct Find<'f> {
-        symbols: &'f BTreeMap<String, u32>,
-        signatures: &'f BTreeMap<u32, Vec<String>>,
-        /// Variables that still hold an input.
-        same: BTreeMap<String, String>,
-        /// Nothing from here on is certain to run.
-        left: bool,
-        followed: BTreeSet<String>,
-        /// Callee, its input, and the input here that it gets.
-        handed: Vec<(u32, String, String)>,
-    }
-    impl Find<'_> {
-        /// Skip what may not run.
-        fn maybe(&mut self, b: &Block) {
-            let mut leaves = Leaves(false);
-            leaves.visit_block(b);
-            self.left |= leaves.0;
-            for name in super::steps::assigned(b) {
-                self.same.remove(&name);
-            }
-        }
-        fn input(&self, e: &Expr) -> Option<String> {
-            let e = match bare(e) {
-                Expr::MethodCall(m)
-                    if (m.method == "wrapping_add" || m.method == "wrapping_sub")
-                        && m.args.first().is_some_and(|n| number(n).is_some()) =>
-                {
-                    &*m.receiver
-                }
-                e => e,
-            };
-            self.same.get(&path_name(e)?).cloned()
-        }
-    }
-    impl<'a> Visit<'a> for Find<'_> {
-        fn visit_expr_if(&mut self, i: &'a syn::ExprIf) {
-            self.visit_expr(&i.cond);
-            self.maybe(&i.then_branch);
-            if let Some((_, e)) = &i.else_branch {
-                self.maybe(&parse_quote!({ #e }));
-            }
-        }
-        fn visit_expr_while(&mut self, w: &'a syn::ExprWhile) {
-            self.maybe(&w.body);
-        }
-        fn visit_expr_loop(&mut self, l: &'a syn::ExprLoop) {
-            self.maybe(&l.body);
-        }
-        fn visit_expr_for_loop(&mut self, l: &'a syn::ExprForLoop) {
-            self.maybe(&l.body);
-        }
-        fn visit_expr_match(&mut self, m: &'a syn::ExprMatch) {
-            self.visit_expr(&m.expr);
-            for arm in &m.arms {
-                let e = &arm.body;
-                self.maybe(&parse_quote!({ #e }));
-            }
-        }
-        fn visit_expr_closure(&mut self, _: &'a syn::ExprClosure) {}
-        fn visit_expr_binary(&mut self, b: &'a syn::ExprBinary) {
-            self.visit_expr(&b.left);
-            if !matches!(b.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
-                self.visit_expr(&b.right);
-            }
-        }
-        fn visit_expr_return(&mut self, r: &'a syn::ExprReturn) {
-            syn::visit::visit_expr_return(self, r);
-            self.left = true;
-        }
-        fn visit_expr_break(&mut self, _: &'a syn::ExprBreak) {
-            self.left = true;
-        }
-        fn visit_local(&mut self, l: &'a syn::Local) {
-            syn::visit::visit_local(self, l);
-            let Pat::Ident(p) = &l.pat else { return };
-            let name = p.ident.to_string();
-            let from = l.init.as_ref().and_then(|i| path_name(&i.expr));
-            match from.and_then(|from| self.same.get(&from).cloned()) {
-                Some(input) => _ = self.same.insert(name, input),
-                None => _ = self.same.remove(&name),
-            }
-        }
-        fn visit_expr_assign(&mut self, a: &'a syn::ExprAssign) {
-            self.visit_expr(&a.right);
-            self.visit_expr(&a.left);
-            let gone: Vec<_> = match &*a.left {
-                Expr::Tuple(t) => t.elems.iter().filter_map(path_name).collect(),
-                e => path_name(e).into_iter().collect(),
-            };
-            for name in gone {
-                self.same.remove(&name);
-            }
-        }
-        fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
-            syn::visit::visit_expr_method_call(self, m);
-            if !self.left
-                && path_name(&m.receiver).as_deref() == Some("memory")
-                && (m.method == "read" || m.method == "write")
-            {
-                let input = m.args.first().and_then(|at| self.input(at));
-                self.followed.extend(input);
-            }
-        }
-        fn visit_expr_call(&mut self, c: &'a syn::ExprCall) {
-            syn::visit::visit_expr_call(self, c);
-            let Expr::Path(p) = &*c.func else { return };
-            let last = p.path.segments.last().map(|s| s.ident.to_string());
-            let id = last.and_then(|name| self.symbols.get(&name));
-            let Some((id, names)) = id.and_then(|id| Some((*id, self.signatures.get(id)?))) else {
-                return;
-            };
-            if self.left {
-                return;
-            }
-            let args = c.args.iter();
-            let args = args.filter(|a| path_name(a).as_deref() != Some("memory"));
-            for (name, a) in names.iter().zip(args) {
-                if let Some(input) = path_name(a).and_then(|a| self.same.get(&a)) {
-                    self.handed.push((id, name.clone(), input.clone()));
-                }
-            }
-        }
-    }
     let mut out = BTreeSet::new();
     let mut handed = Vec::new();
     for (&id, f) in functions {
@@ -605,15 +689,62 @@ impl Walk<'_> {
         Some(Some(p))
     }
 
+    /// Note that a variable leads to something behind the payload of a tag.
+    pub(super) fn tagged(
+        &mut self,
+        name: &str,
+        root: &str,
+        path: &Expr,
+        held: Option<&(String, String)>,
+        ty: &str,
+    ) {
+        let Some(held) = held.filter(|held| self.tables.closed.tagged.contains(*held)) else {
+            return;
+        };
+        // `tag.pear()?` only lends what it has.
+        struct Kinds<'k>(&'k BTreeMap<String, Vec<String>>, bool);
+        impl<'a> Visit<'a> for Kinds<'_> {
+            fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
+                let mut kinds = self.0.values().flatten();
+                self.1 |= kinds.any(|kind| m.method == super::variant(kind));
+                syn::visit::visit_expr_method_call(self, m);
+            }
+        }
+        let mut kinds = Kinds(self.tables.variants, false);
+        kinds.visit_expr(path);
+        let what = text(path).replace(' ', "");
+        let all = self.next.behind.entry(self.id).or_default();
+        all.insert((root.to_owned(), what, ty.to_owned(), kinds.1));
+        // A row can be empty instead.
+        if !self.known.many.contains(held) {
+            self.nullable.push((name.to_owned(), held.clone()));
+        }
+    }
+
+    /// Refuse to go on with an address from a tag that can be null.
+    pub(super) fn never_null(&mut self, block: &Block) {
+        for (name, (owner, field)) in std::mem::take(&mut self.nullable) {
+            let sure = &self.known.sure;
+            if !follows(block, &name, self.symbols, self.signatures, sure) {
+                self.fail(format!(
+                    "reads {owner}.{field} and can go on without following it, and a tag has no null there"
+                ));
+            }
+        }
+    }
+
     /// Refuse to write one of two objects that may be the same or one inside
-    /// the other, if a handle leads to one of them. What callees reach is among
-    /// the inputs and owners here.
+    /// the other, if a handle or the payload of a tag leads to one of them.
+    /// What callees reach is among the inputs and owners here.
     pub(super) fn apart(&mut self) {
         let known: &Known = self.known;
         let id = self.id;
-        let Some(links) = known.links.get(&id).filter(|links| !links.is_empty()) else {
+        let none = BTreeMap::new();
+        let links = known.links.get(&id).unwrap_or(&none);
+        let behind: Vec<_> = known.behind.get(&id).into_iter().flatten().collect();
+        if links.is_empty() && behind.is_empty() {
             return;
-        };
+        }
         let mut all: Vec<(&str, &str, bool)> = Vec::new();
         for (root, written) in known.roots.get(&id).into_iter().flatten() {
             let mut globals = self.tables.globals.iter();
@@ -627,7 +758,7 @@ impl Walk<'_> {
             all.push((&key.1, ty, known.written.contains(key)));
         }
         let inside: Vec<_> = (all.iter())
-            .map(|(_, ty, _)| self.tables.inside(&known.many, ty))
+            .map(|(_, ty, _)| self.tables.inside(&known.many, ty, true))
             .collect();
         let mut why = None;
         for (n, (a, ty, first)) in all.iter().enumerate() {
@@ -638,6 +769,41 @@ impl Walk<'_> {
                     let changed = if *first { a } else { b };
                     why.get_or_insert(format!(
                         "changes `{changed}`, and `{a}` ({ty}) and `{b}` ({other}) can be the same object"
+                    ));
+                }
+            }
+        }
+        // Without what payloads lead to, which is compared by itself.
+        let within = |ty: &str| self.tables.inside(&known.many, ty, false);
+        let own: Vec<_> = match behind.is_empty() {
+            true => Vec::new(),
+            false => all.iter().map(|(_, ty, _)| within(ty)).collect(),
+        };
+        let parts: Vec<_> = behind.iter().map(|(_, _, ty, _)| within(ty)).collect();
+        // Whether the function may write what is behind a payload.
+        let changes = |(root, _, _, fixed): &Behind| {
+            !fixed
+                && all
+                    .iter()
+                    .any(|(name, _, written)| name == root && *written)
+        };
+        for (n, one) in behind.iter().enumerate() {
+            let (root, what, ty, _) = *one;
+            for (m, (name, other, written)) in all.iter().enumerate() {
+                let overlap = parts[n].contains(*other) || own[m].contains(ty);
+                let changed = *written || name != root && changes(*one);
+                if overlap && changed {
+                    why.get_or_insert(format!(
+                        "follows `{what}` ({ty}) from a tag, and `{name}` ({other}) can be the same object, and one of them changes"
+                    ));
+                }
+            }
+            for (m, two) in behind.iter().enumerate().skip(n + 1) {
+                let (_, other, second, _) = *two;
+                let overlap = parts[n].contains(second) || parts[m].contains(ty);
+                if overlap && (changes(*one) || changes(*two)) {
+                    why.get_or_insert(format!(
+                        "follows `{what}` ({ty}) and `{other}` ({second}) from a tag, which can be the same object, and one of them can change"
                     ));
                 }
             }
@@ -974,6 +1140,16 @@ impl Walk<'_> {
             let p = p.or_else(|| objects.get(root));
             let root = p.map_or(root, |p| &p.root).clone();
             self.relink(&root, &(owner.clone(), field.clone()));
+        }
+        for (root, what, ty, fixed) in known.behind.get(&id).into_iter().flatten() {
+            let p = own.get(root).and_then(Option::as_ref);
+            let root = match p.or_else(|| objects.get(root)) {
+                Some(p) => p.root.clone(),
+                None if self.is_owner(root) => root.clone(),
+                None => super::LENT.to_owned(),
+            };
+            let all = self.next.behind.entry(self.id).or_default();
+            all.insert((root, what.clone(), ty.clone(), *fixed));
         }
         args
     }

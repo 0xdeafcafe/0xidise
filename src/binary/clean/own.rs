@@ -256,6 +256,8 @@ pub(super) struct Known {
     pub links: BTreeMap<u32, BTreeMap<String, Link>>,
     /// Handles that a function changes, by what they start at.
     relinks: BTreeMap<u32, BTreeSet<links::Changed>>,
+    /// What each function reads from behind the payload of a tag.
+    behind: BTreeMap<u32, BTreeSet<links::Behind>>,
     /// Inputs without a type that a function follows.
     based: BTreeSet<(u32, String)>,
     /// Inputs that some caller gives a handle which can be null, with the type
@@ -427,6 +429,8 @@ pub(super) struct Walk<'a> {
     answers: Vec<Seen>,
     /// Every handle that this function could follow, by its parameter.
     links: BTreeMap<String, Link>,
+    /// Variables with an address from a tag, which has no null, and the field.
+    nullable: Vec<(String, (String, String))>,
     /// Variables that nothing may read once their handle is followed.
     loose: BTreeSet<String>,
     /// Variables that step through a row.
@@ -572,6 +576,7 @@ impl<'a> Walk<'a> {
             several: false,
             answers: Vec::new(),
             links: BTreeMap::new(),
+            nullable: Vec::new(),
             loose: BTreeSet::new(),
             stepping: BTreeSet::new(),
             relinked: BTreeSet::new(),
@@ -652,6 +657,7 @@ impl<'a> Walk<'a> {
         let stmts = self.block(block, true);
         let answer = self.answer();
         self.next.answers.insert(self.id, answer);
+        self.never_null(block);
         self.apart();
         let mut block: Block = parse_quote!({ #(#stmts)* });
         links::prune(&mut block, &self.loose);
@@ -1899,6 +1905,7 @@ impl<'a> Walk<'a> {
                     }
                     if let Some(ty) = place.pointee {
                         self.next.followed.extend(place.held.clone());
+                        self.tagged(name, &place.root, &place.path, place.held.as_ref(), &ty);
                         let held = place.held.as_ref();
                         let many = held.is_some_and(|h| self.known.many.contains(h));
                         let to = if many { To::Many(ty) } else { self.lead(ty) };
