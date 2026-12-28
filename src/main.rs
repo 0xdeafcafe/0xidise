@@ -1118,17 +1118,24 @@ fn clean() -> Result<(), String> {
         Ok(())
     });
     // The path of a function in a workspace has its crate already.
-    let base = if crates && result.is_ok() { "" } else { "src/" };
+    let base = if crates { "" } else { "src/" };
+    let result = result
+        .and_then(|()| write_clean_sources(out, &export, binding.as_ref(), crates, all, base));
     write_clean_reports(&export, base, all, result, |name, text| {
         write_clean_file(&out.join(name), text)
     })?;
-    match write_clean_sources(out, &export, binding.as_ref(), crates, all, base) {
-        Err(why) if binding.is_none() => match write_clean_file(&out.join("lifted-all.txt"), "") {
-            Ok(()) => Err(why),
-            Err(report) => Err(format!("{why}\n{report}")),
-        },
-        written => written,
+    println!(
+        "{} functions, {} refused functions, {} refused types",
+        export.functions.len(),
+        export.refused.len(),
+        export.refused_types.len()
+    );
+    if all {
+        let missing = export.lifted.iter().filter(|f| f.file.is_empty()).count();
+        let lifted = export.lifted.len() - missing;
+        println!("{lifted} written with their lifted body, {missing} have none");
     }
+    Ok(())
 }
 
 fn write_clean_file(path: &Path, text: &str) -> Result<(), String> {
@@ -1145,35 +1152,62 @@ fn write_clean_reports(
     result: Result<(), String>,
     mut write: impl FnMut(&str, &str) -> Result<(), String>,
 ) -> Result<(), String> {
+    let lifted_all = export
+        .extra
+        .iter()
+        .find(|(path, _)| path == "lifted-all.txt");
+    if result.is_err()
+        && lifted_all.is_none()
+        && export.functions.is_empty()
+        && export.lifted.is_empty()
+        && export.refused.is_empty()
+        && export.refused_types.is_empty()
+    {
+        return result;
+    }
+
     let (head, state) = if all { ("\tstate", "\tclean") } else { ("", "") };
     let mut index = format!("entry\tname\tsignature\tfile{head}\n");
-    for f in export.lifted.iter().filter(|f| !f.file.is_empty()) {
-        index.push_str(&format!(
-            "{:08x}\t{}\t{}\t{base}{}\tlifted\n",
-            f.entry, f.name, f.signature, f.file
-        ));
-    }
-    for f in &export.functions {
-        index.push_str(&format!(
-            "{:08x}\t{}\t{}\t{base}{}{state}\n",
-            f.entry, f.name, f.signature, f.file
-        ));
+    let mut reasons = std::borrow::Cow::Borrowed(&export.refused);
+    let lifted = export.lifted.iter().filter(|f| !f.file.is_empty());
+    if let Err(why) = &result {
+        let why = why.replace(['\n', '\r', '\t'], " ");
+        let entries = export.functions.iter().map(|f| f.entry);
+        let incomplete = format!("export incomplete: {why}");
+        let reasons = reasons.to_mut();
+        for id in lifted.map(|f| f.entry).chain(entries) {
+            reasons
+                .entry(id)
+                .and_modify(|reason| reason.push_str(&format!(". {incomplete}")))
+                .or_insert_with(|| incomplete.clone());
+        }
+    } else {
+        for f in lifted {
+            index.push_str(&format!(
+                "{:08x}\t{}\t{}\t{base}{}\tlifted\n",
+                f.entry, f.name, f.signature, f.file
+            ));
+        }
+        for f in &export.functions {
+            index.push_str(&format!(
+                "{:08x}\t{}\t{}\t{base}{}{state}\n",
+                f.entry, f.name, f.signature, f.file
+            ));
+        }
     }
     let mut refused = String::from("entry\treason\n");
-    for (id, why) in &export.refused {
+    for (id, why) in reasons.as_ref() {
         refused.push_str(&format!("{id:08x}\t{why}\n"));
     }
     for (name, why) in &export.refused_types {
         refused.push_str(&format!("\ttype {name}: {why}\n"));
     }
-    let lifted = export
-        .extra
-        .iter()
-        .find(|(path, _)| path == "lifted-all.txt");
     let refused = write("refused.tsv", &refused);
     let index = write("index.tsv", &index);
     let failed = result.is_err() || refused.is_err() || index.is_err();
-    let lifted = lifted.map(|(_, text)| text.as_str()).or(failed.then_some(""));
+    let lifted = lifted_all
+        .map(|(_, text)| text.as_str())
+        .or(failed.then_some(""));
     let lifted = lifted.map_or(Ok(()), |text| write("lifted-all.txt", text));
     let reports = refused.and(index).and(lifted);
     match (result, reports) {
@@ -1222,21 +1256,32 @@ mod clean_report_tests {
 
         assert_eq!(result.unwrap_err(), "bad workspace");
         assert_eq!(
-            files["index.tsv"],
-            "entry\tname\tsignature\tfile\tstate\n00000001\tweigh\tfn weigh()\tsrc/oven/weigh.rs\tclean\n"
-        );
-        assert_eq!(
             files["refused.tsv"],
-            "entry\treason\n00000002\tneeds refused declaration Flue\n\ttype Flue: unclosed bracket\n"
+            "entry\treason\n00000001\texport incomplete: bad workspace\n00000002\tneeds refused declaration Flue\n\ttype Flue: unclosed bracket\n"
         );
         assert_eq!(files["lifted-all.txt"], "fn lifted_weigh() {}\n");
+    }
+
+    #[test]
+    fn an_error_before_conversion_leaves_existing_reports_alone() {
+        let result = write_clean_reports(
+            &Export::default(),
+            "src/",
+            false,
+            Err("invalid image".into()),
+            |name, _| panic!("overwrote {name}"),
+        );
+        assert_eq!(result.unwrap_err(), "invalid image");
     }
 
     #[test]
     fn a_report_write_error_still_leaves_the_other_reports() {
         let mut files = BTreeMap::new();
         let result = write_clean_reports(
-            &Export::default(),
+            &Export {
+                extra: vec![("lifted-all.txt".into(), String::new())],
+                ..Export::default()
+            },
             "src/",
             false,
             Err("bad workspace".into()),
@@ -1361,7 +1406,6 @@ fn write_clean_sources(
         .collect::<BTreeSet<_>>();
     if sources.is_empty() {
         // Without a file rustfmt waits for one on its input.
-        println!("0 functions, {} refused", export.refused.len());
         return Ok(());
     }
     let rustfmt = |files: &[&std::path::PathBuf]| {
@@ -1387,16 +1431,6 @@ fn write_clean_sources(
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         write(&path, &oxidise::binary::clean::layout::space(&text))?;
-    }
-    println!(
-        "{} functions, {} refused",
-        export.functions.len(),
-        export.refused.len()
-    );
-    if all {
-        let missing = export.lifted.iter().filter(|f| f.file.is_empty()).count();
-        let lifted = export.lifted.len() - missing;
-        println!("{lifted} written with their lifted body, {missing} have none");
     }
     Ok(())
 }

@@ -1418,32 +1418,40 @@ fn run(
     }
 
     // Nothing here needs a frame, so the bodies link as plain functions.
-    let graph = loop {
-        let mut functions = done.clone();
-        let mut resolve = |id| Ok(functions.remove(&id).map(|f| (f, None)));
-        let mut linker = ir::Linker::default();
-        let linked = if binding.is_some() {
+    let graph = if survey.is_some() {
+        loop {
+            let mut functions = done.clone();
+            let mut linker = ir::Linker::default();
             linker.keep_nesting();
-            linker.link_from(done.keys().copied(), &mut resolve)
-        } else {
-            linker.link_named(done.keys().copied(), &mut resolve)
-        };
-        match linked {
-            Ok(graph) => break graph,
-            Err((id, e)) => {
-                let why = format!("link at {id:#x}: {e}");
-                if survey.is_none() && done.remove(&id).is_some() {
-                    faces.remove(&id);
-                    export.outside.remove(&id);
-                    export.refused.insert(id, why);
-                    continue;
+            let linked = linker.link_from(done.keys().copied(), |id| {
+                Ok(functions.remove(&id).map(|f| (f, None)))
+            });
+            match linked {
+                Ok(graph) => break graph,
+                Err((id, error)) => {
+                    let why = format!("link at {id:#x}: {error}");
+                    if export.refused.insert(id, why.clone()).is_some() {
+                        return Err(why);
+                    }
+                    done.insert(id, stand_in(&batch.functions[&id]));
                 }
-                if survey.is_none() || export.refused.insert(id, why.clone()).is_some() {
-                    return Err(why);
-                }
-                done.insert(id, stand_in(&batch.functions[&id]));
             }
         }
+    } else {
+        let mut linker = ir::Linker::default();
+        if binding.is_some() {
+            linker.keep_nesting();
+        }
+        let (graph, refused) = linker
+            .link_clean(&done, binding.is_none())
+            .map_err(|(id, error)| format!("link at {id:#x}: {error}"))?;
+        for (id, why) in refused {
+            done.remove(&id);
+            faces.remove(&id);
+            export.outside.remove(&id);
+            export.refused.insert(id, why);
+        }
+        graph
     };
     for (&id, f) in &graph.functions {
         if f.source.contains(&format!("{:#x}", methods::CLOBBERED)) {

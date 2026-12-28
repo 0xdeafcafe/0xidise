@@ -475,8 +475,7 @@ pub(super) fn group(
         let mut block = f.block.clone();
         let to = emit::call_by_name(&mut block, &symbols, homes);
         let mut plain = block.clone();
-        let mut lost = None;
-        binding.callbacks.fill(&mut plain, &mut |c, id| {
+        let filled = binding.callbacks.try_fill(&mut plain, |c, id| {
             let given = |name: &str, ty: &str, word: &str| emit.given(id, name, ty, word);
             let call = |args: &[String]| match &placed {
                 Some(placed) => {
@@ -484,12 +483,9 @@ pub(super) fn group(
                 }
                 None => format!("{}({})", homes[&id].1, args.join(", ")),
             };
-            callbacks::closure(c, &raw[&id], &good[&id], given, call).unwrap_or_else(|why| {
-                lost.get_or_insert(why);
-                syn::parse_quote!(())
-            })
+            callbacks::closure(c, &raw[&id], &good[&id], given, call)
         });
-        if let Some(why) = lost {
+        if let Err(why) = filled {
             export.refused.insert(id, why);
             continue;
         }
@@ -555,10 +551,7 @@ pub(super) fn group(
         let report = binding.unnamed.original(&report);
         export.extra.push(("states.tsv".into(), report));
     }
-    // `layout.tsv` says where the functions are.
-    let layout = emit.layout();
-    let layout = tree.map_or_else(|| layout.clone(), |t| t.rename(&layout));
-    export.extra.push(("types-layout.tsv".into(), layout));
+    let layout_at = export.extra.len();
     refuse_callers(&mut functions, &links, &mut export.refused);
     export.functions.retain(|f| functions.contains_key(&f.entry));
     let mut declarations = owners.clone();
@@ -598,18 +591,12 @@ pub(super) fn group(
         export
             .extra
             .push(("unnamed.tsv".into(), tree::unnamed(&good, homes)));
-    } else {
-        let tree = tree::Tree::default();
-        declarations.items(&tree, &mut export.refused_types)?;
-        functions.retain(|id, source| {
-            let Some(why) = tree::function_error(source, "", &tree, &export.refused_types) else {
-                return true;
-            };
-            export.refused.insert(*id, why);
-            false
-        });
-        refuse_callers(&mut functions, &links, &mut export.refused);
     }
+    let layout = emit.layout(&export.refused_types);
+    let layout = match tree {
+        Some(tree) => tree.rename(&layout),
+        None => layout,
+    };
     export
         .functions
         .retain(|f| functions.contains_key(&f.entry));

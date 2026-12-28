@@ -580,9 +580,16 @@ impl Closed {
     }
 
     /// Lets a made-up holder borrow from the made-up list.
-    pub(super) fn lend(&self, ty: &str, name: &str) -> String {
-        let l = self.loans.values().next();
-        match l.filter(|_| self.holders.contains(ty)) {
+    pub(super) fn lend(&self, ty: &str, name: &str, available: impl Fn(&str) -> bool) -> String {
+        if !self.holders.contains(ty) {
+            return String::new();
+        }
+        let loan = self
+            .loans
+            .iter()
+            .find_map(|((owner, _), loan)| (owner == ty).then_some(loan))
+            .or_else(|| self.loans.values().next());
+        match loan.filter(|l| available(&l.lender)) {
             Some(l) => format!("{name}.lend(r, &w.{});", super::own::snake(&l.lender)),
             None => String::new(),
         }

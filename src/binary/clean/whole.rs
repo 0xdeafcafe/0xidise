@@ -541,10 +541,15 @@ pub(super) fn write(
             ..Lifted::default()
         };
         let Some(mut f) = bodies.remove(&id) else {
+            export.refused.entry(id).or_insert_with(|| why.clone());
             export.lifted.push(out);
             continue;
         };
-        if export.refused_types.contains_key(&place.owner) {
+        if let Some(reason) = export.refused_types.get(&place.owner) {
+            let why =
+                format!("{why}. Cannot place the lifted body on refused type {owner}: {reason}");
+            export.refused.insert(id, why.clone());
+            out.why = why;
             export.lifted.push(out);
             continue;
         }
@@ -924,6 +929,47 @@ Hen\tage\t0\t4\tu32\t\tt
                 "00000004\tfarm\tsrc/farm/barn.rs\tBarn\tclose\tlifted",
                 "00000009\tgrounds\t\t\tgone\tmissing",
             ]
+        );
+    }
+
+    #[test]
+    fn a_refused_owner_explains_why_its_lifted_body_is_missing() {
+        let mut binding = binding();
+        binding.all = true;
+        let table = Table::from_tsv(SYMBOLS).unwrap();
+        let mut export = Export::default();
+        export
+            .refused_types
+            .insert("Barn".into(), "unclosed bracket".into());
+        let wanted = [
+            (1, "needs clean work".into()),
+            (3, "needs clean work".into()),
+        ]
+        .into();
+        let homes = [
+            (1, ("yard".into(), "open".into())),
+            (3, ("yard".into(), "sweep".into())),
+        ]
+        .into();
+        let bodies = [
+            (1, lifted("pub fn sub_1() -> u32 { 1 }")),
+            (3, lifted("pub fn sub_3() -> u32 { 3 }")),
+        ]
+        .into();
+        write(&mut export, &binding, Some(&table), &wanted, &homes, bodies).unwrap();
+
+        let [open, sweep] = &export.lifted[..] else {
+            panic!("expected both entries")
+        };
+        assert!(open.file.is_empty());
+        assert_eq!(open.why, export.refused[&1]);
+        assert!(open.why.contains("refused type Barn: unclosed bracket"));
+        assert!(!sweep.file.is_empty());
+        assert!(
+            export
+                .extra
+                .iter()
+                .all(|(_, source)| !source.contains("struct Barn"))
         );
     }
 

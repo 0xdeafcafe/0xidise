@@ -156,25 +156,14 @@ impl Declarations {
         tree: &Tree,
         refused: &mut BTreeMap<String, String>,
     ) -> Result<Vec<syn::Item>, String> {
-        let renamed = tree
-            .types
-            .values()
-            .any(|(name, _)| syn::parse_str::<syn::Ident>(name).is_err());
         let source = self.source();
-        if let Ok(file) = syn::parse_file(&source)
-            && !renamed
-        {
+        if let Ok(file) = syn::parse_file(&source) {
             return Ok(file.items);
         }
 
         let mut items = Vec::new();
         for (name, source) in &self.0 {
-            let parsed = syn::parse_file(source).and_then(|file| {
-                if renamed {
-                    syn::parse_file(&tree.rename(source))?;
-                }
-                Ok(file)
-            });
+            let parsed = syn::parse_file(source);
             match parsed {
                 Ok(file) => items.push((name.clone(), file.items)),
                 Err(error) if name.is_empty() => return Err(format!("the owners: {error}")),
@@ -240,7 +229,7 @@ pub(super) fn refused_name<'a>(
 }
 
 /// Validate a finished function with the declarations it can still name.
-pub(super) fn function_error(
+fn function_error(
     source: &str,
     owner: &str,
     tree: &Tree,
@@ -1062,15 +1051,17 @@ impl Placement<'_> {
         links: &BTreeMap<u32, BTreeSet<u32>>,
     ) -> Result<Vec<(String, String)>, String> {
         let items = owners.items(self.tree, types)?;
-        functions.retain(|id, source| {
-            let owner = &self.placed[id].place.owner;
-            let Some(why) = function_error(source, owner, self.tree, types) else {
-                return true;
-            };
-            refused.insert(*id, why);
-            false
-        });
-        super::group::refuse_callers(functions, links, refused);
+        if !types.is_empty() {
+            functions.retain(|id, source| {
+                let owner = &self.placed[id].place.owner;
+                let Some(why) = function_error(source, owner, self.tree, types) else {
+                    return true;
+                };
+                refused.insert(*id, why);
+                false
+            });
+            super::group::refuse_callers(functions, links, refused);
+        }
         let mut files = BTreeMap::<String, String>::new();
         let mut homes = BTreeMap::<String, String>::new();
         let by_type: BTreeMap<&str, &str> = (self.placed.values())

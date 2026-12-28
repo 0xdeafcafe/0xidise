@@ -629,10 +629,13 @@ impl Emit<'_> {
     /// `types-layout.tsv`: where the original keeps each written field, one row for each. A row
     /// without a field has the size of the whole type. Those of a type with
     /// globals have their addresses.
-    pub fn layout(&self) -> String {
+    pub fn layout(&self, refused: &BTreeMap<String, String>) -> String {
         let mut out = String::from("type\tfield\toffset\tsize\n");
         for ty in self.types() {
-            if self.interface(&ty).is_some() || self.tables.variants.contains_key(&ty) {
+            if refused.contains_key(&ty)
+                || self.interface(&ty).is_some()
+                || self.tables.variants.contains_key(&ty)
+            {
                 continue;
             }
             if self.tables.globals.iter().all(|g| g.owner != ty) {
@@ -1108,7 +1111,8 @@ impl Emit<'_> {
             _ = writeln!(out, "_ = at; }} }}");
         }
         _ = writeln!(out, "struct World {{");
-        let roots: Vec<_> = self.roots().into_iter().filter(|ty| kept(ty)).collect();
+        let roots: BTreeSet<_> = self.roots().into_iter().filter(|ty| kept(ty)).collect();
+        let available = |ty: &str| roots.contains(ty);
         for o in &roots {
             _ = writeln!(out, "{}: {},", snake(&o), closed.with_life(&o, "'static"));
         }
@@ -1121,18 +1125,18 @@ impl Emit<'_> {
         }
         _ = writeln!(out, "}};");
         for o in &roots {
-            out.push_str(&closed.lend(&o, &format!("w.{}", snake(&o))));
+            out.push_str(&closed.lend(o, &format!("w.{}", snake(o)), available));
         }
         _ = writeln!(out, " w }}\nfn store(&self, m: &mut Mem) {{");
         // What is borrowed has its address before what borrows it.
         let (last, first): (Vec<_>, Vec<_>) =
-            roots.into_iter().partition(|o| closed.holders.contains(o));
+            roots.iter().partition(|o| closed.holders.contains(*o));
         for o in first.into_iter().chain(last) {
             _ = writeln!(out, "self.{}.store(m, 0);", snake(&o));
         }
         _ = writeln!(out, "}} }}");
         for (id, f) in group {
-            self.case(out, &names[id], *id, &raw[id], f);
+            self.case(out, &names[id], *id, &raw[id], f, available);
         }
         _ = writeln!(
             out,
@@ -1218,7 +1222,15 @@ impl Emit<'_> {
         out
     }
 
-    fn case(&self, out: &mut String, name: &str, id: u32, raw: &syn::ItemFn, f: &Owned) {
+    fn case(
+        &self,
+        out: &mut String,
+        name: &str,
+        id: u32,
+        raw: &syn::ItemFn,
+        f: &Owned,
+        available: impl Fn(&str) -> bool,
+    ) {
         _ = writeln!(
             out,
             "fn case_{id:08x}(r: &mut Rng, a: &mut Mem, b: &mut Mem) -> Verdict {{\nlet strict = r.below(2) == 0;\nlet mut w = World::random(r); w.store(a);"
@@ -1270,7 +1282,7 @@ impl Emit<'_> {
                 _ = writeln!(
                     out,
                     "let mut {name} = {inner}::random(r); {} let {raw_name} = a.take({inner}::SIZE); {name}.store(a, {raw_name});",
-                    self.tables.closed.lend(inner, name)
+                    self.tables.closed.lend(inner, name, &available)
                 );
                 // The original takes the object that this one owns.
                 let given = raw_name.trim_start_matches("raw_").to_owned();
@@ -1733,6 +1745,76 @@ Door\t16\tlamp\t0\tLamp
     }
 
     #[test]
+    fn replay_omits_lending_after_a_type_is_refused() {
+        let binding = Binding {
+            globals: super::super::bind::globals(
+                "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n\
+                 00020000\t4\tRack\trows\tarray\t4\t1\tu32\t\n\
+                 00020010\t4\tLatch\tindex\tscalar\t\t\tu32\t\n",
+            )
+            .unwrap(),
+            ..Binding::default()
+        };
+        let mut closed = Closed::from_tsv(
+            "owner\tfield\tkind\ttable\tvariant\tslot\tentry\nLatch\tkind\tLatchKind\t1\tOpen\t0\t1\n",
+            "owner\tfield\tlender\tlist\tpart\tindex\nLatch\tborrowed\tRack\trows\tpart\tindex\n",
+            "",
+            &mut Default::default(),
+        ).unwrap();
+        closed.hold(&binding.owners, &binding.globals);
+        let tables = group::tables(&binding, &closed, None).unwrap();
+        let mut known = Known::default();
+        known
+            .roots
+            .insert(1, [("rack".into(), false), ("latch".into(), false)].into());
+        let emit = Emit {
+            tables: &tables,
+            known: &known,
+            shared: None,
+            handles: None,
+            flags: None,
+            placed: None,
+            options: None,
+            states: None,
+            names: None,
+        };
+        let names = [(1, "read".into())].into();
+        let raw = [(
+            1,
+            syn::parse_quote!(
+                fn lifted_read(arg_1: u32) {}
+            ),
+        )]
+        .into();
+        let functions = [(
+            1,
+            super::super::own::example("fn read(local: &Latch) {}", &[]),
+        )]
+        .into();
+
+        let complete = emit.replay(&names, &raw, &functions, &BTreeMap::new());
+        assert!(complete.contains("rack: Rack"));
+        assert!(complete.contains("w.latch.lend(r, &w.rack)"));
+        assert!(complete.contains("local.lend(r, &w.rack)"));
+
+        let mut owners = emit.owners(false);
+        owners.push("Rack", "pub struct Rack { rows: [u32; }");
+        let mut refused = BTreeMap::new();
+        owners.items(&Default::default(), &mut refused).unwrap();
+        assert!(refused.contains_key("Rack"));
+        let replay = emit.replay(&names, &raw, &functions, &refused);
+
+        syn::parse_file(&replay).unwrap();
+        assert!(!replay.contains("rack: Rack"));
+        assert!(!replay.contains("&w.rack"));
+        assert!(!replay.contains("fn lend(&mut self, r: &mut Rng, from: &Rack)"));
+        assert!(replay.contains("fn case_00000001"));
+        let layout = emit.layout(&refused);
+        assert!(layout.contains("Latch\tindex"));
+        assert!(!layout.contains("Rack\t"));
+    }
+
+    #[test]
     fn a_struct_has_only_the_fields_that_say_something() {
         // The door is the only one with an unnamed field.
         let names = names("door.oxf0x = 1; hall.front");
@@ -1757,7 +1839,7 @@ Door\t16\tlamp\t0\tLamp
             assert!(out.contains("impl Layout for Door { const SIZE: u32 = 16;"), "{out}");
             assert!(out.contains("self.state.store(m, at + 8);"), "{out}");
             assert!(out.contains("self.unknown_1.store(m, at + 12);"), "{out}");
-            let out = names.settle(&emit.layout());
+            let out = names.settle(&emit.layout(&BTreeMap::new()));
             let want = "type\tfield\toffset\tsize\nDoor\t\t0\t16\nDoor\tmethods\t0\t4\nDoor\tstate\t8\t4\nDoor\tunknown_1\t12\t4\n";
             assert!(out.starts_with(want), "{out}");
         });
