@@ -406,7 +406,9 @@ impl Emit<'_> {
             _ = writeln!(out, "pub struct {} {{", closed.with_life(&ty, LENT));
             for f in fields {
                 let rust = closed.with_life(&f.rust, LENT);
-                _ = writeln!(out, "pub {}: {rust},", ident(&f.name));
+                // Bytes with no known use are not for other crates.
+                let open = if f.pad { "pub(crate)" } else { "pub" };
+                _ = writeln!(out, "{open} {}: {rust},", ident(&f.name));
             }
             out.push_str("}\n\n");
         }
