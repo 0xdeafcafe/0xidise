@@ -1800,6 +1800,7 @@ impl<'a> Walk<'a> {
             return vec![parse_quote!(let #x = #call;)];
         }
         let answer = self.known.answers.get(&id).cloned().unwrap_or_default();
+        let mut borrowed_from = None;
         let (pointer, nullable) = match answer {
             Answer::Index {
                 owner,
@@ -1818,6 +1819,20 @@ impl<'a> Walk<'a> {
                 (pointer, nullable)
             }
             Answer::Object { ty, nullable, root } => {
+                if root != LENT && let Expr::Call(call) = call {
+                    // Hidden owners come first in the bound call, followed
+                    // by the original inputs in their signature order.
+                    let owners = self.known.roots.get(&id);
+                    let input = owners
+                        .and_then(|owners| owners.keys().position(|name| *name == root))
+                        .or_else(|| {
+                            let n = self.signatures[&id].iter().position(|name| *name == root)?;
+                            Some(owners.map_or(0, BTreeMap::len) + n)
+                        });
+                    borrowed_from = input
+                        .and_then(|n| call.args.iter().nth(n))
+                        .and_then(|arg| self.borrowed_place(arg));
+                }
                 let pointer = Pointer {
                     to: self.lead(ty.clone()),
                     path: parse_quote!(#x),
@@ -1839,6 +1854,7 @@ impl<'a> Walk<'a> {
             Answer::Word => return vec![parse_quote!(let #x = #call;)],
         };
         let var = self.vars.entry(name.into()).or_default();
+        var.borrowed_from = borrowed_from;
         if !nullable {
             var.pointer = Some(pointer);
             return vec![parse_quote!(let #x = #call;)];

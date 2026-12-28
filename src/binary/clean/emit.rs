@@ -401,19 +401,23 @@ impl Emit<'_> {
                 return Vec::new();
             }
             let guards = quote::format_ident!("__oxidise_local_{at}");
+            let base = quote::format_ident!("__oxidise_base_{at}");
             let kind = Kind::Owner(ty.into());
             let records = self.local_addresses(
                 &kind,
                 &parse_quote!(#name),
-                &parse_quote!(#at),
+                &parse_quote!(#base),
                 &guards,
                 references,
             );
             if records.is_empty() {
                 return records;
             }
-            let start: Stmt = parse_quote!(let mut #guards = Vec::new(););
-            std::iter::once(start).chain(records).collect()
+            let start: [Stmt; 2] = [
+                parse_quote!(let #base = crate::virtual_arguments::frame_address(#at);),
+                parse_quote!(let mut #guards = Vec::new();),
+            ];
+            start.into_iter().chain(records).collect()
         });
     }
 

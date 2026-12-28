@@ -410,7 +410,7 @@ pub(super) fn group(
     let groups = tidy::groups(&mut good, &emit.groups());
     good.values_mut().for_each(|f| closed.name(&mut f.block));
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
-    polish::settle(&mut good, &symbols);
+    let local_aliases = polish::settle(&mut good, &symbols);
     peek("polish", &good);
     let mut spoken = spoken(binding, &tables, around, &raw, &good);
     wide::settle(
@@ -543,6 +543,13 @@ pub(super) fn group(
         closed.note(&mut block);
         emit::instrument(id, &mut block);
         emit.replay_locals(&mut block, &reference_arguments);
+        if !reference_arguments.is_empty() && let Some(addresses) = local_aliases.get(&id) {
+            let pairs = addresses.iter().map(|(from, to)| quote::quote!((#from, #to)));
+            let scope = syn::parse_quote! {
+                let __oxidise_frame = crate::virtual_arguments::alias_frame(&[#(#pairs),*]);
+            };
+            block.stmts.insert(0, scope);
+        }
         let uses: String = to
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
