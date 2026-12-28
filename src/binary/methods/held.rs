@@ -629,7 +629,8 @@ mod tests {
         let first = inputs.len() + count(&ops);
         let mut arguments: Vec<_> = (0..8).map(slot).collect();
         arguments[STACK] = slot(top + 1);
-        arguments.extend([0u32.into(), cleanup.into(), 0u32.into(), 0u32.into()]);
+        let hidden: [crate::ir::Value; 4] = [0u32.into(), cleanup.into(), 0u32.into(), 0u32.into()];
+        arguments.extend(hidden);
         let exit = Exit::CallMany {
             target: slot(target),
             arguments,
