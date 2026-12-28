@@ -1928,7 +1928,7 @@ Door\t16\tlamp\t0\tLamp
                 "pub fn exchange(serial: u64, tag: u32) -> u64"
             );
             let mut out = String::new();
-            emit.case(&mut out, "exchange", 1, &raw, &f);
+            emit.case(&mut out, "exchange", 1, &raw, &f, false);
             syn::parse_file(&out).unwrap();
             for want in [
                 "lifted::lifted_exchange(raw_arg_1, raw_arg_2, raw_arg_3)",

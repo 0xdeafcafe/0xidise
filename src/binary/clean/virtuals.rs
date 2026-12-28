@@ -368,6 +368,7 @@ mod tests {
             results: &BTreeMap::new(),
             locals,
             extra: &extra.iter().copied().collect(),
+            edx_eax: &BTreeSet::new(),
         };
         let closed = Closed::default();
         group::group(binding, &closed, &sources, &around).unwrap()
