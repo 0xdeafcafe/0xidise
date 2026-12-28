@@ -204,7 +204,7 @@ fn wrap(
     owner: &str,
     inputs: &BTreeMap<String, Input>,
     why: &str,
-    memory: &str,
+    renames: &Tree,
 ) -> (String, String) {
     let body = text(&f.block);
     let changes = |word: &&str| {
@@ -230,6 +230,7 @@ fn wrap(
         }
         let mutable = if p.mutability.is_some() { "mut " } else { "" };
         let Some(input) = inputs.get(&lifted) else {
+            let ty = renames.rename(&ty);
             list.push(format!("{mutable}{lifted}: {ty}"));
             continue;
         };
@@ -251,12 +252,14 @@ fn wrap(
         _ = write!(first, "let {access} = memory; ");
     }
     let last = if used { "memory" } else { "_memory" };
+    let memory = renames.rename("Memory");
     let last = format!("{last}: &mut dyn {memory}");
     let all: Vec<_> = receiver.into_iter().chain(list).chain([last]).collect();
     let arrow = match &f.sig.output {
         syn::ReturnType::Default => String::new(),
         syn::ReturnType::Type(_, ty) => {
-            format!(" -> {}", text(ty).replace(' ', "").replace(',', ", "))
+            let ty = renames.rename(&text(ty));
+            format!(" -> {}", ty.replace(' ', "").replace(',', ", "))
         }
     };
     let signature = format!("fn {name}({}){arrow}", all.join(", "));
@@ -297,7 +300,7 @@ fn call_itself(f: &mut syn::ItemFn, id: u32, path: &str) {
     calls.visit_block_mut(&mut f.block);
 }
 
-/// The file that declares the memory. `used` has all words of the bodies.
+/// The file that declares the memory. `used` has words from the lifted signatures and bodies.
 fn guest(used: &BTreeSet<String>) -> Result<Vec<Item>, String> {
     let parse = |source: &str| syn::parse_file(source).map_err(|e| format!("{GUEST}: {e}"));
     let mut items = parse(DECLARED)?.items;
@@ -529,7 +532,14 @@ pub(super) fn write(
 
     let mut used = BTreeSet::new();
     for f in bodies.values() {
-        used.extend(words(&text(&f.block)).into_iter().map(str::to_owned));
+        let signature = text(&f.sig);
+        let body = text(&f.block);
+        used.extend(
+            words(&signature)
+                .into_iter()
+                .chain(words(&body))
+                .map(str::to_owned),
+        );
     }
     let guest = guest(&used)?;
     // A type of the program keeps its name.
@@ -552,7 +562,6 @@ pub(super) fn write(
         }
         provided.insert(new);
     }
-    let memory = renames.rename("Memory");
     for item in guest {
         let item: Item =
             syn::parse_str(&renames.rename(&text(&item))).map_err(|e| format!("{GUEST}: {e}"))?;
@@ -717,7 +726,7 @@ pub(super) fn write(
             inputs.insert(lifted.clone(), Input { name, of, ty });
         }
 
-        let (signature, source) = wrap(&f, &out.name, &owner, &inputs, why, &memory);
+        let (signature, source) = wrap(&f, &out.name, &owner, &inputs, why, &renames);
         let function = match syn::parse_str(&source) {
             Ok(function) => function,
             Err(error) => {
@@ -728,9 +737,12 @@ pub(super) fn write(
                 continue;
             }
         };
-        files.need(file, &memory);
         let body = text(&f.block);
-        for name in words(&body).into_iter().filter(|w| provided.contains(*w)) {
+        for name in words(&signature)
+            .into_iter()
+            .chain(words(&body))
+            .filter(|w| provided.contains(*w))
+        {
             files.need(file, name);
         }
         let blocks = files.added.entry(file.clone()).or_default();
@@ -891,7 +903,7 @@ Hen\tage\t0\t4\tu32\t\tt
             "pub fn sub_1(mut arg_1: u32, host: &mut dyn Memory<Error = ()>) -> Result<(u32, u32), ()> { let [a, b] = host.dispatch_words::<2>(16u32, &[arg_1])?; Ok((a, b)) }",
         );
         let why = "calls 00000010 \"through\" the host";
-        let (signature, source) = wrap(&f, "sweep", "", &BTreeMap::new(), why, "Memory");
+        let (signature, source) = wrap(&f, "sweep", "", &BTreeMap::new(), why, &Tree::default());
         assert_eq!(
             signature,
             "fn sweep(mut arg_1: u32, memory: &mut dyn Memory) -> Result<(u32, u32), ()>"
@@ -910,7 +922,7 @@ Hen\tage\t0\t4\tu32\t\tt
 
         // One that only computes ignores the memory.
         let f = lifted("pub fn sub_2(eax: u32) -> u32 { eax }");
-        let (signature, source) = wrap(&f, "same", "", &BTreeMap::new(), "", "Memory");
+        let (signature, source) = wrap(&f, "same", "", &BTreeMap::new(), "", &Tree::default());
         assert_eq!(
             signature,
             "fn same(eax: u32, _memory: &mut dyn Memory) -> u32"
@@ -933,7 +945,7 @@ Hen\tage\t0\t4\tu32\t\tt
             ("arg_1".to_owned(), input("hens", "[Hen]")),
         ]
         .into();
-        let (signature, source) = wrap(&f, "fill", "Barn", &inputs, "", "Memory");
+        let (signature, source) = wrap(&f, "fill", "Barn", &inputs, "", &Tree::default());
         assert_eq!(
             signature,
             "fn fill(&mut self, hens: &mut [Hen], memory: &mut dyn Memory) -> Result<u32, ()>"
@@ -1231,6 +1243,49 @@ Hen\tage\t0\t4\tu32\t\tt
             "{}",
             yard.1
         );
+    }
+
+    #[test]
+    fn draft_extended_signatures_import_the_guest_type_in_each_crate() {
+        let binding = binding();
+        let mut export = Export {
+            extra: vec![("src/owners.rs".into(), "pub struct Extended;".into())],
+            ..Export::default()
+        };
+        let f = lifted(
+            "pub fn retain_value(value: Extended) -> Result<Extended, ()> { Ok(value) }",
+        );
+        write(
+            &mut export,
+            &binding,
+            None,
+            &[(1, "a draft".into()), (2, "a draft".into())].into(),
+            &[
+                (1, ("commons".into(), "retain_value".into())),
+                (2, ("yard".into(), "retain_value".into())),
+            ]
+            .into(),
+            [(1, f.clone()), (2, f)].into(),
+        )
+        .unwrap();
+        crates::split(&mut export, &binding).unwrap();
+
+        for (path, root) in [
+            ("crates/shared/src/commons.rs", "crate"),
+            ("crates/grounds/src/yard.rs", "shared"),
+        ] {
+            let (_, source) = export.extra.iter().find(|(file, _)| file == path).unwrap();
+            let source = close(source);
+            assert!(
+                source.contains(&format!("use{root}::guest_memory::{{GuestExtended,Memory}};")),
+                "{path}: {source}"
+            );
+            assert!(
+                source.contains("pubfnretain_value(value:GuestExtended,_memory:&mutdynMemory)->Result<GuestExtended,()>"),
+                "{path}: {source}"
+            );
+        }
+        crates::check_workspace("draft-extended", export.extra.iter().map(|(p, s)| (p, s)));
     }
 
     #[test]
