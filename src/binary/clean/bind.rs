@@ -220,9 +220,22 @@ impl super::Binding {
     /// `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv` in `dir`,
     /// and the optional tables beside them.
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
+        Self::load_with_cache(dir, None)
+    }
+
+    /// Record each table's original bytes as it is read.
+    pub fn load_with_cache(
+        dir: &std::path::Path,
+        cache: Option<&super::LiftCache>,
+    ) -> Result<Self, String> {
         let read = |name: &str| {
             let path = dir.join(name);
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if let Some(cache) = cache {
+                cache.input(name, text.as_bytes());
+            }
+            Ok::<_, String>(text)
         };
         let optional = |name: &str| match dir.join(name).exists() {
             true => read(name),
@@ -268,6 +281,7 @@ impl super::Binding {
         let table = crate::owners::Table::load_with(
             dir,
             [&arrays.owners, &arrays.fields, &arrays.globals],
+            &read,
         )?;
         let globals = globals(&(text + &arrays.globals))?;
         let mut methods = super::methods::from_tsv(&read("methods.tsv")?)?;

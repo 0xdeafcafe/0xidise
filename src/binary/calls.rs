@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[rustfmt::skip]
 const XMM_LANES: [&str; 32] = ["xmm0_0", "xmm0_1", "xmm0_2", "xmm0_3", "xmm1_0", "xmm1_1", "xmm1_2", "xmm1_3", "xmm2_0", "xmm2_1", "xmm2_2", "xmm2_3", "xmm3_0", "xmm3_1", "xmm3_2", "xmm3_3", "xmm4_0", "xmm4_1", "xmm4_2", "xmm4_3", "xmm5_0", "xmm5_1", "xmm5_2", "xmm5_3", "xmm6_0", "xmm6_1", "xmm6_2", "xmm6_3", "xmm7_0", "xmm7_1", "xmm7_2", "xmm7_3"];
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Batch {
     /// With `access_sites`, whether each access stores, and its instruction.
     pub instructions: BTreeMap<u32, Vec<(bool, u32)>>,
@@ -33,11 +33,15 @@ pub(super) struct Batch {
     pub frame_blocks: BTreeMap<u32, (u32, u32)>,
     pub bridges: BTreeMap<u32, u16>,
     pub indirect_sites: BTreeMap<(u32, u32), u16>,
+    #[serde(deserialize_with = "super::cache_strings::map")]
     pub cleanup_sources: BTreeMap<(u32, u32), &'static str>,
+    #[serde(deserialize_with = "super::cache_strings::map")]
     pub host_reasons: BTreeMap<(u32, u32), &'static str>,
+    #[serde(deserialize_with = "super::cache_strings::map")]
     pub skipped: BTreeMap<u32, &'static str>,
     pub blocked_by: BTreeMap<u32, super::BlockedCall>,
     pub blocked_at: BTreeMap<u32, (u32, String)>,
+    #[serde(deserialize_with = "super::cache_strings::lists")]
     pub extra_registers: BTreeMap<u32, Vec<&'static str>>,
     pub stack_results: BTreeSet<u32>,
     /// Functions reached from code that is not converted. It may read any

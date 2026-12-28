@@ -96,6 +96,9 @@ An error from the rewrite matches only a division fault in the original. A case 
 | `--names FILE` | Tab-separated address and name for the rest. |
 | `--crates yes` | With `--owners`, write a [workspace of small crates](#one-crate-for-each-part-of-the-program) instead of one crate. |
 | `--all yes` | With `--owners` and a `places.tsv`, also write the functions that are refused, [each in its final place](#every-function-in-its-final-place). |
+| `--plain 0xADDR` | Print one function's original decoded instructions to stdout, with their addresses and bytes. Use the same lift options as the export. This mode does not need `--out`. |
+
+Set `OXIDISE_LIFT_CACHE=DIR` to reuse lifting and frame recovery between runs. The cache also supplies the instruction listing for `--plain`. Edits confined to the downstream export can reuse it.
 
 With `--owners`, some instructions get a plain form because a finished function borrows its objects and has no processor state:
 

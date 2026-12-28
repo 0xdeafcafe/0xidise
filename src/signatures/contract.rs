@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// How one parameter or result appears in Rust. Every handle holds only a
 /// guest address, and every enumeration only its guest word.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Shape {
     Unit,
     Bool,
@@ -56,7 +56,7 @@ impl Shape {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Place {
     /// Index in the lifter's register order: EAX, ECX, EDX and so on.
     Register(usize),
@@ -65,7 +65,7 @@ pub enum Place {
 }
 
 /// How a typed entry point receives a handle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Access {
     #[default]
     Value,
@@ -75,7 +75,7 @@ pub enum Access {
     Mutable,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Parameter {
     pub name: String,
     pub shape: Shape,
@@ -83,7 +83,7 @@ pub struct Parameter {
     pub place: Place,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Contract {
     /// Rust module, unique across the workspace.
     pub module: String,

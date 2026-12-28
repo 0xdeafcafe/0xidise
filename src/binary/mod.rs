@@ -1,5 +1,6 @@
 //! Offline 32-bit x86 analysis. No execution, project symbols or plugins.
 //! Functions project EAX and ordered data memory accesses. See [Translation].
+mod cache_strings;
 mod calls;
 pub mod clean;
 mod coverage;
@@ -41,7 +42,7 @@ const STACK: StackLayout = StackLayout {
 };
 
 /// First failed dependency encountered while lifting a direct caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockedCall {
     pub target: u32,
     /// First entry that failed for a reason other than a failed callee.
@@ -51,10 +52,25 @@ pub struct BlockedCall {
 }
 
 /// One network decision, including rejected hypotheses and abstentions.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Proposal {
     pub contract: Option<(u8, u8)>,
     pub verdict: &'static str,
+}
+
+impl<'de> serde::Deserialize<'de> for Proposal {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            contract: Option<(u8, u8)>,
+            verdict: String,
+        }
+        let Saved { contract, verdict } = serde::Deserialize::deserialize(de)?;
+        Ok(Self {
+            contract,
+            verdict: cache_strings::intern(verdict),
+        })
+    }
 }
 
 pub struct Translation {

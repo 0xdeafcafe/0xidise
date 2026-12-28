@@ -21,7 +21,7 @@ pub const BASE: u32 = 0xf000_0000;
 /// Stands for a register that the callee leaves undefined.
 pub const CLOBBERED: u32 = 0xc10b_be5d;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Method {
     pub owner: String,
     pub name: String,

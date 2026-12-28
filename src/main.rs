@@ -993,7 +993,7 @@ fn format(source: &str) -> Result<String, String> {
 
 fn clean() -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
-    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR [--crates yes] [--all yes]] [--profile FILE] [--survey yes [--library FILE] [--domains FILE]] | oxidise clean IMAGE --passes EXPORT --out DIR [--profile FILE]";
+    let usage = "Usage: oxidise clean IMAGE (--out DIR | --plain 0xADDR) [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR [--crates yes] [--all yes]] [--profile FILE] [--survey yes [--library FILE] [--domains FILE]] | oxidise clean IMAGE --passes EXPORT --out DIR [--profile FILE]";
     let mut args = std::env::args().skip(2);
     let image = args.next().filter(|a| !a.starts_with("--")).ok_or(usage)?;
     let mut flags = BTreeMap::new();
@@ -1011,6 +1011,7 @@ fn clean() -> Result<(), String> {
             "--library",
             "--domains",
             "--passes",
+            "--plain",
         ];
         if !known.contains(&flag.as_str()) {
             return Err(usage.into());
@@ -1019,11 +1020,24 @@ fn clean() -> Result<(), String> {
             return Err(usage.into());
         }
     }
+    let cache = oxidise::binary::clean::LiftCache::from_env();
     let text = |flag: &str| {
-        let read = |p: &String| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+        let read = |p: &String| {
+            let data = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+            if let Some(cache) = &cache
+                && flag != "--entries"
+            {
+                cache.input(flag, data.as_bytes());
+            }
+            Ok::<_, String>(data)
+        };
         flags.get(flag).map(read).transpose()
     };
     let address = |s: &str| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let plain = flags
+        .get("--plain")
+        .map(|value| address(value).ok_or_else(|| format!("{value} is not a hexadecimal address")))
+        .transpose()?;
     let mut profile = match text("--profile")? {
         Some(text) => oxidise::binary::Profile::from_toml(&text)?,
         None => oxidise::binary::Profile::default(),
@@ -1049,6 +1063,9 @@ fn clean() -> Result<(), String> {
         .collect();
     let bytes = std::fs::read(&image).map_err(|e| format!("{image}: {e}"))?;
     if let Some(from) = flags.get("--passes") {
+        if plain.is_some() {
+            return Err("--plain needs a lift, not --passes".into());
+        }
         let out = Path::new(flags.get("--out").ok_or(usage)?);
         return oxidise::binary::clean::constants(&bytes, &profile, |word| {
             passes(Path::new(from), out, word)
@@ -1056,7 +1073,7 @@ fn clean() -> Result<(), String> {
     }
     let mut binding = flags
         .get("--owners")
-        .map(|dir| oxidise::binary::clean::Binding::load(Path::new(dir)))
+        .map(|dir| oxidise::binary::clean::Binding::load_with_cache(Path::new(dir), cache.as_ref()))
         .transpose()?;
     let crates = flags.contains_key("--crates");
     if crates && binding.is_none() {
@@ -1085,13 +1102,29 @@ fn clean() -> Result<(), String> {
                 .collect(),
             ..Default::default()
         };
-        oxidise::binary::clean::survey(
+        if let Some(id) = plain {
+            let source = oxidise::binary::clean::plain(
+                id,
+                &bytes,
+                &survey.wanted,
+                &profile,
+                signatures.as_ref(),
+                &names,
+                Some(&binding),
+                true,
+                cache.as_ref(),
+            )?;
+            print!("{source}");
+            return Ok(());
+        }
+        oxidise::binary::clean::survey_with_cache(
             &bytes,
             &profile,
             signatures,
             &names,
             &binding,
             &mut survey,
+            cache.as_ref(),
         )?;
         let out = Path::new(flags.get("--out").ok_or(usage)?);
         std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -1101,15 +1134,31 @@ fn clean() -> Result<(), String> {
         }
         return Ok(());
     }
+    if let Some(id) = plain {
+        let source = oxidise::binary::clean::plain(
+            id,
+            &bytes,
+            &entries,
+            &profile,
+            signatures.as_ref(),
+            &names,
+            binding.as_ref(),
+            false,
+            cache.as_ref(),
+        )?;
+        print!("{source}");
+        return Ok(());
+    }
     let out = Path::new(flags.get("--out").ok_or(usage)?);
     let mut export = oxidise::binary::clean::Export::default();
-    let result = export.clean(
+    let result = export.clean_with_cache(
         &bytes,
         &entries,
         &profile,
         signatures,
         &names,
         binding.as_ref(),
+        cache.as_ref(),
     );
     let result = result.and_then(|()| {
         if let Some(binding) = binding.as_ref().filter(|_| crates) {

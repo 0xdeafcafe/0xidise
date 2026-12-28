@@ -12,7 +12,7 @@ use crate::ir::{Binary, Block, Exit, Function, Op, Type, Unary, Value};
 use std::collections::BTreeMap;
 
 /// Which result of a function is its float.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Single {
     pub at: usize,
     /// It is ST(0), not a lane of XMM0.

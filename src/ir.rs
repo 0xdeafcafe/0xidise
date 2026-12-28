@@ -142,7 +142,7 @@ pub const MEMORY_SOURCE: &str = include_str!("ir/memory.rs");
 /// Linked graphs and workspaces include the helper automatically.
 pub const FLOAT32_SOURCE: &str = include_str!("ir/float32.rs");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Type {
     Bool,
     U8,
@@ -169,7 +169,7 @@ impl Type {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Slot(usize),
     Literal(Type, u64),
@@ -180,7 +180,7 @@ impl From<u32> for Value {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Unary {
     Not,
     Neg,
@@ -222,7 +222,7 @@ pub enum Unary {
     F80SignExponent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Binary {
     Add,
     Sub,
@@ -273,7 +273,7 @@ pub enum Binary {
     F80FromParts,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Cast {
     Truncate,
     ZeroExtend,
@@ -281,7 +281,7 @@ pub enum Cast {
 }
 
 /// Width and alignment of a single multi-word guest access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Wide {
     Pair,
     Quad,
@@ -297,9 +297,28 @@ impl Wide {
     }
 }
 
+// Keep the generated machine interface free of serialization dependencies.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "X87Function")]
+enum X87FunctionWire {
+    Sine,
+    Cosine,
+    Tangent,
+    Arctangent,
+    ScaledLog2,
+    ScaledLog2Plus1,
+    Exp2Minus1,
+    Scale,
+    RoundToInteger,
+    Exponent,
+    Significand,
+    PartialRemainder,
+    Examine,
+}
+
 /// Effects supplied by [Memory::atomic] or [Machine]. The comment on each
 /// gives its operands. Unused operands are zero words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Intrinsic {
     /// Address, operand, then the expected value for a compare exchange.
     /// Returns the previous value.
@@ -309,7 +328,7 @@ pub enum Intrinsic {
     /// Guest address of the instruction. Produces no slot.
     Breakpoint,
     /// One or two F80 operands. Returns an F80.
-    X87(X87Function),
+    X87(#[serde(with = "X87FunctionWire")] X87Function),
     /// Known condition bits in status word position, as u16. Returns the
     /// complete u16. Reading it has no effect, so a dead result disappears.
     X87Status,
@@ -352,7 +371,7 @@ pub enum Intrinsic {
     PortWrite,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AtomicKind {
     Add,
     And,
@@ -411,7 +430,7 @@ impl Intrinsic {
 /// Arithmetic wraps at the operand width. Logical overshifts yield zero,
 /// arithmetic overshifts replicate the sign and rotations reduce modulo width.
 /// A select chooses between already-computed values. Use a branch for lazy reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     Unary(Unary, Value),
     Binary(Binary, Value, Value),
@@ -544,7 +563,7 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Exit {
     /// Evaluate just the selected arm. Both arms must end in Yield (possibly after nested joins),
     /// with the same result types. The continuation sees the enclosing slots
@@ -658,7 +677,7 @@ impl Exit {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub ops: Vec<Op>,
     pub exit: Exit,
@@ -689,7 +708,7 @@ impl Block {
 
 /// The adapter supplies the input names and the projection to return.
 /// Names are checked before emission and never treated as expressions.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Function {
     pub inputs: Vec<(String, Type)>,
     pub body: Block,

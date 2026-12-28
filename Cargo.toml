@@ -25,14 +25,19 @@ required-features = ["domain-training"]
 test = true
 
 [dependencies]
+bincode = { version = "2", default-features = false, features = ["std", "serde"] }
+sha2 = "0.10"
 object = { version = "0.37.3", default-features = false, features = ["read", "std"] }
 syn = { version = "3", features = ["full", "visit", "visit-mut"] }
 quote = "1"
 proc-macro2 = "1"
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
+[build-dependencies]
+sha2 = "0.10"
 
 [[example]]
 name = "train_placement"

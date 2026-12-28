@@ -19,14 +19,17 @@ mod hoist;
 mod idioms;
 mod kinds;
 pub mod layout;
+mod lift_cache;
+mod lifting;
 mod locals;
 mod loops;
 mod machine;
 mod names;
 mod options;
 mod own;
-mod polish;
 pub mod pass;
+mod plain;
+mod polish;
 mod prepare;
 mod read;
 mod runs;
@@ -45,16 +48,12 @@ mod wide;
 mod words;
 use super::image::Image;
 use super::lift::INPUTS;
-use super::methods::passed::{self, Passed};
-use super::{Externals, Profile, STACK, calls, frames, methods, regions, shape, workers};
-use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Symbols, Type, Value};
+use super::{Profile, calls, frames, methods, regions, workers};
+use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Type, Value};
 use crate::signatures::{Contract, Place, Shape, Table};
-use iced_x86::FlowControl;
+pub use lift_cache::LiftCache;
+use lifting::{Interface, Parameter, Scalar, WORD};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-
-/// How far up a chain of calls an argument is followed.
-const ROUNDS: usize = 4;
 
 pub struct Clean {
     pub entry: u32,
@@ -135,120 +134,6 @@ pub struct Export {
     pub outside: BTreeMap<u32, String>,
     /// With [Binding::all], the functions that are not clean, by entry.
     pub lifted: Vec<whole::Lifted>,
-}
-
-/// A parameter or result of the finished function.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scalar {
-    Unit,
-    Bool,
-    Integer { bits: u8, signed: bool },
-    Float,
-}
-
-const WORD: Scalar = Scalar::Integer {
-    bits: 32,
-    signed: false,
-};
-
-impl Scalar {
-    fn new(shape: &Shape) -> Option<Self> {
-        Some(match shape {
-            Shape::Unit => Self::Unit,
-            Shape::Bool => Self::Bool,
-            Shape::Integer { bits, signed } => Self::Integer {
-                bits: *bits,
-                signed: *signed,
-            },
-            Shape::Float => Self::Float,
-            Shape::Handle(_) => WORD,
-            Shape::Enum(_) => Self::Integer {
-                bits: 32,
-                signed: true,
-            },
-            Shape::Double | Shape::Record(_) => return None,
-        })
-    }
-
-    fn words(self) -> usize {
-        match self {
-            Self::Unit => 0,
-            Self::Integer { bits: 64, .. } => 2,
-            _ => 1,
-        }
-    }
-
-    fn rust(self) -> String {
-        match self {
-            Self::Unit => "()".into(),
-            Self::Bool => "bool".into(),
-            Self::Integer { bits, signed } => {
-                format!("{}{bits}", if signed { "i" } else { "u" })
-            }
-            Self::Float => "f32".into(),
-        }
-    }
-}
-
-struct Parameter {
-    name: String,
-    kind: Scalar,
-    /// The lifted input holding each word, if the code reads it.
-    words: Vec<Option<String>>,
-    /// Register or stack word each arrives in.
-    places: Vec<Place>,
-}
-
-struct Interface {
-    parameters: Vec<Parameter>,
-    result: Scalar,
-}
-
-/// Arithmetic on 64-bit integers that Microsoft's compiler calls by name.
-/// Shifts take the value in EDX:EAX and the count in CL. The others take both
-/// operands on the stack. All return EDX:EAX.
-fn helper(name: &str) -> Option<Interface> {
-    let wide = |signed| Scalar::Integer { bits: 64, signed };
-    let (signed, names, shift) = match name.trim_start_matches('_') {
-        "allmul" => (true, ["a", "b"], false),
-        "alldiv" | "allrem" => (true, ["dividend", "divisor"], false),
-        "aulldiv" | "aullrem" => (false, ["dividend", "divisor"], false),
-        "allshl" | "allshr" => (true, ["value", "count"], true),
-        "aullshr" => (false, ["value", "count"], true),
-        _ => return None,
-    };
-    let second = if shift {
-        Scalar::Integer {
-            bits: 8,
-            signed: false,
-        }
-    } else {
-        wide(signed)
-    };
-    let places = if shift {
-        [
-            vec![Place::Register(0), Place::Register(2)],
-            vec![Place::Register(1)],
-        ]
-    } else {
-        [
-            vec![Place::Stack(1), Place::Stack(2)],
-            vec![Place::Stack(3), Place::Stack(4)],
-        ]
-    };
-    let kinds = [wide(signed), second];
-    let parameters = names.into_iter().zip(kinds).zip(places);
-    Some(Interface {
-        parameters: parameters
-            .map(|((name, kind), places)| Parameter {
-                name: name.into(),
-                kind,
-                words: Vec::new(),
-                places,
-            })
-            .collect(),
-        result: wide(signed),
-    })
 }
 
 /// Why a body cannot stand alone, if it cannot.
@@ -784,51 +669,6 @@ fn plain_name(name: &str, entry: u32) -> String {
         .to_owned()
 }
 
-/// The entries that the code of a function calls or jumps to. Another entry can
-/// lie inside its body, so its code does not end at the next one.
-fn near(d: &super::discover::Discovery, id: u32) -> BTreeSet<u32> {
-    let end = d.entries.range(id + 1..).next().copied();
-    // Cases of a switch are not followed, but mostly lie before the next entry.
-    let listed = d.code.range(id..end.unwrap_or(u32::MAX));
-    let mut work: Vec<u32> = listed.map(|(&at, _)| at).collect();
-    let (mut seen, mut out) = (BTreeSet::new(), BTreeSet::new());
-    while let Some(at) = work.pop() {
-        if !seen.insert(at) {
-            continue;
-        }
-        let Some(i) = d.code.get(&at) else { continue };
-        let to = i.near_branch_target() as u32;
-        let flow = i.flow_control();
-        if d.entries.contains(&to) {
-            out.insert(to);
-        } else if to != 0 && flow != FlowControl::Call {
-            work.push(to);
-        }
-        let ends = [
-            FlowControl::UnconditionalBranch,
-            FlowControl::IndirectBranch,
-            FlowControl::Return,
-            FlowControl::Exception,
-        ];
-        if !ends.contains(&flow) {
-            work.push(i.next_ip() as u32);
-        }
-    }
-    out
-}
-
-/// The wanted entries and every entry their code names, directly or not.
-fn reached(d: &super::discover::Discovery, wanted: &BTreeSet<u32>) -> BTreeSet<u32> {
-    let mut seen = BTreeSet::new();
-    let mut work: Vec<_> = wanted.iter().copied().collect();
-    while let Some(id) = work.pop() {
-        if d.entries.contains(&id) && seen.insert(id) {
-            work.extend(near(d, id));
-        }
-    }
-    seen
-}
-
 pub fn clean(
     bytes: &[u8],
     entries: &BTreeSet<u32>,
@@ -853,21 +693,26 @@ impl Export {
         names: &BTreeMap<u32, String>,
         binding: Option<&Binding>,
     ) -> Result<(), String> {
+        self.clean_with_cache(bytes, entries, profile, signatures, names, binding, None)
+    }
+
+    /// Run an export with the CLI's recorded lift inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clean_with_cache(
+        &mut self,
+        bytes: &[u8],
+        entries: &BTreeSet<u32>,
+        profile: &Profile,
+        signatures: Option<Table>,
+        names: &BTreeMap<u32, String>,
+        binding: Option<&Binding>,
+        cache: Option<&LiftCache>,
+    ) -> Result<(), String> {
         *self = Self::default();
         run(
-            bytes, entries, profile, signatures, names, binding, None, self,
+            bytes, entries, profile, signatures, names, binding, None, self, cache,
         )
     }
-}
-
-/// Direct calls and jumps between the known functions.
-fn direct(d: &super::discover::Discovery) -> BTreeMap<u32, BTreeSet<u32>> {
-    let calls = |&id: &u32| {
-        let mut to = near(d, id);
-        to.remove(&id);
-        (id, to)
-    };
-    d.entries.iter().map(calls).collect()
 }
 
 /// Returns without the stack pointer, to show a function that keeps its
@@ -943,6 +788,19 @@ pub fn survey(
     binding: &Binding,
     survey: &mut survey::Survey,
 ) -> Result<(), String> {
+    survey_with_cache(bytes, profile, signatures, names, binding, survey, None)
+}
+
+/// Run a survey with the CLI's recorded lift inputs.
+pub fn survey_with_cache(
+    bytes: &[u8],
+    profile: &Profile,
+    signatures: Option<Table>,
+    names: &BTreeMap<u32, String>,
+    binding: &Binding,
+    survey: &mut survey::Survey,
+    cache: Option<&LiftCache>,
+) -> Result<(), String> {
     let entries = survey.wanted.clone();
     let all = Some(survey);
     run(
@@ -954,6 +812,7 @@ pub fn survey(
         Some(binding),
         all,
         &mut Export::default(),
+        cache,
     )
 }
 
@@ -977,6 +836,71 @@ pub fn constants<T>(
     }))
 }
 
+/// The original decoded instructions of an entry, using the same cached lift as export.
+#[allow(clippy::too_many_arguments)]
+pub fn plain(
+    id: u32,
+    bytes: &[u8],
+    entries: &BTreeSet<u32>,
+    profile: &Profile,
+    signatures: Option<&Table>,
+    names: &BTreeMap<u32, String>,
+    binding: Option<&Binding>,
+    surveyed: bool,
+    cache: Option<&LiftCache>,
+) -> Result<String, String> {
+    let mut state = lift_state(
+        bytes, entries, profile, signatures, names, binding, surveyed, cache, true,
+    )?;
+    state
+        .plain
+        .remove(&id)
+        .ok_or_else(|| format!("no decoded function at {id:#x}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_state(
+    bytes: &[u8],
+    entries: &BTreeSet<u32>,
+    profile: &Profile,
+    signatures: Option<&Table>,
+    names: &BTreeMap<u32, String>,
+    binding: Option<&Binding>,
+    survey: bool,
+    cache: Option<&LiftCache>,
+    list_plain: bool,
+) -> Result<lift_cache::State, String> {
+    let key = cache.map(|input| input.key(bytes, entries, binding, survey));
+    let state = match cache
+        .zip(key.as_deref())
+        .and_then(|(cache, key)| cache.load(key))
+    {
+        Some(state) => state,
+        None => {
+            let lifted = lifting::run(
+                bytes,
+                entries,
+                profile,
+                signatures,
+                names,
+                binding,
+                survey,
+                list_plain || cache.is_some(),
+            );
+            if lifted.is_err() && cache.is_some() {
+                eprintln!("lift cache: miss");
+            }
+            let state = lifted?;
+            if let Some((cache, key)) = cache.zip(key.as_deref()) {
+                cache.save(key, &state);
+            }
+            state
+        }
+    };
+    Ok(state)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     bytes: &[u8],
     entries: &BTreeSet<u32>,
@@ -986,359 +910,45 @@ fn run(
     binding: Option<&Binding>,
     mut survey: Option<&mut survey::Survey>,
     export: &mut Export,
+    cache: Option<&LiftCache>,
 ) -> Result<(), String> {
-    let mut image = Image::parse(bytes)?;
-    crate::tick("start");
-    let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
-    // Virtual methods that lead to one function each.
-    let single = match binding {
-        Some(b) => virtuals::settle(b, signatures.as_ref())?.direct,
-        None => Default::default(),
-    };
-    let mut entries_and_tables = entries.clone();
-    entries_and_tables.extend(closed.entries());
-    entries_and_tables.extend(single.values());
-    for &id in &entries_and_tables {
-        image.seed(id);
-    }
-    let externals = match binding {
-        Some(b) if !b.externals.is_empty() => Externals::from_toml(&b.externals)?,
-        _ => Externals::default(),
-    };
-    let slots = externals.resolve(&image, profile)?;
-    let mut discovery = image.discover(&profile.analysis)?;
-    let imports = image.imports().unwrap_or_default();
-    if let Some(survey) = &mut survey {
-        survey.calls = direct(&discovery);
-        for &id in entries {
-            survey.calls.entry(id).or_default();
-        }
-    }
-    if binding.is_some() {
-        discovery.entries = reached(&discovery, &entries_and_tables);
-    }
-    let mut lowering = *profile;
-    lowering.analysis.recover_frames = false;
-    crate::tick("lower");
-    let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
-    if !slots.is_empty() || !imports.is_empty() {
-        for f in batch.functions.values() {
-            for target in regions::targets(&f.body) {
-                if !batch.functions.contains_key(&target)
-                    && (slots.contains_key(&target) || imports.contains_key(&target))
-                {
-                    batch.skipped.insert(target, "import has no guest body");
-                }
-            }
-        }
-    }
-    // Code before a loop comes out of it first, or the loop keeps the frame.
-    for f in batch.functions.values_mut() {
-        super::peel::settle(f);
-    }
-    // These are written for direct callers in Rust. A register that only a call
-    // by address could read is no result here.
-    batch.outside = calls::outside(&discovery, &batch, None);
-    if let Some(binding) = binding.filter(|b| !b.imports.is_empty()) {
-        for f in batch.functions.values_mut() {
-            methods::imports(&mut f.body, &binding.imports);
-        }
-    }
-    if let Some(binding) = binding
-        && !closed.is_empty()
-    {
-        closed.check(&image, &discovery, &binding.globals)?;
-        let results = batch.extra_registers.iter();
-        let results = results.map(|(&id, names)| (id, 1 + names.len())).collect();
-        for id in closed.settle(&mut batch.functions, &results)? {
-            batch.extra_registers.insert(id, Vec::new());
-        }
-    }
-    // One function whose results cannot be followed is refused; the rest go on.
-    batch.tolerant = binding.is_some();
-    if let Some(binding) = binding {
-        batch.extents = binding.extents();
-    }
-    if let Some(survey) = &mut survey {
-        batch.tolerant = true;
-        let named = image.mentioned(entries.iter().copied());
-        let unknown = calls::results::called_from_unknown_code(&discovery, &image, &batch);
-        survey.roots = (unknown.into_iter())
-            .map(|id| (id, "called from code that is not decoded"))
-            .chain(named.into_iter().map(|id| (id, "address in the image")))
-            .filter(|(id, _)| entries.contains(id))
-            .collect();
-    }
-    crate::tick("export");
-    // The functions that a place in a table can lead to. Which type the
-    // object has shows only later.
-    let mut through = BTreeSet::new();
-    let mut gather = |single: &virtuals::Direct| {
-        let mut tree = BTreeSet::new();
-        let mut work: Vec<_> = entries.iter().copied().collect();
-        while let Some(id) = work.pop() {
-            if let Some(f) = batch.functions.get(&id)
-                && tree.insert(id)
-            {
-                regions::callees(&f.body, &batch.functions, &mut work);
-                // The rules below can turn a call in host form into a plain one.
-                if binding.is_some() {
-                    work.extend(regions::targets(&f.body));
-                }
-                if single.is_empty() {
-                    continue;
-                }
-                let places = methods::places(f);
-                for (key, &to) in single {
-                    let arguments = binding.map_or(0, |b| b.methods[key].arguments);
-                    if places.contains(&(key.0, u64::from(arguments * 4))) {
-                        through.insert(to);
-                        work.push(to);
-                    }
-                }
-            }
-        }
-        tree
-    };
-    // Everything the wanted functions call.
-    let plain = gather(&virtuals::Direct::new());
-    let tree = match single.is_empty() {
-        true => plain.clone(),
-        false => gather(&single),
-    };
-    // These come along only if a function here does call them.
-    let extra: BTreeSet<u32> = tree.difference(&plain).copied().collect();
-    if let Some(survey) = &mut survey {
-        for (&id, f) in &batch.functions {
-            let mut to = regions::targets(&f.body);
-            to.remove(&id);
-            survey.calls.entry(id).or_default().extend(to);
-        }
-    }
-    // Check the symbols against the original frame accesses.
-    let mut contracts = BTreeMap::new();
-    if let Some(table) = &signatures {
-        let cleanups = tree
-            .iter()
-            .filter(|id| table.contracts.contains_key(id))
-            .filter_map(|&id| {
-                Some((
-                    id,
-                    calls::return_cleanup(&discovery, id, &lowering, &image)?,
-                ))
-            })
-            .collect();
-        let symbols = Symbols {
-            cleanups,
-            signatures: Some(Arc::new(table.clone())),
-            ..Symbols::default()
-        };
-        let mut left = tree.clone();
-        let graph = loop {
-            let mut functions: BTreeMap<_, _> = left
-                .iter()
-                .map(|id| (*id, batch.functions[id].clone()))
-                .collect();
-            let linked = calls::linker(&lowering, &batch.host_reasons, &batch.stack_results)
-                .with_symbols(symbols.clone())
-                .link_named(left.iter().copied(), |id| {
-                    let layout = (!batch.stack_results.contains(&id)).then_some(STACK);
-                    Ok(functions.remove(&id).map(|f| (f, layout)))
-                });
-            match linked {
-                Ok(graph) => break graph,
-                Err((id, e)) => {
-                    let why = format!("link at {id:#x}: {e}");
-                    if survey.is_none() || !left.remove(&id) {
-                        return Err(why);
-                    }
-                    // Its symbol stays unchecked.
-                    batch.failed.insert(id, why);
-                }
-            }
-        };
-        contracts = graph.contracts;
-    }
-    let shared: BTreeSet<u32> = batch.stack_results.clone();
-    let blocks: BTreeSet<u32> = batch.frame_blocks.keys().copied().collect();
-    // The helpers and the symbols say what these return, whoever reads it.
-    let helpers: BTreeMap<_, _> = tree
-        .iter()
-        .filter_map(|id| Some((*id, helper(names.get(id)?)?)))
-        .collect();
-    let declared = |id: &u32| {
-        let table = signatures.as_ref();
-        if let Some(c) = table.and_then(|t| t.contracts.get(id)) {
-            return Some(Scalar::new(&c.result));
-        }
-        // A caller that reads another register after all is refused below.
-        let bits = *binding?.results.get(id)?;
-        let signed = false;
-        Some(Some(Scalar::Integer { bits, signed }))
-    };
-    let mut pinned: BTreeSet<_> = helpers.keys().copied().collect();
-    pinned.extend(tree.iter().filter(|id| {
-        declared(id)
-            .flatten()
-            .is_some_and(|result| result.words() == 2)
-    }));
-    // The one register that tells what such a function returns, also where only
-    // code that is not converted calls it.
-    if binding.is_some() {
-        let floats = tree.iter().copied();
-        let floats = floats.filter(|id| declared(id) == Some(Some(Scalar::Float)));
-        batch.floats = floats.collect();
-    }
-    let mut passed = Passed::new();
-    let mut result_bodies = ir::ResultBodies::default();
-    if let Some(binding) = binding {
-        // Callers outside the tree would still expect today's interface.
-        batch.functions.retain(|id, _| tree.contains(id));
-        let constants = fixed::Fixed::new(&image, &discovery);
-        for f in batch.functions.values_mut() {
-            machine::plain(f);
-            constants.fold(f);
-        }
-        let directs: methods::Directs = batch
-            .functions
-            .iter()
-            .filter(|(id, _)| !shared.contains(id) && !blocks.contains(id))
-            .filter_map(|(&id, f)| {
-                let extra = batch.extra_registers.get(&id);
-                let mut names = extra.cloned().unwrap_or_default();
-                if pinned.contains(&id) {
-                    names
-                        .iter_mut()
-                        .filter(|n| **n == "edx")
-                        .for_each(|n| *n = "");
-                }
-                Some((id, methods::Direct::new(f, &names)?))
-            })
-            .collect();
-        // Unproven recursive edges still use a checked host contract.
-        let cyclic: BTreeSet<_> = batch
-            .host_reasons
-            .iter()
-            .filter(|(_, why)| **why == "recursive call")
-            .map(|((from, _), _)| *from)
-            .collect();
-        let none = methods::Directs::new();
-        let rewrite = |batch: &mut calls::Batch, passed: &Passed| {
-            for (id, f) in &mut batch.functions {
-                let known = if cyclic.contains(id) { &none } else { &directs };
-                methods::rewrite(
-                    f,
-                    &binding.methods,
-                    &binding.imports,
-                    &binding.held,
-                    passed,
-                    known,
-                );
-                shape::unroll(f);
-            }
-        };
-        batch.instructions.clear();
-        batch
-            .functions
-            .values_mut()
-            .for_each(|f| methods::clear(&mut f.body));
-        // What lies behind an argument shows once the frames are gone. Start
-        // again from the original bodies with that knowledge. A function that
-        // hands its argument on can follow when its callee takes values.
-        let original = (batch.functions.clone(), batch.extra_registers.clone());
-        let mixed: BTreeSet<u32> = (cyclic.iter())
-            .filter_map(|id| batch.functions.get(id))
-            .flat_map(|f| {
-                let mut all = Vec::new();
-                regions::callees(&f.body, &batch.functions, &mut all);
-                all
-            })
-            .collect();
-        for _ in 0..ROUNDS {
-            rewrite(&mut batch, &passed);
-            // This round's recovered bodies will be replaced by the originals.
-            calls::recover_frames(
-                &mut batch,
-                profile,
-                &pinned,
-                true,
-                &mut ir::ResultBodies::default(),
-            )?;
-            let typed = |id: u32, name: &str| binding.inputs.contains_key(&(id, name.to_owned()));
-            let mut found = passed::find(&batch.functions, typed);
-            // Calls in a cycle keep the form of the host.
-            for (id, regions) in &mut found {
-                // A call through a table hands over the pointer itself.
-                regions.retain(|r| {
-                    !cyclic.contains(id)
-                        && !through.contains(id)
-                        && (r.result() || !mixed.contains(id))
-                });
-            }
-            (batch.functions, batch.extra_registers) = original.clone();
-            let mut more = false;
-            for (id, regions) in found.into_iter().filter(|(_, r)| !r.is_empty()) {
-                let known: &mut Vec<_> = passed.entry(id).or_default();
-                for region in regions {
-                    if known.iter().all(|r| r.argument != region.argument)
-                        && passed::fit(known, &region)
-                    {
-                        known.push(region);
-                        more = true;
-                    }
-                }
-            }
-            for (id, regions) in &passed {
-                let names = batch.extra_registers.entry(*id).or_default();
-                methods::pass_values(batch.functions.get_mut(id).unwrap(), names, regions);
-            }
-            if !more {
-                break;
-            }
-        }
-        rewrite(&mut batch, &passed);
-        // Shows which registers come back unchanged. The one below uses it.
-        calls::recover_frames(&mut batch, profile, &pinned, true, &mut result_bodies)?;
-    }
-    calls::recover_frames(
-        &mut batch,
+    let state = lift_state(
+        bytes,
+        entries,
         profile,
-        &pinned,
-        binding.is_some(),
-        &mut result_bodies,
+        signatures.as_ref(),
+        names,
+        binding,
+        survey.is_some(),
+        cache,
+        false,
     )?;
-    drop(result_bodies);
-    let mut singles = singles::Singles::new();
-    if binding.is_some() {
-        let calls::Batch {
-            functions,
-            extra_registers,
-            failed,
-            ..
-        } = &mut batch;
-        singles = singles::settle(functions, extra_registers, |id| {
-            let fixed = shared.contains(&id) || blocks.contains(&id) || failed.contains_key(&id);
-            match declared(&id) {
-                _ if fixed => None,
-                Some(Some(Scalar::Float)) => Some(true),
-                None => Some(false),
-                Some(_) => None,
-            }
-        });
+    let lift_cache::State {
+        batch,
+        closed,
+        tree,
+        extra,
+        shared,
+        blocks,
+        contracts,
+        mut helpers,
+        singles,
+        order,
+        survey: surveyed,
+        plain,
+    } = state;
+    drop(plain);
+    if let (Some(survey), Some(saved)) = (&mut survey, surveyed) {
+        survey.calls = saved.calls;
+        survey.roots = saved.roots;
     }
-    // The original returns one through a pointer that its caller passes, and
-    // hands that pointer back. The code shows both.
+    crate::tick("done");
+    let declared = |id: &u32| lifting::declared(binding, signatures.as_ref(), id);
     let record = |id: &u32| {
         let contract = signatures.as_ref().and_then(|t| t.contracts.get(id));
         binding.is_some() && contract.is_some_and(|c| matches!(c.result, Shape::Record(_)))
     };
-    // The bits that finished functions read of their inputs.
     let mut reads = BTreeMap::<u32, Vec<u64>>::new();
-    let mut helpers = helpers;
-
-    let mut order = regions::callee_first(&batch.functions);
-    order.retain(|id| tree.contains(id));
-    crate::tick("done");
     let mut done = BTreeMap::<u32, Function>::new();
     let mut faces = BTreeMap::<u32, Interface>::new();
     let extra_of = |id| {

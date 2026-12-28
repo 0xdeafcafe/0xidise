@@ -532,16 +532,19 @@ impl Owner {
 impl Table {
     /// Read `owners.tsv` and `fields.tsv` from a directory.
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
-        Self::load_with(dir, [""; 3])
+        Self::load_with(dir, [""; 3], |name| {
+            let path = dir.join(name);
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+        })
     }
 
     /// The same with further rows for `owners.tsv`, `fields.tsv` and
     /// `globals.tsv`.
-    pub(crate) fn load_with(dir: &std::path::Path, more: [&str; 3]) -> Result<Self, String> {
-        let read = |name| {
-            let path = dir.join(name);
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
-        };
+    pub(crate) fn load_with(
+        dir: &std::path::Path,
+        more: [&str; 3],
+        read: impl Fn(&str) -> Result<String, String>,
+    ) -> Result<Self, String> {
         let with = |name, more: &str| {
             let mut text = read(name)?;
             let columns = |line: &str| line.matches('\t').count();

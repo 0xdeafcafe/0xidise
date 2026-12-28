@@ -24,7 +24,7 @@ use syn::{Expr, Stmt, parse_quote};
 pub(super) const LENT: &str = "'t";
 
 /// Which function a table has in one of its places.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Row {
     table: u32,
     variant: String,
@@ -33,7 +33,7 @@ struct Row {
 }
 
 /// A field that keeps the address of an element of a list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Loan {
     /// The global that holds the list, and its field.
     pub lender: String,
@@ -44,7 +44,7 @@ pub struct Loan {
     pub index: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Closed {
     /// The type of the objects, the field with the table, and the enum for it.
     owner: String,

@@ -1,0 +1,578 @@
+//! Compute the state consumed by the clean export.
+use super::lift_cache::{State, SurveyLift};
+use super::{Binding, closed, fixed, machine, singles, virtuals};
+use crate::binary::discover::Discovery;
+use crate::binary::image::Image;
+use crate::binary::methods::passed::{self, Passed};
+use crate::binary::{Externals, Profile, STACK, calls, methods, regions, shape};
+use crate::ir::{self, Symbols};
+use crate::signatures::{Place, Shape, Table};
+use iced_x86::FlowControl;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+const ROUNDS: usize = 4;
+
+/// A parameter or result of the finished function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Scalar {
+    Unit,
+    Bool,
+    Integer { bits: u8, signed: bool },
+    Float,
+}
+
+pub(super) const WORD: Scalar = Scalar::Integer {
+    bits: 32,
+    signed: false,
+};
+
+impl Scalar {
+    pub(super) fn new(shape: &Shape) -> Option<Self> {
+        Some(match shape {
+            Shape::Unit => Self::Unit,
+            Shape::Bool => Self::Bool,
+            Shape::Integer { bits, signed } => Self::Integer {
+                bits: *bits,
+                signed: *signed,
+            },
+            Shape::Float => Self::Float,
+            Shape::Handle(_) => WORD,
+            Shape::Enum(_) => Self::Integer {
+                bits: 32,
+                signed: true,
+            },
+            Shape::Double | Shape::Record(_) => return None,
+        })
+    }
+
+    pub(super) fn words(self) -> usize {
+        match self {
+            Self::Unit => 0,
+            Self::Integer { bits: 64, .. } => 2,
+            _ => 1,
+        }
+    }
+
+    pub(super) fn rust(self) -> String {
+        match self {
+            Self::Unit => "()".into(),
+            Self::Bool => "bool".into(),
+            Self::Integer { bits, signed } => {
+                format!("{}{bits}", if signed { "i" } else { "u" })
+            }
+            Self::Float => "f32".into(),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Parameter {
+    pub(super) name: String,
+    pub(super) kind: Scalar,
+    /// The lifted input holding each word, if the code reads it.
+    pub(super) words: Vec<Option<String>>,
+    /// Register or stack word each arrives in.
+    pub(super) places: Vec<Place>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Interface {
+    pub(super) parameters: Vec<Parameter>,
+    pub(super) result: Scalar,
+}
+
+/// Arithmetic on 64-bit integers that Microsoft's compiler calls by name.
+/// Shifts take the value in EDX:EAX and the count in CL. The others take both
+/// operands on the stack. All return EDX:EAX.
+fn helper(name: &str) -> Option<Interface> {
+    let wide = |signed| Scalar::Integer { bits: 64, signed };
+    let (signed, names, shift) = match name.trim_start_matches('_') {
+        "allmul" => (true, ["a", "b"], false),
+        "alldiv" | "allrem" => (true, ["dividend", "divisor"], false),
+        "aulldiv" | "aullrem" => (false, ["dividend", "divisor"], false),
+        "allshl" | "allshr" => (true, ["value", "count"], true),
+        "aullshr" => (false, ["value", "count"], true),
+        _ => return None,
+    };
+    let second = if shift {
+        Scalar::Integer {
+            bits: 8,
+            signed: false,
+        }
+    } else {
+        wide(signed)
+    };
+    let places = if shift {
+        [
+            vec![Place::Register(0), Place::Register(2)],
+            vec![Place::Register(1)],
+        ]
+    } else {
+        [
+            vec![Place::Stack(1), Place::Stack(2)],
+            vec![Place::Stack(3), Place::Stack(4)],
+        ]
+    };
+    let kinds = [wide(signed), second];
+    let parameters = names.into_iter().zip(kinds).zip(places);
+    Some(Interface {
+        parameters: parameters
+            .map(|((name, kind), places)| Parameter {
+                name: name.into(),
+                kind,
+                words: Vec::new(),
+                places,
+            })
+            .collect(),
+        result: wide(signed),
+    })
+}
+
+/// The entries that the code of a function calls or jumps to. Another entry can
+/// lie inside its body, so its code does not end at the next one.
+fn near(d: &Discovery, id: u32) -> BTreeSet<u32> {
+    let end = d.entries.range(id + 1..).next().copied();
+    // Cases of a switch are not followed, but mostly lie before the next entry.
+    let listed = d.code.range(id..end.unwrap_or(u32::MAX));
+    let mut work: Vec<u32> = listed.map(|(&at, _)| at).collect();
+    let (mut seen, mut out) = (BTreeSet::new(), BTreeSet::new());
+    while let Some(at) = work.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        let Some(i) = d.code.get(&at) else { continue };
+        let to = i.near_branch_target() as u32;
+        let flow = i.flow_control();
+        if d.entries.contains(&to) {
+            out.insert(to);
+        } else if to != 0 && flow != FlowControl::Call {
+            work.push(to);
+        }
+        let ends = [
+            FlowControl::UnconditionalBranch,
+            FlowControl::IndirectBranch,
+            FlowControl::Return,
+            FlowControl::Exception,
+        ];
+        if !ends.contains(&flow) {
+            work.push(i.next_ip() as u32);
+        }
+    }
+    out
+}
+
+/// The wanted entries and every entry their code names, directly or not.
+fn reached(d: &Discovery, wanted: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let mut seen = BTreeSet::new();
+    let mut work: Vec<_> = wanted.iter().copied().collect();
+    while let Some(id) = work.pop() {
+        if d.entries.contains(&id) && seen.insert(id) {
+            work.extend(near(d, id));
+        }
+    }
+    seen
+}
+
+/// Direct calls and jumps between the known functions.
+fn direct(d: &Discovery) -> BTreeMap<u32, BTreeSet<u32>> {
+    let calls = |&id: &u32| {
+        let mut to = near(d, id);
+        to.remove(&id);
+        (id, to)
+    };
+    d.entries.iter().map(calls).collect()
+}
+
+pub(super) fn declared(
+    binding: Option<&Binding>,
+    signatures: Option<&Table>,
+    id: &u32,
+) -> Option<Option<Scalar>> {
+    let table = signatures;
+    if let Some(c) = table.and_then(|t| t.contracts.get(id)) {
+        return Some(Scalar::new(&c.result));
+    }
+    // A caller that reads another register after all is refused below.
+    let bits = *binding?.results.get(id)?;
+    let signed = false;
+    Some(Some(Scalar::Integer { bits, signed }))
+}
+
+pub(super) fn run(
+    bytes: &[u8],
+    entries: &BTreeSet<u32>,
+    profile: &Profile,
+    signatures: Option<&Table>,
+    names: &BTreeMap<u32, String>,
+    binding: Option<&Binding>,
+    surveyed: bool,
+    list_plain: bool,
+) -> Result<State, String> {
+    let mut survey = surveyed.then(SurveyLift::default);
+    let mut image = Image::parse(bytes)?;
+    crate::tick("start");
+    let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
+    // Virtual methods that lead to one function each.
+    let single = match binding {
+        Some(b) => virtuals::settle(b, signatures)?.direct,
+        None => Default::default(),
+    };
+    let mut entries_and_tables = entries.clone();
+    entries_and_tables.extend(closed.entries());
+    entries_and_tables.extend(single.values());
+    for &id in &entries_and_tables {
+        image.seed(id);
+    }
+    let externals = match binding {
+        Some(b) if !b.externals.is_empty() => Externals::from_toml(&b.externals)?,
+        _ => Externals::default(),
+    };
+    let slots = externals.resolve(&image, profile)?;
+    let mut discovery = image.discover(&profile.analysis)?;
+    let original_entries = list_plain.then(|| discovery.entries.clone());
+    let mut plain = original_entries
+        .as_ref()
+        .map_or_else(BTreeMap::new, |known| {
+            super::plain::read(&image, &discovery, known, known)
+        });
+    let imports = image.imports().unwrap_or_default();
+    if let Some(survey) = &mut survey {
+        survey.calls = direct(&discovery);
+        for &id in entries {
+            survey.calls.entry(id).or_default();
+        }
+    }
+    if binding.is_some() {
+        discovery.entries = reached(&discovery, &entries_and_tables);
+    }
+    let mut lowering = *profile;
+    lowering.analysis.recover_frames = false;
+    crate::tick("lower");
+    let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
+    if let Some(mut known) = original_entries {
+        // The lifter can admit more entry points. Read their original bytes too.
+        let added: BTreeSet<_> = batch
+            .functions
+            .keys()
+            .filter(|id| !known.contains(*id))
+            .copied()
+            .collect();
+        known.extend(added.iter().copied());
+        plain.extend(super::plain::read(&image, &discovery, &known, &added));
+    }
+    if !slots.is_empty() || !imports.is_empty() {
+        for f in batch.functions.values() {
+            for target in regions::targets(&f.body) {
+                if !batch.functions.contains_key(&target)
+                    && (slots.contains_key(&target) || imports.contains_key(&target))
+                {
+                    batch.skipped.insert(target, "import has no guest body");
+                }
+            }
+        }
+    }
+    // Code before a loop comes out of it first, or the loop keeps the frame.
+    for f in batch.functions.values_mut() {
+        crate::binary::peel::settle(f);
+    }
+    // These are written for direct callers in Rust. A register that only a call
+    // by address could read is no result here.
+    batch.outside = calls::outside(&discovery, &batch, None);
+    if let Some(binding) = binding.filter(|b| !b.imports.is_empty()) {
+        for f in batch.functions.values_mut() {
+            methods::imports(&mut f.body, &binding.imports);
+        }
+    }
+    if let Some(binding) = binding
+        && !closed.is_empty()
+    {
+        closed.check(&image, &discovery, &binding.globals)?;
+        let results = batch.extra_registers.iter();
+        let results = results.map(|(&id, names)| (id, 1 + names.len())).collect();
+        for id in closed.settle(&mut batch.functions, &results)? {
+            batch.extra_registers.insert(id, Vec::new());
+        }
+    }
+    // One function whose results cannot be followed is refused; the rest go on.
+    batch.tolerant = binding.is_some();
+    if let Some(binding) = binding {
+        batch.extents = binding.extents();
+    }
+    if let Some(survey) = &mut survey {
+        batch.tolerant = true;
+        let named = image.mentioned(entries.iter().copied());
+        let unknown = calls::results::called_from_unknown_code(&discovery, &image, &batch);
+        survey.roots = (unknown.into_iter())
+            .map(|id| (id, "called from code that is not decoded"))
+            .chain(named.into_iter().map(|id| (id, "address in the image")))
+            .filter(|(id, _)| entries.contains(id))
+            .collect();
+    }
+    crate::tick("export");
+    // The functions that a place in a table can lead to. Which type the
+    // object has shows only later.
+    let mut through = BTreeSet::new();
+    let mut gather = |single: &virtuals::Direct| {
+        let mut tree = BTreeSet::new();
+        let mut work: Vec<_> = entries.iter().copied().collect();
+        while let Some(id) = work.pop() {
+            if let Some(f) = batch.functions.get(&id)
+                && tree.insert(id)
+            {
+                regions::callees(&f.body, &batch.functions, &mut work);
+                // The rules below can turn a call in host form into a plain one.
+                if binding.is_some() {
+                    work.extend(regions::targets(&f.body));
+                }
+                if single.is_empty() {
+                    continue;
+                }
+                let places = methods::places(f);
+                for (key, &to) in single {
+                    let arguments = binding.map_or(0, |b| b.methods[key].arguments);
+                    if places.contains(&(key.0, u64::from(arguments * 4))) {
+                        through.insert(to);
+                        work.push(to);
+                    }
+                }
+            }
+        }
+        tree
+    };
+    // Everything the wanted functions call.
+    let plain = gather(&virtuals::Direct::new());
+    let tree = match single.is_empty() {
+        true => plain.clone(),
+        false => gather(&single),
+    };
+    // These come along only if a function here does call them.
+    let extra: BTreeSet<u32> = tree.difference(&plain).copied().collect();
+    if let Some(survey) = &mut survey {
+        for (&id, f) in &batch.functions {
+            let mut to = regions::targets(&f.body);
+            to.remove(&id);
+            survey.calls.entry(id).or_default().extend(to);
+        }
+    }
+    // Check the symbols against the original frame accesses.
+    let mut contracts = BTreeMap::new();
+    if let Some(table) = &signatures {
+        let cleanups = tree
+            .iter()
+            .filter(|id| table.contracts.contains_key(id))
+            .filter_map(|&id| {
+                Some((
+                    id,
+                    calls::return_cleanup(&discovery, id, &lowering, &image)?,
+                ))
+            })
+            .collect();
+        let symbols = Symbols {
+            cleanups,
+            signatures: Some(Arc::new(table.clone())),
+            ..Symbols::default()
+        };
+        let mut left = tree.clone();
+        let graph = loop {
+            let mut functions: BTreeMap<_, _> = left
+                .iter()
+                .map(|id| (*id, batch.functions[id].clone()))
+                .collect();
+            let linked = calls::linker(&lowering, &batch.host_reasons, &batch.stack_results)
+                .with_symbols(symbols.clone())
+                .link_named(left.iter().copied(), |id| {
+                    let layout = (!batch.stack_results.contains(&id)).then_some(STACK);
+                    Ok(functions.remove(&id).map(|f| (f, layout)))
+                });
+            match linked {
+                Ok(graph) => break graph,
+                Err((id, e)) => {
+                    let why = format!("link at {id:#x}: {e}");
+                    if survey.is_none() || !left.remove(&id) {
+                        return Err(why);
+                    }
+                    // Its symbol stays unchecked.
+                    batch.failed.insert(id, why);
+                }
+            }
+        };
+        contracts = graph.contracts;
+    }
+    let declared = |id: &u32| declared(binding, signatures, id);
+    let shared: BTreeSet<u32> = batch.stack_results.clone();
+    let blocks: BTreeSet<u32> = batch.frame_blocks.keys().copied().collect();
+    // The helpers and the symbols say what these return, whoever reads it.
+    let helpers: BTreeMap<_, _> = tree
+        .iter()
+        .filter_map(|id| Some((*id, helper(names.get(id)?)?)))
+        .collect();
+    let mut pinned: BTreeSet<_> = helpers.keys().copied().collect();
+    pinned.extend(tree.iter().filter(|id| {
+        declared(id)
+            .flatten()
+            .is_some_and(|result| result.words() == 2)
+    }));
+    // The one register that tells what such a function returns, also where only
+    // code that is not converted calls it.
+    if binding.is_some() {
+        let floats = tree.iter().copied();
+        let floats = floats.filter(|id| declared(id) == Some(Some(Scalar::Float)));
+        batch.floats = floats.collect();
+    }
+    let mut passed = Passed::new();
+    let mut result_bodies = ir::ResultBodies::default();
+    if let Some(binding) = binding {
+        // Callers outside the tree would still expect today's interface.
+        batch.functions.retain(|id, _| tree.contains(id));
+        let constants = fixed::Fixed::new(&image, &discovery);
+        for f in batch.functions.values_mut() {
+            machine::plain(f);
+            constants.fold(f);
+        }
+        let directs: methods::Directs = batch
+            .functions
+            .iter()
+            .filter(|(id, _)| !shared.contains(id) && !blocks.contains(id))
+            .filter_map(|(&id, f)| {
+                let extra = batch.extra_registers.get(&id);
+                let mut names = extra.cloned().unwrap_or_default();
+                if pinned.contains(&id) {
+                    names
+                        .iter_mut()
+                        .filter(|n| **n == "edx")
+                        .for_each(|n| *n = "");
+                }
+                Some((id, methods::Direct::new(f, &names)?))
+            })
+            .collect();
+        // Unproven recursive edges still use a checked host contract.
+        let cyclic: BTreeSet<_> = batch
+            .host_reasons
+            .iter()
+            .filter(|(_, why)| **why == "recursive call")
+            .map(|((from, _), _)| *from)
+            .collect();
+        let none = methods::Directs::new();
+        let rewrite = |batch: &mut calls::Batch, passed: &Passed| {
+            for (id, f) in &mut batch.functions {
+                let known = if cyclic.contains(id) { &none } else { &directs };
+                methods::rewrite(
+                    f,
+                    &binding.methods,
+                    &binding.imports,
+                    &binding.held,
+                    passed,
+                    known,
+                );
+                shape::unroll(f);
+            }
+        };
+        batch.instructions.clear();
+        batch
+            .functions
+            .values_mut()
+            .for_each(|f| methods::clear(&mut f.body));
+        // What lies behind an argument shows once the frames are gone. Start
+        // again from the original bodies with that knowledge. A function that
+        // hands its argument on can follow when its callee takes values.
+        let original = (batch.functions.clone(), batch.extra_registers.clone());
+        let mixed: BTreeSet<u32> = (cyclic.iter())
+            .filter_map(|id| batch.functions.get(id))
+            .flat_map(|f| {
+                let mut all = Vec::new();
+                regions::callees(&f.body, &batch.functions, &mut all);
+                all
+            })
+            .collect();
+        for _ in 0..ROUNDS {
+            rewrite(&mut batch, &passed);
+            // This round's recovered bodies will be replaced by the originals.
+            calls::recover_frames(
+                &mut batch,
+                profile,
+                &pinned,
+                true,
+                &mut ir::ResultBodies::default(),
+            )?;
+            let typed = |id: u32, name: &str| binding.inputs.contains_key(&(id, name.to_owned()));
+            let mut found = passed::find(&batch.functions, typed);
+            // Calls in a cycle keep the form of the host.
+            for (id, regions) in &mut found {
+                // A call through a table hands over the pointer itself.
+                regions.retain(|r| {
+                    !cyclic.contains(id)
+                        && !through.contains(id)
+                        && (r.result() || !mixed.contains(id))
+                });
+            }
+            (batch.functions, batch.extra_registers) = original.clone();
+            let mut more = false;
+            for (id, regions) in found.into_iter().filter(|(_, r)| !r.is_empty()) {
+                let known: &mut Vec<_> = passed.entry(id).or_default();
+                for region in regions {
+                    if known.iter().all(|r| r.argument != region.argument)
+                        && passed::fit(known, &region)
+                    {
+                        known.push(region);
+                        more = true;
+                    }
+                }
+            }
+            for (id, regions) in &passed {
+                let names = batch.extra_registers.entry(*id).or_default();
+                methods::pass_values(batch.functions.get_mut(id).unwrap(), names, regions);
+            }
+            if !more {
+                break;
+            }
+        }
+        rewrite(&mut batch, &passed);
+        // Shows which registers come back unchanged. The one below uses it.
+        calls::recover_frames(&mut batch, profile, &pinned, true, &mut result_bodies)?;
+    }
+    calls::recover_frames(
+        &mut batch,
+        profile,
+        &pinned,
+        binding.is_some(),
+        &mut result_bodies,
+    )?;
+    drop(result_bodies);
+    let mut singles = singles::Singles::new();
+    if binding.is_some() {
+        let calls::Batch {
+            functions,
+            extra_registers,
+            failed,
+            ..
+        } = &mut batch;
+        singles = singles::settle(functions, extra_registers, |id| {
+            let fixed = shared.contains(&id) || blocks.contains(&id) || failed.contains_key(&id);
+            match declared(&id) {
+                _ if fixed => None,
+                Some(Some(Scalar::Float)) => Some(true),
+                None => Some(false),
+                Some(_) => None,
+            }
+        });
+    }
+    // The original returns one through a pointer that its caller passes, and
+    // hands that pointer back. The code shows both.
+    let mut order = regions::callee_first(&batch.functions);
+    order.retain(|id| tree.contains(id));
+    Ok(State {
+        batch,
+        closed,
+        tree,
+        extra,
+        shared,
+        blocks,
+        contracts,
+        helpers,
+        singles,
+        order,
+        survey,
+        plain,
+    })
+}

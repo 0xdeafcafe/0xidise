@@ -1,7 +1,7 @@
 //! Parse the text produced by an MSVC undecorator. Pure text to data, with no
 //! knowledge of layouts, sizes or the binary.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Convention {
     Cdecl,
     Stdcall,
