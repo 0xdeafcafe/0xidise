@@ -557,6 +557,10 @@ impl Emit<'_> {
         // The program's memory has to hold every global of the group.
         let (mut low, mut end) = (LOW, LOW + LOW_SIZE);
         for g in self.tables.globals {
+            // The imports object is no memory: it stands above the mark.
+            if g.address == crate::binary::methods::IMPORTS {
+                continue;
+            }
             if g.address < low {
                 // One more page, as the first one stands for something else.
                 low = (g.address & !0xffff) - 0x1_0000;
