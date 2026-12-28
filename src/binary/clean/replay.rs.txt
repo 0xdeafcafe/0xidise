@@ -54,6 +54,41 @@ const LOW_SIZE: u32 = 0xc0000;
 const HEAP: u32 = 0x1000_0000;
 const HEAP_SIZE: u32 = 0x0080_0000;
 const MARK: u32 = 0xf000_0000;
+/// Where the object for the imports stands above the mark, the word of a
+/// method that makes the call, and what the list of calls has for it.
+const IMPORTS: u32 = 0x0800_0000;
+const CALL: u32 = 14;
+const MADE: u32 = 0xca11_ca11;
+
+/// What an import answers: the same on both sides for the same call, and
+/// often one of the few values that code tests a status for.
+fn import_answer(method: u32, arguments: u32, nth: u32) -> u32 {
+    let h = (method.wrapping_mul(0x85eb_ca6b) ^ arguments ^ nth.wrapping_mul(0x9e37_79b1))
+        .wrapping_mul(0xc2b2_ae35);
+    let h = h ^ (h >> 15);
+    match h & 3 {
+        0 => 0,
+        1 => 1,
+        2 => h | 0x8000_0000,
+        _ => h,
+    }
+}
+
+fn import_mix(so_far: u32, argument: u32) -> u32 {
+    (so_far ^ argument).wrapping_mul(0x0100_0193)
+}
+
+/// A call of an import by the clean side.
+fn import(method: u32, arguments: &[u32]) -> u32 {
+    let mut mixed = 0;
+    for &a in arguments {
+        mixed = import_mix(mixed, a);
+        CALLS.with(|c| c.borrow_mut().push((IMPORTS + method, a)));
+    }
+    CALLS.with(|c| c.borrow_mut().push((IMPORTS + method, MADE)));
+    let nth = CALLS.with(|c| c.borrow().iter().filter(|c| c.1 == MADE && c.0 >= IMPORTS).count() as u32);
+    import_answer(method, mixed, nth)
+}
 
 /// Memory of the original program: its globals and one heap.
 pub struct Mem {
@@ -70,6 +105,9 @@ pub struct Mem {
     /// Each virtual object: address, its answers, the current one.
     objects: Vec<(u32, u32, u32, u32)>,
     calls: Vec<(u32, u32)>,
+    /// The arguments of the import being called, mixed, and its answer.
+    importing: u32,
+    imported: u32,
     armed: bool,
     /// Memory that no object has cannot be read.
     strict: bool,
@@ -82,7 +120,7 @@ pub struct Mem {
 
 impl Mem {
     fn new() -> Self {
-        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), calls: Vec::new(), armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new() }
+        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new() }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -91,6 +129,8 @@ impl Mem {
         self.next = HEAP;
         self.objects.clear();
         self.calls.clear();
+        self.importing = 0;
+        self.imported = 0;
         self.leaves.clear();
         self.links.clear();
         self.reads.clear();
@@ -164,6 +204,9 @@ impl Memory for Mem {
     type Error = ();
     fn read(&mut self, at: u32, width: u32) -> Result<u32, ()> {
         if at >= MARK {
+            if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
+                return if rest & 15 == 15 { Ok(self.imported) } else { Err(()) };
+            }
             for &(id, answers, now, size) in &self.objects {
                 let Some(rest) = (at - MARK).checked_sub(id) else { continue };
                 if rest & 15 == 15 && rest >> 4 < 256 { return Ok(answers + now * size); }
@@ -180,6 +223,19 @@ impl Memory for Mem {
     }
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), ()> {
         if at >= MARK {
+            if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
+                let (method, word) = (rest >> 4, rest & 15);
+                if word == CALL {
+                    self.calls.push((IMPORTS + method, MADE));
+                    let nth = self.calls.iter().filter(|c| c.1 == MADE && c.0 >= IMPORTS).count() as u32;
+                    self.imported = import_answer(method, self.importing, nth);
+                    self.importing = 0;
+                } else {
+                    self.importing = import_mix(self.importing, value);
+                    self.calls.push((IMPORTS + method, value));
+                }
+                return Ok(());
+            }
             for o in &mut self.objects {
                 let Some(rest) = (at - MARK).checked_sub(o.0) else { continue };
                 if rest & 15 == 0 && rest >> 4 < 256 {

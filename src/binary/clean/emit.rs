@@ -547,6 +547,23 @@ impl Emit<'_> {
         }));
         for ty in self.types() {
             if self.is_trait(&ty) {
+                if ty == crate::binary::methods::IMPORTS_OWNER {
+                    // Both sides get the same answers and must make the same calls.
+                    let mut calls = String::new();
+                    for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == ty) {
+                        let names: Vec<_> =
+                            (1..=m.arguments).map(|n| format!("argument_{n}")).collect();
+                        let args: String = names.iter().map(|n| format!(", {n}: u32")).collect();
+                        _ = writeln!(
+                            calls,
+                            "fn {}(&mut self{args}) -> u32 {{ import({slot}, &[{}]) }}",
+                            m.name,
+                            names.join(", ")
+                        );
+                    }
+                    _ = writeln!(out, "struct Imports;\nimpl {ty} for Imports {{ {calls} }}");
+                    continue;
+                }
                 let mut reads = String::new();
                 for m in self.tables.methods.values().filter(|m| m.owner == ty) {
                     match &m.result {
@@ -642,6 +659,8 @@ impl Emit<'_> {
                 let name = ident(&f.name);
                 if f.pad {
                     _ = writeln!(out, "{name}: [0; {}],", f.width);
+                } else if f.rust == format!("Box<dyn {}>", crate::binary::methods::IMPORTS_OWNER) {
+                    _ = writeln!(out, "{name}: Box::new(Imports),");
                 } else if f.rust.starts_with("Box<") {
                     let id = f.offset;
                     _ = writeln!(
@@ -693,6 +712,9 @@ impl Emit<'_> {
                 } else {
                     format!("at + {}", f.offset)
                 };
+                if f.rust == format!("Box<dyn {}>", crate::binary::methods::IMPORTS_OWNER) {
+                    continue;
+                }
                 if f.rust.starts_with("Box<") {
                     let id = f.offset;
                     _ = writeln!(

@@ -1026,7 +1026,7 @@ fn run(
         let rewrite = |batch: &mut calls::Batch, passed: &Passed| {
             for (id, f) in &mut batch.functions {
                 let known = if cyclic.contains(id) { &none } else { &directs };
-                methods::rewrite(f, &binding.methods, passed, known);
+                methods::rewrite(f, &binding.methods, &binding.imports, passed, known);
                 shape::unroll(f);
             }
         };

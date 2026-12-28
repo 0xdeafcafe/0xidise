@@ -267,6 +267,7 @@ fn linked<'a>(exit: &'a Exit, map: &dyn Fn(Value) -> Value, known: &Directs) -> 
 
 struct Rewrite<'a> {
     methods: &'a Declared,
+    imports: &'a BTreeMap<u32, u32>,
     passed: &'a Passed,
     directs: &'a Directs,
     found: usize,
@@ -305,12 +306,20 @@ fn copy(
                 next: after,
             } if ir::reserved_arity(arguments.len()) => {
                 let args: Vec<_> = arguments.iter().map(|&v| map(&env, v)).collect();
-                method(&defs, &out.ops, map(&env, *target), &args, methods)
-                    .map(|m| (m, args, results, after))
+                let target = map(&env, *target);
+                let found = method(&defs, &out.ops, target, &args, methods)
+                    .map(|m| (m, args[1], false))
+                    .or_else(|| {
+                        // An import whose address a register holds.
+                        let (method, words) =
+                            import(&defs, &out.ops, target, &args, methods, to.imports)?;
+                        Some(((method, words, true), IMPORTS.into(), true))
+                    });
+                found.map(|(m, object, made)| (m, args, results, after, object, made))
             }
             _ => None,
         };
-        let Some(((slot, words, result), args, results, after)) = call else {
+        let Some(((slot, words, result), args, results, after, object, made)) = call else {
             break;
         };
         to.found += 1;
@@ -326,7 +335,7 @@ fn copy(
         };
         let at = |n: u32| Value::from(BASE + slot * 16 + n);
         for (n, word) in words.into_iter().enumerate() {
-            let address = emit(Op::Binary(Binary::Add, args[1], at(n as u32)), &mut out);
+            let address = emit(Op::Binary(Binary::Add, object, at(n as u32)), &mut out);
             emit(
                 Op::Store {
                     address,
@@ -335,8 +344,18 @@ fn copy(
                 &mut out,
             );
         }
+        if made {
+            let address = emit(Op::Binary(Binary::Add, object, at(CALL)), &mut out);
+            emit(
+                Op::Store {
+                    address,
+                    value: 0u32.into(),
+                },
+                &mut out,
+            );
+        }
         if result {
-            let address = emit(Op::Binary(Binary::Add, args[1], at(15)), &mut out);
+            let address = emit(Op::Binary(Binary::Add, object, at(15)), &mut out);
             returned[0] = emit(
                 Op::Load {
                     address,
@@ -561,11 +580,13 @@ fn method(
 pub(super) fn rewrite(
     f: &mut Function,
     methods: &Declared,
+    imports: &BTreeMap<u32, u32>,
     passed: &Passed,
     directs: &Directs,
 ) -> usize {
     let mut to = Rewrite {
         methods,
+        imports,
         passed,
         directs,
         found: 0,
@@ -756,4 +777,38 @@ pub fn imports(b: &mut Block, slots: &BTreeMap<u32, u32>) {
         | Exit::CallMany { next: to, .. } => imports(to, slots),
         _ => {}
     }
+}
+
+/// The method and argument words of a call through a register that holds the
+/// address of an import, if it cleans up as the import declares.
+fn import(
+    defs: &BTreeMap<usize, Op>,
+    ops: &[Op],
+    target: Value,
+    args: &[Value],
+    methods: &Declared,
+    imports: &BTreeMap<u32, u32>,
+) -> Option<(u32, Vec<Value>)> {
+    let Value::Slot(held) = target else {
+        return None;
+    };
+    let Some(Op::Load {
+        address: Value::Literal(_, at),
+        ty: Type::U32,
+    }) = defs.get(&held)
+    else {
+        return None;
+    };
+    let method = *imports.get(&(*at as u32))?;
+    let declared = methods.get(&(method, IMPORTS_OWNER.to_owned()))?;
+    let Some(&Value::Literal(_, cleanup)) = args.get(9) else {
+        return None;
+    };
+    if cleanup != u64::from(declared.arguments * 4) {
+        return None;
+    }
+    let words = (1..=declared.arguments)
+        .map(|n| pushed(defs, ops, args[STACK], n * 4))
+        .collect::<Option<_>>()?;
+    Some((method, words))
 }
