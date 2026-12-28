@@ -3,6 +3,7 @@
 //! refused with a reason.
 mod absent;
 pub mod bind;
+pub mod callbacks;
 pub mod closed;
 mod context;
 pub mod crates;
@@ -106,6 +107,11 @@ pub struct Binding {
     pub externals: String,
     /// The method of the imports object for each import slot.
     pub imports: BTreeMap<u32, u32>,
+    /// Fields that hold a function.
+    pub callbacks: callbacks::Callbacks,
+    /// Where a call can go through one of those, or through a table of
+    /// functions in memory.
+    pub held: methods::held::Held,
 }
 
 #[derive(Default)]
@@ -1060,7 +1066,14 @@ fn run(
         let rewrite = |batch: &mut calls::Batch, passed: &Passed| {
             for (id, f) in &mut batch.functions {
                 let known = if cyclic.contains(id) { &none } else { &directs };
-                methods::rewrite(f, &binding.methods, &binding.imports, passed, known);
+                methods::rewrite(
+                    f,
+                    &binding.methods,
+                    &binding.imports,
+                    &binding.held,
+                    passed,
+                    known,
+                );
                 shape::unroll(f);
             }
         };

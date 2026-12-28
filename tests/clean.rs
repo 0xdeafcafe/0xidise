@@ -716,3 +716,204 @@ fn a_refused_function_keeps_its_lifted_body_in_its_place() {
         }
     }
 }
+
+/// Write the tables of a program and lift some of its functions with them.
+fn bound(name: &str, image: &[u8], entries: &[u32], files: &[(&str, &str)]) -> Export {
+    let headers = [
+        (
+            "globals.tsv",
+            "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n",
+        ),
+        (
+            "owners.tsv",
+            "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity\n",
+        ),
+        (
+            "fields.tsv",
+            "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam\n",
+        ),
+        (
+            "methods.tsv",
+            "owner\tslot\tname\targuments\tresult\tparameters\n",
+        ),
+        ("params.tsv", "entry\tinput\ttype\n"),
+        (
+            "callbacks.tsv",
+            "owner\tfield\tname\targuments\tconvention\tresult\n",
+        ),
+        (
+            "dispatch.tsv",
+            "table\trows\tcolumns\tname\targuments\tconvention\tresult\n",
+        ),
+    ];
+    let dir = std::env::temp_dir().join(format!("oxidise-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, header) in headers {
+        let rows = files.iter().find(|f| f.0 == name).map_or("", |f| f.1);
+        std::fs::write(dir.join(name), format!("{header}{rows}")).unwrap();
+    }
+    let binding = Binding::load(&dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let entries = entries.iter().copied().collect();
+    let names = BTreeMap::new();
+    clean(image, &entries, &profile(), None, &names, Some(&binding)).unwrap()
+}
+
+/// Every case of every function has to end the same on both sides.
+fn all_equal(export: &Export, name: &str) {
+    let text = compared(export, name);
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("\toriginal left"))
+        .collect();
+    assert_eq!(lines.len(), export.functions.len(), "{text}");
+    for line in lines {
+        let (same, total) = line.split('\t').nth(1).unwrap().split_once('/').unwrap();
+        assert!(same == total && total != "0", "{text}");
+    }
+}
+
+/// The files to publish are a crate that compiles.
+fn compiles(export: &Export, name: &str) {
+    let root = std::env::temp_dir().join(format!("oxidise-{name}-{}", std::process::id()));
+    let mut modules = BTreeMap::<&str, String>::new();
+    std::fs::create_dir_all(&root).unwrap();
+    for f in &export.functions {
+        let (module, name) = f.file.trim_end_matches(".rs").split_once('/').unwrap();
+        std::fs::create_dir_all(root.join(module)).unwrap();
+        std::fs::write(root.join(&f.file), &f.source).unwrap();
+        *modules.entry(module).or_default() += &format!("mod {name};\npub use {name}::{name};\n");
+    }
+    let mut library = String::from("pub mod owners;\n");
+    for (module, text) in modules {
+        std::fs::write(root.join(module).join("mod.rs"), text).unwrap();
+        library += &format!("pub mod {module};\n");
+    }
+    let owners = export
+        .extra
+        .iter()
+        .find(|(path, _)| path == "src/owners.rs");
+    std::fs::write(root.join("owners.rs"), &owners.unwrap().1).unwrap();
+    std::fs::write(root.join("lib.rs"), library).unwrap();
+    let built = std::process::Command::new("rustc")
+        .args(["--edition", "2024", "--crate-type", "rlib", "-o"])
+        .args([root.join("plain.rlib"), root.join("lib.rs")])
+        .output()
+        .unwrap();
+    let why = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "{why}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn squeezed(export: &Export) -> String {
+    let all = export.functions.iter().map(|f| f.source.as_str());
+    all.collect::<String>().replace(char::is_whitespace, "")
+}
+
+// Calls the function that a door holds with the door's size, at 0x10a0.
+const OPEN: &[u8] = &[
+    0x8b, 0x41, 4, // mov eax,[ecx+4]
+    0x85, 0xc0, // test eax,eax
+    0x74, 5, // jz c
+    0xff, 0x31, // push dword [ecx]
+    0xff, 0xd0, // call eax
+    0xc3, // ret
+    0x33, 0xc0, // xor eax,eax
+    0xc3,
+];
+// Gives it the function at 0x10d0, at 0x10c0.
+const SET: &[u8] = &[0xc7, 0x41, 4, 0xd0, 0x10, 0, 0, 0xc3];
+const TWICE: &[u8] = &[
+    0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+    0x03, 0xc0, // add eax,eax
+    0xc2, 4, 0, // ret 4
+];
+// Gives it whatever the caller passes, at 0x10e0.
+const SET_ANY: &[u8] = &[
+    0x8b, 0x44, 0x24, 4, // mov eax,[esp+4]
+    0x89, 0x41, 4, // mov [ecx+4],eax
+    0xc2, 4, 0, // ret 4
+];
+
+/// A call through a declared field becomes a call of what the field holds. A
+/// function stored there is known by name, anything else is refused.
+#[test]
+fn a_field_that_holds_a_function_is_called_and_set() {
+    let image = image(&[(0xa0, OPEN), (0xc0, SET), (0xd0, TWICE), (0xe0, SET_ANY)]);
+    let entries = [0x10a0, 0x10c0, 0x10d0, 0x10e0];
+    let mut files = [
+        ("owners.tsv", "Door\tdoor\t8\ta\tb\tt\t\t\n"),
+        (
+            "fields.tsv",
+            "Door\tsize\t0\t4\tu32\t\tt\t\t\nDoor\ton_open\t4\t4\tu32\t\tt\t\t\n",
+        ),
+        (
+            "params.tsv",
+            "000010a0\tecx\tDoor\n000010c0\tecx\tDoor\n000010e0\tecx\tDoor\n",
+        ),
+        ("callbacks.tsv", "Door\ton_open\topened\t1\tstdcall\tu32\n"),
+    ];
+    let export = bound("callbacks", &image, &entries, &files);
+    let refused: Vec<_> = export.refused.iter().collect();
+    let [(0x10e0, why)] = refused[..] else {
+        panic!("{refused:?}");
+    };
+    let unknown = "sets the function in Door.on_open to something unknown";
+    assert!(why.contains(unknown), "{why}");
+    let all = squeezed(&export);
+    let call = ".on_open.as_mut().ok_or(Outside::Tag)?.opened(";
+    assert!(all.contains(call), "{all}");
+    let store = ".on_open=Some(Box::new(|argument_1:u32|";
+    assert!(all.contains(store), "{all}");
+    assert!(!all.contains("memory") && !all.contains("Held"), "{all}");
+    all_equal(&export, "callbacks-replay");
+    compiles(&export, "callbacks-plain");
+
+    // Without the row the word is a number, and a number cannot be called.
+    files[3].1 = "";
+    let export = bound("no-callbacks", &image, &entries, &files);
+    let why = &export.refused[&0x10a0];
+    assert!(why.contains("calls through a pointer"), "{why}");
+}
+
+// Calls the function in row ECX and column EDX of a table, at 0x10a0.
+const STEP: &[u8] = &[
+    0x6b, 0xc9, 3, // imul ecx,ecx,3
+    0x03, 0xca, // add ecx,edx
+    0x52, // push edx
+    0xff, 0x14, 0x8d, 0, 0, 0x46, 0, // call [ecx*4+460000]
+    0xc3,
+];
+
+// The same without a result.
+const STEP_ONLY: &[u8] = &[
+    0x6b, 0xc9, 3, // imul ecx,ecx,3
+    0x03, 0xca, // add ecx,edx
+    0x52, // push edx
+    0xff, 0x14, 0x8d, 0, 0, 0x46, 0, // call [ecx*4+460000]
+    0x33, 0xc0, // xor eax,eax
+    0xc3,
+];
+
+/// A table of functions that the program can write is one object, and a call
+/// through it says which function by its index.
+#[test]
+fn a_call_through_a_table_in_memory_passes_the_index() {
+    let cases = [("u32", "dispatch", STEP), ("", "dispatch-only", STEP_ONLY)];
+    for (result, name, code) in cases {
+        let image = image(&[(0xa0, code)]);
+        let row = format!("00460000\t4\t3\tstep\t1\tstdcall\t{result}\n");
+        let export = bound(name, &image, &[0x10a0], &[("dispatch.tsv", &row)]);
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        let all = squeezed(&export);
+        assert!(all.contains(".dispatch.step("), "{all}");
+        assert!(all.contains("wrapping_mul(3"), "{all}");
+        assert!(!all.contains("memory") && !all.contains("0x46"), "{all}");
+        all_equal(&export, &format!("{name}-replay"));
+        compiles(&export, &format!("{name}-plain"));
+    }
+
+    let export = bound("no-dispatch", &image(&[(0xa0, STEP)]), &[0x10a0], &[]);
+    let why = &export.refused[&0x10a0];
+    assert!(why.contains("calls through a pointer"), "{why}");
+}

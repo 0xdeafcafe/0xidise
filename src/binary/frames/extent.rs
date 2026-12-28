@@ -158,7 +158,8 @@ impl Follow<'_> {
                     }
                 };
                 if which == Binary::Add && mark(by) {
-                    // The object goes to one of its methods.
+                    // The object goes to one of its methods, or its field
+                    // makes a call.
                     self.keep(Some(from));
                     return None;
                 }

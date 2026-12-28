@@ -4,9 +4,11 @@
 //! is known, and the rest has to land on a declared field. One address that
 //! does not refuses the function.
 use super::bind::{Global, Parent};
+use super::callbacks::Callbacks;
 use super::closed::{Closed, LENT};
 use super::flow::{leaves, text};
 use super::surface::{bare, ident, number, path_name, place_key};
+use crate::binary::methods::held::{ANSWER, TABLES_OWNER, Table as Dispatch};
 use crate::binary::methods::{BASE, CALL, Declared, IMPORTS, IMPORTS_OWNER};
 use crate::owners::{Kind, Table};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +16,7 @@ use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Block, Expr, Pat, Stmt, UnOp, parse_quote};
 
+mod held;
 mod steps;
 
 pub(super) struct Tables<'a> {
@@ -36,6 +39,10 @@ pub(super) struct Tables<'a> {
     pub constants: &'a BTreeMap<(String, String), u32>,
     /// Objects whose tables of functions are all known.
     pub closed: &'a Closed,
+    /// Fields that hold a function.
+    pub callbacks: &'a Callbacks,
+    /// Tables of functions that the program can write.
+    pub dispatch: &'a [Dispatch],
     /// Functions that were refused before. Their bodies say nothing.
     pub stubs: BTreeSet<u32>,
     /// Owners with virtual methods that have fields or functions too. Each is
@@ -63,7 +70,9 @@ pub(super) fn split(
     let all: BTreeSet<&String> = binding.methods.values().map(|m| &m.owner).collect();
     for ty in all {
         // The word that holds the address of the table is no field.
-        let table = |f: &&crate::owners::Field| (f.offset, f.width) == (0, 4);
+        let table = |f: &&crate::owners::Field| {
+            (f.offset, f.width) == (0, 4) && binding.callbacks.field(ty, &f.name).is_none()
+        };
         let owner = binding.owners.types.get(ty);
         let fields = owner.map_or(&[][..], |o| &o.fields).iter();
         let fields: Vec<_> = fields
@@ -72,6 +81,7 @@ pub(super) fn split(
         let functions = binding.tree.places.values().any(|p| p.owner == *ty);
         // These have a form of their own.
         let other = ty == IMPORTS_OWNER
+            || ty == TABLES_OWNER
             || binding.variants.contains_key(ty)
             || binding.globals.iter().any(|g| g.owner == *ty);
         if other || fields.is_empty() && !functions {
@@ -83,7 +93,9 @@ pub(super) fn split(
             format!("its field `{}` is where the table's address is", f.name)
         } else if fields.iter().any(|f| f.name == METHODS) {
             format!("it has another field `{METHODS}`")
-        } else if binding.owners.types.contains_key(&interface(ty)) {
+        } else if binding.owners.types.contains_key(&interface(ty))
+            || binding.callbacks.named(&interface(ty)).is_some()
+        {
             format!("{} is another type", interface(ty))
         } else {
             split.insert(ty.clone());
@@ -204,6 +216,9 @@ struct Var {
     start: Option<(Sum, u32)>,
     /// The refused function that returned it.
     given: Option<u32>,
+    /// It was read from where a function is held: a field, for which it says
+    /// whether there is one, or else a table.
+    function: Option<bool>,
 }
 
 /// What a function returns in place of EAX.
@@ -326,6 +341,8 @@ struct Place {
     held: Option<(String, String)>,
     /// The first bit and the width in bytes, if it is only part of a number.
     part: Option<(u32, u32)>,
+    /// The interface of the function it holds.
+    function: Option<String>,
 }
 
 impl Place {
@@ -406,7 +423,7 @@ type Outcome<T> = Result<T, String>;
 /// What a sum starts from, and the constant and terms that are left.
 type Start = (Pointer, u32, Vec<(u32, Expr)>);
 
-fn size_of(owners: &Table, kind: &Kind) -> Option<u32> {
+pub(super) fn size_of(owners: &Table, kind: &Kind) -> Option<u32> {
     Some(match kind {
         Kind::Unknown => return None,
         Kind::Scalar(s) => match s.as_str() {
@@ -814,6 +831,7 @@ impl<'a> Walk<'a> {
     /// stop at an object.
     fn place(&mut self, sum: Sum, width: Option<u32>) -> Outcome<Place> {
         let key: Vec<_> = sum.terms.iter().map(|t| t.1.clone()).collect();
+        let address = sum.terms.is_empty().then_some(sum.constant);
         let (base, mut at, mut terms) = self.base(sum)?;
         let Pointer {
             to,
@@ -843,6 +861,7 @@ impl<'a> Walk<'a> {
                 pointee: Some(ty),
                 held,
                 part: None,
+                function: None,
             });
         }
         let mut kind = match &to {
@@ -889,6 +908,7 @@ impl<'a> Walk<'a> {
                             pointee: None,
                             held: from,
                             part: None,
+                            function: None,
                         });
                     }
                     if self.tables.traits.contains(&ty) {
@@ -929,6 +949,7 @@ impl<'a> Walk<'a> {
                             pointee: None,
                             held: from,
                             part: None,
+                            function: None,
                         });
                     }
                     let whole = at == 0 && size == width;
@@ -945,7 +966,16 @@ impl<'a> Walk<'a> {
                     if !terms.is_empty() || !whole && part.is_none() {
                         return Err(format!("{} read as another width or place", text(&path)));
                     }
-                    self.typed(&path, &rust);
+                    let function = self.tables.callbacks.of(address, from.as_ref());
+                    if let Some(c) = function {
+                        if !whole {
+                            let (owner, field) = (&c.owner, &c.field);
+                            return Err(format!("reads part of the function in {owner}.{field}"));
+                        }
+                        self.untyped(&path);
+                    } else {
+                        self.typed(&path, &rust);
+                    }
                     return Ok(Place {
                         path,
                         root,
@@ -953,10 +983,22 @@ impl<'a> Walk<'a> {
                         pointee,
                         held: from,
                         part: part.map(|(_, width)| (8 * at, width)),
+                        function: function.map(|c| c.interface.clone()),
                     });
                 }
                 Kind::Unknown => return Err(format!("{} has no type", text(&path))),
             }
+        }
+    }
+
+    /// A place that is no number, and neither is every field of that name.
+    fn untyped(&mut self, path: &Expr) {
+        if let Some(key) = place_key(path) {
+            self.types.remove(&key);
+        }
+        if let Expr::Field(f) = path {
+            let short = format!(".{}", text(&f.member));
+            self.types.insert(short, String::new());
         }
     }
 
@@ -1271,6 +1313,30 @@ impl<'a> Walk<'a> {
         };
         if let Some((address, width)) = Self::read(inner) {
             let sum = self.linear(address);
+            if let Some((ANSWER, _)) = self.marked(&sum) {
+                // The word that the function in a field just returned.
+                let Some(result) = self.returned.take() else {
+                    self.fail("calls through a pointer: nothing comes back".into());
+                    return Vec::new();
+                };
+                let value: Expr = match bare(init) {
+                    Expr::Cast(c) => {
+                        let ty = &c.ty;
+                        parse_quote!(#result as #ty)
+                    }
+                    _ => parse_quote!(#result),
+                };
+                return vec![if mutable {
+                    parse_quote!(let mut #x = #value;)
+                } else {
+                    parse_quote!(let #x = #value;)
+                }];
+            }
+            if self.in_table(&sum, width) {
+                // The call says which one by its index.
+                self.vars.entry(name.into()).or_default().function = Some(false);
+                return Vec::new();
+            }
             if let Some((p, slot, 15)) = self.method(&sum) {
                 let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
                 if let Some(result) = self.returned.take() {
@@ -1327,6 +1393,16 @@ impl<'a> Walk<'a> {
                 return Vec::new();
             }
             match self.place(sum, Some(width)) {
+                Ok(place) if place.function.is_some() => {
+                    self.touch(&place.root, false);
+                    let path = &place.path;
+                    if mutable || Self::read(init).is_none() {
+                        self.fail(format!("changes the function in {} as a number", text(path)));
+                        return Vec::new();
+                    }
+                    self.vars.entry(name.into()).or_default().function = Some(true);
+                    return vec![parse_quote!(let #x = u32::from(#path.is_some());)];
+                }
                 Ok(place) => {
                     self.touch(&place.root, false);
                     if let Some(owner) = self.owner(&place) {
@@ -2027,9 +2103,15 @@ impl<'a> Walk<'a> {
                         Pat::Wild(_) => {
                             if let Some((address, width)) = Self::read(&init.expr) {
                                 let sum = self.linear(address);
+                                // Nobody reads what the function in a field returned, or
+                                // the call says by an index which function it is.
+                                let answer = matches!(self.marked(&sum), Some((ANSWER, _)));
                                 if let Some((p, slot, 15)) = self.method(&sum) {
                                     out.extend(self.unread(&p, slot));
-                                } else if !self.functions(&sum, width) {
+                                } else if !(answer && self.returned.take().is_some()
+                                    || self.in_table(&sum, width)
+                                    || self.functions(&sum, width))
+                                {
                                     if let Some(Err(why)) = self.open(&sum, width) {
                                         self.fail(why);
                                     } else if let Err(why) = self.place(sum, Some(width)) {
@@ -2276,22 +2358,30 @@ impl<'a> Walk<'a> {
             return Vec::new();
         };
         let sum = self.linear(address);
+        if let Some((mark, field)) = self.marked(&sum) {
+            return self.through(mark, field, value);
+        }
         if let Some((p, slot, n)) = self.method(&sum) {
             let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
             if n == CALL {
                 // An import: every argument is written, and this makes the call.
                 let args = std::mem::take(&mut self.pushed);
                 self.touch(&p.root, true);
+                let (path, call) = (&p.path, ident(&m.name));
+                self.returned = None;
+                if m.result.is_none() {
+                    return vec![parse_quote!(#path.#call(#(#args),*);)];
+                }
                 self.calls += 1;
                 let result = ident(&format!("{}_{}", m.name, self.calls));
-                let (path, call) = (&p.path, ident(&m.name));
                 self.returned = Some(result.clone());
                 return vec![parse_quote!(let #result = #path.#call(#(#args),*);)];
             }
             let value = self.expr((*value).clone());
             self.pushed.push(value);
-            if n + 1 < m.arguments || m.result.is_some() {
-                // With a result, the read of it makes the call.
+            if n + 1 < m.arguments || m.result.is_some() || m.owner == TABLES_OWNER {
+                // With a result, the read of it makes the call. A table has a
+                // write of its own for that.
                 return Vec::new();
             }
             let args = std::mem::take(&mut self.pushed);
@@ -2313,6 +2403,9 @@ impl<'a> Walk<'a> {
         }
         match whole {
             Ok(place) => {
+                if let Some(interface) = place.function.clone() {
+                    return self.keep(&place, &interface, value);
+                }
                 if let Some(owner) = self.owner(&place) {
                     // It already belongs to that.
                     let sum = self.linear(value);
@@ -2373,9 +2466,18 @@ struct Words<'w, 'a>(&'w mut Walk<'a>);
 
 impl VisitMut for Words<'_, '_> {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
+        if let Some(new) = self.0.held(e) {
+            *e = new;
+            return;
+        }
         if let Some((address, width)) = Walk::read(e) {
             let sum = self.0.linear(address);
             *e = match self.0.place(sum, Some(width)) {
+                Ok(p) if p.function.is_some() => {
+                    self.0
+                        .fail(format!("uses the function in {} as a number", text(&p.path)));
+                    parse_quote!(0u32)
+                }
                 Ok(p) if self.0.position(&p).is_some() => {
                     self.0
                         .fail(format!("uses the position {} as a number", text(&p.path)));
@@ -2403,7 +2505,10 @@ impl VisitMut for Words<'_, '_> {
         if let Some(name) = path_name(e)
             && let Some(var) = self.0.vars.get(&name)
         {
-            if var.pointer.is_some() || var.maybe.is_some() {
+            if var.function.is_some() {
+                self.0
+                    .fail(format!("uses the function in `{name}` as a number"));
+            } else if var.pointer.is_some() || var.maybe.is_some() {
                 self.0
                     .fail(format!("uses the address in `{name}` as a number"));
             } else if let Some(sum) = &var.sum

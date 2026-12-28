@@ -352,6 +352,7 @@ impl Walk<'_> {
             pointee: None,
             held: Some(of),
             part: None,
+            function: None,
         };
         Some((self.row(&owner, &element), size))
     }

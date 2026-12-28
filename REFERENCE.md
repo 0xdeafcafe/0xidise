@@ -92,7 +92,7 @@ An error from the rewrite matches only a division fault in the original. A case 
 | --- | --- |
 | `--entries FILE` | Hexadecimal addresses to export. Their callees come too. |
 | `--signatures FILE` | [Symbols](#c-signatures) for names, types and modules. If the optimiser moved the parameters and no single placement explains the code, only the name and result are used. |
-| `--owners DIR` | Experimental. Tables of the program's own objects: `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv`. Lowers the wanted functions and what they call as one closed group: calls go straight to the function, a virtual call listed in `methods.tsv` (`owner`, `slot`, `name`, `arguments`, `result` and optionally `parameters`) needs only its object and arguments, and a value written through a pointer argument is returned instead. An owner with virtual methods and nothing else becomes a trait. One that also has fields, or functions in `places.tsv`, is a struct: `Door` holds `methods: Box<dyn DoorMethods>` where the original has the address of its table, at offset 0, and a virtual call is `door.methods.open(..)`. Such an owner has no other field in its first four bytes, no other field `methods`, and no type `DoorMethods` beside it. Otherwise it stays a trait and what uses its fields is refused, or the export fails if `places.tsv` gives it functions. A call whose address could stand for methods of two objects, one inside or right after the other, is refused, and so is a function that reads or sets the address of the table as a word. The words in memory become fields of the declared objects, so the exported functions take owners as references and hold no address. Optional tables say more: `params.tsv` (`entry`, `input`, `type`) types an input, `names.tsv` (`entry`, `input`, `name`) names one, and `variants.tsv` (`union`, `variant`) lists the payloads of a tag. The types go to `src/owners.rs`. A function that indexes an array or reads a tag payload returns `Result<_, Outside>`: the error means that the index or the kind of tag leads outside the objects, where the original would read other memory. Owners that several functions share go in one context struct. A word that several kinds of payload have in one place is read by kind, padding included. A word that finds an element of a list gets a type of its own, such as `TagIndex`, and so does the address of a function, as `Callback` with a constant for each name in `--names`. A byte that is only tested becomes a `bool`. Float arithmetic whose result is stored, returned or read as bits is done in `SseFloat`, which gives the NaN that SSE does; a result that is only compared stays an `f32`. An access that no table explains refuses the function. `replay/` is a crate that runs each typed function against its lifted form on made-up objects. It compares the result, every byte and the virtual calls, and prints the cases compared, the blocks reached, the cases for each kind of payload, and the cases left out: where the original left the objects, and where the typed function returned an error. An error over a tag counts as a difference if the original used only proper fields. It does not run the original machine code. |
+| `--owners DIR` | Experimental. Tables of the program's own objects: `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv`. Lowers the wanted functions and what they call as one closed group: calls go straight to the function, a virtual call listed in `methods.tsv` (`owner`, `slot`, `name`, `arguments`, `result` and optionally `parameters`) needs only its object and arguments, and a value written through a pointer argument is returned instead. An owner with virtual methods and nothing else becomes a trait. One that also has fields, or functions in `places.tsv`, is a struct: `Door` holds `methods: Box<dyn DoorMethods>` where the original has the address of its table, at offset 0, and a virtual call is `door.methods.open(..)`. Such an owner has no other field in its first four bytes, no other field `methods`, and no type `DoorMethods` beside it. Otherwise it stays a trait and what uses its fields is refused, or the export fails if `places.tsv` gives it functions. A call whose address could stand for methods of two objects, one inside or right after the other, is refused, and so is a function that reads or sets the address of the table as a word. The words in memory become fields of the declared objects, so the exported functions take owners as references and hold no address. Optional tables say more: `params.tsv` (`entry`, `input`, `type`) types an input, `names.tsv` (`entry`, `input`, `name`) names one, `variants.tsv` (`union`, `variant`) lists the payloads of a tag, and `callbacks.tsv` and `dispatch.tsv` say where [calls through a pointer](#calls-through-a-pointer) go. The types go to `src/owners.rs`. A function that indexes an array or reads a tag payload returns `Result<_, Outside>`: the error means that the index or the kind of tag leads outside the objects, where the original would read other memory. Owners that several functions share go in one context struct. A word that several kinds of payload have in one place is read by kind, padding included. A word that finds an element of a list gets a type of its own, such as `TagIndex`, and so does the address of a function, as `Callback` with a constant for each name in `--names`. A byte that is only tested becomes a `bool`. Float arithmetic whose result is stored, returned or read as bits is done in `SseFloat`, which gives the NaN that SSE does; a result that is only compared stays an `f32`. An access that no table explains refuses the function. `replay/` is a crate that runs each typed function against its lifted form on made-up objects. It compares the result, every byte and the virtual calls, and prints the cases compared, the blocks reached, the cases for each kind of payload, and the cases left out: where the original left the objects, and where the typed function returned an error. An error over a tag counts as a difference if the original used only proper fields. It does not run the original machine code. |
 | `--names FILE` | Tab-separated address and name for the rest. |
 | `--crates yes` | With `--owners`, write a [workspace of small crates](#one-crate-for-each-part-of-the-program) instead of one crate. |
 | `--all yes` | With `--owners` and a `places.tsv`, also write the functions that are refused, [each in its final place](#every-function-in-its-final-place). |
@@ -100,6 +100,48 @@ An error from the rewrite matches only a division fault in the original. A case 
 Without a symbol, a parameter is a register or stack word that the code reads, and the result is what some caller reads back. `binds` holds an adapter for each of those, for `oxidise replay --bind`. Known 64-bit helpers such as `_allmul` get their documented types. `refused.tsv` gives the reason for everything left out.
 
 The [frame pass](src/binary/frames.rs) behind it is also available for a normal export as `--recover-frames`, or `analysis.recover_frames`. Private stack slots become variables, stack arguments become parameters named `arg_1` and up, and registers that no caller reads are dropped. A slot stays in memory if its address leaves the function, and so do the locals above it, which can be parts of the same object. A callee that only uses a pointer at fixed distances and keeps no copy exposes just [the bytes it can touch](src/binary/frames/extent.rs). With `--owners`, the size of a type in `params.tsv` bounds a pointer that a callee keeps, unless the callee steps or indexes it, or the type has methods. A pointer that a loop only moves up leaves the slots below it alone. A frame that rounds the stack pointer down keeps its slots too, if nothing reaches them from the entry stack pointer. A slot that restores EBX, EBP, ESI or EDI stays a variable even beside such a local. It assumes that no other pointer reaches a private slot, that a pointer to a local never reaches a saved register, and that a host callee keeps EBX, EBP, ESI and EDI.
+
+#### Calls through a pointer
+
+A function that calls through a pointer is refused unless a table says what the pointer is. `methods.tsv` does that for virtual calls. Two more optional files in the `--owners` directory cover a field that holds a function, and a table of functions that the program writes at run time. Both are tab-separated with a header line.
+
+`callbacks.tsv` has one row for each field that holds a function.
+
+| Column | Content |
+| --- | --- |
+| `owner` | Type in `owners.tsv` that has the field. Empty for a global. |
+| `field` | Name of the field, or the hexadecimal address of a global in `globals.tsv`. It must be one `u32` without a pointee. |
+| `name` | Name of the method that calls it. |
+| `arguments` | Words on the stack, at most 11. |
+| `convention` | `cdecl`, `stdcall`, `thiscall` (ECX comes first) or `fastcall` (ECX and EDX come first). |
+| `result` | `u32`, or empty if nothing comes back. |
+
+```text
+owner	field	name	arguments	convention	result
+Door	on_open	opened	1	stdcall	u32
+	00460000	rang	0	cdecl	
+```
+
+The field becomes `Option<Box<dyn DoorOpened>>`. That trait has the one method and every `FnMut(u32) -> u32` implements it. A call is `door.on_open.as_mut().ok_or(Outside::Tag)?.opened(size)`, so a call through null returns an error. A test for null stays a test.
+
+Storing zero clears the field. Storing the address of a function that is exported in the same run stores a closure that calls it, `Some(Box::new(|argument_1: u32| twice(argument_1)))`. The box can't borrow the owners, so that function may need no owner and take no reference, and it must return a whole word if the row has a result. Anything else stored there refuses the function that does it, as does any use of the word as a number.
+
+`dispatch.tsv` has one row for each table.
+
+| Column | Content |
+| --- | --- |
+| `table` | Hexadecimal address of the first entry. It must not overlap a global. |
+| `rows`, `columns` | Size of the table, in entries of four bytes. An empty `columns` is one. |
+| `name`, `arguments`, `convention`, `result` | As above. |
+
+```text
+table	rows	columns	name	arguments	convention	result
+00460100	4	12	step	1	stdcall	u32
+```
+
+All tables together are one object, the trait `Dispatch`, which the caller supplies. A call through `table[row * 12 + column]` becomes `step(row * 12 + column, argument)`, with the index in entries first. The index isn't checked against the size. Reading an entry for anything but a call is refused, and so is writing one.
+
+A call is only recognised if its target was read from the field or table since the last call and since any store that could have changed it, in the same path or before it, and if the caller cleans up the stack as the convention says. In the replay a field holds nothing or one of a few made-up functions. Both sides must make the same calls with the same words, and get the same answers.
 
 Check each function against the original. `--root` compiles the whole crate, so calls between its files work.
 

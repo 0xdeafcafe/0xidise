@@ -50,10 +50,13 @@ pub(super) fn rounded(at: i32) -> bool {
 }
 
 /// A step from an object to the marks that stand for its methods, which begin
-/// at [super::methods::BASE].
+/// at [super::methods::BASE], or to those for a call of the function that one
+/// of its fields holds.
 fn mark(by: i32) -> bool {
-    let base = super::methods::BASE as i32;
-    (base..base + 0x0100_0000).contains(&by)
+    use super::methods::BASE;
+    use super::methods::held::{ANSWER, ARGUMENT, MAKE};
+    let far = |start: u32| (by as u32).wrapping_sub(start) < 0x0100_0000;
+    [BASE, ARGUMENT, MAKE, ANSWER].into_iter().any(far)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,7 +241,7 @@ impl Facts {
 
     /// A frame address and a number.
     fn add(&mut self, known: Known, by: Option<i32>) -> Known {
-        // The object goes to one of its methods.
+        // The object goes to one of its methods, or its field makes a call.
         if by.is_some_and(mark) {
             self.escape(known);
             return Other;
@@ -2321,22 +2324,23 @@ mod tests {
 
     #[test]
     fn an_object_in_the_frame_still_goes_to_its_method() {
-        let ops = vec![
-            from_stack(Binary::Sub, 16),
-            Op::Binary(
-                Binary::Add,
-                Value::Slot(8),
-                (super::super::methods::BASE + 16).into(),
-            ),
-            put(9, 1),
-        ];
-        let mut functions = BTreeMap::from([(1, plain(ops, give(0)))]);
-        let none = BTreeSet::new();
-        let (names, extents) = (BTreeMap::new(), Extents::new());
-        let mut kept = BTreeMap::new();
-        super::run(&mut functions, &none, &none, &names, &extents, &mut kept);
-        let ops = functions[&1].body.ops.iter();
-        assert_eq!(ops.filter(|op| matches!(op, Op::Store { .. })).count(), 1);
+        use super::super::methods::{BASE, held};
+        // Or to the call of what its third word holds.
+        let calls = [held::ARGUMENT, held::MAKE, held::ANSWER].map(|mark| mark + 8);
+        for mark in calls.into_iter().chain([BASE + 16]) {
+            let ops = vec![
+                from_stack(Binary::Sub, 16),
+                Op::Binary(Binary::Add, Value::Slot(8), mark.into()),
+                put(9, 1),
+            ];
+            let mut functions = BTreeMap::from([(1, plain(ops, give(0)))]);
+            let none = BTreeSet::new();
+            let (names, extents) = (BTreeMap::new(), Extents::new());
+            let mut kept = BTreeMap::new();
+            super::run(&mut functions, &none, &none, &names, &extents, &mut kept);
+            let ops = functions[&1].body.ops.iter();
+            assert_eq!(ops.filter(|op| matches!(op, Op::Store { .. })).count(), 1);
+        }
     }
 
     /// OXIDISE_IMAGE=game.xbe OXIDISE_PROFILE=p.toml cargo test --release

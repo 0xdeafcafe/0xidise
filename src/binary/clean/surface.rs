@@ -133,6 +133,8 @@ pub(super) fn type_of(e: &Expr, types: &BTreeMap<String, String>) -> Option<Stri
             let name = m.method.to_string();
             if name == "to_bits" || name == "count_ones" || name.ends_with("_zeros") {
                 Some("u32".into())
+            } else if name == "is_some" || name == "is_none" {
+                Some("bool".into())
             } else if name == "unwrap_or"
                 && let Expr::MethodCall(inner) = bare(&m.receiver)
                 && inner.method.to_string().starts_with("checked_sh")

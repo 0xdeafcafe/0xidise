@@ -3,8 +3,8 @@
 
 use super::closed::Closed;
 use super::{
-    Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, hoist,
-    idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
+    Binding, Clean, Export, absent, callbacks, context, declared, emit, flags, floats, flow,
+    handles, hoist, idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -72,6 +72,8 @@ pub(super) fn tables<'a>(
         positions: &binding.positions,
         constants: &binding.constants,
         parents: &binding.parents,
+        callbacks: &binding.callbacks,
+        dispatch: &binding.held.tables,
         stubs: BTreeSet::new(),
     })
 }
@@ -123,12 +125,17 @@ pub(super) fn group(
         let why = "uses an object that a call may not have found";
         export.refused.insert(id, why.into());
     }
-    // A caller goes with a callee that cannot be written.
+    // A caller goes with a callee that cannot be written, and so does what
+    // keeps such a function in a field.
     loop {
         let lost = good.iter().find_map(|(&id, f)| {
             let to = emit::callees(&f.block, &symbols);
-            let gone = to.into_iter().find(|to| !good.contains_key(to))?;
-            Some((id, format!("calls {gone:08x}, which is refused")))
+            let gone = to.into_iter().find(|to| !good.contains_key(to));
+            let why = match gone {
+                Some(gone) => Some(format!("calls {gone:08x}, which is refused")),
+                None => binding.callbacks.unfit(f, &good, &raw, results),
+            };
+            Some((id, why?))
         });
         let Some((id, why)) = lost else { break };
         good.remove(&id);
@@ -263,7 +270,30 @@ pub(super) fn group(
         names.insert(id, name.clone());
         let mut block = f.block.clone();
         let to = emit::call_by_name(&mut block, &symbols, homes);
-        let uses: String = to
+        let mut plain = block.clone();
+        let mut lost = None;
+        binding.callbacks.fill(&mut plain, &mut |c, id| {
+            let given = |name: &str, ty: &str, word: &str| emit.given(id, name, ty, word);
+            let call = |args: &[String]| match &placed {
+                Some(placed) => {
+                    placed.placed[&id].call(|_| String::new(), |_| String::new(), args)
+                }
+                None => format!("{}({})", homes[&id].1, args.join(", ")),
+            };
+            callbacks::closure(c, &raw[&id], &good[&id], given, call).unwrap_or_else(|why| {
+                lost.get_or_insert(why);
+                syn::parse_quote!(())
+            })
+        });
+        if let Some(why) = lost {
+            return Err(format!("{id:08x}: {why}"));
+        }
+        // It names the functions that it keeps as well.
+        let kept = callbacks::kept(&f.block).into_iter().map(|(_, to)| to);
+        let named: BTreeSet<u32> = (to.iter().copied())
+            .chain(kept.filter(|to| *to != id))
+            .collect();
+        let uses: String = named
             .iter()
             .map(|to| {
                 let (home, name) = &homes[to];
@@ -275,7 +305,7 @@ pub(super) fn group(
             Some(placed) => placed.signature(id, f, &head),
             None => closed.signature(&head, false),
         };
-        let body = flow::text(&block);
+        let body = flow::text(&plain);
         let owned = words(&format!("{head} {body}"))
             .iter()
             .any(|word| declared.contains(word));
@@ -284,6 +314,11 @@ pub(super) fn group(
         if placed.is_some() {
             functions.insert(id, format!("{head} {body}"));
         }
+        // The replay has to know which function a field holds.
+        binding.callbacks.fill(&mut block, &mut |c, id| {
+            let held = quote::format_ident!("Held{}", c.interface);
+            syn::parse_quote!(Box::new(crate::#held(#id)))
+        });
         closed.note(&mut block);
         emit::instrument(id, &mut block);
         let uses: String = to

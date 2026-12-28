@@ -88,7 +88,7 @@ impl Check<'_> {
                 }
             }
             Expr::MethodCall(m) => {
-                let runs = ["copy_from_slice", "fill", "copy_within"];
+                let runs = ["copy_from_slice", "fill", "copy_within", "as_mut"];
                 let runs = runs.iter().any(|name| m.method == name);
                 self.place(&mut m.receiver, change || runs);
                 if m.method == "copy_within"

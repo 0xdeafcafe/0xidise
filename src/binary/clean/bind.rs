@@ -217,7 +217,8 @@ impl super::Binding {
         out
     }
 
-    /// `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv` in `dir`.
+    /// `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv` in `dir`,
+    /// and the optional tables beside them.
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
         let read = |name: &str| {
             let path = dir.join(name);
@@ -251,6 +252,19 @@ impl super::Binding {
             arrays.globals +=
                 &format!("{at:08x}\t4\t{owner}Root\tkernel\tscalar\t\t\t{owner}\t{note}\n");
         }
+        let dispatch = super::methods::held::tables(&optional("dispatch.tsv")?)?;
+        if !dispatch.is_empty() {
+            // So are the tables of functions that the program can write.
+            let owner = super::methods::held::TABLES_OWNER;
+            let (at, note) = (super::methods::held::TABLES, "dispatch.tsv");
+            arrays.owners += &format!(
+                "{owner}\t{owner}\t4\tdispatch\tplatform\t{note}\tembedded\t\n\
+                 {owner}Root\t{owner}Root\t4\tdispatch\tplatform\t{note}\tglobal\t\n"
+            );
+            arrays.fields += &format!("{owner}Root\tdispatch\t0\t4\t{owner}\t\t{note}\t\t\n");
+            arrays.globals +=
+                &format!("{at:08x}\t4\t{owner}Root\tdispatch\tscalar\t\t\t{owner}\t{note}\n");
+        }
         let table = crate::owners::Table::load_with(
             dir,
             [&arrays.owners, &arrays.fields, &arrays.globals],
@@ -271,6 +285,33 @@ impl super::Binding {
                 return Err(format!("methods.tsv has slot {n}, which an import needs"));
             }
         }
+        for (n, t) in dispatch.iter().enumerate() {
+            if let Some(g) = (globals.iter()).find(|g| t.holds(g.address) || g.holds(t.address)) {
+                let (owner, field) = (&g.owner, &g.field);
+                return Err(format!("dispatch.tsv: {} overlaps {owner}.{field}", t.name));
+            }
+            let method = super::methods::Method {
+                owner: super::methods::held::TABLES_OWNER.into(),
+                name: t.name.clone(),
+                // The index comes first.
+                arguments: 1 + t.signature.words(),
+                result: t.signature.result.then(|| "u32".into()),
+                parameters: Vec::new(),
+            };
+            let slot = super::methods::held::slot(n);
+            if methods
+                .insert((slot, method.owner.clone()), method)
+                .is_some()
+            {
+                return Err(format!("methods.tsv has slot {slot}, which a table needs"));
+            }
+        }
+        let callbacks =
+            super::callbacks::Callbacks::from_tsv(&optional("callbacks.tsv")?, &table, &globals)?;
+        let held = super::methods::held::Held {
+            fields: callbacks.places(&table, &globals),
+            tables: dispatch,
+        };
         let mut closed = super::closed::Closed::from_tsv(
             &optional("implementations.tsv")?,
             &optional("loans.tsv")?,
@@ -284,6 +325,8 @@ impl super::Binding {
             constants: arrays.constants,
             methods,
             closed,
+            callbacks,
+            held,
             inputs: inputs("params.tsv", &optional("params.tsv")?)?,
             names: inputs("names.tsv", &optional("names.tsv")?)?,
             results: results(&optional("door-returns.tsv")?)?,

@@ -6,6 +6,8 @@ use super::closed::LENT;
 use super::flow::text;
 use super::own::{Answer, INTERFACE, Known, METHODS, Owned, Tables, interface, snake, variant};
 use super::surface::{ident, number};
+use crate::binary::methods::Method;
+use crate::binary::methods::held::{TABLES, TABLES_OWNER};
 use crate::owners::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -31,6 +33,17 @@ pub(super) struct Emit<'a> {
     pub placed: Option<&'a super::tree::Placement<'a>>,
     pub options: Option<&'a super::options::Options>,
     pub states: Option<&'a super::states::States>,
+}
+
+/// The arguments of a call through a table of functions.
+fn indexed(m: &Method) -> Vec<String> {
+    let rest = (1..m.arguments).map(|n| format!("argument_{n}"));
+    std::iter::once("index".to_owned()).chain(rest).collect()
+}
+
+/// They follow `self`, and all are words.
+fn parameters(names: &[String]) -> String {
+    names.iter().map(|name| format!(", {name}: u32")).collect()
 }
 
 fn sized(width: u32) -> String {
@@ -60,31 +73,6 @@ impl Emit<'_> {
     fn boxed<'b>(&self, rust: &'b str) -> Option<(&'b str, &'b str)> {
         let of = rust.strip_prefix("Box<dyn ")?.strip_suffix('>')?;
         Some((of, self.interface(of)?))
-    }
-
-    /// Traits, and every type with one somewhere inside.
-    fn opaque(&self) -> BTreeSet<String> {
-        let parts = |ty: &String| match self.tables.variants.get(ty) {
-            Some(all) => all.clone(),
-            None => {
-                let fields = self.fields(ty);
-                fields.iter().flat_map(|f| self.inside(&f.rust)).collect()
-            }
-        };
-        let all: Vec<_> = self.types().into_iter().map(|ty| (parts(&ty), ty)).collect();
-        let traits = all.iter().map(|(_, ty)| ty).filter(|ty| self.is_trait(ty));
-        let mut out: BTreeSet<String> = traits.cloned().collect();
-        loop {
-            let before = out.len();
-            for (parts, ty) in &all {
-                if parts.iter().any(|p| out.contains(p)) {
-                    out.insert(ty.clone());
-                }
-            }
-            if out.len() == before {
-                return out;
-            }
-        }
     }
 
     fn at(&self, ty: &str, field: &str) -> u32 {
@@ -195,7 +183,9 @@ impl Emit<'_> {
             .filter(|g| g.owner == ty)
             .collect();
         for g in &own {
+            let function = self.tables.callbacks.field(ty, &g.field);
             let rust = match (&g.array, g.kind.as_str()) {
+                _ if function.is_some() => function.unwrap().rust(),
                 (Some((_, n)), _) => format!("[{}; {n}]", g.rust_type),
                 (None, "pointer") => self
                     .link(ty, &g.field, &g.rust_type)
@@ -259,7 +249,9 @@ impl Emit<'_> {
             let lent = to.filter(|_| self.tables.closed.loans.contains_key(&key));
             let lent = lent.map(|to| format!("Option<&{LENT} {to}>"));
             let kind = self.tables.closed.kind_of(ty, &f.name);
+            let function = self.tables.callbacks.field(ty, &f.name);
             let link = lent
+                .or_else(|| function.map(|c| c.rust()))
                 .or_else(|| kind.map(str::to_owned))
                 .or_else(|| to.and_then(|to| self.link(ty, &f.name, to)));
             out.push(Field {
@@ -311,6 +303,7 @@ impl Emit<'_> {
             .filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase()))
             .filter(|w| !["Vec", "Box", "Option"].contains(w) && !self.is_handle(w))
             .filter(|w| !self.tables.closed.is_kind(w))
+            .filter(|w| self.tables.callbacks.named(w).is_none())
             .filter(|w| !self.states.is_some_and(|s| s.is(w)))
             .map(str::to_owned)
             .collect()
@@ -409,16 +402,67 @@ impl Emit<'_> {
         all.map(|v| variant(v)).collect()
     }
 
+    /// The fields of these types that hold a function.
+    fn held(&self, types: &BTreeSet<String>) -> Vec<&super::callbacks::Callback> {
+        let fields = types.iter().flat_map(|ty| self.fields(ty));
+        let used: BTreeSet<String> = fields.map(|f| f.rust).collect();
+        let all = self.tables.callbacks.iter();
+        all.filter(|c| used.contains(&c.rust())).collect()
+    }
+
+    /// Traits, and every type with one somewhere inside. None of them can be
+    /// copied or printed.
+    fn opaque(&self, types: &BTreeSet<String>) -> BTreeSet<String> {
+        let variants = &self.tables.variants;
+        // The interface of a function in a field is no type of the tables.
+        let holds = |ty: &String| {
+            !variants.contains_key(ty) && self.fields(ty).iter().any(|f| f.rust.contains("dyn "))
+        };
+        let parts = |ty: &String| match variants.get(ty) {
+            Some(all) => all.clone(),
+            None => {
+                let fields = self.fields(ty);
+                fields.iter().flat_map(|f| self.inside(&f.rust)).collect()
+            }
+        };
+        let all: Vec<_> = types.iter().map(|ty| (parts(ty), ty)).collect();
+        let first = types.iter().filter(|ty| self.is_trait(ty) || holds(ty));
+        let mut out: BTreeSet<String> = first.cloned().collect();
+        loop {
+            let before = out.len();
+            for (parts, ty) in &all {
+                if parts.iter().any(|p| out.contains(p)) {
+                    out.insert((*ty).clone());
+                }
+            }
+            if out.len() == before {
+                return out;
+            }
+        }
+    }
+
     pub fn owners(&self, stops: bool) -> String {
         let mut out = String::from("//! What the functions here work on.\n\n");
-        let opaque = self.opaque();
-        for ty in self.types() {
+        let types = self.types();
+        let opaque = self.opaque(&types);
+        for c in self.held(&types) {
+            out.push_str(&c.declare());
+        }
+        for ty in types {
             if let Some(owner) = self.interface(&ty) {
-                if owner != ty {
+                if ty == TABLES_OWNER {
+                    out.push_str("/// Tables of functions that the program can write.\n");
+                } else if owner != ty {
                     _ = writeln!(out, "/// The virtual methods of [{owner}].");
                 }
                 _ = writeln!(out, "pub trait {ty} {{");
                 for m in self.tables.methods.values().filter(|m| m.owner == owner) {
+                    if ty == TABLES_OWNER {
+                        let arrow = if m.result.is_some() { " -> u32" } else { "" };
+                        let args = parameters(&indexed(m));
+                        _ = writeln!(out, "fn {}(&mut self{args}){arrow};", m.name);
+                        continue;
+                    }
                     match &m.result {
                         Some(r) if r == "u32" => {
                             let args = (0..m.arguments as usize).map(|n| match m.parameters.get(n) {
@@ -557,8 +601,9 @@ impl Emit<'_> {
         // The program's memory has to hold every global of the group.
         let (mut low, mut end) = (LOW, LOW + LOW_SIZE);
         for g in self.tables.globals {
-            // The imports object is no memory: it stands above the mark.
-            if g.address == crate::binary::methods::IMPORTS {
+            // The imports object and that of the tables of functions are no
+            // memory: they stand above the mark.
+            if [crate::binary::methods::IMPORTS, TABLES].contains(&g.address) {
                 continue;
             }
             if g.address < low {
@@ -566,6 +611,10 @@ impl Emit<'_> {
                 low = (g.address & !0xffff) - 0x1_0000;
             }
             end = end.max(g.address + g.bytes);
+        }
+        for t in self.tables.dispatch {
+            low = low.min((t.address & !0xffff).saturating_sub(0x1_0000));
+            end = end.max(t.address + t.bytes());
         }
         for (name, old, new) in [("LOW", LOW, low), ("LOW_SIZE", LOW_SIZE, end - low)] {
             let line = |n: u32| format!("const {name}: u32 = {n:#x};");
@@ -606,6 +655,8 @@ impl Emit<'_> {
         let typed: Vec<_> = names.values().map(|n| format!("src/{n}.rs")).collect();
         _ = writeln!(out, "const TYPED: &[&str] = &{typed:?};");
         _ = writeln!(out, "const GROUPS: &[u32] = &{groups:?};");
+        let entries: Vec<_> = names.keys().collect();
+        _ = writeln!(out, "const ENTRIES: &[u32] = &{entries:?};");
         let out = &mut out;
         let handles = self.handles.map(super::handles::Handles::types);
         for ty in handles.into_iter().flatten() {
@@ -622,8 +673,33 @@ impl Emit<'_> {
             let fields = self.fields(ty).into_iter();
             fields.map(|f| (f.name, f.rust)).collect()
         }));
-        for ty in self.types() {
+        let types = self.types();
+        for c in self.held(&types) {
+            out.push_str(&c.harness());
+        }
+        for ty in types {
             if let Some(owner) = self.interface(&ty) {
+                if ty == TABLES_OWNER {
+                    // As the imports, above them in memory.
+                    let mut calls = String::new();
+                    for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == ty) {
+                        let names = indexed(m);
+                        let (arrow, end) = match m.result {
+                            Some(_) => (" -> u32", ""),
+                            None => ("", ";"),
+                        };
+                        let id = ((TABLES - crate::binary::methods::IMPORTS) >> 4) + slot;
+                        _ = writeln!(
+                            calls,
+                            "fn {}(&mut self{}){arrow} {{ import({id:#x}, &[{}]){end} }}",
+                            m.name,
+                            parameters(&names),
+                            names.join(", ")
+                        );
+                    }
+                    _ = writeln!(out, "struct Tables;\nimpl {ty} for Tables {{ {calls} }}");
+                    continue;
+                }
                 if ty == crate::binary::methods::IMPORTS_OWNER {
                     // Both sides get the same answers and must make the same calls.
                     let mut calls = String::new();
@@ -770,6 +846,8 @@ impl Emit<'_> {
                     _ = writeln!(out, "{name}: [0; {}],", f.width);
                 } else if f.rust == format!("Box<dyn {}>", crate::binary::methods::IMPORTS_OWNER) {
                     _ = writeln!(out, "{name}: Box::new(Imports),");
+                } else if f.rust == format!("Box<dyn {TABLES_OWNER}>") {
+                    _ = writeln!(out, "{name}: Box::new(Tables),");
                 } else if let Some((of, owner)) = self.boxed(&f.rust) {
                     let mut answers = String::new();
                     for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == owner) {
@@ -784,7 +862,7 @@ impl Emit<'_> {
                     );
                 } else if closed.kind_of(&ty, &f.name).is_some() {
                     _ = writeln!(out, "{name}: any_table(r),");
-                } else if f.rust.starts_with("Option<") {
+                } else if f.rust.starts_with("Option<") && !f.rust.contains("dyn ") {
                     _ = writeln!(out, "{name}: None,");
                 } else if f.name == "group" {
                     _ = writeln!(out, "{name}: r.group(),");
@@ -826,7 +904,9 @@ impl Emit<'_> {
                 } else {
                     format!("at + {}", f.offset)
                 };
-                if f.rust == format!("Box<dyn {}>", crate::binary::methods::IMPORTS_OWNER) {
+                if f.rust == format!("Box<dyn {}>", crate::binary::methods::IMPORTS_OWNER)
+                    || f.rust == format!("Box<dyn {TABLES_OWNER}>")
+                {
                     continue;
                 }
                 if let Some((of, owner)) = self.boxed(&f.rust) {
@@ -848,7 +928,7 @@ impl Emit<'_> {
                     _ = writeln!(out, "m.link({at}, table(self.{name}));");
                     continue;
                 }
-                if f.rust.starts_with("Option<") {
+                if f.rust.starts_with("Option<") && !f.rust.contains("dyn ") {
                     _ = writeln!(
                         out,
                         "let to = self.{name}.map_or(0, |x| m.placed[&place(x)]); m.link({at}, to);"
@@ -955,6 +1035,21 @@ impl Emit<'_> {
         out.clone()
     }
 
+    /// A word as the input of a function that is no reference.
+    pub fn given(&self, id: u32, name: &str, ty: &str, word: &str) -> String {
+        match ty {
+            "u32" => word.to_owned(),
+            "f32" => format!("f32::from_bits({word})"),
+            "bool" => format!("{word} as u8 != 0"),
+            super::options::TYPE => {
+                let was = &self.options.unwrap().inputs[&(id, name.to_owned())];
+                super::options::Options::read(was, word)
+            }
+            ty if self.is_handle(ty) => format!("{ty}({word})"),
+            ty => format!("{word} as {ty}"),
+        }
+    }
+
     fn case(&self, out: &mut String, name: &str, id: u32, raw: &syn::ItemFn, f: &Owned) {
         _ = writeln!(
             out,
@@ -1028,23 +1123,10 @@ impl Emit<'_> {
                 "r.word()"
             };
             _ = writeln!(out, "let {raw_name}: u32 = {from};");
-            args.push(match ty.as_str() {
-                "u32" => format!("{raw_name}"),
-                "f32" => format!("f32::from_bits({raw_name})"),
-                "bool" => format!("{raw_name} as u8 != 0"),
-                super::options::TYPE => {
-                    let was = &self.options.unwrap().inputs[&(id, name.clone())];
-                    super::options::Options::read(was, &raw_name)
-                }
-                ty if self.is_handle(ty) => {
-                    let lists = &self.handles.unwrap().lists;
-                    if lists.values().any(|t| t == ty) {
-                        high.push(raw_name.clone());
-                    }
-                    format!("{ty}({raw_name})")
-                }
-                ty => format!("{raw_name} as {ty}"),
-            });
+            if self.is_handle(ty) && self.handles.unwrap().lists.values().any(|t| t == ty) {
+                high.push(raw_name.clone());
+            }
+            args.push(self.given(id, name, ty, &raw_name));
         }
         // An index with the top bit of its half set is before the list.
         let high = high.iter().map(|raw| {

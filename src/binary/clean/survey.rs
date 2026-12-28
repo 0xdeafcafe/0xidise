@@ -93,7 +93,7 @@ pub fn class(why: &str) -> &'static str {
         u32::from_str_radix(word.unwrap_or_default(), 16).unwrap_or(0)
     };
     let has = |text: &str| why.contains(text);
-    if has("calls through a pointer") {
+    if has("calls through a pointer") || has("the function in") {
         "callback"
     } else if has("through the host") {
         "callee without a converted form"

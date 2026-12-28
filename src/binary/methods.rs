@@ -1,10 +1,12 @@
 //! Calls through a declared virtual method. The host form of a call carries
 //! every register and leaves its arguments on the guest stack. A declared
 //! method needs only its object, its arguments and its result.
+pub mod held;
 pub(super) mod passed;
 
 use super::lift::INPUTS;
 use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
+use held::Held;
 use passed::{Passed, Region, SPAN};
 use std::collections::BTreeMap;
 
@@ -29,6 +31,11 @@ pub struct Method {
     pub result: Option<String>,
     /// Declared name and handle type of each argument, if any are.
     pub parameters: Vec<(String, String)>,
+}
+
+/// Whether generated code can call something this.
+pub(super) fn is_name(name: &str) -> bool {
+    syn::parse_str::<syn::Ident>(name).is_ok()
 }
 
 /// Byte offset in the table of functions to its method, for one owner.
@@ -267,7 +274,22 @@ fn linked<'a>(exit: &'a Exit, map: &dyn Fn(Value) -> Value, known: &Directs) -> 
     Some((id as u32, arguments, results.collect(), count, next))
 }
 
+/// What the host form of a call returns: eax ecx edx ebx ebp esi edi, then
+/// vector lanes. A callee keeps the saved registers and nothing else.
+fn returned(arguments: &[Value], count: usize) -> Vec<Value> {
+    let mut out = vec![Value::from(CLOBBERED); count];
+    for (name, to) in ["ebx", "ebp", "esi", "edi"].iter().zip(3..) {
+        let from = INPUTS.iter().position(|n| n == name).unwrap();
+        if let Some(slot) = out.get_mut(to) {
+            *slot = arguments[from];
+        }
+    }
+    out
+}
+
 struct Rewrite<'a> {
+    /// Calls through fields and tables that hold functions.
+    hits: &'a [held::Hit],
     methods: &'a Declared,
     imports: &'a BTreeMap<u32, u32>,
     passed: &'a Passed,
@@ -283,7 +305,7 @@ fn copy(
     all_ops: &[Op],
     to: &mut Rewrite<'_>,
 ) -> Block {
-    let methods = to.methods;
+    let (methods, hits) = (to.methods, to.hits);
     let mut out = Block::returning(0u32.into());
     loop {
         let map = |env: &[Value], v: Value| match v {
@@ -299,6 +321,33 @@ fn copy(
                 next += 1;
             }
             out.ops.push(op);
+        }
+        if let Exit::CallMany {
+            target,
+            arguments,
+            results,
+            next: after,
+        } = &from.exit
+            && let Some(hit) = held::hit(*target, hits)
+        {
+            to.found += 1;
+            let args: Vec<_> = arguments.iter().map(|&v| map(&env, v)).collect();
+            let mut emit = |op: Op| {
+                out.ops.push(op);
+                if op.produces_value() {
+                    defs.insert(next, op);
+                    next += 1;
+                }
+                Value::Slot(next.wrapping_sub(1))
+            };
+            let result = hit.write(&|v| map(&env, v), &mut emit);
+            let mut returned = returned(&args, results.len());
+            if let (Some(result), Some(first)) = (result, returned.first_mut()) {
+                *first = result;
+            }
+            env.extend(returned);
+            from = after;
+            continue;
         }
         let call = match &from.exit {
             Exit::CallMany {
@@ -325,8 +374,7 @@ fn copy(
             break;
         };
         to.found += 1;
-        // eax ecx edx ebx ebp esi edi, then vector lanes.
-        let mut returned = vec![Value::from(CLOBBERED); results.len()];
+        let mut returned = returned(&args, results.len());
         let mut emit = |op: Op, out: &mut Block| {
             out.ops.push(op);
             if op.produces_value() {
@@ -368,12 +416,6 @@ fn copy(
             );
             if result {
                 returned[0] = value;
-            }
-        }
-        for (name, to) in ["ebx", "ebp", "esi", "edi"].iter().zip(3..) {
-            let from = INPUTS.iter().position(|n| n == name).unwrap();
-            if let Some(slot) = returned.get_mut(to) {
-                *slot = args[from];
             }
         }
         env.extend(returned);
@@ -580,17 +622,20 @@ fn method(
     Some((slot, words, result))
 }
 
-/// Rewrite every declared method call and every host call of a function in
-/// `directs`, and store what callees now return where their pointer argument
+/// Rewrite every declared call of a method, field or table and every host call
+/// of a function in `directs`, and store what callees now return where their pointer argument
 /// said. Returns the number of method calls.
 pub(super) fn rewrite(
     f: &mut Function,
     methods: &Declared,
     imports: &BTreeMap<u32, u32>,
+    held: &Held,
     passed: &Passed,
     directs: &Directs,
 ) -> usize {
+    let hits = held::find(&mut f.body, f.inputs.len(), held);
     let mut to = Rewrite {
+        hits: &hits,
         methods,
         imports,
         passed,
@@ -606,8 +651,9 @@ pub(super) fn rewrite(
 
 /// Far below any frame, also a rounded one, so the frame pass keeps it apart
 /// from everything.
+/// The step there is none of the marks in [held], which 0x4000_0000 would be.
 fn hidden(k: u32) -> u32 {
-    0x4000_0000 + 2 * SPAN * k
+    0x4000_0000 + 2 * SPAN * (k + 1)
 }
 
 fn return_outs(b: &mut Block, mut next: usize, cells: &[(usize, u32)]) {

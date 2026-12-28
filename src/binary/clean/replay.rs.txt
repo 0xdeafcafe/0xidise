@@ -75,6 +75,13 @@ const MARK: u32 = 0xf000_0000;
 const IMPORTS: u32 = 0x0800_0000;
 const CALL: u32 = 14;
 const MADE: u32 = 0xca11_ca11;
+/// What is added to the address of a field that holds a function: for the next
+/// argument of a call through it, for the call and for what it returned.
+const ARGUMENT: u32 = 0x8000_0000;
+const MAKE: u32 = 0xa000_0000;
+const ANSWER: u32 = 0xc000_0000;
+/// The first of eight made-up functions that such a field can hold.
+const HELD: u32 = 0x0cb0_0000;
 
 /// What an import answers: the same on both sides for the same call, and
 /// often one of the few values that code tests a status for.
@@ -104,6 +111,31 @@ fn import(method: u32, arguments: &[u32]) -> u32 {
     CALLS.with(|c| c.borrow_mut().push((IMPORTS + method, MADE)));
     let nth = CALLS.with(|c| c.borrow().iter().filter(|c| c.1 == MADE && c.0 >= IMPORTS).count() as u32);
     import_answer(method, mixed, nth)
+}
+
+/// What a function in a field answers, after its call is in the list.
+fn held_answer(calls: &[(u32, u32)], function: u32, mixed: u32) -> u32 {
+    let nth = calls.iter().filter(|c| c.1 == MADE).count() as u32;
+    import_answer(function, mixed, nth)
+}
+
+/// A call of a function in a field by the clean side.
+fn held(function: u32, arguments: &[u32]) -> u32 {
+    let mixed = arguments.iter().fold(0, |m, a| import_mix(m, *a));
+    CALLS.with(|c| {
+        let mut calls = c.borrow_mut();
+        calls.extend(arguments.iter().map(|a| (function, *a)));
+        calls.push((function, MADE));
+        held_answer(&calls, function, mixed)
+    })
+}
+
+/// The word that the original has in a field for what the clean side has. A
+/// closure of published text does not say which function it calls.
+fn held_word<T: ?Sized>(f: &Option<Box<T>>) -> Option<u32> {
+    let Some(f) = f else { return Some(0) };
+    let at = &raw const **f;
+    (size_of_val(&**f) == 4).then(|| unsafe { *at.cast::<u32>() })
 }
 
 /// What a method that returns a number answers: worked out from the
@@ -153,11 +185,13 @@ pub struct Mem {
     /// Of each object that borrows: its table, the index and the address.
     watched: Vec<[u32; 3]>,
     selects: Vec<(u32, u32)>,
+    /// Fields with a function that cannot be told.
+    unknown: Vec<u32>,
 }
 
 impl Mem {
     fn new() -> Self {
-        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new() }
+        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new() }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -178,6 +212,21 @@ impl Mem {
         self.placed.clear();
         self.watched.clear();
         self.selects.clear();
+        self.unknown.clear();
+    }
+    /// Put a function in a field.
+    fn hold(&mut self, at: u32, function: Option<u32>) {
+        self.leaves.push((at, 4));
+        match function {
+            Some(word) => self.put(at, 4, word),
+            None => self.unknown.push(at),
+        }
+    }
+    /// The function in the field that a marked access is for.
+    fn function(&mut self, at: u32) -> Result<u32, ()> {
+        let word = self.read(at & 0x1fff_ffff, 4)?;
+        let known = (HELD..HELD + 8).contains(&word) || ENTRIES.contains(&word);
+        if known { Ok(word) } else { Err(()) }
     }
     fn span(&mut self, at: u32, width: u32) -> Option<&mut [u8]> {
         let (bytes, from) = if at >= HEAP { (&mut self.heap, HEAP) } else { (&mut self.low, LOW) };
@@ -225,6 +274,7 @@ impl Mem {
         if marked() && SELECTS.with(|s| *s.borrow() != self.selects) { return Verdict::Selects; }
         for list in [self.touched.clone(), other.touched.clone()] {
             for (at, width) in list {
+                if self.unknown.contains(&at) || other.unknown.contains(&at) { continue; }
                 if self.span(at, width) != other.span(at, width) { return Verdict::Memory(at); }
             }
         }
@@ -273,6 +323,9 @@ impl Memory for Mem {
             }
             return Err(());
         }
+        if at >= ARGUMENT {
+            return if at & 0xe000_0000 == ANSWER { Ok(self.imported) } else { Err(()) };
+        }
         // No case needs nearly as many. It loops through memory of others.
         if self.reads.len() > 20_000 { return Err(()); }
         self.reads.push((at, width));
@@ -307,6 +360,22 @@ impl Memory for Mem {
                 return Ok(());
             }
             return Err(());
+        }
+        if at >= ARGUMENT {
+            let function = self.function(at)?;
+            match at & 0xe000_0000 {
+                ARGUMENT => {
+                    self.importing = import_mix(self.importing, value);
+                    self.calls.push((function, value));
+                }
+                MAKE => {
+                    self.calls.push((function, MADE));
+                    self.imported = held_answer(&self.calls, function, self.importing);
+                    self.importing = 0;
+                }
+                _ => return Err(()),
+            }
+            return Ok(());
         }
         self.writes.push((at, width));
         self.span(at, width).ok_or(())?.copy_from_slice(&value.to_le_bytes()[..width as usize]);
