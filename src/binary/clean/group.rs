@@ -356,6 +356,7 @@ pub(super) fn group(
         &symbols,
         &found,
         &emit.words("u32"),
+        &emit.objects(),
         program,
         |owner, field| emit.element(owner, field),
     );
@@ -442,6 +443,7 @@ pub(super) fn group(
         if !closed.is_empty() {
             written.extend(closed.fields().map(str::to_owned));
         }
+        written.extend(emit.ways(&good).map(str::to_owned));
         let written = written.iter().map(String::as_str);
         unnamed::Names::new(&binding.unnamed, &uses, written, |ty| taken(binding, ty))
     };

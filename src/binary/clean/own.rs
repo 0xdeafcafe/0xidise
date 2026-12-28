@@ -19,7 +19,9 @@ use syn::visit_mut::{self, VisitMut};
 use syn::{Block, Expr, Pat, Stmt, UnOp, parse_quote};
 
 mod held;
+mod links;
 mod steps;
+pub(super) use links::{Link, contains, given, inner, parameter};
 
 pub(super) struct Tables<'a> {
     pub owners: &'a Table,
@@ -188,6 +190,9 @@ struct Var {
     /// It was read from where a function is held: a field, for which it says
     /// whether there is one, or else a table.
     function: Option<bool>,
+    /// It is a handle: the object that it leads to, or why none can be used.
+    /// The variable itself stays a plain word.
+    link: Option<Result<Pointer, String>>,
 }
 
 /// What a function returns in place of EAX.
@@ -244,6 +249,13 @@ pub(super) struct Known {
     /// Inputs whose type is only what fits a local that some caller passes.
     /// Any other type is better.
     guessed: BTreeSet<(u32, String)>,
+    /// The parameters that each function has for objects behind handles. Their
+    /// types are among the inputs.
+    pub links: BTreeMap<u32, BTreeMap<String, Link>>,
+    /// Handles that a function changes, by what they start at.
+    relinks: BTreeMap<u32, BTreeSet<links::Changed>>,
+    /// Inputs without a type that a function follows.
+    based: BTreeSet<(u32, String)>,
 }
 
 pub(super) struct Bound {
@@ -312,6 +324,8 @@ struct Place {
     root: String,
     rust: String,
     pointee: Option<String>,
+    /// What the handle here leads to, if it is one.
+    link: Option<String>,
     held: Option<(String, String)>,
     /// The first bit and the width in bytes, if it is only part of a number.
     part: Option<(u32, u32)>,
@@ -394,6 +408,17 @@ pub(super) struct Walk<'a> {
     /// It returns more than EAX.
     several: bool,
     answers: Vec<Seen>,
+    /// Every handle that this function could follow, by its parameter.
+    links: BTreeMap<String, Link>,
+    /// Variables that nothing may read once their handle is followed.
+    loose: BTreeSet<String>,
+    /// Variables that step through a row.
+    stepping: BTreeSet<String>,
+    /// Handles that have changed up to here.
+    relinked: BTreeSet<links::Changed>,
+    /// How many loops this is in, and what those follow and change.
+    loops: u32,
+    turn: (BTreeSet<links::Changed>, BTreeSet<links::Changed>),
 }
 
 /// An argument of a call.
@@ -529,11 +554,19 @@ impl<'a> Walk<'a> {
             leftover: false,
             several: false,
             answers: Vec::new(),
+            links: BTreeMap::new(),
+            loose: BTreeSet::new(),
+            stepping: BTreeSet::new(),
+            relinked: BTreeSet::new(),
+            loops: 0,
+            turn: Default::default(),
         }
     }
 
     pub fn run(&mut self, block: &Block) -> Bound {
         self.next.roots.entry(self.id).or_default();
+        self.relearn();
+        self.stepping = links::stepping(block);
         for name in &self.signatures[&self.id] {
             let key = (self.id, name.clone());
             let given = self.tables.inputs.get(&key);
@@ -599,8 +632,10 @@ impl<'a> Walk<'a> {
         let stmts = self.block(block, true);
         let answer = self.answer();
         self.next.answers.insert(self.id, answer);
+        let mut block: Block = parse_quote!({ #(#stmts)* });
+        links::prune(&mut block, &self.loose);
         Bound {
-            block: parse_quote!({ #(#stmts)* }),
+            block,
             locals,
             types: std::mem::take(&mut self.types),
         }
@@ -837,6 +872,7 @@ impl<'a> Walk<'a> {
         if self.locals.contains_key(root) {
             return;
         }
+        self.take(root);
         let owned = self.tables.globals.iter().any(|g| snake(&g.owner) == root);
         if owned {
             let roots = self.next.roots.get_mut(&self.id).unwrap();
@@ -944,6 +980,9 @@ impl<'a> Walk<'a> {
         if let Some(id) = given {
             return Err(format!("follows the result of {id:08x}, which is refused"));
         }
+        if let Some(why) = self.unled(&sum) {
+            return Err(why);
+        }
         let terms: Vec<_> = sum.terms.iter().map(|t| t.1.as_str()).collect();
         Err(format!(
             "no typed base in {:#x} + {}",
@@ -989,7 +1028,9 @@ impl<'a> Walk<'a> {
                         .is_some_and(|n| n < g.bytes)
                 };
                 let Some(g) = self.tables.globals.iter().find(at) else {
-                    return Ok(None);
+                    // Every other base is an address for certain.
+                    let handle = self.handle_in(sum);
+                    return Ok(handle.map(|(i, p)| (p, sum.constant, rest(Some(i)))));
                 };
                 let root = snake(&g.owner);
                 let (owner, field) = (ident(&root), ident(&g.field));
@@ -1026,9 +1067,11 @@ impl<'a> Walk<'a> {
         // The word of a pointer global is the pointer.
         if let Some((owner, field)) = held.clone()
             && !key.iter().any(|k| {
-                self.vars
-                    .get(k)
-                    .is_some_and(|v| v.pointer.as_ref().is_some_and(|p| p.held == held))
+                self.vars.get(k).is_some_and(|v| {
+                    let handle = v.link.as_ref().and_then(|link| link.as_ref().ok());
+                    let mut all = v.pointer.iter().chain(handle);
+                    all.any(|p| p.held == held)
+                })
             })
         {
             if at != 0 || !terms.is_empty() || width != Some(4) {
@@ -1042,6 +1085,7 @@ impl<'a> Walk<'a> {
                 root,
                 rust: "u32".into(),
                 pointee: Some(ty),
+                link: None,
                 held,
                 part: None,
                 function: None,
@@ -1055,8 +1099,7 @@ impl<'a> Walk<'a> {
                     && size.is_some_and(|n| !terms.is_empty() || at >= n)
                 {
                     // It has to lead to a row. The next pass will know.
-                    self.next.many.insert(held.clone());
-                    return Err(format!("{}.{} leads to a row", held.0, held.1));
+                    return Err(self.row_in(held, ty));
                 }
                 if held.is_none()
                     && size.is_some_and(|n| !terms.is_empty() || at >= n)
@@ -1074,6 +1117,7 @@ impl<'a> Walk<'a> {
         };
         let mut from = held;
         let mut pointee = None;
+        let mut link = None;
         loop {
             match kind {
                 Kind::Array(element, _) => {
@@ -1089,6 +1133,7 @@ impl<'a> Walk<'a> {
                             root,
                             rust: ty,
                             pointee: None,
+                            link: None,
                             held: from,
                             part: None,
                             function: None,
@@ -1112,11 +1157,21 @@ impl<'a> Walk<'a> {
                     at -= f.offset;
                     let name = ident(&f.name);
                     path = parse_quote!(#path.#name);
-                    let buffer = self.tables.buffers.get(&(ty.clone(), f.name.clone()));
+                    let key = (ty.clone(), f.name.clone());
+                    let buffer = self.tables.buffers.get(&key);
                     let buffer = buffer.map(|b| b.element.clone());
-                    pointee = f.pointee.clone().or(buffer);
-                    from = Some((ty, f.name.clone()));
+                    let handle = self.tables.handle(&ty, f).map(str::to_owned);
                     kind = f.kind.clone();
+                    if handle.is_some()
+                        && let Some(words) = Tables::word(f)
+                    {
+                        kind = words;
+                    }
+                    let many = self.known.many.contains(&key);
+                    let (row, one) = if many { (handle, None) } else { (None, handle) };
+                    pointee = row.or(self.tables.owned(&ty, f).cloned()).or(buffer);
+                    link = one;
+                    from = Some(key);
                 }
                 Kind::Scalar(rust) => {
                     let size = size_of(self.tables.owners, &Kind::Scalar(rust.clone()));
@@ -1130,6 +1185,7 @@ impl<'a> Walk<'a> {
                             root,
                             rust: format!("[{rust}]"),
                             pointee: None,
+                            link: None,
                             held: from,
                             part: None,
                             function: None,
@@ -1166,6 +1222,7 @@ impl<'a> Walk<'a> {
                         root,
                         rust,
                         pointee,
+                        link: link.filter(|_| whole),
                         held: from,
                         part: part.map(|(_, width)| (8 * at, width)),
                         function: function.map(|c| c.interface.clone()),
@@ -1214,6 +1271,9 @@ impl<'a> Walk<'a> {
         {
             return Ok(p);
         }
+        if self.led(&sum) && let Some((_, p)) = self.handle_in(&sum) {
+            return Ok(p);
+        }
         let place = self.place(sum, None)?;
         let path = match element(&place.rust) {
             Some(_) => from_here(&place.path),
@@ -1251,7 +1311,8 @@ impl<'a> Walk<'a> {
         }
         let (p, mut at, mut terms) = self.start(sum).ok()??;
         let leads = |t: &(u32, String, Expr)| {
-            self.vars.get(&t.1).is_some_and(|v| v.pointer.is_some())
+            let var = self.vars.get(&t.1);
+            var.is_some_and(|v| v.pointer.is_some() || matches!(v.link, Some(Ok(_))))
         };
         if p.held.is_some() && !sum.terms.iter().any(leads) {
             // The global is only a pointer to it.
@@ -1498,13 +1559,17 @@ impl<'a> Walk<'a> {
             self.touch(root, *mutable);
             args.push(ident_expr(root));
         }
+        // What each input gets, and everything that the call borrows.
+        let mut objects = BTreeMap::new();
+        let mut used: Vec<_> = roots.into_iter().collect();
         for (name, a) in signature.iter().zip(given) {
             let key = (id, name.clone());
             let found = match a {
                 Given::Object(p) => Ok(Ok(p)),
                 Given::Word(a) => {
                     let sum = self.linear(&a);
-                    if self.address(&sum) || self.next.inputs.contains_key(&key) {
+                    let follows = self.known.based.contains(&key) && self.led(&sum);
+                    if self.address(&sum) || self.next.inputs.contains_key(&key) || follows {
                         Ok(self.pointer(sum))
                     } else {
                         Err(a)
@@ -1559,6 +1624,8 @@ impl<'a> Walk<'a> {
                             }
                             let mutable = self.known.written.contains(&key);
                             self.touch(&p.root, mutable);
+                            objects.insert(name.clone(), p.clone());
+                            used.push((p.root.clone(), mutable));
                             args.push(self.borrow(&p, mutable));
                         }
                         Err(why) => self.fail(why),
@@ -1568,6 +1635,7 @@ impl<'a> Walk<'a> {
             };
             args.push(self.expr(word));
         }
+        args.extend(self.linked(id, &objects, used));
         parse_quote!(#f(#(#args),*))
     }
 
@@ -1737,6 +1805,9 @@ impl<'a> Walk<'a> {
                         self.vars.entry(name.into()).or_default().pointer = Some(pointer);
                         return Vec::new();
                     }
+                    if Self::read(init).is_some() {
+                        self.follow(name, mutable, &place);
+                    }
                     self.vars.entry(name.into()).or_default().from = place.held.clone();
                     let value = place.word();
                     let value: Expr = match bare(init) {
@@ -1775,6 +1846,7 @@ impl<'a> Walk<'a> {
             return Vec::new();
         }
         let value = self.expr(init.clone());
+        self.copied(name, mutable, &sum);
         if mutable {
             return vec![parse_quote!(let mut #x = #value;)];
         }
@@ -2603,10 +2675,13 @@ impl<'a> Walk<'a> {
                     let cond = self.expr((*i.cond).clone());
                     // What one arm changes is lost after it, unless it leaves.
                     let before = self.stale.clone();
+                    let linked = self.relinked.clone();
                     let yes = self.block(&i.then_branch, last);
                     let mut lost = std::mem::replace(&mut self.stale, before.clone());
+                    let mut relinked = std::mem::replace(&mut self.relinked, linked.clone());
                     if leaves(&i.then_branch) {
                         lost.clone_from(&before);
+                        relinked.clone_from(&linked);
                     }
                     let no = i.else_branch.as_ref().map(|(_, e)| {
                         let b = match &**e {
@@ -2616,10 +2691,12 @@ impl<'a> Walk<'a> {
                         let no = self.block(&b, last);
                         if leaves(&b) {
                             self.stale.clone_from(&before);
+                            self.relinked.clone_from(&linked);
                         }
                         no
                     });
                     self.stale.extend(lost);
+                    self.relinked.extend(relinked);
                     let e: Expr = match no {
                         None => parse_quote!(if #cond { #(#yes)* }),
                         Some(no) if no.is_empty() => parse_quote!(if #cond { #(#yes)* }),
@@ -2852,6 +2929,9 @@ impl<'a> Walk<'a> {
                 }
                 if place.pointee.is_some() {
                     self.fail(format!("changes the pointer {}", text(&place.path)));
+                }
+                if !self.keeps(&place, value) {
+                    return Vec::new();
                 }
                 self.touch(&place.root, true);
                 if let Some(value) = self.new_position(&place, value) {
@@ -3160,6 +3240,14 @@ pub(super) fn group(
             };
             inputs.push((name, ty));
         }
+        // The objects behind handles come last.
+        for (name, link) in known.links.get(&id).into_iter().flatten() {
+            let by = match known.written.contains(&(id, name.clone())) {
+                true => "&mut ",
+                false => "&",
+            };
+            inputs.push((name.clone(), format!("Option<{by}{}>", link.ty)));
+        }
         let answer = match &known.answers[&id] {
             Answer::Unit => None,
             Answer::Word => Some("u32".to_owned()),
@@ -3449,6 +3537,32 @@ Door\t12\tclose\t0\t
         let body = format!("let v = memory.read({}, 4u32)?; Ok(v)", mark(0, 12, 15));
         let why = bound(&b, &body).unwrap_err();
         assert!(why.contains("close, which has none"), "{why}");
+    }
+
+    #[test]
+    fn what_a_handle_leads_to_comes_from_the_caller() {
+        let fields = format!("{FIELDS}Door\tnext\t8\t4\tu32\tDoor\tt\n");
+        let methods = METHODS.lines().next().unwrap();
+        let b = binding(&fields, methods, &[("x", "Door")]);
+        let read = "let p = memory.read(x.wrapping_add(8u32), 4u32)?;";
+        let run = |body: &str| bound(&b, &format!("{read} {body}"));
+        let out = run("let v = memory.read(p.wrapping_add(4u32), 4u32)?; Ok(v)").unwrap();
+        assert!(out.contains("next.ok_or(Outside::Tag)?.state"), "{out}");
+        assert!(!out.contains("letp="), "{out}");
+        let out = run("memory.write(p.wrapping_add(4u32), 4u32, n)?; Ok(0u32)").unwrap();
+        let want = "next.as_deref_mut().ok_or(Outside::Tag)?.state=n;";
+        assert!(out.contains(want), "{out}");
+        // As a word it needs nothing.
+        let out = run("memory.write(x.wrapping_add(4u32), 4u32, p)?; Ok(0u32)").unwrap();
+        assert!(out.contains("letp=x.next;x.state=p;"), "{out}");
+        // Afterwards it is another object than the caller passed.
+        let why = run(
+            "memory.write(x.wrapping_add(8u32), 4u32, n)?;
+            let q = memory.read(x.wrapping_add(8u32), 4u32)?;
+            let v = memory.read(q.wrapping_add(4u32), 4u32)?; Ok(v)",
+        );
+        let why = why.unwrap_err();
+        assert!(why.contains("Door.next after it changed that"), "{why}");
     }
 
     #[test]

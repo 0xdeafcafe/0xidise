@@ -56,6 +56,9 @@ pub struct Closed {
     pub loans: BTreeMap<(String, String), Loan>,
     /// The kind of tag that a function finds a field in: entry, offset.
     pub payloads: BTreeMap<(u32, u32), String>,
+    /// Fields that lead from a list to what it lends, and on from there. The
+    /// list has all of that as its own.
+    pub(super) owned: BTreeSet<(String, String)>,
     /// Types with a borrowed field, their own or further inside.
     pub holders: BTreeSet<String>,
     /// The variant that the image has at the address of each global object.
@@ -76,6 +79,10 @@ impl Closed {
             let field = new(&owner, &field);
             self.loans.insert((owner, field), l);
         }
+        self.owned = std::mem::take(&mut self.owned)
+            .into_iter()
+            .map(|(owner, field)| (owner.clone(), new(&owner, &field)))
+            .collect();
     }
 
     /// Every field that its own tables name, which the written form needs.
@@ -188,8 +195,43 @@ impl Closed {
         slots.any(|(&slot, m)| m.result.is_none() && own(slot))
     }
 
+    /// The fields that a list has what it lends through. A type that leads
+    /// back to itself is not one object inside another.
+    fn lent(&self, owners: &crate::owners::Table, globals: &[Global]) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        let parts = self.loans.values().filter_map(|l| {
+            let mut lists = globals.iter();
+            let list = lists.find(|g| g.owner == l.lender && g.field == l.list)?;
+            Some((list.rust_type.clone(), l.part.clone()))
+        });
+        let mut work: Vec<(String, String)> = parts.collect();
+        while let Some(key) = work.pop() {
+            let fields = |ty: &str| owners.types.get(ty).map_or(&[][..], |o| &o.fields);
+            let Some(f) = fields(&key.0).iter().find(|f| f.name == key.1) else {
+                continue;
+            };
+            let own = |ty: &str, f: &crate::owners::Field| {
+                out.contains(&(ty.to_owned(), f.name.clone()))
+            };
+            let to = match (&f.pointee, super::own::inner(&f.kind)) {
+                _ if out.contains(&key) || self.loans.contains_key(&key) => continue,
+                (Some(to), _) if super::own::contains(owners, to, &key.0, &own) => continue,
+                (Some(to), _) => to.clone(),
+                (None, Some(to)) => to.to_owned(),
+                (None, None) => continue,
+            };
+            let more = fields(&to).iter();
+            work.extend(more.map(|f| (to.clone(), f.name.clone())));
+            if f.pointee.is_some() {
+                out.insert(key);
+            }
+        }
+        out
+    }
+
     /// Every type that has a borrowed field somewhere inside.
     pub fn hold(&mut self, owners: &crate::owners::Table, globals: &[Global]) {
+        self.owned = self.lent(owners, globals);
         self.holders = self.loans.keys().map(|(ty, _)| ty.clone()).collect();
         loop {
             let within = |ty: &str| self.holders.contains(ty);

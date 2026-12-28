@@ -199,6 +199,41 @@ impl Emit<'_> {
         words.filter(|name| !others.contains(name)).collect()
     }
 
+    /// Fields that hold a handle to one type of object wherever they occur,
+    /// with the type for such a handle and that of the object.
+    pub fn objects(&self) -> BTreeMap<String, (String, String)> {
+        let mut all = BTreeMap::<String, BTreeSet<Option<String>>>::new();
+        for ty in self.types() {
+            let owner = self.tables.owners.types.get(&ty);
+            for f in self.fields(&ty).into_iter().filter(|f| f.rust == "u32") {
+                let own = owner.and_then(|o| o.fields.iter().find(|x| x.name == f.name));
+                let to = own.and_then(|own| self.handle(&ty, own));
+                all.entry(f.name).or_default().insert(to.map(str::to_owned));
+            }
+        }
+        let one = all.into_iter().filter_map(|(field, mut to)| {
+            let to = to.pop_first().flatten().filter(|_| to.is_empty())?;
+            let handle = format!("{to}Handle");
+            let taken = self.tables.owners.types.contains_key(&handle);
+            (!taken).then_some((field, (handle, to)))
+        });
+        one.collect()
+    }
+
+    /// What a field has a handle to. One that leads to a row owns that.
+    fn handle<'f>(&self, ty: &str, f: &'f crate::owners::Field) -> Option<&'f str> {
+        let row = self.known.many.contains(&(ty.to_owned(), f.name.clone()));
+        self.tables.handle(ty, f).filter(|_| !row)
+    }
+
+    /// Every field on the way to a handle that one of these functions follows.
+    /// The code itself may not mention them, but whoever calls it needs them.
+    pub fn ways<'b>(&'b self, group: &'b BTreeMap<u32, Owned>) -> impl Iterator<Item = &'b str> {
+        let links = self.known.links.iter();
+        let links = links.filter(move |(id, _)| group.contains_key(*id));
+        links.flat_map(|(_, all)| all.values().map(|link| link.tail.as_str()))
+    }
+
     fn is_handle(&self, ty: &str) -> bool {
         self.handles.is_some_and(|h| h.is(ty))
     }
@@ -278,8 +313,12 @@ impl Emit<'_> {
                 continue;
             }
             let buffer = self.tables.buffers.get(&(ty.to_owned(), f.name.clone()));
-            let to = f.pointee.as_ref().or(buffer.map(|b| &b.element));
             let key = (ty.to_owned(), f.name.clone());
+            // An object that belongs to something else is never in here.
+            let handle = self.handle(ty, f).is_some();
+            let row = f.pointee.as_ref().filter(|_| self.known.many.contains(&key));
+            let own = self.tables.owned(ty, f).or(row).filter(|_| !handle);
+            let to = own.or(buffer.map(|b| &b.element));
             let lent = to.filter(|_| self.tables.closed.loans.contains_key(&key));
             let lent = lent.map(|to| format!("Option<&{LENT} {to}>"));
             let kind = self.tables.closed.kind_of(ty, &f.name);
@@ -288,11 +327,16 @@ impl Emit<'_> {
                 .or_else(|| function.map(|c| c.rust()))
                 .or_else(|| kind.map(str::to_owned))
                 .or_else(|| to.and_then(|to| self.link(ty, &f.name, to)));
+            let words = Tables::word(f).filter(|_| handle);
+            let plain = || match &words {
+                Some(words) => self.kind(words, f.width),
+                None => self.kind(&f.kind, f.width),
+            };
             out.push(Field {
                 name: f.name.clone(),
                 offset: f.offset,
                 width: f.width,
-                rust: link.unwrap_or_else(|| self.kind(&f.kind, f.width)),
+                rust: link.unwrap_or_else(plain),
                 pad: f.name.starts_with("pad_"),
             });
             at = f.offset + f.width;
@@ -786,7 +830,7 @@ impl Emit<'_> {
             Answer::Object { root, .. } if root == name => {
                 format!("{name}: {}", ty.replacen('&', "&'a ", 1))
             }
-            _ => format!("{name}: {ty}"),
+            _ => super::own::parameter(name, ty),
         });
         let args: Vec<_> = shared.into_iter().chain(args).collect();
         let skip = usize::from(answer.is_some());
@@ -1355,10 +1399,40 @@ impl Emit<'_> {
         reference_arguments: bool,
         available: impl Fn(&str) -> bool,
     ) {
+        // The objects behind handles are the last inputs, in this order. What a
+        // handle leads to has its address before the handle is stored.
+        let links = self.known.links.get(&id).into_iter().flatten();
+        let links: Vec<_> = links.collect();
+        let own = f.inputs.len() - links.len();
+        let given = f.inputs[own..].iter().map(|(name, _)| name);
+        let links: Vec<_> = links.into_iter().zip(given).collect();
+        // Set the handles of an object that is made up already.
+        let lead = |root: &str, object: &str| -> String {
+            let here = links.iter().filter(|((_, link), _)| link.root == root);
+            let set = here.map(|((_, link), name)| {
+                format!("lead_to(&mut {object}{}, link_to_{name}); ", link.tail)
+            });
+            set.collect()
+        };
+        let mut leads = String::new();
+        let mut again = String::new();
+        for ((_, link), name) in &links {
+            let ty = &link.ty;
+            _ = writeln!(
+                leads,
+                "let link_at_{name} = a.take({ty}::SIZE); let link_to_{name} = if r.below(4) == 0 {{ 0 }} else {{ link_at_{name} }};"
+            );
+            _ = write!(again, "let link_at_{name} = b.take({ty}::SIZE); ");
+        }
         _ = writeln!(
             out,
-            "fn case_{id:08x}(r: &mut Rng, a: &mut Mem, b: &mut Mem) -> Verdict {{\nlet strict = r.below(2) == 0;\nlet mut w = World::random(r); w.store(a);"
+            "fn case_{id:08x}(r: &mut Rng, a: &mut Mem, b: &mut Mem) -> Verdict {{\nlet strict = r.below(2) == 0;\n{leads}let mut w = World::random(r);"
         );
+        for o in self.roots() {
+            let name = snake(&o);
+            out.push_str(&lead(&name, &format!("w.{name}")));
+        }
+        _ = writeln!(out, "w.store(a);");
         let mut raw_args = Vec::new();
         for i in &raw.sig.inputs {
             let syn::FnArg::Typed(t) = i else { continue };
@@ -1378,7 +1452,7 @@ impl Emit<'_> {
             args.push(format!("&mut {} {{ {fields} }}", c.name));
         }
         let mut lifted = raw_args.clone().into_iter();
-        for (n, (name, ty)) in f.inputs.iter().enumerate() {
+        for (n, (name, ty)) in f.inputs[..own].iter().enumerate() {
             if n < f.owners && f.context {
                 continue;
             }
@@ -1412,13 +1486,14 @@ impl Emit<'_> {
                     args.push(format!("{by}{name}"));
                     continue;
                 }
+                let given = raw_name.trim_start_matches("raw_").to_owned();
                 _ = writeln!(
                     out,
-                    "let mut {name} = {inner}::random(r); {} let {raw_name} = a.take({inner}::SIZE); {name}.store(a, {raw_name});",
-                    self.tables.closed.lend(inner, name, &available)
+                    "let mut {name} = {inner}::random(r); {} {} let {raw_name} = a.take({inner}::SIZE); {name}.store(a, {raw_name});",
+                    self.tables.closed.lend(inner, name, &available),
+                    lead(&given, name)
                 );
                 // The original takes the object that this one owns.
-                let given = raw_name.trim_start_matches("raw_").to_owned();
                 let links = self.tables.parents.values();
                 let link = links.clone().find(|link| link.owner == inner);
                 if let (true, Some(link)) = (self.known.raised.contains(&(id, given)), link) {
@@ -1440,6 +1515,18 @@ impl Emit<'_> {
                 high.push(raw_name.clone());
             }
             args.push(self.given(id, name, ty, &raw_name));
+        }
+        for ((key, link), name) in &links {
+            let ty = &link.ty;
+            _ = writeln!(
+                out,
+                "let mut {name} = {ty}::random(r); {} {} {name}.store(a, link_at_{name});",
+                self.tables.closed.lend(ty, name, &available),
+                lead(key, name)
+            );
+            let written = self.known.written.contains(&(id, (*key).clone()));
+            let by = if written { "&mut " } else { "&" };
+            args.push(format!("(link_to_{name} != 0).then_some({by}{name})"));
         }
         // An index with the top bit of its half set is before the list.
         let high = high.iter().map(|raw| {
@@ -1596,8 +1683,8 @@ impl Emit<'_> {
         };
         // No input may end in a panic, whether or not there is a result to
         // compare with.
-        let mut stores = String::from("w.store(b);");
-        for (name, ty) in f.inputs.iter().skip(f.owners) {
+        let mut stores = format!("{again}w.store(b);");
+        for (name, ty) in &f.inputs[f.owners..own] {
             let Some(inner) = ty.strip_prefix('&') else {
                 continue;
             };
@@ -1606,6 +1693,9 @@ impl Emit<'_> {
                 Some(_) => format!("store_row(&{name}, b);"),
                 None => format!("let at = b.take({inner}::SIZE); {name}.store(b, at);"),
             };
+        }
+        for (_, name) in &links {
+            stores += &format!("{name}.store(b, link_at_{name});");
         }
         // The original may only reckon the address, and never look there.
         let reckoned = match &f.answer {

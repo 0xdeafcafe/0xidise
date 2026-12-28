@@ -260,7 +260,7 @@ impl Callbacks {
                     };
                     if to.owners > 0 {
                         "it uses an owner"
-                    } else if to.inputs.iter().any(|(_, ty)| ty.starts_with('&')) {
+                    } else if to.inputs.iter().any(|(_, ty)| ty.contains('&')) {
                         "it takes a reference"
                     } else if to.results.len() != usize::from(to.answer != Answer::Unit) {
                         "it returns more than one word"

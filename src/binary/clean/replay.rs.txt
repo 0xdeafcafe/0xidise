@@ -44,6 +44,11 @@ fn ended(why: Box<dyn std::any::Any + Send>) -> Verdict {
 fn marked() -> bool { std::env::var_os("REPLAY_PLAIN").is_none() }
 /// The lists of a case stay where they are until it ends.
 fn lend<T>(x: &T) -> &'static T { unsafe { &*&raw const *x } }
+/// Make a handle lead to an address, or to nothing. It is one word.
+fn lead_to<T>(handle: &mut T, at: u32) {
+    assert_eq!((size_of::<T>(), align_of::<T>()), (4, 4));
+    unsafe { (&raw mut *handle).cast::<u32>().write(at) }
+}
 /// A payload of this kind was read before its kind was known.
 thread_local! {
     static STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
