@@ -1032,8 +1032,12 @@ fn a_declared_word_keeps_the_callee_and_refuses_a_reader_of_ecx() {
 
 #[test]
 fn a_function_in_a_pointer_slot_keeps_its_single_word_interface() {
-    // lea eax,[edx+1]; xor ecx,ecx; xor edx,edx; ret
-    let code = &[0x8d, 0x42, 1, 0x31, 0xc9, 0x31, 0xd2, 0xc3];
+    let code = &[
+        0x8d, 0x42, 1, // lea eax,[edx+1]
+        0x85, 0xc9, 0x74, 2, // test ecx,ecx; jz past the edx write
+        0x31, 0xd2, // xor edx,edx
+        0x31, 0xc9, 0xc3, // xor ecx,ecx; ret
+    ];
     let pointer = with_data(image(&[(0x20, code)]), &[0x1020]);
     let export = bound("address-only-result", &pointer, &[0x1020], &[]);
     let [f] = &export.functions[..] else {
@@ -1049,6 +1053,17 @@ fn a_function_in_a_pointer_slot_keeps_its_single_word_interface() {
     assert_eq!(
         oxidise::binary::clean::survey::class(why),
         "possible integer register result through a pointer"
+    );
+}
+
+#[test]
+fn an_address_taken_integer_pair_needs_a_declared_result() {
+    let code = &[0xb8, 7, 0, 0, 0, 0xba, 3, 0, 0, 0, 0xc3]; // eax=7; edx=3; ret
+    let image = with_data(image(&[(0x20, code)]), &[0x1020]);
+    let export = bound("address-only-pair", &image, &[0x1020], &[]);
+    assert_eq!(
+        export.refused[&0x1020],
+        "returns edx:eax, and its callers through a pointer are unknown"
     );
 }
 

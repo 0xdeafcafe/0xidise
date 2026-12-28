@@ -63,6 +63,8 @@ pub(super) struct Batch {
     pub clean: Option<CleanResults>,
     /// Possible pointer targets in a clean run, including bound table entries.
     pub address_taken: BTreeSet<u32>,
+    /// Possible EDX:EAX results of address-taken functions without a declaration.
+    pub unproven_integer_pairs: BTreeSet<u32>,
     /// Vector lanes that recovery could not supply on every return.
     unproven_lanes: BTreeMap<u32, u32>,
     /// Callers that need each register in the last result analysis.
@@ -876,6 +878,17 @@ pub(super) fn lower(
     entry_outputs[2] = profile.target.result == ResultRegisters::EaxEdx;
     let mut needed: BTreeMap<_, _> = order.iter().map(|&id| (id, entry_outputs)).collect();
     needed.extend(&explicit_outputs);
+    if let Some(clean) = &batch.clean && profile.target.result != ResultRegisters::EaxEdx {
+        for &id in batch.address_taken.difference(&clean.declared) {
+            if abis.get(&id).is_some_and(|abi| !abi.diverges && abi.changed[2])
+                && let (Some(f), Some(outputs)) = (batch.functions.get(&id), needed.get_mut(&id))
+                && super::clean::writes_integer_pair(f)
+            {
+                batch.unproven_integer_pairs.insert(id);
+                outputs[2] = true;
+            }
+        }
+    }
     if profile.analysis.bridge_calls || batch.clean.is_some() {
         // An opaque caller can observe every register the function changes.
         batch.outside = outside(d, &batch, Some(image));
@@ -1357,6 +1370,7 @@ pub(super) fn drop_results(
         let keeps = |name: &'static str| {
             all || !plain(name)
                 || address_taken && !matches!(name, "ecx" | "edx")
+                || name == "edx" && batch.unproven_integer_pairs.contains(&id)
                 || name == float && contract.is_some_and(|c| c.floats.contains(&id))
                 || batch.external_readers.contains_key(&(id, name))
         };

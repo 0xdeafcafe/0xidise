@@ -741,6 +741,40 @@ fn interface(
     Ok(Interface { parameters, result })
 }
 
+/// Both words are replaced at every return of the provisional register ABI.
+pub(super) fn writes_integer_pair(f: &Function) -> bool {
+    use walk::{Graph, Root, Source, What};
+
+    let graph = Graph::new(f);
+    [0, 2].into_iter().all(|register| {
+        let mut work: Vec<_> = graph
+            .roots
+            .iter()
+            .filter_map(|&(source, root)| (root == Root::Returned(register)).then_some(source))
+            .collect();
+        if work.is_empty() {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(source) = work.pop() {
+            match source {
+                Source::Literal(_, n) if n == u64::from(methods::CLOBBERED) => return false,
+                Source::Node(n) if n == register => return false,
+                Source::Node(n) if seen.insert(n) => {
+                    let node = &graph.nodes[n];
+                    match node.what {
+                        What::Phi => work.extend(&node.from),
+                        What::Op(Op::Select { .. }) => work.extend(&node.from[1..]),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    })
+}
+
 /// Every return hands back the caller's own EAX.
 fn keeps_eax(b: &Block) -> bool {
     match &b.exit {
@@ -1394,6 +1428,9 @@ fn run(
             }
             if let Some(why) = obstacle(&f, &done, &export.refused, binding.is_some()) {
                 return Err(why);
+            }
+            if batch.unproven_integer_pairs.contains(&id) && extra.contains(&"edx") {
+                return Err("returns edx:eax, and its callers through a pointer are unknown".into());
             }
             if returns.is_none()
                 && known.is_none()
