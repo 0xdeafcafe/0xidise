@@ -762,6 +762,10 @@ fn run(
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
     let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
+    // Code before a loop comes out of it first, or the loop keeps the frame.
+    for f in batch.functions.values_mut() {
+        super::peel::settle(f);
+    }
     // These are written for direct callers in Rust. A register that only a call
     // by address could read is no result here.
     batch.outside = calls::outside(&discovery, &batch, None);
@@ -1044,7 +1048,12 @@ fn run(
                 interface(&f, &own, contract, known, returns.flatten()).map_err(|why| match why
                     .as_str()
                 {
-                    "uses the stack pointer" => frame_use(&f),
+                    "uses the stack pointer" => {
+                        if std::env::var("OXIDISE_PEEK").ok().and_then(|s| u32::from_str_radix(&s, 16).ok()) == Some(id) {
+                            eprintln!("FRAME {:#?}", f);
+                        }
+                        frame_use(&f)
+                    }
                     _ => why,
                 })?
             };
