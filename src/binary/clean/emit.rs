@@ -1280,7 +1280,7 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "fn main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
+            "fn main() {{ on_replay_stack(replay_main); }}\nfn replay_main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
         );
         for (id, f) in group {
             let blocks = blocks(&f.block);
@@ -1478,7 +1478,14 @@ impl Emit<'_> {
         _ = writeln!(out, "r.value(); a.local_seed = u64::from(r.next()); LOCAL_SEED.with(|seed| seed.set(a.local_seed)); a.arm(strict);");
         _ = writeln!(
             out,
-            "let raw = {open}lifted::{}({}){close};\nif a.deep {{ return Verdict::Skip; }}",
+            "let raw = match lifted::replay_limit::run(|| {open}lifted::{}({}){close}) {{
+                Ok(raw) => raw,
+                Err(why) => match why.downcast::<lifted::replay_limit::Limit>() {{
+                    Ok(limit) => return Verdict::Limit(*limit),
+                    Err(other) => std::panic::resume_unwind(other),
+                }},
+            }};
+            if let Some(limit) = a.limit {{ return Verdict::Limit(limit); }}",
             raw.sig.ident,
             raw_args.join(", ")
         );
@@ -1505,9 +1512,7 @@ impl Emit<'_> {
         if reference_arguments {
             out.push_str("virtual_arguments::start(&a.placed);\n");
         }
-        let wrap = |body: &str| {
-            format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
-        };
+        let wrap = |body: &str| format!("lifted::replay_limit::run(|| {body})");
         let call = match self.placed {
             Some(placed) => placed.world_call(id, f, &args[f.owners..]),
             None => format!("{name}::{name}({})", args.join(", ")),
@@ -1642,7 +1647,7 @@ impl Emit<'_> {
         };
         _ = writeln!(
             out,
-            "let own = match {call} {{ Ok(own) => own, Err(why) => return ended(why) }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
+            "let own = match {call} {{ Ok(own) => own, Err(why) => return ended(why, raw.is_some()) }};\n{stop}\nlet Some(raw) = raw else {{ return Verdict::Skip }};\n{base}"
         );
         _ = writeln!(out, "let mut same = {same}; _ = (&raw, &own);");
         for n in 0..outs {
@@ -1752,6 +1757,8 @@ impl From<TargetError> for () {
 }
 
 "#,
+    include_str!("replay/limits.rs"),
+    "\n",
     include_str!("../../ir/float32.rs"),
     "\n",
     include_str!("../../ir/extended.rs"),

@@ -119,6 +119,7 @@ type Cells = BTreeMap<i32, Cell>;
 type Slot = (Value, Known);
 
 /// What callers need to know about a finished function.
+#[derive(PartialEq, Eq)]
 struct Summary {
     /// What it does behind each input.
     reach: Vec<Reach>,
@@ -1501,39 +1502,106 @@ fn pass(
     checks: &mut InputChecks,
 ) -> (BTreeMap<u32, Function>, usize) {
     let mut done = BTreeMap::new();
-    // Called before it was finished, so its interface can no longer change.
-    let mut called = closed.clone();
     let mut result = BTreeMap::new();
     let mut stuck = 0;
-    for id in super::regions::callee_first(functions) {
-        let f = &functions[&id];
-        let mut callees = Vec::new();
-        super::regions::callees(&f.body, functions, &mut callees);
-        called.extend(callees.iter().filter(|c| !done.contains_key(*c)));
-        let whole = fixed.contains(&id);
-        let layout = (!unbalanced.contains(&id)).then_some(STACK);
-        let open = !called.contains(&id);
+    let calls = super::regions::call_graph(functions);
+    let nodes = functions.keys().copied().collect();
+    let registers = |id| {
         let register = |name: &&str| INPUTS.iter().position(|n| n == name);
         let extra = names.get(&id).into_iter().flatten().map_while(register);
-        let registers: Vec<_> = std::iter::once(0).chain(extra).collect();
-        let mut attempt = |whole| {
-            recover(
-                id, f, functions, &done, &registers, open, whole, layout, extents, checks,
-            )
-        };
-        let found = attempt(whole).or_else(|| {
-            stuck += usize::from(!whole);
-            attempt(true)
-        });
-        if let Some((f, mut summary, kept)) = found {
-            summary.registers = registers;
-            accesses.insert(id, kept);
-            result.insert(id, f);
-            if !whole {
-                done.insert(id, summary);
+        std::iter::once(0).chain(extra).collect::<Vec<_>>()
+    };
+    let mut attempt = |id, done: &BTreeMap<u32, Summary>, open, whole| {
+        let layout = (!unbalanced.contains(&id)).then_some(STACK);
+        let registers = registers(id);
+        let (f, mut summary, kept) = recover(
+            id,
+            &functions[&id],
+            functions,
+            done,
+            &registers,
+            open,
+            whole,
+            layout,
+            extents,
+            checks,
+        )?;
+        summary.registers = registers;
+        Some((f, summary, kept))
+    };
+    for group in ir::components(&calls, &nodes) {
+        let recursive = group.len() > 1 || calls[&group[0]].contains(&group[0]);
+        if recursive && group.iter().all(|id| !fixed.contains(id)) {
+            // Recover each body against the previous contracts of the cycle.
+            // Publish the transformed frames only when every call agrees.
+            for &id in &group {
+                let count = functions[&id].inputs.len();
+                done.insert(
+                    id,
+                    Summary {
+                        reach: vec![
+                            Reach {
+                                range: None,
+                                moves: true,
+                                // Unknown: with no range nothing reads it.
+                                width: 0,
+                            };
+                            count
+                        ],
+                        same: Vec::new(),
+                        used: vec![false; count],
+                        registers: registers(id),
+                        arguments: Vec::new(),
+                        writes_arguments: false,
+                        memory: None,
+                    },
+                );
             }
-        } else {
-            closed.extend(callees);
+            let mut settled = false;
+            for _ in 0..group.len() + 32 {
+                let next: Option<Vec<_>> = group
+                    .iter()
+                    .map(|&id| attempt(id, &done, !closed.contains(&id), false))
+                    .collect();
+                let Some(next) = next else { break };
+                settled = group
+                    .iter()
+                    .zip(&next)
+                    .all(|(id, (_, summary, _))| done[id] == *summary);
+                for (&id, (f, summary, kept)) in group.iter().zip(next) {
+                    done.insert(id, summary);
+                    if settled {
+                        result.insert(id, f);
+                        accesses.insert(id, kept);
+                    }
+                }
+                if settled {
+                    break;
+                }
+            }
+            if settled {
+                continue;
+            }
+            for id in &group {
+                done.remove(id);
+            }
+        }
+        for id in group {
+            let open = !recursive && !closed.contains(&id);
+            let whole = fixed.contains(&id);
+            let found = attempt(id, &done, open, whole).or_else(|| {
+                stuck += usize::from(!whole);
+                attempt(id, &done, open, true)
+            });
+            if let Some((f, summary, kept)) = found {
+                accesses.insert(id, kept);
+                result.insert(id, f);
+                if !whole {
+                    done.insert(id, summary);
+                }
+            } else {
+                closed.extend(&calls[&id]);
+            }
         }
     }
     (result, stuck)
@@ -1601,7 +1669,7 @@ pub(super) fn drop_results(f: &mut Function, id: u32, keep: &BTreeMap<u32, Vec<b
     renumber(&mut f.body, env, next, keep) || flags.is_some()
 }
 
-fn shorten_returns(b: &mut Block, keep: &[bool]) {
+pub(super) fn shorten_returns(b: &mut Block, keep: &[bool]) {
     let mut work = vec![b];
     while let Some(b) = work.pop() {
         if let Exit::ReturnMany { values, pointer } = &mut b.exit {
@@ -2297,7 +2365,15 @@ mod tests {
         let names = BTreeMap::from([(1, vec!["ebp"])]);
         let extents = Extents::new();
         let mut kept = BTreeMap::new();
-        let stuck = super::run(&mut functions, &none, &none, &names, &extents, &mut kept, |_, _, _| {});
+        let stuck = super::run(
+            &mut functions,
+            &none,
+            &none,
+            &names,
+            &extents,
+            &mut kept,
+            |_, _, _| {},
+        );
         assert_eq!(stuck, 0);
         let Exit::CallMany { next, .. } = &functions[&1].body.exit else {
             panic!("the call stays");
@@ -2381,7 +2457,15 @@ mod tests {
         let none = BTreeSet::new();
         let names = BTreeMap::new();
         let mut kept = BTreeMap::new();
-        let stuck = super::run(&mut functions, &none, &none, &names, extents, &mut kept, |_, _, _| {});
+        let stuck = super::run(
+            &mut functions,
+            &none,
+            &none,
+            &names,
+            extents,
+            &mut kept,
+            |_, _, _| {},
+        );
         assert_eq!(stuck, 0);
         let mut b = &functions[&last].body;
         loop {
@@ -2532,7 +2616,15 @@ mod tests {
             let none = BTreeSet::new();
             let (names, extents) = (BTreeMap::new(), Extents::new());
             let mut kept = BTreeMap::new();
-            super::run(&mut functions, &none, &none, &names, &extents, &mut kept, |_, _, _| {});
+            super::run(
+                &mut functions,
+                &none,
+                &none,
+                &names,
+                &extents,
+                &mut kept,
+                |_, _, _| {},
+            );
             let ops = functions[&1].body.ops.iter();
             assert_eq!(ops.filter(|op| matches!(op, Op::Store { .. })).count(), 1);
         }

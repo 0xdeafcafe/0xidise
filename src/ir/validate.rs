@@ -12,6 +12,7 @@ pub(super) struct Plan {
     pub lookups: std::collections::BTreeMap<usize, tables::Lookup>,
     pub transfer: Option<Box<relations::Transfer>>,
     pub restart: bool,
+    pub recursive: bool,
     pub transform: Option<Box<transforms::Recovery>>,
     pub loop_slots: Option<(usize, usize)>,
     pub steps: Vec<counter::Step>,
@@ -257,6 +258,11 @@ impl BodyAnalysis {
             calls: calls.into_inner(),
             plan,
         }
+    }
+
+    /// The standalone return shape is available before a cycle is linked.
+    pub fn shape(&self) -> Option<&Plan> {
+        self.plan.as_ref().ok()
     }
 
     pub fn link(
@@ -818,6 +824,7 @@ fn block(
         lookups: Default::default(),
         transfer: None,
         restart: false,
+        recursive: false,
         transform: None,
         loop_slots: links.loop_slots,
         steps: Vec::new(),
@@ -949,7 +956,12 @@ impl Plan {
     fn arm_has_effects(&self) -> bool {
         // These flags include every nested arm and its continuation.
         // Fences, frame checks and target checks use the write channel.
-        self.reads || self.writes || self.divides
+        self.reads
+            || self.writes
+            || self.divides
+            || self.calls
+            || self.link.is_some()
+            || self.children.iter().any(Self::arm_has_effects)
     }
 
     fn count_block(&mut self, body: &Block, outputs: &[bool], live: &[bool]) {

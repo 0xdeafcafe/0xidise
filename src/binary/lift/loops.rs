@@ -791,7 +791,7 @@ pub(super) fn discover(
                     // An earlier arm may reach the latch before the normal
                     // walk visits this call. Ask the linker for its cleanup
                     // here and retry the entire loop with a known ABI.
-                    let Some(abi) = cx.callees.get(&target) else {
+                    let Some(abi) = cx.callee(target) else {
                         cx.missing = Some(target);
                         cx.pc = pc;
                         return None;

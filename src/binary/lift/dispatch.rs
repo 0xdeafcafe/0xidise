@@ -29,6 +29,17 @@ impl Builder {
         depth: usize,
         cx: &mut Context<'_>,
     ) -> Result<Exit> {
+        for i in table
+            .before_guard
+            .iter()
+            .chain([&table.guard])
+            .chain(&table.setup)
+            .chain([&table.jump])
+        {
+            if !code.contains_key(&i.ip32()) {
+                cx.private_code.insert(i.ip32(), i.next_ip32());
+            }
+        }
         self.setup(&table.before_guard, &mut path, cx)?;
         if !path.insert(table.guard.ip32()) {
             return Err("cycle");

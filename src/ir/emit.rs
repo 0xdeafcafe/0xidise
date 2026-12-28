@@ -1963,6 +1963,9 @@ fn block(
                 } else if link.reads {
                     args.push(match access {
                         Access::Reader => "&mut read".to_string(),
+                        Access::Memory(name) if link.recursive => {
+                            format!("&mut |a, w| {name}.read(a, w)")
+                        }
                         Access::Memory(name) => format!("|a, w| {name}.read(a, w)"),
                         Access::Pure | Access::Arithmetic => unreachable!(),
                     });
@@ -2401,7 +2404,12 @@ pub(super) fn render(f: &Function, plan: &Plan, symbol: &str) -> RustFunction {
         }
         Access::Memory(name)
     } else if plan.reads {
-        args.push("mut read: impl FnMut(u32, u8) -> Result<u32, E>".into());
+        // Recursion through an impl FnMut would instantiate another nested
+        // &mut reference on every edge.
+        let reader = if plan.recursive { "&mut dyn" } else { "impl" };
+        args.push(format!(
+            "mut read: {reader} FnMut(u32, u8) -> Result<u32, E>"
+        ));
         Access::Reader
     } else if plan.divides {
         Access::Arithmetic

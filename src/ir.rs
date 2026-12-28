@@ -6,6 +6,7 @@
 mod accesses;
 pub(crate) use accesses::AccessView;
 mod cleanup;
+mod components;
 mod concepts;
 mod contracts;
 mod homes;
@@ -69,6 +70,7 @@ pub(crate) fn checked_inputs(
     uses.truncate(f.inputs.len());
     Ok(uses)
 }
+pub(crate) use components::components;
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub(crate) use link::{ResultBodies, reserved_arity, state_arity};
