@@ -893,6 +893,7 @@ impl<'a> Visit<'a> for Names {
 struct Calls<'a> {
     world: &'a World<'a>,
     imports: BTreeSet<(String, String)>,
+    qualified: BTreeSet<u32>,
     own: &'a str,
     failed: Option<String>,
 }
@@ -980,6 +981,7 @@ impl VisitMut for Calls<'_> {
         let name = ident(name);
         // Two modules may use the same name, so say which one is meant.
         let call: Expr = if self.world.homes[&id].1 == self.own {
+            self.qualified.insert(id);
             let module = ident(module);
             parse_quote!(crate::#module::#name(#(#args),*))
         } else {
@@ -1192,11 +1194,148 @@ pub(super) fn polish(b: &mut Block) {
     Plain::block(b);
 }
 
-pub(super) fn finish(
-    id: u32,
-    source: &str,
-    world: &World<'_>,
-) -> Result<(String, String, Vec<&'static str>), String> {
+pub(super) struct Finished {
+    function: syn::ItemFn,
+    imports: BTreeSet<(String, String)>,
+    qualified: BTreeSet<u32>,
+    idioms: Vec<&'static str>,
+}
+
+impl Finished {
+    pub fn source(&self, module: &str) -> String {
+        let mut out = String::new();
+        for (home, name) in &self.imports {
+            out.push_str(&if home == module {
+                format!("use super::{name};\n")
+            } else {
+                format!("use crate::{home}::{name};\n")
+            });
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&self.function.to_token_stream().to_string());
+        out.push('\n');
+        out
+    }
+
+    pub fn write(self, module: &str) -> (String, String, Vec<&'static str>) {
+        let sig = &self.function.sig;
+        let args: Vec<_> = sig
+            .inputs
+            .iter()
+            .map(|a| a.to_token_stream().to_string().replace(" :", ":"))
+            .collect();
+        let arrow = sig.output.to_token_stream().to_string();
+        let arrow = if arrow.is_empty() {
+            arrow
+        } else {
+            format!(" {arrow}")
+        };
+        let head = format!("fn {}({}){arrow}", sig.ident, args.join(", "));
+        (head, self.source(module), self.idioms)
+    }
+}
+
+/// Name the finished standalone functions together so that calls can pass a
+/// name back to the caller. Imports identify the callee even across modules
+/// that give different functions the same name.
+pub(super) fn spell(
+    group: &mut BTreeMap<u32, Finished>,
+    homes: &BTreeMap<u32, (String, String)>,
+    fallback: &BTreeMap<u32, Vec<String>>,
+) {
+    use super::{names, words::Typed};
+    let locations: BTreeMap<_, _> = homes.iter().map(|(&id, home)| (home, id)).collect();
+    let mut spelling = names::Spelling::from_homes(homes);
+    let mut typed = BTreeMap::new();
+    let mut symbols = BTreeMap::new();
+    for (&id, f) in group.iter_mut() {
+        let mut known = BTreeMap::new();
+        for home in f.imports.iter().chain(std::iter::once(&homes[&id])) {
+            let (module, name) = home;
+            let to = locations[home];
+            known.insert(name.clone(), to);
+            known.insert(format!("crate :: {module} :: {name}"), to);
+        }
+        for &to in &f.qualified {
+            let (module, name) = &homes[&to];
+            known.insert(format!("crate :: {module} :: {name}"), to);
+        }
+        symbols.insert(id, known);
+        let inputs = f
+            .function
+            .sig
+            .inputs
+            .iter()
+            .enumerate()
+            .map(|(n, arg)| {
+                let syn::FnArg::Typed(arg) = arg else {
+                    unreachable!()
+                };
+                let Pat::Ident(p) = &*arg.pat else {
+                    unreachable!()
+                };
+                let name = p.ident.to_string();
+                let default = fallback
+                    .get(&id)
+                    .and_then(|names| names.get(n))
+                    .filter(|n| !n.is_empty());
+                if name.starts_with('_') {
+                    if let Some(default) = default {
+                        spelling.given.insert(
+                            (id, name.clone()),
+                            format!("_{}", default.trim_start_matches('_')),
+                        );
+                    }
+                } else if let Some(default) = default {
+                    spelling
+                        .fallback
+                        .insert((id, name.clone()), default.clone());
+                }
+                (name, super::flow::text(&arg.ty))
+            })
+            .collect();
+        typed.insert(
+            id,
+            Typed {
+                block: std::mem::replace(&mut *f.function.block, parse_quote!({})),
+                owners: 0,
+                inputs,
+                types: BTreeMap::new(),
+                results: Vec::new(),
+                stems: BTreeMap::new(),
+            },
+        );
+    }
+    names::choose(
+        &mut typed,
+        |id| &symbols[&id],
+        &BTreeMap::new(),
+        &spelling,
+        &BTreeMap::new(),
+    );
+    for (id, mut typed) in typed {
+        let f = &mut group.get_mut(&id).unwrap().function;
+        for ((name, _), arg) in typed.inputs.iter().zip(&mut f.sig.inputs) {
+            let syn::FnArg::Typed(arg) = arg else {
+                unreachable!()
+            };
+            let Pat::Ident(p) = &mut *arg.pat else {
+                unreachable!()
+            };
+            p.ident = ident(name);
+        }
+        names::finish(
+            &mut typed.block,
+            typed.inputs.iter().map(|(name, _)| name.clone()),
+            &spelling.reserved,
+        );
+        *f.block = typed.block;
+    }
+}
+
+pub(super) fn finish(id: u32, source: &str, world: &World<'_>) -> Result<Finished, String> {
     let face = &world.faces[&id];
     let mut f: syn::ItemFn = syn::parse_str(source).map_err(|e| format!("cannot parse: {e}"))?;
     let mut names = Names::default();
@@ -1208,7 +1347,7 @@ pub(super) fn finish(
     if !f.sig.generics.params.is_empty() {
         return Err("needs a host".into());
     }
-    let (module, name) = &world.homes[&id];
+    let (_, name) = &world.homes[&id];
     let mut uses = BTreeMap::new();
     let mut types = BTreeMap::new();
     let mut inputs: Vec<syn::FnArg> = Vec::new();
@@ -1278,6 +1417,7 @@ pub(super) fn finish(
     let mut calls = Calls {
         world,
         imports: BTreeSet::new(),
+        qualified: BTreeSet::new(),
         own: name,
         failed: None,
     };
@@ -1286,6 +1426,7 @@ pub(super) fn finish(
         return Err(why);
     }
     let imports = calls.imports;
+    let qualified = calls.qualified;
     if face.result == Scalar::Unit {
         drop_words(&mut f.block);
     } else {
@@ -1307,32 +1448,12 @@ pub(super) fn finish(
     } else {
         parse_quote!(-> #result)
     };
-    let list: Vec<_> = face
-        .parameters
-        .iter()
-        .zip(&f.sig.inputs)
-        .map(|(_, a)| a.to_token_stream().to_string().replace(" :", ":"))
-        .collect();
-    let arrow = if face.result == Scalar::Unit {
-        String::new()
-    } else {
-        format!(" -> {}", face.result.rust())
-    };
-    let signature = format!("fn {name}({}){arrow}", list.join(", "));
-    let mut text = String::new();
-    for (home, name) in imports {
-        text.push_str(&if home == *module {
-            format!("use super::{name};\n")
-        } else {
-            format!("use crate::{home}::{name};\n")
-        });
-    }
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    text.push_str(&f.to_token_stream().to_string());
-    text.push('\n');
-    Ok((signature, text, idioms))
+    Ok(Finished {
+        function: f,
+        imports,
+        qualified,
+        idioms,
+    })
 }
 
 /// Narrower types for parameters that every use converts the same way.
@@ -1446,4 +1567,71 @@ pub(super) fn adapter(name: &str, face: &Interface) -> String {
         face.result.rust(),
         args.join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_names_follow_the_import_and_keep_the_signature_order() {
+        let homes = [
+            (1, ("mixer".into(), "adjust".into())),
+            (2, ("speaker".into(), "apply".into())),
+            (3, ("monitor".into(), "apply".into())),
+        ]
+        .into();
+        let mut group = [
+            (
+                1,
+                Finished {
+                    function: parse_quote!(
+                        fn adjust(argument_1: u16, argument_2: bool) {
+                            apply(argument_2);
+                            observe(argument_1);
+                        }
+                    ),
+                    imports: [("monitor".into(), "apply".into())].into(),
+                    qualified: BTreeSet::new(),
+                    idioms: Vec::new(),
+                },
+            ),
+            (
+                2,
+                Finished {
+                    function: parse_quote!(
+                        fn apply(enabled: bool) {
+                            observe(enabled);
+                        }
+                    ),
+                    imports: BTreeSet::new(),
+                    qualified: BTreeSet::new(),
+                    idioms: Vec::new(),
+                },
+            ),
+            (
+                3,
+                Finished {
+                    function: parse_quote!(
+                        fn apply(muted: bool) {
+                            observe(muted);
+                        }
+                    ),
+                    imports: BTreeSet::new(),
+                    qualified: BTreeSet::new(),
+                    idioms: Vec::new(),
+                },
+            ),
+        ]
+        .into();
+        spell(
+            &mut group,
+            &homes,
+            &[(1, vec!["".into(), "flag".into()])].into(),
+        );
+        let (head, source, _) = group.remove(&1).unwrap().write("mixer");
+        assert_eq!(head, "fn adjust(a: u16, muted: bool)");
+        assert!(source.contains("apply (muted)"), "{source}");
+        assert!(source.contains("observe (a)"), "{source}");
+    }
 }

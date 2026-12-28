@@ -489,12 +489,18 @@ fn narrow_inputs(f: &mut Function, kinds: &[(usize, Scalar)]) {
 
 /// What a function still needs its frame for, in the order of how much it
 /// takes to do without.
-fn frame_use(f: &Function) -> String {
+fn frame_use(f: &Function, id: u32, binding: Option<&Binding>) -> String {
     // The input that holds ESP.
     const POINTER: usize = 4;
     // The distance from the entry stack pointer, or none if it is computed.
     type Slots = Vec<Option<Option<i32>>>;
-    fn walk(b: &Block, slots: &mut Slots, note: &mut dyn FnMut(usize, String)) {
+    fn walk(
+        b: &Block,
+        slots: &mut Slots,
+        defs: &mut BTreeMap<usize, Op>,
+        destination: &impl Fn(&BTreeMap<usize, Op>, Value) -> String,
+        note: &mut dyn FnMut(usize, String),
+    ) {
         let at = |slots: &Slots, v: Value| match v {
             Value::Slot(i) => slots[i],
             Value::Literal(..) => None,
@@ -509,7 +515,7 @@ fn frame_use(f: &Function) -> String {
                         })),
                         (None, None, _) => None,
                         _ => {
-                            note(1, "indexes its frame".into());
+                            note(2, "indexes its frame".into());
                             Some(None)
                         }
                     }
@@ -522,7 +528,8 @@ fn frame_use(f: &Function) -> String {
                 }
                 Op::Store { address, value } => {
                     if at(slots, value).is_some() {
-                        note(2, "stores the address of a local".into());
+                        let to = destination(defs, address);
+                        note(0, format!("stores the address of a local into {to}"));
                     }
                     if at(slots, address).is_some() {
                         note(5, "keeps a slot of its frame in memory".into());
@@ -542,29 +549,34 @@ fn frame_use(f: &Function) -> String {
                 }
             };
             if op.produces_value() {
+                defs.insert(slots.len(), *op);
                 slots.push(kind);
             }
         }
         let inner = slots.len();
-        let go =
-            |b: &Block, extra: usize, slots: &mut Slots, note: &mut dyn FnMut(usize, String)| {
-                slots.resize(inner + extra, None);
-                walk(b, slots, note);
-                slots.truncate(inner);
-            };
+        let go = |b: &Block,
+                  extra: usize,
+                  slots: &mut Slots,
+                  defs: &mut BTreeMap<usize, Op>,
+                  note: &mut dyn FnMut(usize, String)| {
+            slots.resize(inner + extra, None);
+            walk(b, slots, defs, destination, note);
+            slots.truncate(inner);
+            defs.split_off(&inner);
+        };
         match &b.exit {
             Exit::Join { yes, no, next, .. } => {
-                go(yes, 0, slots, note);
-                go(no, 0, slots, note);
-                go(next, b.exit.child_slots(), slots, note);
+                go(yes, 0, slots, defs, note);
+                go(no, 0, slots, defs, note);
+                go(next, b.exit.child_slots(), slots, defs, note);
             }
             Exit::Branch { yes, no, .. } => {
-                go(yes, 0, slots, note);
-                go(no, 0, slots, note);
+                go(yes, 0, slots, defs, note);
+                go(no, 0, slots, defs, note);
             }
             Exit::Loop { initial, body } => {
                 slots.extend(initial.iter().map(|&v| at(slots, v)).collect::<Vec<_>>());
-                walk(body, slots, note);
+                walk(body, slots, defs, destination, note);
                 slots.truncate(inner);
             }
             Exit::Call {
@@ -584,13 +596,13 @@ fn frame_use(f: &Function) -> String {
                     if n == POINTER {
                         note(4, format!("shares its frame with {id:08x}"));
                     } else {
-                        note(0, format!("passes the address of a local to {id:08x}"));
+                        note(1, format!("passes the address of a local to {id:08x}"));
                     }
                 }
                 let (Exit::Call { next, .. } | Exit::CallMany { next, .. }) = &b.exit else {
                     unreachable!()
                 };
-                go(next, b.exit.child_slots(), slots, note);
+                go(next, b.exit.child_slots(), slots, defs, note);
             }
             _ => {}
         }
@@ -598,11 +610,48 @@ fn frame_use(f: &Function) -> String {
     let mut best: Option<(usize, String)> = None;
     let mut slots = vec![None; f.inputs.len()];
     slots[POINTER] = Some(Some(0));
-    walk(&f.body, &mut slots, &mut |rank, why| {
-        if best.as_ref().is_none_or(|b| rank < b.0) {
-            best = Some((rank, why));
+    let destination = |defs: &BTreeMap<usize, Op>, address| {
+        let (base, offset) = methods::root(defs, address);
+        match base {
+            Value::Literal(_, n) => {
+                let at = (n as u32).wrapping_add(offset);
+                if let Some(g) = binding.and_then(|b| b.globals.iter().find(|g| g.holds(at))) {
+                    let inside = at - g.address;
+                    return if inside == 0 {
+                        format!("{}.{}", g.owner, g.field)
+                    } else {
+                        format!("{}.{} + {inside:#x}", g.owner, g.field)
+                    };
+                }
+                format!("the word at {at:#x}")
+            }
+            Value::Slot(i) => {
+                let Some((name, _)) = f.inputs.get(i) else {
+                    return format!("a computed destination at slot {i} + {offset:#x}");
+                };
+                if let Some(b) = binding
+                    && let Some(ty) = b.inputs.get(&(id, name.clone()))
+                    && let Some(owner) = b.owners.types.get(ty)
+                    && let Some(field) = owner.fields.iter().find(|f| f.offset == offset)
+                {
+                    format!("{ty}.{} through `{name}`", field.name)
+                } else {
+                    format!("`{name}` + {offset:#x}")
+                }
+            }
         }
-    });
+    };
+    walk(
+        &f.body,
+        &mut slots,
+        &mut BTreeMap::new(),
+        &destination,
+        &mut |rank, why| {
+            if best.as_ref().is_none_or(|b| rank < b.0) {
+                best = Some((rank, why));
+            }
+        },
+    );
     let why = best.map_or("moves it".to_owned(), |b| b.1);
     format!("uses the stack pointer: {why}")
 }
@@ -1390,9 +1439,12 @@ fn run(
                 let env = (0..f.inputs.len()).map(Value::Slot).collect();
                 frames::renumber(&mut f.body, env, f.inputs.len(), &keep);
                 if binding.is_some()
-                    && let Some((new, locals)) = locals::settle(&f, &callees, &mut taken)
+                    && let Some(settled) = locals::settle(&f, &callees, &mut taken)
                 {
-                    (f, held) = (new, locals);
+                    if let Some(why) = settled.uninitialized {
+                        return Err(why);
+                    }
+                    (f, held) = (settled.function, settled.locals);
                 }
                 let contract = contracts.get(&id).map(|c| &**c);
                 let contract = contract.filter(|_| !record(&id));
@@ -1409,7 +1461,7 @@ fn run(
                         if std::env::var("OXIDISE_PEEK").ok().and_then(|s| u32::from_str_radix(&s, 16).ok()) == Some(id) {
                             eprintln!("FRAME {:#?}", f);
                         }
-                        frame_use(&f)
+                        frame_use(&f, id, binding)
                     }
                     _ => why,
                 })?
@@ -1702,6 +1754,7 @@ fn run(
         return Ok(());
     }
     // The simplified body may no longer read everything it was given.
+    let mut fallback_inputs = BTreeMap::new();
     for (id, face) in &mut faces {
         let inputs = &done[id].inputs;
         let used = graph.functions[id].used_inputs.iter();
@@ -1720,15 +1773,19 @@ fn run(
         }
         if !contracts.contains_key(id) && face.parameters.iter().all(|p| p.name.is_empty()) {
             face.parameters.retain(|p| p.words[0].is_some());
-            let count = face.parameters.len();
+            let single = face.parameters.len() == 1;
             for (n, p) in face.parameters.iter_mut().enumerate() {
-                p.name = if count == 1 {
+                p.name = if single {
                     "value".into()
                 } else {
-                    // Nothing in the image names them.
-                    char::from(b'a' + n as u8).to_string()
+                    names::position(n)
                 };
             }
+        } else {
+            fallback_inputs.insert(
+                *id,
+                face.parameters.iter().map(|p| p.name.clone()).collect(),
+            );
         }
     }
     let symbols: BTreeMap<String, u32> = graph
@@ -1745,8 +1802,9 @@ fn run(
         };
         if !contracts.contains_key(&id)
             && !export.refused.contains_key(&id)
-            && let Ok((_, source, _)) = surface::finish(id, &f.source, &world)
+            && let Ok(f) = surface::finish(id, &f.source, &world)
         {
+            let source = f.source(&homes[&id].0);
             tighter.push((id, surface::tighter(&source, &faces[&id])));
         }
     }
@@ -1755,43 +1813,54 @@ fn run(
             faces.get_mut(&id).unwrap().parameters[n].kind = kind;
         }
     }
+    // Give unresolved inputs temporary names for the final naming pass after
+    // the same type probes as before.
+    for face in faces.values_mut() {
+        for (n, p) in face.parameters.iter_mut().enumerate() {
+            p.name = format!("argument_{}", n + 1);
+        }
+    }
     let world = surface::World {
         symbols: &symbols,
         faces: &faces,
         homes: &homes,
     };
+    let mut finished = BTreeMap::new();
     for (&id, f) in &graph.functions {
         if export.refused.contains_key(&id) {
             continue;
         }
         match surface::finish(id, &f.source, &world) {
-            Ok((signature, source, idioms)) => {
-                let (module, name) = &homes[&id];
-                let symbol = contracts.contains_key(&id);
-                export.functions.push(Clean {
-                    entry: id,
-                    name: name.clone(),
-                    signature,
-                    file: format!("{module}/{name}.rs"),
-                    source,
-                    adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
-                    idioms,
-                    placed: false,
-                    owner: String::new(),
-                });
-            }
+            Ok(f) => _ = finished.insert(id, f),
             Err(why) => {
                 export.refused.insert(id, why);
             }
         }
     }
-    let mut ready = export.functions.iter().map(|f| f.entry).collect();
+    let mut ready = finished.keys().copied().collect();
     let edges = graph
         .functions
         .iter()
         .map(|(&id, f)| (id, f.linked_targets.clone()));
     refuse_callers(&mut ready, edges, &mut export.refused);
-    export.functions.retain(|f| ready.contains(&f.entry));
+    finished.retain(|id, _| ready.contains(id));
+    surface::spell(&mut finished, &homes, &fallback_inputs);
+    for (id, f) in finished {
+        let (module, name) = &homes[&id];
+        let (signature, source, idioms) = f.write(module);
+        let symbol = contracts.contains_key(&id);
+        export.functions.push(Clean {
+            entry: id,
+            name: name.clone(),
+            signature,
+            file: format!("{module}/{name}.rs"),
+            source,
+            adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
+            idioms,
+            placed: false,
+            owner: String::new(),
+        });
+    }
     // A callee comes along only for an exported caller.
     let mut wanted = BTreeSet::new();
     let mut work: Vec<_> = export

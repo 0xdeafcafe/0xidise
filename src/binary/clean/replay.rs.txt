@@ -5,7 +5,57 @@ use lifted::Memory;
 include!("list.rs");
 use owners::*;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use virtual_arguments::place;
+
+/// One snapshot for each completed invocation of the frame that owns a local.
+type LocalResults = BTreeMap<u32, Vec<Vec<u8>>>;
+type LocalInitializer = fn(u32, u32, u64) -> Vec<u8>;
+thread_local! {
+    static LOCAL_RESULTS: RefCell<LocalResults> = const { RefCell::new(BTreeMap::new()) };
+    static LOCAL_SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn local_padding(at: u32, bytes: u32, seed: u64) -> Vec<u8> {
+    let mut state = (seed ^ u64::from(at).rotate_left(17)) | 1;
+    (0..bytes).map(|_| (step(&mut state) >> 56) as u8).collect()
+}
+
+fn local_value<T: Layout>(at: u32, seed: u64, _: fn() -> T) -> T {
+    let mut r = Rng::new(Vec::new(), seed ^ u64::from(at).rotate_left(32));
+    r.local = true;
+    T::random(&mut r)
+}
+
+pub fn random_local<T: Layout>(at: u32, kind: fn() -> T) -> T {
+    let at = virtual_arguments::frame_address(at);
+    local_value(at, LOCAL_SEED.with(|seed| seed.get()), kind)
+}
+
+fn local_bytes<T: Layout>(at: u32, bytes: u32, seed: u64, value: &T) -> Vec<u8> {
+    let mut memory = Mem::with_sizes(T::SIZE as usize, 0);
+    value.store(&mut memory, LOW);
+    let mut snapshot = local_padding(at, bytes, seed);
+    for (field, width) in memory.leaves {
+        let from = (field - LOW) as usize;
+        let to = (from + width as usize).min(snapshot.len());
+        if from < to {
+            snapshot[from..to].copy_from_slice(&memory.low[from..to]);
+        }
+    }
+    snapshot
+}
+
+fn initialized_local<T: Layout>(at: u32, bytes: u32, seed: u64, kind: fn() -> T) -> Vec<u8> {
+    local_bytes(at, bytes, seed, &local_value(at, seed, kind))
+}
+
+pub fn observe_local<T: Layout>(at: u32, bytes: u32, value: &T) {
+    let at = virtual_arguments::frame_address(at);
+    let bytes = local_layout(at).map_or(bytes, |(size, _)| size);
+    let snapshot = local_bytes(at, bytes, LOCAL_SEED.with(|seed| seed.get()), value);
+    LOCAL_RESULTS.with(|r| r.borrow_mut().entry(at).or_default().push(snapshot));
+}
 
 thread_local! {
     static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -208,15 +258,19 @@ pub struct Mem {
     selects: Vec<(u32, u32)>,
     /// Fields with a function that cannot be told.
     unknown: Vec<u32>,
-    /// The locals of every function, and how often one was used. They are
-    /// variables of the typed code, so nothing compares them.
+    /// The locals of every function, and how often one was used.
     locals: Vec<u8>,
     used: u32,
+    local_results: LocalResults,
+    local_seed: u64,
 }
 
 impl Mem {
     fn new() -> Self {
-        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), directs: Vec::new(), given: Vec::new(), depth: 0, limit: None, calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), used: 0 }
+        Self::with_sizes(LOW_SIZE as usize, HEAP_SIZE as usize)
+    }
+    fn with_sizes(low: usize, heap: usize) -> Self {
+        Self { low: vec![0; low], heap: vec![0; heap], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), directs: Vec::new(), given: Vec::new(), depth: 0, limit: None, calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), used: 0, local_results: BTreeMap::new(), local_seed: 0 }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -243,6 +297,7 @@ impl Mem {
         self.selects.clear();
         self.unknown.clear();
         self.used = 0;
+        self.local_results.clear();
     }
     /// Put a function in a field.
     fn hold(&mut self, at: u32, function: Option<u32>) {
@@ -310,6 +365,13 @@ impl Mem {
         let calls = CALLS.with(|c| c.borrow().clone());
         if calls != self.calls { return Verdict::Calls; }
         if marked() && SELECTS.with(|s| *s.borrow() != self.selects) { return Verdict::Selects; }
+        if marked() && let Some(at) = LOCAL_RESULTS.with(|r| {
+            let clean = r.borrow();
+            self.local_results.keys().chain(clean.keys()).copied()
+                .find(|at| self.local_results.get(at) != clean.get(at))
+        }) {
+            return Verdict::Memory(at);
+        }
         for list in [self.touched.clone(), other.touched.clone()] {
             for (at, width) in list {
                 if self.unknown.contains(&at) || other.unknown.contains(&at) { continue; }
@@ -365,7 +427,13 @@ impl Memory for Mem {
         let from = (at - LOCALS) as usize;
         let to = from + bytes as usize;
         if self.locals.len() < to { self.locals.resize(to, 0); }
-        self.locals[from..to].fill(0);
+        let init = local_layout(at).map_or(local_padding as LocalInitializer, |(_, init)| init);
+        self.locals[from..to].copy_from_slice(&init(at, bytes, self.local_seed));
+    }
+    fn observe_local(&mut self, at: u32, bytes: u32) {
+        let from = (at - LOCALS) as usize;
+        let snapshot = self.locals[from..from + bytes as usize].to_vec();
+        self.local_results.entry(at).or_default().push(snapshot);
     }
     fn read(&mut self, at: u32, width: u32) -> Result<u32, ()> {
         if at >= MARK {
@@ -482,7 +550,7 @@ impl Memory for Mem {
 /// Draws the values of a case. Each value takes one entry of `tape`, so a kept
 /// tape gives the same case again, and changing an entry changes one value.
 /// Small words come mostly from `pool`, so that indices agree.
-pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32, passed: Vec<usize>, depth: u32 }
+pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32, passed: Vec<usize>, depth: u32, local: bool }
 
 fn step(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -494,7 +562,7 @@ fn pick(state: &mut u64, n: usize) -> usize { (step(state) >> 32) as usize % n }
 
 impl Rng {
     fn new(tape: Vec<u64>, fresh: u64) -> Self {
-        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0, passed: Vec::new(), depth: 0 };
+        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0, passed: Vec::new(), depth: 0, local: false };
         r.value();
         r.pool = [r.next() % 8, r.next() % 8];
         r
@@ -557,6 +625,7 @@ impl Rng {
     fn word(&mut self) -> u32 {
         if self.quiet { return 0; }
         self.value();
+        if self.local { return self.next(); }
         self.small()
     }
     fn small(&mut self) -> u32 {
@@ -586,6 +655,7 @@ impl Rng {
     fn float(&mut self) -> f32 {
         if self.quiet { return 0.0; }
         self.value();
+        if self.local { return f32::from_bits(self.next()); }
         // Often enough for two infinities to meet.
         match self.next() % 64 {
             // Quiet and signalling, with either sign.
@@ -645,7 +715,7 @@ impl<T: Layout, const N: usize> Layout for [T; N] {
     const SIZE: u32 = T::SIZE * N as u32;
     fn random(r: &mut Rng) -> Self {
         let before = r.quiet;
-        let all = std::array::from_fn(|n| { r.quiet = before || n >= 8; T::random(r) });
+        let all = std::array::from_fn(|n| { r.quiet = before || !r.local && n >= 8; T::random(r) });
         r.quiet = before;
         all
     }

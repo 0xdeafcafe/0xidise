@@ -241,6 +241,57 @@ fn compared(export: &Export, name: &str) -> String {
     text
 }
 
+#[test]
+fn replay_detects_a_wrong_write_through_a_borrowed_local() {
+    use quote::ToTokens;
+    use syn::visit_mut::VisitMut;
+
+    let caller = [
+        0x83, 0xec, 8, // sub esp,8
+        0x8d, 0x4c, 0x24, 4, // lea ecx,[esp+4]
+        0xe8, 0x34, 0, 0, 0, // call 1040
+        0x83, 0xc4, 8, // add esp,8
+        0x31, 0xc0, 0xc3, // xor eax,eax; ret
+    ];
+    let writer = [0xc6, 0x41, 1, 37, 0x31, 0xc0, 0xc3]; // mov byte [ecx+1],37; xor eax,eax; ret
+    let image = image(&[(0, &caller), (0x40, &writer)]);
+    let mut export = clean(
+        &image,
+        &[0x1000, 0x1040].into(),
+        &profile(),
+        None,
+        &BTreeMap::new(),
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let caller = export.functions.iter().find(|f| f.entry == 0x1000).unwrap();
+    let writer = export.functions.iter().find(|f| f.entry == 0x1040).unwrap();
+    let caller_name = caller.name.clone();
+    assert!(caller.source.contains("&mut"), "{}", caller.source);
+    all_equal(&export, "borrowed-local");
+
+    struct WrongWrite(usize);
+    impl VisitMut for WrongWrite {
+        fn visit_lit_int_mut(&mut self, n: &mut syn::LitInt) {
+            if n.base10_parse::<u32>().ok() == Some(37) {
+                *n = syn::LitInt::new(&format!("38{}", n.suffix()), n.span());
+                self.0 += 1;
+            }
+        }
+    }
+    let path = format!("replay/src/{}.rs", writer.name);
+    let (_, source) = export.extra.iter_mut().find(|(name, _)| *name == path).unwrap();
+    let mut file = syn::parse_file(source).unwrap();
+    let mut wrong = WrongWrite(0);
+    wrong.visit_file_mut(&mut file);
+    assert_eq!(wrong.0, 1, "{source}");
+    *source = file.into_token_stream().to_string();
+    let text = compared(&export, "borrowed-local-wrong");
+    let case = format!("  {caller_name} case ");
+    assert!(text.lines().any(|line| line.starts_with(&case) && line.contains("Memory(")), "{text}");
+}
+
 // Takes the next of eight rows of 12 bytes, or returns null, at 0x10a0.
 const TAKE: &[u8] = &[
     0xa1, 0, 0, 0x46, 0, // mov eax,[460000]

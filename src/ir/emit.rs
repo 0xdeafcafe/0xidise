@@ -252,6 +252,10 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
         (format!("{lhs} {cmp} {rhs}"), false)
     };
     let (text, atomic) = match op {
+        Op::FrameOffset { base, bias, index } => (
+            format!("core::convert::identity({base:#x}u32).wrapping_add({bias:#x}u32).wrapping_add({})", get(index).text),
+            true,
+        ),
         Op::CheckTarget { .. }
         | Op::CheckFrame { .. }
         | Op::Wide { .. }
