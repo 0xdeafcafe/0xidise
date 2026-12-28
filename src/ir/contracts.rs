@@ -114,6 +114,7 @@ impl Scan<'_> {
                     if n as u32 == u32::MAX => {}
                 Op::Binary(_, a, b) => operands.extend([a, b]),
                 Op::Unary(_, v) | Op::Cast(_, v, _) => operands.push(v),
+                Op::FrameOffset { index, .. } => operands.push(index),
                 Op::Select { condition, yes, no } => operands.extend([condition, yes, no]),
                 Op::Divide {
                     high, low, divisor, ..

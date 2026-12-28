@@ -389,6 +389,12 @@ pub(crate) fn infer(op: Op, scope: &[Type]) -> Result<Option<Type>, &'static str
             Ok(None)
         }
         Op::StoreFence => Ok(None),
+        Op::FrameOffset { index, .. } => {
+            if get(index)? != U32 {
+                return Err("frame offset requires a u32 index");
+            }
+            Ok(Some(U32))
+        }
         Op::Intrinsic(op, operands) => intrinsic(op, operands, scope),
         Op::Store { address, value } => {
             let t = get(value)?;
@@ -1082,6 +1088,7 @@ impl Plan {
                     mark(base(address));
                 }
                 Op::Unary(_, a) | Op::Cast(_, a, _) => mark(a),
+                Op::FrameOffset { index, .. } => mark(index),
                 Op::Binary(_, a, b) => {
                     mark(a);
                     mark(b);

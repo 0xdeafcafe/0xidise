@@ -181,6 +181,11 @@ impl Scope {
                 Op::Unary(k, a) => Op::Unary(k, self.resolve(a)),
                 Op::Binary(k, a, b) => Op::Binary(k, self.resolve(a), self.resolve(b)),
                 Op::Cast(k, a, t) => Op::Cast(k, self.resolve(a), t),
+                Op::FrameOffset { base, bias, index } => Op::FrameOffset {
+                    base,
+                    bias,
+                    index: self.resolve(index),
+                },
                 Op::Select { condition, yes, no } => Op::Select {
                     condition: self.resolve(condition),
                     yes: self.resolve(yes),

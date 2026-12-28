@@ -119,13 +119,17 @@ pub(super) fn tables<'a>(
     })
 }
 
-/// A lifted function that starts with zeros in its locals, as the variables of
-/// the typed one do. The original finds there what was left behind.
+/// A lifted function starts with the same local bytes as the typed replay.
 fn started(f: &syn::ItemFn, locals: &[Local]) -> syn::ItemFn {
     let mut f = f.clone();
     let memory =
         |a: &syn::FnArg| matches!(a, syn::FnArg::Typed(t) if flow::text(&t.pat) == "memory");
     if f.sig.inputs.iter().any(memory) {
+        let observe = locals.iter().map(|l| {
+            let (at, bytes) = (l.address, l.bytes);
+            syn::parse_quote!(memory.observe_local(#at, #bytes);)
+        });
+        super::locals::on_return(&mut f.block, 0, observe.collect());
         let clear = locals.iter().map(|l| -> syn::Stmt {
             let (at, bytes) = (l.address, l.bytes.next_multiple_of(4));
             syn::parse_quote!(memory.clear(#at, #bytes);)
@@ -542,6 +546,7 @@ pub(super) fn group(
         .reserved
         .extend(declared.iter().map(|name| (*name).to_owned()));
     let mut replay = BTreeMap::new();
+    let mut local_initializers = BTreeMap::new();
     let mut functions = BTreeMap::new();
     let reference_arguments = emit.reference_arguments();
     for (&id, f) in &good {
@@ -606,8 +611,8 @@ pub(super) fn group(
         });
         closed.note(&mut block);
         emit::instrument(id, &mut block);
-        emit.replay_locals(&mut block, &reference_arguments);
-        if !reference_arguments.is_empty() && let Some(addresses) = local_aliases.get(&id) {
+        local_initializers.insert(id, emit.replay_locals(id, &mut block, &reference_arguments));
+        if let Some(addresses) = local_aliases.get(&id) {
             let pairs = addresses.iter().map(|(from, to)| quote::quote!((#from, #to)));
             let scope = syn::parse_quote! {
                 let __oxidise_frame = crate::virtual_arguments::alias_frame(&[#(#pairs),*]);
@@ -739,6 +744,32 @@ pub(super) fn group(
         noted.push_str(total::OUTSIDE);
     }
     let mut main = emit.replay(&names, &raw, &good, &export.refused_types);
+    let mut local_initializers: BTreeMap<_, _> = local_initializers
+        .into_iter()
+        .filter(|(id, _)| good.contains_key(id))
+        .flat_map(|(_, initializers)| initializers)
+        .collect();
+    for (id, pairs) in &local_aliases {
+        if !good.contains_key(id) {
+            continue;
+        }
+        let all = locals.get(id).map_or(&[][..], Vec::as_slice);
+        for (from, to) in pairs {
+            if let Some((_, init)) = local_initializers.get(from).cloned()
+                && let Some(local) = all.iter().find(|l| l.address == *to)
+            {
+                local_initializers.insert(*to, (local.bytes, init));
+            }
+        }
+    }
+    main.push_str("\nfn local_layout(at: u32) -> Option<(u32, LocalInitializer)> {\nmatch at {\n");
+    for (at, (bytes, init)) in local_initializers {
+        _ = writeln!(
+            main,
+            "{at} => Some(({bytes}, |at, bytes, seed| initialized_local(at, bytes, seed, || {init}))),"
+        );
+    }
+    main.push_str("_ => None,\n}\n}\n");
     if let Some(tree) = tree {
         main = tree.rename(&main);
         noted = tree.rename(&noted);

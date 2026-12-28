@@ -395,11 +395,26 @@ impl Emit<'_> {
             .collect()
     }
 
-    pub fn replay_locals(&self, b: &mut syn::Block, references: &BTreeSet<&str>) {
-        super::locals::addresses(b, |name, ty, at| {
-            if references.is_empty() {
-                return Vec::new();
+    pub fn replay_locals(
+        &self,
+        id: u32,
+        b: &mut syn::Block,
+        references: &BTreeSet<&str>,
+    ) -> BTreeMap<u32, (u32, String)> {
+        let all = self.tables.locals.get(&id).map_or(&[][..], Vec::as_slice);
+        let mut observe = Vec::new();
+        let mut initializers = BTreeMap::new();
+        let end = super::locals::addresses(b, |name, init, at| {
+            let ty = super::locals::cleared(init);
+            if let Some(l) = all.iter().find(|l| l.address == at) {
+                let bytes = l.bytes;
+                initializers.insert(at, (bytes, text(init)));
+                *init = parse_quote!(crate::random_local(#at, || #init));
+                observe.push(parse_quote!(crate::observe_local(#at, #bytes, &#name);));
             }
+            let Some(ty) = ty.filter(|_| !references.is_empty()) else {
+                return Vec::new();
+            };
             let guards = quote::format_ident!("__oxidise_local_{at}");
             let base = quote::format_ident!("__oxidise_base_{at}");
             let kind = Kind::Owner(ty.into());
@@ -419,6 +434,8 @@ impl Emit<'_> {
             ];
             start.into_iter().chain(records).collect()
         });
+        super::locals::on_return(b, end, observe);
+        initializers
     }
 
     fn local_addresses(
@@ -1458,7 +1475,7 @@ impl Emit<'_> {
         if fallible {
             raw_args.push("a".into());
         }
-        _ = writeln!(out, "a.arm(strict);");
+        _ = writeln!(out, "r.value(); a.local_seed = u64::from(r.next()); LOCAL_SEED.with(|seed| seed.set(a.local_seed)); a.arm(strict);");
         _ = writeln!(
             out,
             "let raw = {open}lifted::{}({}){close};\nif a.deep {{ return Verdict::Skip; }}",
@@ -1483,7 +1500,7 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
+            "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); LOCAL_RESULTS.with(|r| r.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
         );
         if reference_arguments {
             out.push_str("virtual_arguments::start(&a.placed);\n");
@@ -1720,6 +1737,8 @@ pub trait Memory {
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
     /// A function starts, and these are its locals.
     fn clear(&mut self, at: u32, bytes: u32);
+    /// Record a local after its callees have run.
+    fn observe_local(&mut self, _at: u32, _bytes: u32) {}
 }
 
 /// A jump through a table led somewhere the lifted code does not go.
