@@ -1124,11 +1124,19 @@ impl Emit<'_> {
                     .globals
                     .iter()
                     .find(|g| g.owner == *owner && g.field == *field);
-                let at = g.unwrap().address;
+                // A list that no global holds has no base to compare with yet:
+                // such a result counts as different, never as equal.
                 let size = self.size(ty);
                 let i = if *nullable { "i" } else { "own" };
-                let one = format!("{raw_first} == base + {i} as u32 * {size}");
-                base = format!("let base = a.peek({at:#x});");
+                let one = match g {
+                    Some(g) => {
+                        base = format!("let base = a.peek({:#x});", g.address);
+                        format!("{raw_first} == base + {i} as u32 * {size}")
+                    }
+                    None => format!(
+                        "{{ _ = ({raw_first}, {i}); note(\"result in a list that no global holds\"); false }}"
+                    ),
+                };
                 if *nullable {
                     format!("match {first} {{ None => {raw_first} == 0, Some(i) => {one} }}")
                 } else {
