@@ -747,8 +747,8 @@ fn load(
     if !image.seed(entry) {
         return Err(format!("{entry:#x} is outside the image's code"));
     }
-    let slots = Externals::default().resolve(image, profile)?;
     let mut d = image.discover(&profile.analysis)?;
+    let slots = Externals::default().resolve(image, profile, &d)?;
     let mut reached = BTreeSet::new();
     let mut work = vec![entry];
     while let Some(id) = work.pop() {

@@ -715,7 +715,7 @@ impl Linker {
         ))
     }
 
-    fn register(
+    pub(super) fn register(
         &mut self,
         target: u32,
         body: &Function,

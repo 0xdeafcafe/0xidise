@@ -20,6 +20,8 @@ pub struct Survey {
     pub own: BTreeMap<u32, String>,
     /// The part of the program each function belongs to.
     pub domains: BTreeMap<u32, String>,
+    /// What could be verified about the declared external bodies.
+    pub externals_check: Option<String>,
 }
 
 /// Strongly connected components, callees first.
@@ -424,7 +426,9 @@ impl Survey {
             ("cheapest-groups.tsv", cheapest),
         ]
         .map(|(name, text)| (name.to_owned(), text))
-        .into()
+        .into_iter()
+        .chain(self.externals_check.iter().map(|text| ("externals-check.tsv".into(), text.clone())))
+        .collect()
     }
 }
 
@@ -463,6 +467,7 @@ mod tests {
             domains: [(2, "render"), (3, "shared"), (7, "sim")]
                 .map(|(id, name)| (id, name.to_owned()))
                 .into(),
+            externals_check: None,
         }
     }
 

@@ -55,6 +55,8 @@ pub(super) struct Batch {
     /// Functions that return a float. ST(0) stays a result of theirs, whether
     /// or not a caller reads it.
     pub floats: BTreeSet<u32>,
+    /// Return registers observed when checking declared external bodies.
+    pub abi_results: BTreeMap<u32, String>,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -94,6 +96,26 @@ pub(super) fn lower(
     profile: &Profile,
     slots: &Slots,
     image: &Image<'_>,
+) -> Result<Batch, String> {
+    lower_batch(d, profile, slots, image, None)
+}
+
+pub(super) fn lower_for(
+    d: &Discovery,
+    profile: &Profile,
+    slots: &Slots,
+    image: &Image<'_>,
+    entries: &BTreeSet<u32>,
+) -> Result<Batch, String> {
+    lower_batch(d, profile, slots, image, Some(entries))
+}
+
+fn lower_batch(
+    d: &Discovery,
+    profile: &Profile,
+    slots: &Slots,
+    image: &Image<'_>,
+    verify: Option<&BTreeSet<u32>>,
 ) -> Result<Batch, String> {
     let threads = workers::count();
     let mut recovery = recover::Recovery::default();
@@ -195,7 +217,10 @@ pub(super) fn lower(
         for round in 0.. {
             recovery.frozen = round - first >= 32;
             let mut again = false;
-            for &root in &roots {
+            for &root in verify.unwrap_or(&roots) {
+                if !roots.contains(&root) {
+                    continue;
+                }
                 let mut work = vec![root];
                 let mut active = BTreeSet::new();
                 while let Some(&id) = work.last() {
@@ -252,6 +277,12 @@ pub(super) fn lower(
                             }
                         }
                     });
+                    if let Some((target, why)) = cx.external_failure {
+                        let name = &slots[&target].name;
+                        batch.failed.insert(id, format!("{why}: {name} ({target:#010x})"));
+                        batch.skipped.insert(id, why);
+                        continue;
+                    }
                     if profile.analysis.learned_reconstruction
                         && matches!(
                             result,
@@ -1009,16 +1040,33 @@ pub(super) fn lower(
         if guarded.contains(id) && !guard_frame(&mut f, &abis) {
             return Err(format!("lost stack check at {id:#x}"));
         }
-        Ok((*id, f, body, instructions, cx.indirect_sites))
+        let result = verify.filter(|entries| entries.contains(id)).map(|_| {
+            if cx.abi.diverges {
+                return "no return".to_owned();
+            }
+            let mut locations = vec!["eax"];
+            if cx.abi.changed[2] {
+                locations.push("edx");
+            }
+            if cx.abi.fp_contract.1 != 0 {
+                locations.push("st0");
+            }
+            if cx.abi.xmm0_result {
+                locations.push("xmm0");
+            }
+            locations.join("+")
+        });
+        Ok((*id, f, body, instructions, cx.indirect_sites, result))
     };
     let parts = workers::chunks(&entries, threads, |chunk| {
         chunk.iter().map(compact).collect::<Result<Vec<_>, _>>()
     });
     let mut bodies = BTreeMap::new();
     for part in parts {
-        for (id, f, body, instructions, indirect_sites) in part? {
+        for (id, f, body, instructions, indirect_sites, result) in part? {
             batch.functions.insert(id, f);
             bodies.insert(id, body);
+            batch.abi_results.extend(result.map(|result| (id, result)));
             if let Some(instructions) = instructions {
                 batch.instructions.insert(id, instructions);
             }

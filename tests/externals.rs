@@ -282,6 +282,8 @@ entry = 0x401040
 library = "example.dll"
 symbol = "TakeTicket"
 abi = "fastcall"
+effects = "none"
+pointer_args = "opaque"
 args = [
     "u32", "i32", "ptr", "u32", "u32", "u32", "u32", "u32",
     "u32", "u32", "u32", "u32", "u32", "u32", "u32",
@@ -292,6 +294,7 @@ result = "ptr"
 name = "ring_bell"
 entry = 0x401050
 abi = "stdcall"
+effects = "none"
 args = ["u32"]
 result = "u32"
 "#,
@@ -312,7 +315,7 @@ result = "u32"
     code[..caller.len()].copy_from_slice(&caller);
     code[0x30..0x32].copy_from_slice(&[0xeb, 0x1e]); // jmp ring_bell
     code[0x40..0x44].copy_from_slice(&[0xef, 0xc2, 52, 0]); // out dx,eax; ret 52
-    code[0x50..0x55].copy_from_slice(&[0x31, 0xc0, 0xc2, 4, 0]); // xor eax,eax; ret 4
+    code[0x50..0x57].copy_from_slice(&[0x8b, 0x44, 0x24, 4, 0xc2, 4, 0]); // mov eax,[esp+4]; ret 4
     let binding = Binding::load(&dir).unwrap();
     let export = clean(
         &pe(&code),

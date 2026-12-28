@@ -359,7 +359,10 @@ impl Recovery {
     // one, the value came from this function's own caller.
     fn operand(&mut self, id: u32, cx: &Context<'_>, code: &Code) -> Step {
         let pc = cx.lost.call;
-        if pc != 0 && !cx.is_external(code, pc) && cx.linked_at(code, pc).is_none() {
+        if pc != 0 && cx.is_external(code, pc) {
+            return Step::Stuck;
+        }
+        if pc != 0 && cx.linked_at(code, pc).is_none() {
             let site = self.site(id, pc);
             if site.x87 < 2 {
                 site.x87 += 1;

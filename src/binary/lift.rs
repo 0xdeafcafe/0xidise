@@ -62,6 +62,7 @@ pub(super) struct Abi {
     extra_inputs: Option<u64>,
     pub outputs: [bool; 7],
     pub(super) changed: [bool; 7],
+    pub(super) xmm0_result: bool,
     cleanup: Option<u16>,
     direction: Direction,
     depth: usize,
@@ -103,6 +104,8 @@ pub(super) struct Context<'a> {
     pub site_cleanups: BTreeMap<u32, u16>,
     pub loop_members: Option<BTreeSet<u32>>,
     pub slots: Option<&'a super::externals::Slots>,
+    external_sites: BTreeSet<u32>,
+    pub external_failure: Option<(u32, &'static str)>,
     profile: &'a Profile,
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
@@ -227,6 +230,8 @@ impl<'a> Context<'a> {
             site_cleanups: BTreeMap::new(),
             loop_members: None,
             slots: None,
+            external_sites: BTreeSet::new(),
+            external_failure: None,
             profile,
             callees,
             missing: None,
@@ -305,11 +310,25 @@ impl<'a> Context<'a> {
 
     /// Declared external calls return only EAX.
     pub fn is_external(&self, code: &BTreeMap<u32, Instruction>, pc: u32) -> bool {
-        self.external_entry(pc).is_some()
+        self.external_sites.contains(&pc)
+            || self.external_entry(pc).is_some()
             || self.fetch(code, pc).is_some_and(|i| {
                 self.external_call(&i, code).is_some()
                     || direct_branch(&i) && self.external_entry(i.near_branch32()).is_some()
             })
+    }
+
+    fn external_boundary(&mut self, pc: u32, target: u32, sig: &super::externals::Signature) -> Result<()> {
+        self.external_sites.insert(pc);
+        if sig.clean && sig.uses_memory() {
+            return self.refuse_external(target, "calls an external with memory effects");
+        }
+        Ok(())
+    }
+
+    fn refuse_external<T>(&mut self, target: u32, why: &'static str) -> Result<T> {
+        self.external_failure = Some((target, why));
+        Err(why)
     }
 
     /// Lanes that the instruction at `pc` needed and could not find.
@@ -381,6 +400,7 @@ impl<'a> Context<'a> {
             state.direction
         };
         self.saw_return = true;
+        self.abi.xmm0_result |= state.xmm[0][0].is_some_and(|word| word != Value::Slot(INPUTS.len()));
         self.abi.compared |= !state.fp.native;
         let mut values = Vec::new();
         for (i, reg) in RESULTS.into_iter().enumerate() {
@@ -993,19 +1013,7 @@ impl State {
             cx.abi.fp_peak = cx.abi.fp_peak.max(b.state.fp_peak);
             cx.lost = b.state.missing();
             if let Some(sig) = cx.external_entry(pc) {
-                // A tail transfer keeps the caller's return address in place.
-                let sp = b.bin(B::Add, b.state.regs[4], 4u32.into());
-                let arguments = b.external_arguments(sig, sp, pc)?;
-                if cx.profile.target.result == profile::ResultRegisters::EaxEdx {
-                    return Err("unavailable EDX result after external call");
-                }
-                let fp = b.state.fp.results(cx.fp_contract.1)?;
-                let exit = cx.finish(b.state, Some(sig.cleanup() as u16), fp)?;
-                break Exit::Call {
-                    target: pc.into(),
-                    arguments,
-                    next: Box::new(Block { ops: vec![], exit }),
-                };
+                break b.external_tail(pc, pc, sig, cx)?;
             }
             if let Some(region) = b.state.region {
                 if region.is_header(pc) && path.contains(&pc) {
@@ -1151,7 +1159,13 @@ impl State {
                 // EAX already holds the complete word. Its known condition
                 // bits do not describe whatever the callee returns.
                 b.state.status_ax = None;
-                if let Some((target, sig)) = cx.external_call(i, code) {
+                let external = match cx.external_call(i, code) {
+                    Some(call) => Some(call),
+                    None if i.code() == Code::Call_rm32 => b.indirect_external(i, cx)?,
+                    None => None,
+                };
+                if let Some((target, sig)) = external {
+                    cx.external_boundary(pc, target, sig)?;
                     let (sp, _) = b.push_continuation(i);
                     let arguments = b.external_arguments(sig, sp, pc)?;
                     if sig.cleanup() != 0 {
@@ -1493,6 +1507,9 @@ impl State {
                 };
             }
             if i.code() == Code::Jmp_rm32 {
+                if let Some((target, sig)) = b.indirect_external(i, cx)? {
+                    break b.external_tail(pc, target, sig, cx)?;
+                }
                 if cx.profile.analysis.jump_tables
                     && let Some(cases) = b.indexed_targets(i, &path, cx)
                 {
@@ -1681,6 +1698,80 @@ struct Builder {
 }
 
 impl Builder {
+    fn external_tail(
+        &mut self,
+        pc: u32,
+        target: u32,
+        sig: &super::externals::Signature,
+        cx: &mut Context<'_>,
+    ) -> Result<Exit> {
+        cx.external_boundary(pc, target, sig)?;
+        // A tail transfer keeps the caller's return address in place.
+        let sp = self.bin(B::Add, self.state.regs[4], 4u32.into());
+        let arguments = self.external_arguments(sig, sp, pc)?;
+        if cx.profile.target.result == profile::ResultRegisters::EaxEdx {
+            return Err("unavailable EDX result after external call");
+        }
+        let fp = self.state.fp.results(cx.fp_contract.1)?;
+        let exit = cx.finish(self.state, Some(sig.cleanup() as u16), fp)?;
+        Ok(Exit::Call {
+            target: target.into(),
+            arguments,
+            next: Box::new(Block { ops: vec![], exit }),
+        })
+    }
+
+    fn indirect_external<'a>(
+        &self,
+        i: &Instruction,
+        cx: &mut Context<'a>,
+    ) -> Result<Option<(u32, &'a super::externals::Signature)>> {
+        let cell = match i.op0_kind() {
+            OpKind::Register => {
+                match self.state.regs[index(i.op0_register())?] {
+                    Value::Literal(Type::U32, target) => {
+                        let target = target as u32;
+                        return Ok(cx.external_entry(target).map(|sig| (target, sig)));
+                    }
+                    Value::Slot(slot) => {
+                        let defs = self.ops.iter().filter(|op| op.produces_value());
+                        match self.state.next.checked_sub(slot + 1).and_then(|n| defs.rev().nth(n)) {
+                            Some(Op::Load { address: Value::Literal(Type::U32, address), ty: Type::U32 }) => *address as u32,
+                            _ => return Ok(None),
+                        }
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            OpKind::Memory if i.memory_base() == Register::None
+                && i.memory_index() == Register::None && i.memory_displ_size() == 4 =>
+            {
+                i.memory_displacement32()
+            }
+            _ => return Ok(None),
+        };
+        let Some((target, section)) = cx.image.and_then(|image| {
+            let section = image.section(cell)?;
+            let offset = (cell - section.base) as usize;
+            let bytes = section.bytes.get(offset..offset + 4)?.try_into().ok()?;
+            Some((u32::from_le_bytes(bytes), section))
+        }) else {
+            return Ok(None);
+        };
+        let Some(sig) = cx.external_entry(target) else {
+            return Ok(None);
+        };
+        let fixed = !section.writable && cx.image.is_some_and(|image| {
+            image.imports().is_ok_and(|slots| {
+                !slots.range(cell.saturating_sub(3)..=cell.saturating_add(3)).any(|_| true)
+            })
+        });
+        if !fixed {
+            return cx.refuse_external(target, "cannot prove indirect target of declared external");
+        }
+        Ok(Some((target, sig)))
+    }
+
     /// Arguments start at `sp`, immediately above the return address.
     fn external_arguments(
         &mut self,
@@ -1711,6 +1802,7 @@ impl Builder {
         self.state.clobber(pc);
         self.state.fp.comparison = None;
         self.state.fp.native = false;
+        self.state.fp_call = pc;
         self.state.volatile = 6;
         self.state.regs[0] = Value::Slot(self.state.next);
         self.state.next += 1;

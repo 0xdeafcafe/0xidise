@@ -962,14 +962,25 @@ fn run(
         Some(b) if !b.externals.is_empty() => Externals::from_toml(&b.externals)?,
         _ => Externals::default(),
     };
-    let slots = externals.resolve(&image, profile)?;
+    for &id in &entries_and_tables {
+        image.seed(id);
+    }
+    externals.seed(&mut image)?;
+    let mut discovery = image.discover(&profile.analysis)?;
+    let mut slots = externals.resolve(&image, profile, &discovery)?;
+    if let Some(report) = super::externals::check(&slots, &discovery, &image, profile)? {
+        if let Some(survey) = &mut survey {
+            survey.externals_check = Some(report);
+        } else {
+            export.extra.push(("externals-check.tsv".into(), report));
+        }
+    }
     let external: BTreeSet<_> = slots.values().filter_map(|sig| sig.entry).collect();
     let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
     let entries = &wanted;
-    for &id in entries_and_tables.iter().chain(&external) {
-        image.seed(id);
+    for sig in slots.values_mut() {
+        sig.clean = true;
     }
-    let mut discovery = image.discover(&profile.analysis)?;
     if let Some(survey) = &mut survey {
         survey.wanted.retain(|id| !external.contains(id));
         survey.calls = direct(&discovery, &external);
@@ -1515,9 +1526,9 @@ fn run(
         (survey.own).retain(|_, why| shares(why).is_none_or(|id| !refused.contains(&id)));
         for id in survey.calls.keys() {
             if let Some(why) = batch.skipped.get(id) {
-                survey
-                    .own
-                    .insert(*id, format!("calls {id:08x} through the host: {why}"));
+                let why = batch.failed.get(id).cloned()
+                    .unwrap_or_else(|| format!("calls {id:08x} through the host: {why}"));
+                survey.own.insert(*id, why);
             }
         }
         return Ok(());
@@ -1781,12 +1792,16 @@ fn missing(export: &mut Export, entries: &BTreeSet<u32>, batch: &calls::Batch) {
         let callee = (why.strip_prefix("calls "))
             .and_then(|rest| rest.strip_suffix(" through the host"))
             .and_then(|id| u32::from_str_radix(id, 16).ok());
-        if let Some(reason) = callee.and_then(|id| batch.skipped.get(&id)) {
+        let reason = callee.and_then(|id| batch.failed.get(&id).map(String::as_str)
+            .or_else(|| batch.skipped.get(&id).copied()));
+        if let Some(reason) = reason {
             *why = format!("{why}: {reason}");
         }
     }
     for id in entries {
-        if let Some(why) = batch.skipped.get(id) {
+        if let Some(why) = batch.failed.get(id).filter(|_| batch.skipped.contains_key(id)) {
+            export.refused.insert(*id, why.clone());
+        } else if let Some(why) = batch.skipped.get(id) {
             export.refused.insert(*id, why.to_string());
         } else if !batch.functions.contains_key(id) {
             export.refused.insert(*id, "no function starts here".into());

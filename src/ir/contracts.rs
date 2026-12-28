@@ -208,19 +208,60 @@ fn gather(bodies: &[(u32, Function, Plan)]) -> BTreeMap<u32, Uses> {
     let mut known = BTreeMap::new();
     // Bodies arrive callee first, so a direct callee is already known.
     for (id, f, plan) in bodies {
-        let roots: Vec<_> = (0..f.inputs.len())
-            .map(|i| DATA.contains(&i).then_some(Source::Register(i)))
-            .collect();
-        let mut scan = Scan {
-            known: &known,
-            seen: Uses::default(),
-        };
-        scan.block(&f.body, plan, &roots, BTreeMap::new());
-        let mut seen = scan.seen;
-        seen.used.extend(&seen.addresses);
-        known.insert(*id, seen);
+        known.insert(*id, scan(f, plan, &known));
     }
     known
+}
+
+fn scan(f: &Function, plan: &Plan, known: &BTreeMap<u32, Uses>) -> Uses {
+    let roots: Vec<_> = (0..f.inputs.len())
+        .map(|i| DATA.contains(&i).then_some(Source::Register(i)))
+        .collect();
+    let mut scan = Scan { known, seen: Uses::default() };
+    scan.block(&f.body, plan, &roots, BTreeMap::new());
+    scan.seen.used.extend(&scan.seen.addresses);
+    scan.seen
+}
+
+impl Uses {
+    fn evidence(&self, cleanup: Option<u16>, float_result: bool) -> Evidence {
+        let registers = |set: &BTreeSet<Source>| {
+            set.iter().filter_map(|s| match *s {
+                Source::Register(i) => Some(i),
+                Source::Word(_) => None,
+            }).collect()
+        };
+        Evidence {
+            cleanup,
+            float_result,
+            stack_words: self.words,
+            registers: registers(&self.addresses),
+            used_registers: registers(&self.used),
+            addresses: self.addresses.iter().filter_map(|s| match *s {
+                Source::Word(n) => Some(n),
+                Source::Register(_) => None,
+            }).collect(),
+        }
+    }
+}
+
+/// Read stack and register inputs from validated bodies in callee-first order.
+pub(crate) fn observed_inputs<'a>(
+    bodies: impl IntoIterator<Item = (u32, &'a Function)>,
+    layout: StackLayout,
+) -> BTreeMap<u32, Evidence> {
+    let mut linker = Linker::default();
+    let mut known = BTreeMap::new();
+    let mut out = BTreeMap::new();
+    for (id, body) in bodies {
+        let Ok(plan) = linker.register(id, body, Some(layout)) else {
+            continue;
+        };
+        let used = scan(body, &plan, &known);
+        out.insert(id, used.evidence(None, plan.outputs.contains(&Type::F80)));
+        known.insert(id, used);
+    }
+    out
 }
 
 fn attach(plan: &mut Plan, contract: &Arc<Contract>) {
@@ -251,33 +292,7 @@ pub(super) fn settle(
         let Some(contract) = table.contracts.get(id) else {
             continue;
         };
-        let Uses {
-            used,
-            addresses,
-            words,
-        } = &uses[id];
-        let registers = |set: &BTreeSet<Source>| {
-            set.iter()
-                .filter_map(|s| match *s {
-                    Source::Register(i) => Some(i),
-                    Source::Word(_) => None,
-                })
-                .collect()
-        };
-        let seen = Evidence {
-            cleanup: symbols.cleanups.get(id).copied(),
-            float_result: plan.outputs.contains(&Type::F80),
-            stack_words: *words,
-            registers: registers(addresses),
-            used_registers: registers(used),
-            addresses: addresses
-                .iter()
-                .filter_map(|s| match *s {
-                    Source::Word(n) => Some(n),
-                    Source::Register(_) => None,
-                })
-                .collect(),
-        };
+        let seen = uses[id].evidence(symbols.cleanups.get(id).copied(), plan.outputs.contains(&Type::F80));
         let mut contract = contract.clone();
         let applies = match contract.check(&seen) {
             Ok(()) => true,
