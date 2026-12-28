@@ -92,6 +92,37 @@ fn main(){
 }
 
 #[test]
+fn acyclic_boundaries_and_colliding_names_follow_call_order() {
+    let symbols = oxidise::ir::Symbols {
+        names: [(2, "sample".into()), (3, "sample".into())].into(),
+        ..Default::default()
+    };
+    let graph = Linker::default()
+        .with_symbols(symbols)
+        .link_named([1], |id| {
+            let f = match id {
+                1 => node(
+                    vec![Op::Binary(Eq, Slot(0), 0u32.into())],
+                    Exit::Branch {
+                        condition: Slot(1),
+                        yes: Box::new(edge(3).body),
+                        no: Box::new(edge(2).body),
+                    },
+                ),
+                2 => edge(8),
+                3 => edge(9),
+                _ => return Ok(None),
+            };
+            Ok(Some((f, None)))
+        })
+        .unwrap();
+    assert_eq!(graph.functions[&3].symbol, "sample");
+    assert_eq!(graph.functions[&2].symbol, "sample_00000002");
+    let callers: Vec<_> = graph.boundaries.iter().map(|edge| edge.caller).collect();
+    assert_eq!(callers, [3, 2]);
+}
+
+#[test]
 fn recursion_keeps_only_indirect_and_missing_calls_on_the_host() {
     let mut misses = 0;
     let graph = Linker::default()

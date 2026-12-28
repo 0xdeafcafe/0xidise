@@ -1460,7 +1460,14 @@ impl Emit<'_> {
         _ = writeln!(out, "a.arm(strict);");
         _ = writeln!(
             out,
-            "let raw = {open}lifted::{}({}){close};\nif a.deep {{ return Verdict::Skip; }}",
+            "let raw = match lifted::replay_limit::run(|| {open}lifted::{}({}){close}) {{
+                Ok(raw) => raw,
+                Err(why) => match why.downcast::<lifted::replay_limit::Limit>() {{
+                    Ok(limit) => return Verdict::Limit(*limit),
+                    Err(other) => std::panic::resume_unwind(other),
+                }},
+            }};
+            if let Some(limit) = a.limit {{ return Verdict::Limit(limit); }}",
             raw.sig.ident,
             raw_args.join(", ")
         );
@@ -1487,9 +1494,7 @@ impl Emit<'_> {
         if reference_arguments {
             out.push_str("virtual_arguments::start(&a.placed);\n");
         }
-        let wrap = |body: &str| {
-            format!("std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {body}))")
-        };
+        let wrap = |body: &str| format!("lifted::replay_limit::run(|| {body})");
         let call = match self.placed {
             Some(placed) => placed.world_call(id, f, &args[f.owners..]),
             None => format!("{name}::{name}({})", args.join(", ")),
@@ -1731,6 +1736,8 @@ impl From<TargetError> for () {
 }
 
 "#,
+    include_str!("replay/limits.rs"),
+    "\n",
     include_str!("../../ir/float32.rs"),
     "\n",
     include_str!("../../ir/extended.rs"),

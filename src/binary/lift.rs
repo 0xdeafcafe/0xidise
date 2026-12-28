@@ -105,6 +105,7 @@ pub(super) struct Context<'a> {
     pub slots: Option<&'a super::externals::Slots>,
     profile: &'a Profile,
     pub private_entry: bool,
+    pub private_code: BTreeMap<u32, u32>,
     pub recursive: Option<&'a BTreeMap<u32, Abi>>,
     pub callees: &'a BTreeMap<u32, Abi>,
     pub missing: Option<u32>,
@@ -231,6 +232,7 @@ impl<'a> Context<'a> {
             slots: None,
             profile,
             private_entry: false,
+            private_code: BTreeMap::new(),
             recursive: None,
             callees,
             missing: None,
@@ -567,6 +569,7 @@ impl Context<'_> {
         *self = Context {
             image: self.image,
             private_entry: self.private_entry,
+            private_code: std::mem::take(&mut self.private_code),
             recursive: self.recursive,
             frame_bytes: self.frame_bytes,
             // A rejected attempt also depended on the callees it saw.
@@ -1039,6 +1042,7 @@ impl State {
                         .image
                         .and_then(|image| super::calls::switch::decode(image, pc))
                         .ok_or("missing instruction")?;
+                    cx.private_code.insert(pc, decoded.next_ip32());
                     &decoded
                 }
                 None => return Err("missing instruction"),

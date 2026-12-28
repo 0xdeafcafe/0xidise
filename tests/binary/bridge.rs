@@ -146,6 +146,40 @@ fn recursive_edges_link_when_their_frames_are_known() {
 }
 
 #[test]
+fn a_recursive_edge_with_inconsistent_cleanup_is_refused() {
+    // A calls B and returns, or drops a word on the other exit. B calls A.
+    let a = [0x85, 0xc0, 0x74, 6, 0xe8, 23, 0, 0, 0, 0xc3, 0xc2, 4, 0];
+    let b = [0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3];
+    let strict = profiled("", &a, &b);
+    assert!(strict.graph.functions.is_empty());
+    assert_eq!(strict.skipped[&0x1020], "recursive call");
+    let bridged = profiled(OPT_IN, &a, &b);
+    assert!(!bridged.bridges.contains_key(&0x1000));
+}
+
+#[test]
+fn a_recursive_edge_cannot_pass_a_live_x87_stack_as_integer_state() {
+    let a = [0xe8, 27, 0, 0, 0, 0xc3]; // call B; ret
+    let b = [
+        0xd9, 0xe8, // fld1
+        0xe8, 0xd9, 0xff, 0xff, 0xff, // call A while ST(0) is live
+        0xdd, 0xd8, // fstp st(0)
+        0xc3,
+    ];
+    let strict = profiled("", &a, &b);
+    assert!(strict.graph.functions.is_empty());
+    assert_eq!(strict.skipped[&0x1020], "recursive call");
+    let bridged = profiled(OPT_IN, &a, &b);
+    assert!(
+        bridged
+            .graph
+            .functions
+            .get(&0x1020)
+            .is_none_or(|f| !f.linked_targets.contains(&0x1000))
+    );
+}
+
+#[test]
 fn indirect_call_reads_before_push_and_checks_the_inferred_cleanup() {
     // push 42; call [esp]; ret. The callee must consume exactly four bytes.
     let code = [0x6a, 42, 0xff, 0x14, 0x24, 0xc3];

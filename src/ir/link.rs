@@ -860,6 +860,7 @@ impl Linker {
         layout: impl Fn(u32) -> Option<StackLayout>,
         outputs: impl Fn(u32) -> Vec<bool>,
         mut demand: impl FnMut(u32, usize),
+        mut failed: impl FnMut(u32, Error) -> Result<(), (u32, Error)>,
     ) -> Result<(), (u32, Error)> {
         fn count(b: &Block, p: &mut validate::Plan, outputs: &[bool]) {
             views::children(b, p, |child, plan| count(child, plan, outputs));
@@ -888,7 +889,7 @@ impl Linker {
         let nodes = functions.keys().copied().collect();
         for group in super::components(&calls, &nodes) {
             let recursive = group.len() > 1 || calls[&group[0]].contains(&group[0]);
-            let plans = self.settle_group(
+            let plans = match self.settle_group(
                 &group,
                 recursive,
                 |id| (&functions[&id], layout(id)),
@@ -897,7 +898,16 @@ impl Linker {
                     count(&f.body, &mut plan, &outputs(id));
                     Ok(plan)
                 },
-            )?;
+            ) {
+                Ok(plans) => plans,
+                Err((id, error)) => {
+                    failed(id, error)?;
+                    for id in group {
+                        self.definitions.remove(&id);
+                    }
+                    continue;
+                }
+            };
             for (id, mut plan) in group.into_iter().zip(plans) {
                 used(&functions[&id].body, &mut plan, &mut demand);
             }
@@ -949,6 +959,33 @@ fn link_error(message: &'static str) -> Error {
 mod tests {
     use super::*;
     use Value::Slot;
+
+    #[test]
+    fn result_tracking_reports_independent_failures_in_one_pass() {
+        let good = Function {
+            inputs: Vec::new(),
+            body: Block::returning(1u32.into()),
+        };
+        let mut bad = good.clone();
+        bad.inputs.push(("return".into(), Type::U32));
+        let functions = BTreeMap::from([(1, bad.clone()), (2, good), (3, bad)]);
+        let mut linker = Linker::default();
+        let mut failed = Vec::new();
+        linker
+            .track_batch_results(
+                &functions,
+                |_| None,
+                |_| vec![true],
+                |_, _| unreachable!(),
+                |id, _| {
+                    failed.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(failed, [1, 3]);
+        assert!(linker.definitions.contains_key(&2));
+    }
 
     #[test]
     fn clean_link_keeps_unrelated_functions_and_names_refused_callees() {

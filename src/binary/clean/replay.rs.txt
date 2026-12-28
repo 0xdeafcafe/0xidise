@@ -36,7 +36,8 @@ fn one<T>(answers: &[T], now: usize) -> &T {
     })
 }
 fn ended(why: Box<dyn std::any::Any + Send>) -> Verdict {
-    if why.is::<virtual_arguments::UnrecordedArgument>() { Verdict::UnrecordedVirtualArgument }
+    if let Some(&limit) = why.downcast_ref::<lifted::replay_limit::Limit>() { Verdict::Limit(limit) }
+    else if why.is::<virtual_arguments::UnrecordedArgument>() { Verdict::UnrecordedVirtualArgument }
     else if BEYOND.with(|b| b.get()) { Verdict::Skip }
     else { Verdict::Panic }
 }
@@ -190,7 +191,7 @@ pub struct Mem {
     given: Vec<u32>,
     /// How many of them run inside each other, and whether that was too many.
     depth: u32,
-    deep: bool,
+    limit: Option<lifted::replay_limit::Limit>,
     calls: Vec<(u32, u32)>,
     /// The arguments of the import being called, mixed, and its answer.
     importing: u32,
@@ -213,7 +214,7 @@ pub struct Mem {
 
 impl Mem {
     fn new() -> Self {
-        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), directs: Vec::new(), given: Vec::new(), depth: 0, deep: false, calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), used: 0 }
+        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), directs: Vec::new(), given: Vec::new(), depth: 0, limit: None, calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), used: 0 }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -225,7 +226,7 @@ impl Mem {
         self.directs.clear();
         self.given.clear();
         self.depth = 0;
-        self.deep = false;
+        self.limit = None;
         self.calls.clear();
         self.importing = 0;
         self.imported = 0;
@@ -336,7 +337,7 @@ impl Mem {
         let given = std::mem::take(&mut self.given);
         // The typed form would not come back from this either.
         if self.depth == 32 {
-            self.deep = true;
+            self.limit = Some(lifted::replay_limit::Limit::Depth);
             return Err(());
         }
         self.depth += 1;
@@ -402,7 +403,10 @@ impl Memory for Mem {
             return if at & 0xe000_0000 == ANSWER { Ok(self.imported) } else { Err(()) };
         }
         // No case needs nearly as many. It loops through memory of others.
-        if self.reads.len() > 20_000 { return Err(()); }
+        if self.reads.len() >= 20_000 {
+            self.limit = Some(lifted::replay_limit::Limit::Reads);
+            return Err(());
+        }
         self.reads.push((at, width));
         if self.strict && at >= self.next { return Err(()); }
         let mut bytes = [0; 4];
@@ -658,7 +662,7 @@ impl<T: Layout> Layout for Vec<T> {
 }
 
 #[derive(Debug)]
-pub enum Verdict { Selects, Error, Same, Skip, Stopped(&'static str), Panic, Result, Calls, UnrecordedVirtualArgument, Memory(u32) }
+pub enum Verdict { Selects, Error, Same, Skip, Limit(lifted::replay_limit::Limit), Stopped(&'static str), Panic, Result, Calls, UnrecordedVirtualArgument, Memory(u32) }
 
 /// The function returned an error instead of a result.
 /// An error is right if the original used something that is no field of the
@@ -708,6 +712,7 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
     std::panic::set_hook(Box::new(move |why| if !why.location().is_some_and(|l| TYPED.contains(&l.file())) { show(why) }));
     let (mut a, mut b) = (Mem::new(), Mem::new());
     let (mut same, mut total, mut skipped) = (0, 0, 0);
+    let mut limits = std::collections::BTreeMap::new();
     let mut refused = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     // For each path: equal cases, those that end there, and the first one.
@@ -791,6 +796,7 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         let mut r = Rng::new(tape, step(&mut state));
         match case(&mut r, &mut a, &mut b) {
             Verdict::Skip => { skipped += 1; continue; }
+            Verdict::Limit(limit) => { *limits.entry(limit).or_insert(0) += 1; continue; }
             Verdict::Stopped(why) => {
                 *refused.entry(why).or_insert(0) += 1;
                 KINDS.with(|k| k.borrow().iter().for_each(|kind| *stopped_at.entry((*kind, why)).or_insert(0) += 1));
@@ -847,7 +853,8 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         let text: Vec<_> = good.iter().map(|g| line(&g.0)).collect();
         std::fs::write(at, text.join("\n")).expect("the kept cases can be written");
     }
-    println!("{name}\t{same}/{total}\t{}/{blocks}\toriginal left memory {skipped}, errors {refused:?}\tmissed {missed:?}", seen.len());
+    if !limits.is_empty() { println!("  {name} left out at replay limits: {limits:?}"); }
+    println!("{name}	{same}/{total}\t{}/{blocks}\toriginal left memory {skipped}, errors {refused:?}\tmissed {missed:?}", seen.len());
 }
 
 

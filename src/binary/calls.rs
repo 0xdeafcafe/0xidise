@@ -6,6 +6,7 @@ mod equations;
 mod recover;
 pub(super) mod replay;
 pub(super) mod results;
+mod starts;
 pub(super) mod switch;
 pub(super) mod trail;
 mod vectors;
@@ -95,10 +96,9 @@ pub(super) fn lower(
     image: &Image<'_>,
 ) -> Result<Batch, String> {
     let mut rejected = BTreeSet::new();
-    let mut additional = BTreeSet::new();
+    let mut starts = starts::Starts::new(d, profile, slots, image);
     loop {
-        if let Some(batch) = lower_batch(d, profile, slots, image, &mut rejected, &mut additional)?
-        {
+        if let Some(batch) = lower_batch(d, profile, slots, image, &mut rejected, &mut starts)? {
             return Ok(batch);
         }
     }
@@ -110,9 +110,13 @@ fn lower_batch(
     slots: &super::externals::Slots,
     image: &Image<'_>,
     rejected: &mut BTreeSet<(u32, u32)>,
-    additional: &mut BTreeSet<u32>,
+    starts: &mut starts::Starts<'_, '_>,
 ) -> Result<Option<Batch>, String> {
-    let mut entries: BTreeSet<_> = d.entries.union(additional).copied().collect();
+    let mut entries = d.entries.clone();
+    let mut roots = entries.clone();
+    let mut deferred = BTreeSet::new();
+    let mut new_roots = BTreeSet::new();
+    let mut initial = true;
     let mut recursive = BTreeMap::<u32, BTreeMap<u32, Abi>>::new();
     let threads = workers::count();
     let mut recovery = recover::Recovery::default();
@@ -180,11 +184,9 @@ fn lower_batch(
     let mut explicit_fp = BTreeMap::<u32, (u8, u8)>::new();
     // Freeze the complete graph first. Exploring a previously blocked path
     // earlier can change which loop callees are available during discovery.
-    for bridge in [false, true] {
-        if bridge {
-            if !profile.analysis.bridge_calls {
-                break;
-            }
+    let mut bridge = false;
+    loop {
+        if bridge && initial {
             for id in batch.blocked_by.keys() {
                 batch.skipped.remove(id);
             }
@@ -204,8 +206,8 @@ fn lower_batch(
         for round in 0.. {
             recovery.frozen = round - first >= 32;
             let mut again = false;
-            let roots: Vec<_> = entries.iter().copied().collect();
-            for root in roots {
+            let pending: Vec<_> = roots.iter().copied().collect();
+            for root in pending {
                 let mut work = vec![root];
                 let mut active = BTreeSet::new();
                 while let Some(&id) = work.last() {
@@ -264,6 +266,7 @@ fn lower_batch(
                             }
                         }
                     });
+                    starts.record(std::mem::take(&mut cx.private_code));
                     if profile.analysis.learned_reconstruction
                         && matches!(
                             result,
@@ -300,6 +303,9 @@ fn lower_batch(
                                 // Lift the callee again before this body, and
                                 // its other callers when the roots come round.
                                 let stale = recovery.stale(&callers);
+                                roots.extend(
+                                    stale.iter().copied().filter(|id| abis.contains_key(id)),
+                                );
                                 for id in &stale {
                                     abis.remove(id);
                                     settled.remove(id);
@@ -482,17 +488,23 @@ fn lower_batch(
                             batch.skipped.insert(id, "recursive call");
                         } else {
                             if !entries.contains(&target) {
-                                if let Some(why) = unavailable(d, slots, image, target) {
-                                    batch.skipped.insert(target, why);
-                                } else {
-                                    entries.insert(target);
+                                match starts.admit(id, cx.pc, target) {
+                                    Ok(()) => {
+                                        entries.insert(target);
+                                        roots.insert(target);
+                                    }
+                                    Err(why) => {
+                                        batch.skipped.insert(target, why);
+                                    }
                                 }
                             }
-                            if !batch.skipped.contains_key(&target) {
+                            let special = batch.frame_blocks.contains_key(&target)
+                                || batch.stack_results.contains(&target);
+                            if !special && !batch.skipped.contains_key(&target) {
                                 work.push(target);
                                 continue;
                             }
-                            if bridge && checked.insert(target) {
+                            if bridge && entries.contains(&target) && checked.insert(target) {
                                 if let Some(n) = return_cleanup(d, target, profile, image) {
                                     bridges.insert(target, n);
                                     continue;
@@ -663,224 +675,277 @@ fn lower_batch(
             }
             first = round + 1;
             for id in recovery.stale(&callers) {
-                abis.remove(&id);
+                if abis.remove(&id).is_some() {
+                    roots.insert(id);
+                }
                 settled.remove(&id);
                 guarded.remove(&id);
                 batch.functions.remove(&id);
             }
             order.retain(|id| abis.contains_key(id));
         }
-    }
+        if !bridge && profile.analysis.bridge_calls {
+            bridge = true;
+            roots.extend(&entries);
+            continue;
+        }
 
-    // No accepted body may depend on a guessed ABI. Retry with the existing
-    // host fallback for back edges whose definition could not confirm it.
-    let before = rejected.len();
-    for (&caller, targets) in &recursive {
-        for (&target, assumed) in targets {
-            if !abis.contains_key(&caller)
-                || !abis
-                    .get(&target)
-                    .is_some_and(|abi| abi.accepts_recursion(assumed))
-            {
-                rejected.insert((caller, target));
+        // No accepted body may depend on a guessed ABI. Retry with the existing
+        // host fallback for back edges whose definition could not confirm it.
+        let before = rejected.len();
+        for (&caller, targets) in &recursive {
+            for (&target, assumed) in targets {
+                if !abis.contains_key(&caller)
+                    || !abis
+                        .get(&target)
+                        .is_some_and(|abi| abi.accepts_recursion(assumed))
+                {
+                    rejected.insert((caller, target));
+                }
             }
         }
-    }
-    if rejected.len() != before {
-        return Ok(None);
-    }
-
-    if profile.analysis.frame_blocks {
-        // Freeze ordinary call signatures. A continuation must never become
-        // a callee or change whether another candidate can be translated.
-        let known_sites = sites
-            .iter()
-            .filter(|(id, _)| abis.contains_key(id))
-            .flat_map(|(&id, row)| row.iter().map(move |(&pc, &bytes)| ((id, pc), bytes)))
-            .chain(batch.indirect_sites.iter().map(|(&site, &n)| (site, n)))
-            .collect();
-        batch.indirect_sites.clear();
-        let incoming = depths::incoming(d, &abis, &bridges, &known_sites);
-        let candidates = d.evidence.iter().filter_map(|(&id, evidence)| {
-            if evidence.boundary.tier() != super::BoundaryTier::ControlFlow
-                || evidence.call_site.is_some()
-                || evidence.callback_site.is_some()
-                || bridges.contains_key(&id)
-                || batch.bridges.contains_key(&id)
-                || batch.skipped.get(&id).copied()
-                    != Some("cannot establish entry stack pointer at return")
-            {
-                return None;
-            }
-            let &(owner, depth) = incoming.get(&id)?;
-            Some((id, owner, depth))
-        });
-        let candidates: Vec<_> = candidates.collect();
-        let continuation = |&(id, owner, depth): &(u32, u32, u32)| {
-            let mut cx = Context::new(
-                &abis,
-                [true; 7],
-                settings(host_frames.contains(&id), expanded.contains(&id)),
-            );
-            cx.image = Some(image);
-            cx.frame_bytes = depth;
-            cx.indirect = profile.analysis.bridge_calls;
-            cx.slots = Some(slots);
-            cx.headers = Some(&headers);
-            cx.bridges = Some(&bridges);
-            cx.open = Some(&open);
-            // Do not reuse cleanup inferred under the rejected entry ABI.
-            let f = lift::lift(id, &d.code, &mut cx).ok()?;
-            ir::checked_inputs(&f, STACK).ok()?;
-            Some((id, owner, depth, f, cx.indirect_sites))
-        };
-        let parts = workers::chunks(&candidates, threads, |chunk| {
-            chunk.iter().filter_map(continuation).collect::<Vec<_>>()
-        });
-        for (id, owner, depth, f, indirect_sites) in parts.into_iter().flatten() {
-            sites.remove(&id);
-            for pc in indirect_sites.into_keys() {
-                batch.cleanup_sources.remove(&(id, pc));
-            }
-            guarded.remove(&id);
-            batch.frame_blocks.insert(id, (owner, depth));
-            batch.skipped.remove(&id);
-            batch.blocked_at.remove(&id);
-            batch.functions.insert(id, f);
-            order.push(id);
+        if rejected.len() != before {
+            return Ok(None);
         }
-    }
 
-    if profile.analysis.stack_results {
-        let mut resolved = BTreeSet::new();
-        recovery.frozen = true;
-        for (&id, evidence) in &d.evidence {
-            if !batch.skipped.contains_key(&id) {
-                continue;
-            }
-            if !matches!(
-                last.get(&id).or(batch.skipped.get(&id)),
-                Some(
-                    &("cannot establish entry stack pointer at return" | "unknown condition flags")
-                )
-            ) {
-                continue;
-            }
-            expanded.insert(id);
-            host_frames.remove(&id);
-            let mut local = BTreeMap::new();
-            let mut fresh = false;
-            // Each retry resolves at least one more call.
-            for _ in 0..64 {
-                let states = recovery.states.get(&id).cloned();
-                let mut cx = Context::new(&abis, [true; 7], profile);
-                cx.stops = stops.contains(&id);
-                cx.regroup = regroup.contains(&id);
-                cx.states = states.as_ref();
+        if initial && profile.analysis.frame_blocks {
+            // Freeze ordinary call signatures. A continuation must never become
+            // a callee or change whether another candidate can be translated.
+            let known_sites = sites
+                .iter()
+                .filter(|(id, _)| abis.contains_key(id))
+                .flat_map(|(&id, row)| row.iter().map(move |(&pc, &bytes)| ((id, pc), bytes)))
+                .chain(batch.indirect_sites.iter().map(|(&site, &n)| (site, n)))
+                .collect();
+            batch.indirect_sites.clear();
+            let incoming = depths::incoming(d, &abis, &bridges, &known_sites);
+            let candidates = d.evidence.iter().filter_map(|(&id, evidence)| {
+                if evidence.boundary.tier() != super::BoundaryTier::ControlFlow
+                    || evidence.call_site.is_some()
+                    || evidence.callback_site.is_some()
+                    || bridges.contains_key(&id)
+                    || batch.bridges.contains_key(&id)
+                    || batch.skipped.get(&id).copied()
+                        != Some("cannot establish entry stack pointer at return")
+                {
+                    return None;
+                }
+                let &(owner, depth) = incoming.get(&id)?;
+                Some((id, owner, depth))
+            });
+            let candidates: Vec<_> = candidates.collect();
+            let continuation = |&(id, owner, depth): &(u32, u32, u32)| {
+                let mut cx = Context::new(
+                    &abis,
+                    [true; 7],
+                    settings(host_frames.contains(&id), expanded.contains(&id)),
+                );
                 cx.image = Some(image);
-                cx.host_sites = Some(&local);
+                cx.frame_bytes = depth;
                 cx.indirect = profile.analysis.bridge_calls;
                 cx.slots = Some(slots);
+                cx.headers = Some(&headers);
                 cx.bridges = Some(&bridges);
                 cx.open = Some(&open);
-                cx.headers = Some(&headers);
-                cx.vectors = Some(&vectors);
-                cx.blocks = true;
-                cx.explicit_stack = true;
-                cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
-                let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
-                    ir::checked_inputs(&f, None)
-                        .map(|_| f)
-                        .map_err(|e| e.message)
-                });
-                let pc = cx.pc;
-                match result {
-                    // A called function that does not balance more likely has a
-                    // wrong indirect contract than a deliberate stack effect.
-                    Ok(_) if evidence.call_site.is_some() && !cx.indirect_sites.is_empty() => {}
-                    Ok(f) => {
-                        let mut outputs = cx.abi.changed;
-                        outputs[0] = true;
-                        batch.functions.insert(id, f);
-                        batch.stack_results.insert(id);
-                        explicit_fp.insert(id, cx.fp_contract);
-                        batch.skipped.remove(&id);
-                        batch.blocked_at.remove(&id);
-                        batch.cleanup_sources.retain(|(caller, _), _| *caller != id);
-                        for &pc in local.keys() {
-                            batch.cleanup_sources.insert((id, pc), "pushes");
-                        }
-                        blocks.insert(id);
-                        guarded.remove(&id);
-                        let mut chosen = states.clone().unwrap_or_default();
-                        chosen.extend(cx.sites);
-                        settled.insert(id, chosen);
-                        resolved.insert((id, outputs));
-                        order.push(id);
-                        sites.insert(id, local);
-                    }
-                    Err(_) if cx.passed_stop && stops.insert(id) => continue,
-                    Err(_) if !cx.site_cleanups.is_empty() => {
-                        let found = std::mem::take(&mut cx.site_cleanups);
-                        local.extend(found);
-                        continue;
-                    }
-                    Err(reason)
-                        if unbalanced(reason)
-                            && !cx.indirect_sites.is_empty()
-                            && regroup.insert(id) =>
-                    {
-                        local.clear();
-                        continue;
-                    }
-                    Err(reason) => {
-                        if let Some(target) = cx.missing.filter(|target| !entries.contains(target))
-                        {
-                            if let Some(why) = unavailable(d, slots, image, target) {
-                                batch.skipped.insert(target, why);
-                            } else if additional.insert(target) {
-                                // This path was reachable only with an explicit ESP.
-                                return Ok(None);
+                // Do not reuse cleanup inferred under the rejected entry ABI.
+                let f = lift::lift(id, &d.code, &mut cx).ok()?;
+                ir::checked_inputs(&f, STACK).ok()?;
+                Some((id, owner, depth, f, cx.indirect_sites))
+            };
+            let parts = workers::chunks(&candidates, threads, |chunk| {
+                chunk.iter().filter_map(continuation).collect::<Vec<_>>()
+            });
+            for (id, owner, depth, f, indirect_sites) in parts.into_iter().flatten() {
+                sites.remove(&id);
+                for pc in indirect_sites.into_keys() {
+                    batch.cleanup_sources.remove(&(id, pc));
+                }
+                guarded.remove(&id);
+                batch.frame_blocks.insert(id, (owner, depth));
+                batch.skipped.remove(&id);
+                batch.blocked_at.remove(&id);
+                batch.functions.insert(id, f);
+                order.push(id);
+            }
+        }
+
+        if profile.analysis.stack_results {
+            let mut resolved = BTreeSet::new();
+            recovery.frozen = true;
+            let candidates = if initial {
+                d.evidence.keys().copied().collect()
+            } else {
+                let mut candidates = std::mem::take(&mut deferred);
+                candidates.extend(&roots);
+                candidates
+            };
+            for id in candidates {
+                let called = d
+                    .evidence
+                    .get(&id)
+                    .map_or(!d.entries.contains(&id), |e| e.call_site.is_some());
+                if !batch.skipped.contains_key(&id) {
+                    continue;
+                }
+                if !matches!(
+                    last.get(&id).or(batch.skipped.get(&id)),
+                    Some(
+                        &("cannot establish entry stack pointer at return"
+                            | "unknown condition flags")
+                    )
+                ) {
+                    continue;
+                }
+                expanded.insert(id);
+                host_frames.remove(&id);
+                let mut local = BTreeMap::new();
+                let mut fresh = false;
+                // Each retry resolves at least one more call.
+                for _ in 0..64 {
+                    let states = recovery.states.get(&id).cloned();
+                    let mut cx = Context::new(&abis, [true; 7], profile);
+                    cx.private_entry = !d.entries.contains(&id);
+                    cx.stops = stops.contains(&id);
+                    cx.regroup = regroup.contains(&id);
+                    cx.states = states.as_ref();
+                    cx.image = Some(image);
+                    cx.host_sites = Some(&local);
+                    cx.indirect = profile.analysis.bridge_calls;
+                    cx.slots = Some(slots);
+                    cx.bridges = Some(&bridges);
+                    cx.open = Some(&open);
+                    cx.headers = Some(&headers);
+                    cx.vectors = Some(&vectors);
+                    cx.blocks = true;
+                    cx.explicit_stack = true;
+                    cx.fp_contract = recovery.contracts.get(&id).copied().unwrap_or_default();
+                    let result = lift::lift(id, &d.code, &mut cx).and_then(|f| {
+                        ir::checked_inputs(&f, None)
+                            .map(|_| f)
+                            .map_err(|e| e.message)
+                    });
+                    starts.record(std::mem::take(&mut cx.private_code));
+                    let pc = cx.pc;
+                    match result {
+                        // A called function that does not balance more likely has a
+                        // wrong indirect contract than a deliberate stack effect.
+                        Ok(_) if called && !cx.indirect_sites.is_empty() => {}
+                        Ok(f) => {
+                            let mut outputs = cx.abi.changed;
+                            outputs[0] = true;
+                            batch.functions.insert(id, f);
+                            batch.stack_results.insert(id);
+                            explicit_fp.insert(id, cx.fp_contract);
+                            batch.skipped.remove(&id);
+                            batch.blocked_at.remove(&id);
+                            batch.cleanup_sources.retain(|(caller, _), _| *caller != id);
+                            for &pc in local.keys() {
+                                batch.cleanup_sources.insert((id, pc), "pushes");
                             }
+                            blocks.insert(id);
+                            guarded.remove(&id);
+                            let mut chosen = states.clone().unwrap_or_default();
+                            chosen.extend(cx.sites);
+                            settled.insert(id, chosen);
+                            resolved.insert((id, outputs));
+                            order.push(id);
+                            sites.insert(id, local);
                         }
-                        let target = cx.missing.or(cx.missing_lanes);
-                        if profile.analysis.bridge_calls
-                            && let Some(target) = target
-                            && let Some(n) = return_cleanup(d, target, profile, image)
-                        {
-                            local.insert(pc, n);
-                            batch.bridges.insert(target, n);
-                            batch
-                                .host_reasons
-                                .insert((id, target), "stack result caller");
+                        Err(_) if cx.passed_stop && stops.insert(id) => continue,
+                        Err(_) if !cx.site_cleanups.is_empty() => {
+                            let found = std::mem::take(&mut cx.site_cleanups);
+                            local.extend(found);
                             continue;
                         }
-                        match recovery.step(id, reason, &cx, &d.code) {
-                            recover::Step::Retry => continue,
-                            recover::Step::Host { pc, target } if profile.analysis.bridge_calls => {
-                                let cleanup = abis[&target].cleanup().unwrap_or(0);
-                                local.insert(pc, cleanup);
-                                batch
-                                    .host_reasons
-                                    .insert((id, target), "unavailable XMM result");
-                                batch.bridges.insert(target, cleanup);
-                                continue;
-                            }
-                            _ => {}
-                        }
-                        // The x87 contracts tried before belong to another form.
-                        if reason.contains("x87") && !std::mem::replace(&mut fresh, true) {
-                            recovery.restart(id);
+                        Err(reason)
+                            if unbalanced(reason)
+                                && !cx.indirect_sites.is_empty()
+                                && regroup.insert(id) =>
+                        {
                             local.clear();
                             continue;
                         }
-                        batch.skipped.insert(id, reason);
+                        Err(reason) => {
+                            if let Some(target) = cx.missing {
+                                if !entries.contains(&target)
+                                    && !batch.skipped.contains_key(&target)
+                                {
+                                    match starts.admit(id, pc, target) {
+                                        Ok(()) => {
+                                            entries.insert(target);
+                                            new_roots.insert(target);
+                                        }
+                                        Err(why) => {
+                                            batch.skipped.insert(target, why);
+                                        }
+                                    }
+                                }
+                                if new_roots.contains(&target) {
+                                    deferred.insert(id);
+                                    break;
+                                }
+                                if !entries.contains(&target) {
+                                    batch.skipped.insert(id, "missing call target");
+                                    batch.blocked_by.insert(
+                                        id,
+                                        super::BlockedCall {
+                                            target,
+                                            root: target,
+                                            depth: 1,
+                                        },
+                                    );
+                                    break;
+                                }
+                            }
+                            let target = cx.missing.or(cx.missing_lanes);
+                            if profile.analysis.bridge_calls
+                                && let Some(target) = target
+                                && let Some(n) = return_cleanup(d, target, profile, image)
+                            {
+                                local.insert(pc, n);
+                                batch.bridges.insert(target, n);
+                                batch
+                                    .host_reasons
+                                    .insert((id, target), "stack result caller");
+                                continue;
+                            }
+                            match recovery.step(id, reason, &cx, &d.code) {
+                                recover::Step::Retry => continue,
+                                recover::Step::Host { pc, target }
+                                    if profile.analysis.bridge_calls =>
+                                {
+                                    let cleanup = abis[&target].cleanup().unwrap_or(0);
+                                    local.insert(pc, cleanup);
+                                    batch
+                                        .host_reasons
+                                        .insert((id, target), "unavailable XMM result");
+                                    batch.bridges.insert(target, cleanup);
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                            // The x87 contracts tried before belong to another form.
+                            if reason.contains("x87") && !std::mem::replace(&mut fresh, true) {
+                                recovery.restart(id);
+                                local.clear();
+                                continue;
+                            }
+                            batch.skipped.insert(id, reason);
+                        }
                     }
+                    break;
                 }
-                break;
             }
+            explicit_outputs.extend(resolved);
         }
-        explicit_outputs.extend(resolved);
+
+        if new_roots.is_empty() {
+            break;
+        }
+        // The ordinary ABI pass runs only for the newly reached definitions.
+        // Leave the completed bodies and all their contracts in place.
+        roots = std::mem::take(&mut new_roots);
+        initial = false;
     }
 
     // Every entry exposes EAX. A caller may also consume a changed register,
@@ -914,6 +979,7 @@ fn lower_batch(
                         demands.insert((callee, index));
                     }
                 },
+                |id, error| Err((id, error)),
             )
             .map_err(|(id, e)| format!("call analysis at {id:#x}: {e}"))?;
         let mut changed = false;
@@ -1285,22 +1351,31 @@ pub(super) fn drop_results(
     loop {
         let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
         let mut demands = BTreeSet::new();
-        let tracked = links.track_batch_results(
-            &batch.functions,
-            |id| (!batch.stack_results.contains(&id)).then_some(STACK),
-            |id| keep[&id].clone(),
-            |callee, index| {
-                demands.insert((callee, index));
-            },
-        );
+        let mut errors = Vec::new();
+        links
+            .track_batch_results(
+                &batch.functions,
+                |id| (!batch.stack_results.contains(&id)).then_some(STACK),
+                |id| keep[&id].clone(),
+                |callee, index| {
+                    demands.insert((callee, index));
+                },
+                |id, error| {
+                    if !batch.tolerant {
+                        return Err((id, error));
+                    }
+                    errors.push((id, error));
+                    Ok(())
+                },
+            )
+            .map_err(|(id, error)| format!("result analysis at {id:#x}: {error}"))?;
         let mut changed = false;
-        if let Err((id, e)) = tracked {
-            let why = format!("result analysis at {id:#x}: {e}");
-            if !batch.tolerant || batch.failed.insert(id, why.clone()).is_some() {
-                return Err(why);
+        for (id, error) in errors {
+            if let std::collections::btree_map::Entry::Vacant(slot) = batch.failed.entry(id) {
+                slot.insert(format!("result analysis at {id:#x}: {error}"));
+                blank(batch, id);
+                changed = true;
             }
-            blank(batch, id);
-            changed = true;
         }
         for (callee, index) in demands {
             if let Some(slot) = keep.get_mut(&callee).and_then(|f| f.get_mut(index)) {
@@ -1485,26 +1560,6 @@ fn infer_cleanup(
     (!contracts.is_empty()).then_some((contracts, source))
 }
 
-/// A direct target outside the discovery walk can still be file-backed code.
-fn unavailable(
-    d: &Discovery,
-    slots: &super::externals::Slots,
-    image: &Image<'_>,
-    target: u32,
-) -> Option<&'static str> {
-    if slots.contains_key(&target) {
-        return Some("import has no guest body");
-    }
-    if d.code.contains_key(&target) || switch::decode(image, target).is_some() {
-        return None;
-    }
-    Some(match image.span(target) {
-        None => "call target is outside the image",
-        Some(section) if !section.code => "call target is in a non-executable section",
-        Some(_) => "call target has no decodable instruction",
-    })
-}
-
 // A skipped callee has no validated IR frame. Inspect reachable returns
 // independently of arithmetic support. An unresolved exit, differing cleanup
 // or exhausted budget rules the bridge out. This is a contract for the host
@@ -1538,6 +1593,17 @@ enum Exits {
 }
 
 fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Option<Exits> {
+    exits_walk(d, target, profile, image, false, |_| true)
+}
+
+fn exits_walk(
+    d: &Discovery,
+    target: u32,
+    profile: &Profile,
+    image: &Image<'_>,
+    require_closed: bool,
+    mut visit: impl FnMut(&iced_x86::Instruction) -> bool,
+) -> Option<Exits> {
     use iced_x86::{Code, FlowControl};
     let mut seen = BTreeSet::new();
     let mut work = vec![target];
@@ -1557,7 +1623,20 @@ fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Op
                 &decoded
             }
         };
+        if !visit(i) {
+            return None;
+        }
         if let Some(table) = switch::table(image, i, &mut budget) {
+            if !table
+                .before_guard
+                .iter()
+                .chain([&table.guard])
+                .chain(&table.setup)
+                .chain([&table.jump])
+                .all(&mut visit)
+            {
+                return None;
+            }
             work.push(table.guard.near_branch32());
             work.extend(table.cases);
         } else if lift::direct_branch(i) {
@@ -1619,6 +1698,9 @@ fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Op
         } else {
             return None;
         }
+    }
+    if require_closed && elsewhere {
+        return None;
     }
     Some(match result {
         Some(bytes) => Exits::Returns(bytes),

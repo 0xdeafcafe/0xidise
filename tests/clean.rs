@@ -926,6 +926,76 @@ fn mutual_recursion_passes_a_stack_argument_as_a_value() {
 }
 
 #[test]
+fn replay_leaves_deep_recursion_out_and_continues() {
+    // Recursion consumes only a register. The large case cannot return
+    // within the replay budget, even without any reads of guest memory.
+    let recursive = [
+        0x85, 0xc9, // test ecx,ecx
+        0x74, 8,    // jz base
+        0x49, // dec ecx
+        0xe8, 0xf6, 0xff, 0xff, 0xff, // call itself
+        0x40, 0xc3, // inc eax; ret
+        0x31, 0xc0, 0xc3, // base: return 0
+    ];
+    let image = image(&[(0, &recursive), (0x40, &[0xb8, 7, 0, 0, 0, 0xc3])]);
+    let names = [(0x1000, "countdown".into())].into();
+    let mut export = clean(
+        &image,
+        &[0x1000, 0x1040].into(),
+        &profile(),
+        None,
+        &names,
+        Some(&Binding::default()),
+    )
+    .unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let source = &mut export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/countdown.rs")
+        .unwrap()
+        .1;
+    let at = source.find('{').unwrap() + 1;
+    source.insert_str(
+        at,
+        "\ncrate::CLEAN_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);",
+    );
+
+    let main = &mut export
+        .extra
+        .iter_mut()
+        .find(|(p, _)| p == "replay/src/main.rs")
+        .unwrap()
+        .1;
+    *main = main.replacen("fn main()", "fn run_all()", 1);
+    main.push_str(
+        r#"
+static CLEAN_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn main() {
+    use lifted::replay_limit::{Limit, run};
+    use std::sync::atomic::Ordering::Relaxed;
+    let why = run(|| countdown::countdown(u32::MAX)).unwrap_err();
+    assert_eq!(why.downcast_ref::<Limit>(), Some(&Limit::Depth));
+    assert_ne!(CLEAN_CALLS.swap(0, Relaxed), 0);
+
+    let seed = (1..).find(|&seed| Rng::new(vec![seed; 8], 1).word() == u32::MAX).unwrap();
+    let mut r = Rng::new(vec![seed; 8], 1);
+    let (mut original, mut clean) = (Mem::new(), Mem::new());
+    let verdict = case_00001000(&mut r, &mut original, &mut clean);
+    assert!(matches!(verdict, Verdict::Limit(Limit::Depth)), "{verdict:?}");
+    assert_eq!(CLEAN_CALLS.load(Relaxed), 0);
+
+    original.reset();
+    clean.reset();
+    assert!(matches!(case_00001040(&mut r, &mut original, &mut clean), Verdict::Same));
+}
+"#,
+    );
+    compared(&export, "deep-recursion");
+}
+
+#[test]
 fn unavailable_direct_targets_get_their_own_refusal() {
     let image = image(&[(0, &[0xe8, 0xfb, 0xf, 0, 0, 0xc3])]); // call 2000; ret
     let export = clean(

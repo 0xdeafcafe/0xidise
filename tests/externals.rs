@@ -232,6 +232,18 @@ fn signatures_require_exact_slots_abi_and_defined_registers() {
 }
 
 #[test]
+fn a_partial_zero_mask_does_not_define_the_full_volatile_register() {
+    for mask in [&[0x80, 0xe1, 0][..], &[0x66, 0x83, 0xe1, 0]] {
+        // and cl,0 / and cx,0; add eax,ecx; ret
+        let code = [CALL, mask, &[0x03, 0xc1, 0xc3]].concat();
+        assert_eq!(
+            compile(&code, CONFIG).unwrap().skipped[&0x401000],
+            "unavailable volatile register after external call"
+        );
+    }
+}
+
+#[test]
 fn import_thunks_work_and_unknown_targets_stay_blocked() {
     let code = [
         &CALL[..4],

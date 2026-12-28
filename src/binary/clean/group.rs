@@ -256,7 +256,13 @@ pub(super) fn group(
         };
         super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
-        let start = started(&f, locals.get(&id).map_or(&[][..], Vec::as_slice));
+        let mut start = started(&f, locals.get(&id).map_or(&[][..], Vec::as_slice));
+        start.block.stmts.insert(
+            0,
+            syn::parse_quote! {
+                let __oxidise_call = crate::replay_limit::enter();
+            },
+        );
         lifted.push_str(&flow::text(&emit::concrete(start)));
         lifted.push('\n');
         raw.insert(id, f);
@@ -561,6 +567,12 @@ pub(super) fn group(
             };
             block.stmts.insert(0, scope);
         }
+        block.stmts.insert(
+            0,
+            syn::parse_quote! {
+                let __oxidise_call = ::lifted::replay_limit::enter();
+            },
+        );
         let uses: String = to
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
