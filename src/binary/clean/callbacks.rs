@@ -280,6 +280,25 @@ impl Callbacks {
         })
     }
 
+    /// Fill a clean body, giving its caller the first callback it cannot write.
+    pub(super) fn try_fill(
+        &self,
+        block: &mut syn::Block,
+        mut put: impl FnMut(&Callback, u32) -> Result<Expr, String>,
+    ) -> Result<(), String> {
+        let mut lost = None;
+        self.fill(block, &mut |callback, id| {
+            if lost.is_none() {
+                match put(callback, id) {
+                    Ok(expr) => return expr,
+                    Err(why) => lost = Some(why),
+                }
+            }
+            syn::parse_quote!(())
+        });
+        lost.map_or(Ok(()), Err)
+    }
+
     /// Put an expression where a function is stored.
     pub(super) fn fill(&self, b: &mut syn::Block, put: &mut dyn FnMut(&Callback, u32) -> Expr) {
         struct Fill<'a>(&'a Callbacks, &'a mut dyn FnMut(&Callback, u32) -> Expr);
@@ -532,6 +551,38 @@ mod tests {
             door.on_open = Some(Box::new(|argument_1: u32| (f(argument_1 as i32)) as u32));
         });
         assert_eq!(text(&b), text(&want));
+    }
+
+    #[test]
+    fn a_callback_that_cannot_be_rendered_returns_a_refusal() {
+        let all = door();
+        let held = store(&all.0[0], 1);
+        let mut block = parse_quote!({ door.on_open = Some(#held); });
+        let raw = parse_quote!(
+            fn read(arg_1: u32) -> u32 {
+                arg_1
+            }
+        );
+        let mut body = example("fn read(n: u32) -> u32 { n }", &[]);
+        (body.answer, body.results) = (Answer::Word, vec!["u32".into()]);
+
+        let reason = all
+            .try_fill(&mut block, |callback, id| {
+                assert_eq!(id, 1);
+                closure(
+                    callback,
+                    &raw,
+                    &body,
+                    |_, _, word| word.into(),
+                    |_| "type()".into(),
+                )
+            })
+            .unwrap_err();
+
+        assert!(
+            reason.contains("Box::new") && reason.contains("type()"),
+            "{reason}"
+        );
     }
 
     #[test]

@@ -46,7 +46,7 @@ mod words;
 use super::image::Image;
 use super::lift::INPUTS;
 use super::methods::passed::{self, Passed};
-use super::{Externals, Profile, STACK, calls, frames, methods, regions, shape};
+use super::{Externals, Profile, STACK, calls, frames, methods, regions, shape, workers};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Symbols, Type, Value};
 use crate::signatures::{Contract, Place, Shape, Table};
 use iced_x86::FlowControl;
@@ -129,6 +129,8 @@ pub struct Export {
     /// Types of a bound group and a program that replays it: path, text.
     pub extra: Vec<(String, String)>,
     pub refused: BTreeMap<u32, String>,
+    /// Declarations omitted from the export, by their original name.
+    pub refused_types: BTreeMap<String, String>,
     /// Functions left outside the group, and why each is not written.
     pub outside: BTreeMap<u32, String>,
     /// With [Binding::all], the functions that are not clean, by entry.
@@ -787,7 +789,27 @@ pub fn clean(
     names: &BTreeMap<u32, String>,
     binding: Option<&Binding>,
 ) -> Result<Export, String> {
-    run(bytes, entries, profile, signatures, names, binding, None)
+    let mut export = Export::default();
+    export.clean(bytes, entries, profile, signatures, names, binding)?;
+    Ok(export)
+}
+
+impl Export {
+    /// Fill the export, keeping the reports collected before any run-wide error.
+    pub fn clean(
+        &mut self,
+        bytes: &[u8],
+        entries: &BTreeSet<u32>,
+        profile: &Profile,
+        signatures: Option<Table>,
+        names: &BTreeMap<u32, String>,
+        binding: Option<&Binding>,
+    ) -> Result<(), String> {
+        *self = Self::default();
+        run(
+            bytes, entries, profile, signatures, names, binding, None, self,
+        )
+    }
 }
 
 /// Direct calls and jumps between the known functions.
@@ -824,7 +846,7 @@ fn plain_returns(b: &mut Block) {
 
 /// The lifted text of one function. What it calls is not there: a call gives
 /// words.
-fn alone(id: u32, f: &Function) -> Option<String> {
+fn alone(id: u32, f: &Function, diagnostic: impl FnOnce(String)) -> Option<String> {
     let mut linker = ir::Linker::default().with_word_calls();
     linker.keep_nesting();
     let mut resolve = |other: u32| {
@@ -838,7 +860,11 @@ fn alone(id: u32, f: &Function) -> Option<String> {
         })
     };
     let linked = linker.link_from([id], &mut resolve);
-    if let Err((at, e)) = &linked && std::env::var_os("OXIDISE_PEEK").is_some() { eprintln!("LINK {id:08x} at {at:08x}: {e}"); }
+    if let Err((at, e)) = &linked
+        && std::env::var_os("OXIDISE_PEEK").is_some()
+    {
+        diagnostic(format!("LINK {id:08x} at {at:08x}: {e}"));
+    }
     let graph = linked.ok()?;
     graph.functions.get(&id).map(|f| f.source.clone())
 }
@@ -879,8 +905,8 @@ pub fn survey(
         names,
         Some(binding),
         all,
+        &mut Export::default(),
     )
-    .map(|_| ())
 }
 
 /// Give `run` the bytes of the image that nothing in the program can change.
@@ -911,7 +937,8 @@ fn run(
     names: &BTreeMap<u32, String>,
     binding: Option<&Binding>,
     mut survey: Option<&mut survey::Survey>,
-) -> Result<Export, String> {
+    export: &mut Export,
+) -> Result<(), String> {
     let mut image = Image::parse(bytes)?;
     crate::tick("start");
     let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
@@ -983,7 +1010,6 @@ fn run(
             .collect();
     }
     crate::tick("export");
-    let mut export = Export::default();
     // The functions that a place in a table can lead to. Which type the
     // object has shows only later.
     let mut through = BTreeSet::new();
@@ -1402,26 +1428,40 @@ fn run(
 
     // Nothing here needs a frame, so the bodies link as plain functions.
     crate::tick("graph-loop");
-    let graph = loop {
-        let mut functions = done.clone();
-        let mut resolve = |id| Ok(functions.remove(&id).map(|f| (f, None)));
-        let mut linker = ir::Linker::default();
-        let linked = if binding.is_some() {
+    let graph = if survey.is_some() {
+        loop {
+            let mut functions = done.clone();
+            let mut linker = ir::Linker::default();
             linker.keep_nesting();
-            linker.link_from(done.keys().copied(), &mut resolve)
-        } else {
-            linker.link_named(done.keys().copied(), &mut resolve)
-        };
-        match linked {
-            Ok(graph) => break graph,
-            Err((id, e)) => {
-                let why = format!("link at {id:#x}: {e}");
-                if survey.is_none() || export.refused.insert(id, why.clone()).is_some() {
-                    return Err(why);
+            let linked = linker.link_from(done.keys().copied(), |id| {
+                Ok(functions.remove(&id).map(|f| (f, None)))
+            });
+            match linked {
+                Ok(graph) => break graph,
+                Err((id, error)) => {
+                    let why = format!("link at {id:#x}: {error}");
+                    if export.refused.insert(id, why.clone()).is_some() {
+                        return Err(why);
+                    }
+                    done.insert(id, stand_in(&batch.functions[&id]));
                 }
-                done.insert(id, stand_in(&batch.functions[&id]));
             }
         }
+    } else {
+        let mut linker = ir::Linker::default();
+        if binding.is_some() {
+            linker.keep_nesting();
+        }
+        let (graph, refused) = linker
+            .link_clean(&done, binding.is_none())
+            .map_err(|(id, error)| format!("link at {id:#x}: {error}"))?;
+        for (id, why) in refused {
+            done.remove(&id);
+            faces.remove(&id);
+            export.outside.remove(&id);
+            export.refused.insert(id, why);
+        }
+        graph
     };
     for (&id, f) in &graph.functions {
         if f.source.contains(&format!("{:#x}", methods::CLOBBERED)) {
@@ -1460,7 +1500,7 @@ fn run(
                     .insert(*id, format!("calls {id:08x} through the host: {why}"));
             }
         }
-        return Ok(export);
+        return Ok(());
     }
     let named = |id: u32| {
         signatures
@@ -1494,27 +1534,45 @@ fn run(
         // Every function in its lifted form, one to a line, also those that
         // are refused: the programs that build owner tables read what the
         // code does with each pointer from this.
-        let mut all = String::new();
-        for (&id, f) in &batch.functions {
-            let source = match graph.functions.get(&id) {
-                Some(f) if !export.refused.contains_key(&id) => Some(f.source.clone()),
-                _ => alone(id, f),
-            };
-            if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
-                prepare::memory(&mut f);
-                all.push_str(&flow::text(&emit::concrete(f)));
-                all.push('\n');
+        let entries: Vec<_> = batch.functions.iter().collect();
+        let linked = &graph.functions;
+        let refused = &export.refused;
+        let parts = workers::chunks(&entries, workers::count(), |chunk| {
+            let mut text = String::new();
+            let mut diagnostics = Vec::new();
+            for &(&id, f) in chunk {
+                let source = match linked.get(&id) {
+                    Some(f) if !refused.contains_key(&id) => Some(f.source.clone()),
+                    _ => alone(id, f, |message| diagnostics.push(message)),
+                };
+                if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
+                    prepare::memory(&mut f);
+                    text.push_str(&flow::text(&emit::concrete(f)));
+                    text.push('\n');
+                }
             }
-        }
+            (text, diagnostics)
+        });
+        let all = parts
+            .into_iter()
+            .map(|(text, diagnostics)| {
+                for message in diagnostics {
+                    eprintln!("{message}");
+                }
+                text
+            })
+            .collect();
         export.extra.push(("lifted-all.txt".into(), all));
-    crate::tick("group-sources");
+        crate::tick("group-sources");
     }
     if let Some(binding) = binding {
         let sources = graph.functions.iter().filter(|(id, _)| {
             let why = export.refused.get(id);
             why.is_none_or(|w| w.starts_with("reads a register"))
         });
-        let sources = sources.map(|(&id, f)| (id, f.source.clone())).collect();
+        let sources = sources
+            .map(|(&id, f)| (id, (f.symbol.as_str(), f.source.as_str())))
+            .collect();
         let mut results: BTreeMap<u32, String> = (done.keys())
             .filter_map(|id| Some((*id, declared(id)??)))
             .filter(|(_, result)| matches!(result, Scalar::Integer { bits: ..=32, .. }))
@@ -1545,8 +1603,9 @@ fn run(
             locals: &passed_locals,
             extra: &extra,
         };
-    crate::tick("group");
-        let written = group::group(binding, &closed, &sources, &around)?;
+        crate::tick("group");
+        let mut written = Export::default();
+        let grouped = group::group(binding, &closed, &sources, &around, &mut written);
         crate::tick("after-group");
         for f in &written.functions {
             export.refused.remove(&f.entry);
@@ -1554,7 +1613,9 @@ fn run(
         export.functions.extend(written.functions);
         export.extra.extend(written.extra);
         export.refused.extend(written.refused);
-        missing(&mut export, entries, &batch);
+        export.refused_types.extend(written.refused_types);
+        missing(export, entries, &batch);
+        grouped?;
         // What nobody asked for and nothing here calls is no loss.
         let mentioned: BTreeSet<u32> = (export.refused.values())
             .flat_map(|why| group::words(why))
@@ -1576,7 +1637,10 @@ fn run(
             }
             let mut bodies = BTreeMap::new();
             for &id in wanted.keys() {
-                let source = batch.functions.get(&id).and_then(|f| alone(id, f));
+                let source = batch
+                    .functions
+                    .get(&id)
+                    .and_then(|f| alone(id, f, |message| eprintln!("{message}")));
                 if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
                     prepare::memory(&mut f);
                     bodies.insert(id, emit::concrete(f));
@@ -1585,9 +1649,9 @@ fn run(
                 homes.entry(id).or_insert_with(home);
             }
             let table = signatures.as_ref();
-            whole::write(&mut export, binding, table, &wanted, &homes, bodies)?;
+            whole::write(export, binding, table, &wanted, &homes, bodies)?;
         }
-        return Ok(export);
+        return Ok(());
     }
     // The simplified body may no longer read everything it was given.
     for (id, face) in &mut faces {
@@ -1687,8 +1751,8 @@ fn run(
         }
     }
     export.functions.retain(|f| wanted.contains(&f.entry));
-    missing(&mut export, entries, &batch);
-    Ok(export)
+    missing(export, entries, &batch);
+    Ok(())
 }
 
 fn missing(export: &mut Export, entries: &BTreeSet<u32>, batch: &calls::Batch) {

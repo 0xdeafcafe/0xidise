@@ -584,7 +584,10 @@ impl VisitMut for Count {
 }
 
 /// Name the codes of tag groups. Returns the constants.
-pub(super) fn groups(group: &mut BTreeMap<u32, Owned>, codes: &BTreeMap<u32, String>) -> String {
+pub(super) fn groups(
+    group: &mut BTreeMap<u32, Owned>,
+    codes: &BTreeMap<u32, String>,
+) -> super::tree::Declarations {
     struct Named<'a> {
         codes: &'a BTreeMap<u32, String>,
         used: BTreeSet<u32>,
@@ -608,13 +611,17 @@ pub(super) fn groups(group: &mut BTreeMap<u32, Owned>, codes: &BTreeMap<u32, Str
     for f in group.values_mut() {
         named.visit_block_mut(&mut f.block);
     }
-    let mut out = String::new();
+    let mut declarations = super::tree::Declarations::default();
     for code in named.used {
         let text = String::from_utf8_lossy(&code.to_be_bytes()).into_owned();
         let name = &codes[&code];
-        out += &format!("pub const {name}: u32 = u32::from_be_bytes(*b{text:?});\n");
+        declarations.push(
+            name,
+            format!("pub const {name}: u32 = u32::from_be_bytes(*b{text:?});\n"),
+        );
     }
-    out + "\n"
+    declarations.push("", "\n");
+    declarations
 }
 
 #[cfg(test)]

@@ -6,6 +6,33 @@ pub(super) type Places = HashMap<Place, u32>;
 
 thread_local! {
     static ADDRESSES: RefCell<Places> = RefCell::new(Places::new());
+    static FRAME_ALIASES: RefCell<Vec<&'static [(u32, u32)]>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) struct FrameAlias;
+
+pub(super) fn alias_frame(addresses: &'static [(u32, u32)]) -> FrameAlias {
+    FRAME_ALIASES.with(|frames| frames.borrow_mut().push(addresses));
+    FrameAlias
+}
+
+impl Drop for FrameAlias {
+    fn drop(&mut self) {
+        FRAME_ALIASES.with(|frames| frames.borrow_mut().pop());
+    }
+}
+
+/// A shared body uses the original guest addresses of its caller's frame.
+pub(super) fn frame_address(at: u32) -> u32 {
+    FRAME_ALIASES.with(|frames| {
+        let frames = frames.borrow();
+        frames
+            .iter()
+            .rev()
+            .flat_map(|frame| frame.iter())
+            .find_map(|&(from, to)| (from == at).then_some(to))
+            .unwrap_or(at)
+    })
 }
 
 /// Different types can start at the same guest address.
