@@ -287,7 +287,7 @@ impl Emit<'_> {
                 work.extend(all.iter().cloned());
             }
             for m in self.tables.methods.values().filter(|m| m.owner == ty) {
-                work.extend(m.result.clone());
+                work.extend(m.result.clone().filter(|r| r != "u32"));
             }
             for f in self.fields(&ty) {
                 work.extend(self.inside(&f.rust));
@@ -564,34 +564,61 @@ impl Emit<'_> {
                     _ = writeln!(out, "struct Imports;\nimpl {ty} for Imports {{ {calls} }}");
                     continue;
                 }
+                // One stand-in for each interface. A pointer result comes
+                // from answers drawn with the case; a number is worked out
+                // from the calls so far, the same on both sides.
                 let mut reads = String::new();
-                for m in self.tables.methods.values().filter(|m| m.owner == ty) {
+                let mut members = String::new();
+                for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == ty) {
+                    let mut args = String::new();
+                    let mut pushes = String::new();
+                    for n in 0..m.arguments as usize {
+                        let value = match (m.parameters.get(n), &m.result) {
+                            (Some((name, ty)), _) => {
+                                _ = write!(args, ", {name}: {ty}");
+                                format!("{name}.0")
+                            }
+                            (None, None) if n == 0 => {
+                                args.push_str(", argument: u32");
+                                "argument".to_owned()
+                            }
+                            (None, None) => {
+                                _ = write!(args, ", argument_{n}: u32");
+                                format!("argument_{n}")
+                            }
+                            (None, Some(_)) => {
+                                _ = write!(args, ", argument_{}: u32", n + 1);
+                                format!("argument_{}", n + 1)
+                            }
+                        };
+                        _ = write!(pushes, "self.pass({}, {value}); ", slot * 16 + n as u32);
+                    }
                     match &m.result {
+                        Some(r) if r == "u32" => _ = writeln!(
+                            reads,
+                            "fn {}(&mut self{args}) -> u32 {{ {pushes}made(self.id + {}) }}",
+                            m.name,
+                            slot * 16
+                        ),
                         Some(r) => {
+                            _ = writeln!(members, "a{slot}: Vec<{r}>,");
                             _ = writeln!(
                                 reads,
-                                "fn {}(&self) -> &{r} {{ &self.answers[self.now] }}",
-                                m.name
-                            );
-                            _ = writeln!(
-                                out,
-                                "struct Mock {{ id: u32, now: usize, answers: Vec<{r}>, calls: Vec<u32> }}"
-                            );
-                        }
-                        None => {
-                            let (ty, word) = match m.parameters.first() {
-                                Some((_, ty)) => (ty.as_str(), "let a = a.0; "),
-                                None => ("u32", ""),
-                            };
-                            _ = writeln!(
-                                reads,
-                                "fn {}(&mut self, a: {ty}) {{ {word}self.calls.push(a); self.now = a as usize & 3; CALLS.with(|c| c.borrow_mut().push((self.id, a))); }}",
+                                "fn {}(&self{args}) -> &{r} {{ {pushes}&self.a{slot}[self.now.get()] }}",
                                 m.name
                             );
                         }
+                        None => _ = writeln!(reads, "fn {}(&mut self{args}) {{ {pushes} }}", m.name),
                     }
                 }
-                _ = writeln!(out, "impl {ty} for Mock {{ {reads} }}");
+                _ = writeln!(
+                    out,
+                    "struct Mock{ty} {{ id: u32, now: std::cell::Cell<usize>, {members} }}
+                    impl Mock{ty} {{ fn pass(&self, place: u32, a: u32) {{
+                        if place & 15 == 0 {{ self.now.set(a as usize & 3); }}
+                        CALLS.with(|c| c.borrow_mut().push((self.id + place, a))); }} }}
+                    impl {ty} for Mock{ty} {{ {reads} }}"
+                );
                 continue;
             }
             if let Some(all) = self.tables.variants.get(&ty) {
@@ -663,9 +690,16 @@ impl Emit<'_> {
                     _ = writeln!(out, "{name}: Box::new(Imports),");
                 } else if f.rust.starts_with("Box<") {
                     let id = f.offset;
+                    let of = f.rust.trim_start_matches("Box<dyn ").trim_end_matches('>').to_owned();
+                    let mut answers = String::new();
+                    for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == of) {
+                        if m.result.as_deref().is_some_and(|r| r != "u32") {
+                            _ = write!(answers, "a{slot}: (0..4).map(|_| Layout::random(r)).collect(), ");
+                        }
+                    }
                     _ = writeln!(
                         out,
-                        "{name}: Box::new(Mock {{ id: {id}, now: 0, answers: (0..4).map(|_| Layout::random(r)).collect(), calls: Vec::new() }}),"
+                        "{name}: Box::new(Mock{of} {{ id: {id}, now: std::cell::Cell::new(0), {answers} }}),"
                     );
                     objects.push((ty.clone(), f.name.clone(), id));
                 } else if closed.kind_of(&ty, &f.name).is_some() {
@@ -717,10 +751,19 @@ impl Emit<'_> {
                 }
                 if f.rust.starts_with("Box<") {
                     let id = f.offset;
+                    let of = f.rust.trim_start_matches("Box<dyn ").trim_end_matches('>').to_owned();
                     _ = writeln!(
                         out,
-                        "let mock = unsafe {{ &*(&raw const *self.{name} as *const Mock) }}; m.object({id}, &mock.answers);"
+                        "let mock = unsafe {{ &*(&raw const *self.{name} as *const Mock{of}) }}; m.object({id});"
                     );
+                    for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == of) {
+                        let place = slot * 16;
+                        match m.result.as_deref() {
+                            Some("u32") => _ = writeln!(out, "m.method({id}, {place}, 2, 0, 0);"),
+                            Some(_) => _ = writeln!(out, "m.answers({id}, {place}, &mock.a{slot});"),
+                            None => _ = writeln!(out, "_ = mock; m.method({id}, {place}, 0, 0, 0);"),
+                        }
+                    }
                     continue;
                 }
                 if closed.kind_of(&ty, &f.name).is_some() {

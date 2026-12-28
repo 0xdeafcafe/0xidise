@@ -90,6 +90,25 @@ fn import(method: u32, arguments: &[u32]) -> u32 {
     import_answer(method, mixed, nth)
 }
 
+/// What a method that returns a number answers: worked out from the
+/// arguments just passed to it and how many calls were made before.
+fn answer(calls: &[(u32, u32)], key: u32) -> u32 {
+    let passed = calls.iter().rev().take_while(|c| c.0.wrapping_sub(key) < CALL).count();
+    let mixed = calls[calls.len() - passed..].iter().fold(0, |m, c| import_mix(m, c.1));
+    let nth = calls.iter().filter(|c| c.1 == MADE && c.0 < IMPORTS).count() as u32;
+    import_answer(key, mixed, nth)
+}
+
+/// A call of such a method by the clean side.
+fn made(key: u32) -> u32 {
+    CALLS.with(|c| {
+        let mut calls = c.borrow_mut();
+        let value = answer(&calls, key);
+        calls.push((key + 15, MADE));
+        value
+    })
+}
+
 /// Memory of the original program: its globals and one heap.
 pub struct Mem {
     low: Vec<u8>,
@@ -102,8 +121,10 @@ pub struct Mem {
     links: Vec<(u32, u32)>,
     reads: Vec<(u32, u32)>,
     writes: Vec<(u32, u32)>,
-    /// Each virtual object: address, its answers, the current one.
-    objects: Vec<(u32, u32, u32, u32)>,
+    /// Each virtual object: address and which of its answers is current.
+    objects: Vec<(u32, u32)>,
+    /// Each method of one: object, place, kind (1 a pointer, 2 a number), answers, size of one.
+    methods: Vec<(u32, u32, u32, u32, u32)>,
     calls: Vec<(u32, u32)>,
     /// The arguments of the import being called, mixed, and its answer.
     importing: u32,
@@ -120,7 +141,7 @@ pub struct Mem {
 
 impl Mem {
     fn new() -> Self {
-        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new() }
+        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new() }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -128,6 +149,7 @@ impl Mem {
         }
         self.next = HEAP;
         self.objects.clear();
+        self.methods.clear();
         self.calls.clear();
         self.importing = 0;
         self.imported = 0;
@@ -192,11 +214,17 @@ impl Mem {
         }
         Verdict::Same
     }
-    fn object<T: Layout>(&mut self, id: u32, answers: &[T]) {
+    fn object(&mut self, id: u32) {
+        self.link(id, LOW);
+        self.objects.push((id, 0));
+    }
+    fn method(&mut self, id: u32, place: u32, kind: u32, answers: u32, size: u32) {
+        self.methods.push((id, place, kind, answers, size));
+    }
+    fn answers<T: Layout>(&mut self, id: u32, place: u32, answers: &[T]) {
         let at = self.take(T::SIZE * answers.len() as u32);
         for (n, x) in answers.iter().enumerate() { x.store(self, at + T::SIZE * n as u32); }
-        self.link(id, LOW);
-        self.objects.push((id, at, 0, T::SIZE));
+        self.method(id, place, 1, at, T::SIZE);
     }
 }
 
@@ -207,9 +235,19 @@ impl Memory for Mem {
             if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
                 return if rest & 15 == 15 { Ok(self.imported) } else { Err(()) };
             }
-            for &(id, answers, now, size) in &self.objects {
-                let Some(rest) = (at - MARK).checked_sub(id) else { continue };
-                if rest & 15 == 15 && rest >> 4 < 256 { return Ok(answers + now * size); }
+            for n in 0..self.methods.len() {
+                let (id, place, kind, answers, size) = self.methods[n];
+                if (at - MARK).checked_sub(id + place) != Some(15) { continue; }
+                let now = self.objects.iter().find(|o| o.0 == id).map_or(0, |o| o.1);
+                return match kind {
+                    1 => Ok(answers + now * size),
+                    2 => {
+                        let value = answer(&self.calls, id + place);
+                        self.calls.push((id + place + 15, MADE));
+                        Ok(value)
+                    }
+                    _ => Err(()),
+                };
             }
             return Err(());
         }
@@ -236,13 +274,15 @@ impl Memory for Mem {
                 }
                 return Ok(());
             }
-            for o in &mut self.objects {
-                let Some(rest) = (at - MARK).checked_sub(o.0) else { continue };
-                if rest & 15 == 0 && rest >> 4 < 256 {
-                    o.2 = value & 3;
-                    self.calls.push((o.0, value));
-                    return Ok(());
+            for n in 0..self.methods.len() {
+                let (id, place, ..) = self.methods[n];
+                let Some(word) = (at - MARK).checked_sub(id + place) else { continue };
+                if word >= CALL { continue; }
+                if word == 0 {
+                    for o in self.objects.iter_mut().filter(|o| o.0 == id) { o.1 = value & 3; }
                 }
+                self.calls.push((id + place + word, value));
+                return Ok(());
             }
             return Err(());
         }
