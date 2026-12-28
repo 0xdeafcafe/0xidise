@@ -1188,6 +1188,15 @@ fn clean() -> Result<(), String> {
         let lifted = export.lifted.len() - missing;
         println!("{lifted} written with their lifted body, {missing} have none");
     }
+    if let Some(found) = export.references {
+        println!(
+            "{} asked, {} linked, {} with a stand-alone reference, {} without a reference",
+            found.asked,
+            found.linked,
+            found.alone,
+            found.asked - found.linked - found.alone
+        );
+    }
     Ok(())
 }
 

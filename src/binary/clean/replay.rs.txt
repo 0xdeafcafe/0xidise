@@ -145,6 +145,11 @@ const REACH: u32 = 0;
 const MARK: u32 = 0xf000_0000;
 /// Locals that the original passes by address have a place of their own.
 const LOCALS: u32 = 0xe9a50000;
+/// The stack of a function that is not linked is far above any local. The last
+/// bytes are for what its caller has there.
+const STACK: u32 = MARK - STACK_SIZE;
+const STACK_SIZE: u32 = 0x4_0000;
+const STACK_ABOVE: u32 = 0x1000;
 /// Where the object for the imports stands above the mark, the word of a
 /// method that makes the call, and what the list of calls has for it.
 const IMPORTS: u32 = 0x0800_0000;
@@ -170,7 +175,7 @@ const ANSWER: u32 = 0xc000_0000;
 /// The first of eight made-up functions that such a field can hold.
 const HELD: u32 = 0x0cb0_0000;
 // Each access is told by its address, so these ranges must not meet.
-const _: () = assert!(HEAP + HEAP_SIZE <= ARGUMENT && ANSWER + 0x1fff_ffff < LOCALS && LOCALS < MARK);
+const _: () = assert!(HEAP + HEAP_SIZE <= ARGUMENT && ANSWER + 0x1fff_ffff < LOCALS && LOCALS < STACK);
 
 /// What an import answers: the same on both sides for the same call, and
 /// often one of the few values that code tests a status for.
@@ -206,6 +211,33 @@ fn import(method: u32, arguments: &[u32]) -> u32 {
 fn held_answer(calls: &[(u32, u32)], function: u32, mixed: u32) -> u32 {
     let nth = calls.iter().filter(|c| c.1 == MADE).count() as u32;
     import_answer(function, mixed, nth)
+}
+
+/// What a function that is not linked answers, after its call is in the list.
+/// Each case has answers of its own.
+fn call_answers(calls: &[(u32, u32)], target: u32, seed: u64, arguments: &[u32], results: &mut [u32]) {
+    let mixed = arguments.iter().fold(seed as u32, |m, a| import_mix(m, *a));
+    for (n, result) in results.iter_mut().enumerate() {
+        *result = held_answer(calls, target, import_mix(mixed, n as u32));
+    }
+    // A call with every register: EAX ECX EDX EBX ESP EBP ESI EDI, where it
+    // goes on and its cleanup. All but ESP come back, the last four unchanged.
+    if arguments.len() >= 10 && results.len() >= 7 {
+        results[3] = arguments[3];
+        results[4..7].copy_from_slice(&arguments[5..8]);
+    }
+}
+
+/// A call of such a function by the rewritten side.
+pub fn recorded<const N: usize>(target: u32, arguments: &[u32]) -> [u32; N] {
+    let mut results = [0; N];
+    CALLS.with(|c| {
+        let mut calls = c.borrow_mut();
+        calls.extend(arguments.iter().map(|a| (target, *a)));
+        calls.push((target, MADE));
+        call_answers(&calls, target, LOCAL_SEED.with(|seed| seed.get()), arguments, &mut results);
+    });
+    results
 }
 
 /// A call of a function in a field by the clean side.
@@ -289,6 +321,7 @@ pub struct Mem {
     unknown: Vec<u32>,
     /// The locals of every function, and how often one was used.
     locals: Vec<u8>,
+    stack: Vec<u8>,
     used: u32,
     local_results: LocalResults,
     local_seed: u64,
@@ -299,7 +332,7 @@ impl Mem {
         Self::with_sizes(LOW_SIZE as usize, HEAP_SIZE as usize)
     }
     fn with_sizes(low: usize, heap: usize) -> Self {
-        Self { low: vec![0; low], heap: vec![0; heap], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), directs: Vec::new(), given: Vec::new(), depth: 0, limit: None, calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), used: 0, local_results: BTreeMap::new(), local_seed: 0 }
+        Self { low: vec![0; low], heap: vec![0; heap], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), directs: Vec::new(), given: Vec::new(), depth: 0, limit: None, calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), stack: Vec::new(), used: 0, local_results: BTreeMap::new(), local_seed: 0 }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -326,6 +359,7 @@ impl Mem {
         self.selects.clear();
         self.unknown.clear();
         self.used = 0;
+        self.stack.clear();
         self.local_results.clear();
     }
     /// Put a function in a field.
@@ -342,13 +376,26 @@ impl Mem {
         let known = (HELD..HELD + 8).contains(&word) || ENTRIES.contains(&word);
         if known { Ok(word) } else { Err(()) }
     }
+    /// The stack pointer for a function that is not linked. Its stack is
+    /// cleared, and the arguments are above the return address.
+    pub fn stack(&mut self, arguments: &[u32]) -> u32 {
+        self.stack.clear();
+        self.stack.resize(STACK_SIZE as usize, 0);
+        let top = STACK_SIZE - STACK_ABOVE;
+        for (n, a) in arguments.iter().enumerate() {
+            let at = top as usize + 4 * (n + 1);
+            self.stack[at..at + 4].copy_from_slice(&a.to_le_bytes());
+        }
+        STACK + top
+    }
     /// The bytes of a local.
     fn local(&mut self, at: u32, width: u32) -> Result<&mut [u8], ()> {
         // No case needs nearly as many.
         self.used += 1;
         if self.used > 1_000_000 { return Err(()); }
-        let from = (at - LOCALS) as usize;
-        self.locals.get_mut(from..from + width as usize).ok_or(())
+        let (bytes, base) = if at >= STACK { (&mut self.stack, STACK) } else { (&mut self.locals, LOCALS) };
+        let from = (at - base) as usize;
+        bytes.get_mut(from..from + width as usize).ok_or(())
     }
     fn span(&mut self, at: u32, width: u32) -> Option<&mut [u8]> {
         let (bytes, from) = if at >= HEAP { (&mut self.heap, HEAP) } else { (&mut self.low, LOW) };
@@ -484,6 +531,17 @@ impl Mem {
 
 impl Memory for Mem {
     type Error = ();
+    fn call(&mut self, _: lifted::Transfer, target: u32, arguments: &[u32], results: &mut [u32]) -> Result<(), ()> {
+        // No case needs nearly as many.
+        if self.calls.len() >= 20_000 {
+            self.limit = Some(lifted::replay_limit::Limit::Calls);
+            return Err(());
+        }
+        self.calls.extend(arguments.iter().map(|a| (target, *a)));
+        self.calls.push((target, MADE));
+        call_answers(&self.calls, target, self.local_seed, arguments, results);
+        Ok(())
+    }
     fn clear(&mut self, at: u32, bytes: u32) {
         let from = (at - LOCALS) as usize;
         let to = from + bytes as usize;

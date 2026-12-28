@@ -12,6 +12,7 @@ use super::{Binding, Export, crates, own};
 use crate::signatures::{Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Expr, FnArg, GenericArgument, ImplItem, Item, Pat, PathArguments, Type};
 
@@ -23,12 +24,15 @@ const PRIMITIVES: [&str; 8] = ["bool", "u8", "i8", "u16", "i16", "u32", "i32", "
 
 const DECLARED: &str = concat!(
     include_str!("guest.rs.txt"),
+    include_str!("guest_calls.rs.txt"),
     include_str!("../../ir/memory_errors.rs"),
     include_str!("../../ir/float32.rs"),
     "\n",
     include_str!("../../ir/division.rs"),
     "\n"
 );
+
+const MACHINE: &str = include_str!("../../ir/machine.rs");
 
 /// A function without a clean form.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -300,6 +304,23 @@ fn call_itself(f: &mut syn::ItemFn, id: u32, path: &str) {
     calls.visit_block_mut(&mut f.block);
 }
 
+/// The processor state that a lifted body asks its memory for, if any.
+pub(super) fn processor(f: &syn::ItemFn) -> Option<String> {
+    struct Asks(Option<String>);
+    impl<'a> Visit<'a> for Asks {
+        fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
+            syn::visit::visit_expr_method_call(self, m);
+            let name = m.method.to_string();
+            if MACHINE.contains(&format!("    fn {name}(")) {
+                self.0 = Some(name);
+            }
+        }
+    }
+    let mut asks = Asks(None);
+    asks.visit_item_fn(f);
+    asks.0
+}
+
 /// The file that declares the memory. `used` has words from the lifted signatures and bodies.
 fn guest(used: &BTreeSet<String>) -> Result<Vec<Item>, String> {
     let parse = |source: &str| syn::parse_file(source).map_err(|e| format!("{GUEST}: {e}"));
@@ -308,7 +329,7 @@ fn guest(used: &BTreeSet<String>) -> Result<Vec<Item>, String> {
         items.extend(parse(crate::ir::EXTENDED_SOURCE)?.items);
     }
     // Processor state is part of the memory if a body asks for any.
-    let source = include_str!("../../ir/machine.rs").replace("Self::Error", "()");
+    let source = MACHINE.replace("Self::Error", "()");
     let machine = parse(&source)?.items;
     let methods: Vec<syn::TraitItem> = (machine.iter())
         .filter_map(|item| match item {

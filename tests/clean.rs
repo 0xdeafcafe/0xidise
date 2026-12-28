@@ -1341,6 +1341,80 @@ fn all_equal(export: &Export, name: &str) {
     }
 }
 
+/// What does not link has its calls recorded, in the order that they are made.
+#[test]
+fn an_unlinked_function_gets_a_reference_that_records_its_calls() {
+    let caller = [
+        0x51, // push ecx
+        0x8d, 0x04, 0x24, // lea eax,[esp]
+        0x50, // push eax
+        0xe8, 0x36, 0, 0, 0, // call 1040
+        0x83, 0xc4, 8, // add esp,8
+        0x40, 0xc3, // inc eax; ret
+    ];
+    // mov ecx,[esp+4]; mov ecx,[ecx]; rdtsc; add eax,ecx; ret
+    let clock = [0x8b, 0x4c, 0x24, 4, 0x8b, 0x09, 0x0f, 0x31, 0x03, 0xc1, 0xc3];
+    let image = image(&[(0, &caller), (0x40, &clock), (0x80, &[0xb8, 7, 0, 0, 0, 0xc3])]);
+    let mut export = bound("alone", &image, &[0x1000, 0x1040, 0x1080], &[]);
+    let found = export.references.unwrap();
+    assert_eq!((found.asked, found.linked, found.alone), (3, 1, 1));
+    let text = |path: &str| &export.extra.iter().find(|(p, _)| p == path).unwrap().1;
+    assert_eq!(
+        text("not-linked.tsv"),
+        "entry\treason\n00001040\tneeds `timestamp` of the processor\n"
+    );
+    let lifted = syn::parse_file(text("replay/lifted/src/lib.rs")).unwrap();
+    let reference = lifted.items.iter().find_map(|item| match item {
+        syn::Item::Fn(f) if f.sig.ident == "sub_00001000" => Some(f),
+        _ => None,
+    });
+    let reference = quote::ToTokens::to_token_stream(reference.unwrap()).to_string();
+    assert!(reference.contains(". dispatch"), "{reference}");
+
+    // Call it with a stack of its own.
+    let f: syn::ItemFn = syn::parse_str(&reference).unwrap();
+    let inputs = f.sig.inputs.iter().map(|input| {
+        let input = quote::ToTokens::to_token_stream(input).to_string();
+        match input {
+            _ if input.contains("dyn Memory") => "memory",
+            _ if input.starts_with("stack") || input.starts_with("mut stack") => "stack",
+            _ => "9",
+        }
+    });
+    let inputs = inputs.collect::<Vec<_>>().join(", ");
+    let (_, main) = export
+        .extra
+        .iter_mut()
+        .find(|(path, _)| path == "replay/src/main.rs")
+        .unwrap();
+    *main = main.replacen("fn main()", "fn run_all()", 1);
+    main.push_str(&format!(
+        "fn main() {{
+    let mut memory = Mem::new();
+    let memory = &mut memory;
+    let mut answers = std::collections::BTreeSet::new();
+    for seed in 1..9 {{
+        memory.reset();
+        CALLS.with(|c| c.borrow_mut().clear());
+        memory.local_seed = seed;
+        LOCAL_SEED.with(|s| s.set(seed));
+        let stack = memory.stack(&[]);
+        lifted::sub_00001000({inputs}).unwrap();
+        let (made, arguments) = memory.calls.split_last().unwrap();
+        assert_eq!(*made, (0x1040, MADE));
+        assert!(arguments.iter().all(|call| call.0 == 0x1040));
+        let arguments: Vec<_> = arguments.iter().map(|call| call.1).collect();
+        let [answer] = recorded::<1>(0x1040, &arguments);
+        answers.insert(answer);
+        CALLS.with(|c| assert_eq!(*c.borrow(), memory.calls));
+    }}
+    assert!(answers.len() > 1);
+}}
+"
+    ));
+    compared(&export, "alone");
+}
+
 // Returns eax at 0x1020, leaving other words in registers.
 const SCRATCH: &[u8] = &[
     0x8d, 0x42, 1, // lea eax,[edx+1]

@@ -2100,7 +2100,7 @@ const LOW_SIZE: u32 = 0xc_0000;
 
 /// What the lifted code of a group needs. It is a crate of its own, because it
 /// is large and stays the same while the typed code changes.
-pub(super) const LIFTED: &str = concat!(
+const LIFTED: &str = concat!(
     r#"//! The lifted form of each function, to compare the typed one with.
 #![allow(warnings)]
 
@@ -2112,6 +2112,14 @@ pub trait Memory {
     fn store_fence(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
+    /// A function that is not linked here is called. `results` gets its answer.
+    fn call(
+        &mut self,
+        kind: Transfer,
+        target: u32,
+        arguments: &[u32],
+        results: &mut [u32],
+    ) -> Result<(), Self::Error>;
     /// A function starts, and these are its locals.
     fn clear(&mut self, at: u32, bytes: u32);
     /// Record a local after its callees have run.
@@ -2130,6 +2138,14 @@ pub trait Memory {
     include_str!("../../ir/division.rs"),
     "\n"
 );
+
+/// [LIFTED] with what a body that stands alone asks its memory for.
+pub(super) fn lifted() -> String {
+    let calls = include_str!("guest_calls.rs.txt")
+        .replace("dyn Memory + '_", "dyn Memory<Error = ()> + '_")
+        .replace("width: u8", "width: u32");
+    format!("{LIFTED}{calls}\n")
+}
 
 /// A lifted function for one type of memory, so that its crate compiles it
 /// and not each program that calls it.

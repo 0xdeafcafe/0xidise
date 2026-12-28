@@ -145,6 +145,18 @@ pub struct Export {
     pub outside: BTreeMap<u32, String>,
     /// With [Binding::all], the functions that are not clean, by entry.
     pub lifted: Vec<whole::Lifted>,
+    /// What the replay of a bound group can compare the wanted functions with.
+    pub references: Option<References>,
+}
+
+/// How many wanted functions have a lifted form in the replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct References {
+    pub asked: usize,
+    /// These call the lifted form of their callees.
+    pub linked: usize,
+    /// The calls of these are only recorded.
+    pub alone: usize,
 }
 
 /// Why a body cannot stand alone, if it cannot.
@@ -728,6 +740,57 @@ impl Export {
 }
 
 // end before-save
+impl Export {
+    /// Add the lifted form of the functions that did not link to the replay,
+    /// and list those that have none.
+    fn refer(
+        &mut self,
+        asked: &BTreeSet<u32>,
+        mut unlinked: BTreeSet<u32>,
+        mut references: BTreeMap<u32, Result<String, String>>,
+        failed: &BTreeMap<u32, String>,
+        external: &BTreeSet<u32>,
+    ) {
+        let unread = asked.iter().filter(|id| {
+            let why = self.refused.get(id);
+            why.is_some_and(|w| w.starts_with(&format!("cannot parse {id:#x}")))
+        });
+        unlinked.extend(unread);
+        let mut lifted = String::new();
+        let mut list = String::from("entry\treason\n");
+        let mut alone = 0;
+        for id in &unlinked {
+            let why = match references.remove(id) {
+                Some(Ok(source)) => {
+                    lifted.push_str(&source);
+                    lifted.push('\n');
+                    alone += 1;
+                    continue;
+                }
+                Some(Err(why)) => why,
+                None if external.contains(id) => "declared as external".into(),
+                None => {
+                    let why = failed.get(id).or_else(|| self.outside.get(id));
+                    let why = why.or_else(|| self.refused.get(id));
+                    why.map_or("it has no lifted body", String::as_str).into()
+                }
+            };
+            let why = why.replace(['\n', '\r', '\t'], " ");
+            list.push_str(&format!("{id:08x}\t{why}\n"));
+        }
+        let path = "replay/lifted/src/lib.rs";
+        if let Some((_, text)) = self.extra.iter_mut().find(|(name, _)| name == path) {
+            text.push_str(&lifted);
+        }
+        self.extra.push(("not-linked.tsv".into(), list));
+        self.references = Some(References {
+            asked: asked.len(),
+            linked: asked.len() - unlinked.len(),
+            alone,
+        });
+    }
+}
+
 /// Returns without the stack pointer, to show a function that keeps its
 /// frame as text. Not for running.
 fn plain_returns(b: &mut Block) {
@@ -752,7 +815,7 @@ fn plain_returns(b: &mut Block) {
 
 /// The lifted text of one function. What it calls is not there: a call gives
 /// words.
-fn alone(id: u32, f: &Function, diagnostic: impl FnOnce(String)) -> Option<String> {
+fn alone(id: u32, f: &Function, diagnostic: impl FnOnce(String)) -> Result<String, String> {
     let mut linker = ir::Linker::default().with_word_calls();
     linker.keep_nesting();
     let mut resolve = |other: u32| {
@@ -771,8 +834,9 @@ fn alone(id: u32, f: &Function, diagnostic: impl FnOnce(String)) -> Option<Strin
     {
         diagnostic(format!("LINK {id:08x} at {at:08x}: {e}"));
     }
-    let graph = linked.ok()?;
-    graph.functions.get(&id).map(|f| f.source.clone())
+    let graph = linked.map_err(|(at, e)| format!("link at {at:08x}: {e}"))?;
+    let f = graph.functions.get(&id).ok_or("it did not link")?;
+    Ok(f.source.clone())
 }
 
 /// A body with the inputs of a function whose result says nothing.
@@ -983,6 +1047,7 @@ fn run(
         ..
     } = state?;
     drop((plain, dependencies));
+    let asked = entries;
     let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
     let entries = &wanted;
     if let (Some(survey), Some(saved)) = (&mut survey, surveyed) {
@@ -1358,32 +1423,50 @@ fn run(
     if std::env::var_os("OXIDISE_TIMES").is_some() {
         eprintln!("          lowered {}, linked {}, done {}", batch.functions.len(), graph.functions.len(), done.len());
     }
+    let linked: BTreeSet<u32> = (graph.functions.keys().copied())
+        .filter(|id| {
+            let why = export.refused.get(id);
+            why.is_none_or(|w| w.starts_with("reads a register"))
+        })
+        .collect();
+    let mut references = BTreeMap::new();
     if binding.is_some() {
         // Every function in its lifted form, one to a line, also those that
         // are refused: the programs that build owner tables read what the
         // code does with each pointer from this.
-        let entries: Vec<_> = batch.functions.iter().collect();
-        let linked = &graph.functions;
+        let functions: Vec<_> = batch.functions.iter().collect();
+        let finished = &graph.functions;
         let refused = &export.refused;
-        let parts = workers::chunks(&entries, workers::count(), |chunk| {
+        let parts = workers::chunks(&functions, workers::count(), |chunk| {
             let mut text = String::new();
             let mut diagnostics = Vec::new();
+            let mut references = Vec::new();
             for &(&id, f) in chunk {
-                let source = match linked.get(&id) {
-                    Some(f) if !refused.contains_key(&id) => Some(f.source.clone()),
+                let source = match finished.get(&id) {
+                    Some(f) if !refused.contains_key(&id) => Ok(f.source.clone()),
                     _ => alone(id, f, |message| diagnostics.push(message)),
                 };
-                if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
+                let body = source.and_then(|s| {
+                    let mut f = syn::parse_str(&s).map_err(|e| format!("cannot parse it: {e}"))?;
                     prepare::memory(&mut f);
-                    text.push_str(&flow::text(&emit::concrete(f)));
+                    Ok(emit::concrete(f))
+                });
+                if let Ok(f) = &body {
+                    text.push_str(&flow::text(f));
                     text.push('\n');
                 }
+                // The body of a failed function is made up.
+                let failed = batch.failed.contains_key(&id);
+                if entries.contains(&id) && !linked.contains(&id) && !failed {
+                    references.push((id, body.and_then(group::alone)));
+                }
             }
-            (text, diagnostics)
+            (text, diagnostics, references)
         });
         let all = parts
             .into_iter()
-            .map(|(text, diagnostics)| {
+            .map(|(text, diagnostics, found)| {
+                references.extend(found);
                 for message in diagnostics {
                     eprintln!("{message}");
                 }
@@ -1395,10 +1478,7 @@ fn run(
     }
     if let Some(binding) = binding {
         let image = Image::parse(bytes)?;
-        let sources = graph.functions.iter().filter(|(id, _)| {
-            let why = export.refused.get(id);
-            why.is_none_or(|w| w.starts_with("reads a register"))
-        });
+        let sources = graph.functions.iter().filter(|(id, _)| linked.contains(id));
         let sources = sources
             .map(|(&id, f)| (id, (f.symbol.as_str(), f.source.as_str())))
             .collect();
@@ -1447,6 +1527,11 @@ fn run(
         export.refused_types.extend(written.refused_types);
         missing(&mut export.refused, entries, &batch);
         grouped?;
+        // The body of an entry that is left outside says nothing.
+        let unlinked = (asked.iter().copied())
+            .filter(|id| !linked.contains(id) || export.outside.contains_key(id))
+            .collect();
+        export.refer(asked, unlinked, references, &batch.failed, &external);
         // What nobody asked for and nothing here calls is no loss.
         let mentioned: BTreeSet<u32> = (export.refused.values())
             .flat_map(|why| group::words(why))
@@ -1471,7 +1556,7 @@ fn run(
                 let source = batch
                     .functions
                     .get(&id)
-                    .and_then(|f| alone(id, f, |message| eprintln!("{message}")));
+                    .and_then(|f| alone(id, f, |message| eprintln!("{message}")).ok());
                 if let Some(Ok(mut f)) = source.map(|s| syn::parse_str::<syn::ItemFn>(&s)) {
                     prepare::memory(&mut f);
                     bodies.insert(id, emit::concrete(f));

@@ -189,6 +189,26 @@ fn started(mut f: syn::ItemFn, locals: &[Local]) -> syn::ItemFn {
     f
 }
 
+/// Count the function as one more call of a case.
+fn enter(f: &mut syn::ItemFn) {
+    f.block.stmts.insert(
+        0,
+        syn::parse_quote! {
+            let __oxidise_call = crate::replay_limit::enter();
+        },
+    );
+}
+
+/// The lifted crate's text for a function that did not link. Its calls go
+/// through the memory.
+pub(super) fn alone(mut f: syn::ItemFn) -> Result<String, String> {
+    if let Some(name) = super::whole::processor(&f) {
+        return Err(format!("needs `{name}` of the processor"));
+    }
+    enter(&mut f);
+    Ok(flow::text(&f))
+}
+
 /// What the tables and symbols explicitly call the values around each call.
 fn spoken(
     binding: &Binding,
@@ -328,7 +348,7 @@ pub(super) fn group(
     let locals = around.locals;
     let mut raw = BTreeMap::new();
     let mut symbols = BTreeMap::new();
-    let mut lifted = String::from(emit::LIFTED);
+    let mut lifted = emit::lifted();
     let mut original_blocks = BTreeMap::new();
     crate::tick("parse");
     for (&id, &(symbol, source)) in sources {
@@ -348,12 +368,7 @@ pub(super) fn group(
         let mut start = f.clone();
         original_blocks.insert(id, emit::instrument_original(id, &mut start.block));
         let mut start = started(start, locals.get(&id).map_or(&[][..], Vec::as_slice));
-        start.block.stmts.insert(
-            0,
-            syn::parse_quote! {
-                let __oxidise_call = crate::replay_limit::enter();
-            },
-        );
+        enter(&mut start);
         lifted.push_str(&flow::text(&emit::concrete(start)));
         lifted.push('\n');
         raw.insert(id, f);
