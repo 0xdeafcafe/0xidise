@@ -462,6 +462,10 @@ impl<'a> Machine<'a> {
             }
         };
         let out = match op {
+            Op::FrameOffset { base, bias, index } => {
+                let at = base.wrapping_add(bias).wrapping_add(get(index).bits as u32);
+                Word::new(Type::U32, at.into())
+            }
             Op::Store { address, value } => {
                 let value = get(value);
                 let at = get(address).bits as u32;

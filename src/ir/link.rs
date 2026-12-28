@@ -36,7 +36,7 @@ impl Linker {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Signature {
     pub target: u32,
     pub symbol: String,
@@ -60,6 +60,56 @@ pub(super) struct Signature {
 impl Signature {
     pub fn name(&self) -> String {
         self.symbol.clone()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ResultBodies(BTreeMap<u32, CachedBody>);
+
+struct CachedBody {
+    layout: Option<StackLayout>,
+    analysis: validate::BodyAnalysis,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ResultBody<'a> {
+    function: &'a Function,
+    analysis: &'a validate::BodyAnalysis,
+}
+
+impl ResultBodies {
+    /// The caller invalidates an entry when its function is edited or replaced.
+    pub(crate) fn prepare<'a>(
+        &'a mut self,
+        id: u32,
+        f: &'a Function,
+        layout: Option<StackLayout>,
+    ) -> ResultBody<'a> {
+        let analyse = || CachedBody {
+            layout,
+            analysis: validate::BodyAnalysis::new(f, layout),
+        };
+        let cached = self.0.entry(id).or_insert_with(&analyse);
+        if cached.layout != layout {
+            *cached = analyse();
+        }
+        ResultBody {
+            function: f,
+            analysis: &cached.analysis,
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, id: u32) {
+        self.0.remove(&id);
+    }
+
+    /// Both bodies are available at replacement, so a cache entry needs no copy.
+    pub(crate) fn replacing(&mut self, id: u32, previous: &Function, next: &Function) {
+        if let std::collections::btree_map::Entry::Occupied(entry) = self.0.entry(id)
+            && previous != next
+        {
+            entry.remove();
+        }
     }
 }
 
@@ -734,17 +784,25 @@ impl Linker {
         if self.can_loop(body, layout) {
             flow::tail_loops(&body.body, &mut plan, target, body.inputs.len())?;
         }
+        let signature = Self::signature(target, body, &plan)?;
+        self.definitions.insert(target, signature);
+        Ok(plan)
+    }
+
+    fn signature(target: u32, body: &Function, plan: &validate::Plan) -> Result<Signature, Error> {
         if plan.outputs[0] != Type::U32
             || body
                 .inputs
                 .iter()
                 .any(|(_, ty)| !matches!(ty, Type::Bool | Type::U32 | Type::F80))
         {
-            return Err(error(
-                "linked functions require bool, u32 or extended inputs and a u32 result",
-            ));
+            return Err(Error {
+                path: vec![],
+                operation: None,
+                message: "linked functions require bool, u32 or extended inputs and a u32 result",
+            });
         }
-        let signature = Signature {
+        Ok(Signature {
             target,
             nominal: BTreeMap::new(),
             symbol: format!("sub_{target:08x}"),
@@ -768,22 +826,21 @@ impl Linker {
             checks_frame: plan.checks_frame,
             checks_target: plan.checks_target,
             arity: body.inputs.len(),
-        };
-        self.definitions.insert(target, signature);
-        Ok(plan)
+        })
     }
 
     /// Analyse a provisional ABI in callee-first order. Keep the full
     /// result slots for callers, but only propagate arguments needed by
-    /// observable effects and requested outputs. Use a fresh linker per pass.
+    /// observable effects and requested outputs. Replaces the signature on
+    /// success and reports whether it changed.
     pub(crate) fn track_results(
         &mut self,
         id: u32,
-        f: &Function,
-        layout: impl Into<Option<StackLayout>>,
+        body: ResultBody<'_>,
         outputs: &[bool],
+        visible: impl Fn(u32) -> bool,
         mut demand: impl FnMut(u32, usize),
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         fn count(b: &Block, p: &mut validate::Plan, outputs: &[bool]) {
             views::children(b, p, |child, plan| count(child, plan, outputs));
             p.count_live(b, outputs);
@@ -792,23 +849,29 @@ impl Linker {
         fn readers(b: &Block, p: &mut validate::Plan, demand: &mut dyn FnMut(u32, usize)) {
             if let Some(link) = &p.link {
                 for i in 0..b.exit.call_results().len() {
-                    if p.children[0].uses[p.types.len() + i] != 0 {
+                    if p.children[0].uses[p.slots + i] != 0 {
                         demand(link.target, i);
                     }
                 }
             }
             views::children(b, p, |child, plan| readers(child, plan, demand));
         }
-        let mut plan = self.register(id, f, layout.into())?;
+        // Provisional ABIs don't apply emission transforms or turn tail
+        // calls into loops. The signature uses the full-output effects.
+        let f = body.function;
+        let mut plan = body.analysis.link(&f.body, self, visible)?;
+        let mut signature = Self::signature(id, f, &plan)?;
         count(&f.body, &mut plan, outputs);
         // A join or loop can recount its children with a narrower live set.
         readers(&f.body, &mut plan, &mut demand);
-        self.definitions
-            .get_mut(&id)
-            .unwrap()
-            .parameters
-            .retain(|&(i, _)| plan.uses[i] != 0);
-        Ok(())
+        signature.parameters.retain(|&(i, _)| plan.uses[i] != 0);
+        let changed = self.definitions.get(&id) != Some(&signature);
+        self.definitions.insert(id, signature);
+        Ok(changed)
+    }
+
+    pub(crate) fn forget_results(&mut self, id: u32) -> bool {
+        self.definitions.remove(&id).is_some()
     }
 
     /// Compile a root against the definitions in this linker without exporting it.
@@ -828,11 +891,12 @@ impl Linker {
         &self,
         target: Value,
         arity: usize,
+        visible: impl Fn(u32) -> bool,
     ) -> Result<Option<&Signature>, &'static str> {
         let Value::Literal(Type::U32, n) = target else {
             return Ok(None);
         };
-        if self.is_host(n as u32, arity) {
+        if self.is_host(n as u32, arity) || !visible(n as u32) {
             return Ok(None);
         }
         let signature = self.definitions.get(&(n as u32));
@@ -890,18 +954,99 @@ mod tests {
                     },
                 },
             };
+            let mut bodies = ResultBodies::default();
             let mut links = Linker::default();
             links
-                .track_results(2, &leaf, None, &[true, true], |_, _| {})
+                .track_results(2, bodies.prepare(2, &leaf, None), &[true, true], |_| true, |_, _| {})
                 .unwrap();
             let mut seen = Vec::new();
             links
-                .track_results(1, &caller, None, &[true], |callee, index| {
+                .track_results(1, bodies.prepare(1, &caller, None), &[true], |_| true, |callee, index| {
                     seen.push((callee, index));
                 })
                 .unwrap();
             assert_eq!(seen.as_slice(), wanted);
         }
+    }
+
+    #[test]
+    fn result_cache_refreshes_after_body_and_layout_changes() {
+        let mut f = Function {
+            inputs: vec![("word".into(), Type::U32)],
+            body: Block::returning(0u32.into()),
+        };
+        let mut bodies = ResultBodies::default();
+        let mut links = Linker::default();
+        let mut track = |bodies: &mut ResultBodies, f: &Function, layout| {
+            let body = bodies.prepare(1, f, layout);
+            links.track_results(1, body, &[true], |_| true, |_, _| {})
+        };
+        assert!(track(&mut bodies, &f, None).unwrap());
+
+        let next = Function {
+            inputs: f.inputs.clone(),
+            body: Block::returning(Slot(0)),
+        };
+        bodies.replacing(1, &f, &next);
+        f = next;
+        assert!(track(&mut bodies, &f, None).unwrap());
+        assert!(!track(&mut bodies, &f, None).unwrap());
+
+        let layout = StackLayout {
+            pointer: 0,
+            first_argument: 4,
+            argument_stride: 4,
+        };
+        let error = track(&mut bodies, &f, Some(layout)).unwrap_err();
+        assert_eq!(error.message, "return requires a stack pointer");
+        assert_eq!(track(&mut bodies, &f, Some(layout)).unwrap_err(), error);
+        assert!(!track(&mut bodies, &f, None).unwrap());
+    }
+
+    #[test]
+    fn cached_body_checks_keep_the_first_error_in_call_order() {
+        let caller = Function {
+            inputs: vec![],
+            body: Block {
+                ops: vec![],
+                exit: Exit::CallMany {
+                    target: 2u32.into(),
+                    arguments: vec![],
+                    results: vec![Type::U32; 2],
+                    next: Box::new(Block::returning(Slot(2))),
+                },
+            },
+        };
+        let callee = Function {
+            inputs: vec![],
+            body: Block {
+                ops: vec![],
+                exit: Exit::ReturnMany {
+                    values: vec![0u32.into(), 0u32.into()],
+                    pointer: None,
+                },
+            },
+        };
+        let mut bodies = ResultBodies::default();
+        let mut links = Linker::default();
+        links
+            .track_results(
+                2,
+                bodies.prepare(2, &callee, None),
+                &[true; 2],
+                |_| true,
+                |_, _| {},
+            )
+            .unwrap();
+        let caller = bodies.prepare(1, &caller, None);
+        let mut error = |visible| {
+            links
+                .track_results(1, caller, &[true], |_| visible, |_, _| {})
+                .unwrap_err()
+                .message
+        };
+        assert_eq!(error(false), "tuple call requires a linked target");
+        assert_eq!(error(true), "slot is not defined on this path");
     }
 
     #[test]

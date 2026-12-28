@@ -15,8 +15,9 @@ use super::{
     discover::Discovery,
     lift::{self, Abi, Context, PRIMARY},
     profile::ResultRegisters,
+    workers,
 };
-use crate::ir::{self, Function, Linker};
+use crate::ir::{self, Function, Linker, ResultBodies};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[rustfmt::skip]
@@ -119,6 +120,7 @@ pub(super) fn lower(
     image: &Image<'_>,
     clean: Option<CleanResults>,
 ) -> Result<Batch, String> {
+    let threads = workers::count();
     let mut recovery = recover::Recovery::default();
     let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
     let mut settled = BTreeMap::<u32, BTreeMap<u32, lift::transfer::Site>>::new();
@@ -695,7 +697,7 @@ pub(super) fn lower(
             .collect();
         batch.indirect_sites.clear();
         let incoming = depths::incoming(d, &abis, &bridges, &known_sites);
-        for (&id, evidence) in &d.evidence {
+        let candidates = d.evidence.iter().filter_map(|(&id, evidence)| {
             if evidence.boundary.tier() != super::BoundaryTier::ControlFlow
                 || evidence.call_site.is_some()
                 || evidence.callback_site.is_some()
@@ -704,11 +706,13 @@ pub(super) fn lower(
                 || batch.skipped.get(&id).copied()
                     != Some("cannot establish entry stack pointer at return")
             {
-                continue;
+                return None;
             }
-            let Some(&(owner, depth)) = incoming.get(&id) else {
-                continue;
-            };
+            let &(owner, depth) = incoming.get(&id)?;
+            Some((id, owner, depth))
+        });
+        let candidates: Vec<_> = candidates.collect();
+        let continuation = |&(id, owner, depth): &(u32, u32, u32)| {
             let mut cx = Context::new(
                 &abis,
                 [true; 7],
@@ -722,14 +726,16 @@ pub(super) fn lower(
             cx.bridges = Some(&bridges);
             cx.open = Some(&open);
             // Do not reuse cleanup inferred under the rejected entry ABI.
-            let Ok(f) = lift::lift(id, &d.code, &mut cx) else {
-                continue;
-            };
-            if ir::checked_inputs(&f, STACK).is_err() {
-                continue;
-            }
+            let f = lift::lift(id, &d.code, &mut cx).ok()?;
+            ir::checked_inputs(&f, STACK).ok()?;
+            Some((id, owner, depth, f, cx.indirect_sites))
+        };
+        let parts = workers::chunks(&candidates, threads, |chunk| {
+            chunk.iter().filter_map(continuation).collect::<Vec<_>>()
+        });
+        for (id, owner, depth, f, indirect_sites) in parts.into_iter().flatten() {
             sites.remove(&id);
-            for &pc in cx.indirect_sites.keys() {
+            for pc in indirect_sites.into_keys() {
                 batch.cleanup_sources.remove(&(id, pc));
             }
             guarded.remove(&id);
@@ -899,17 +905,20 @@ pub(super) fn lower(
             }
         }
     }
+    let mut result_bodies = ResultBodies::default();
     loop {
         let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
         let mut changed = false;
         for &id in &order {
             let outputs = needed[&id];
+            let layout = (!explicit_outputs.contains_key(&id)).then_some(STACK);
+            let body = result_bodies.prepare(id, &batch.functions[&id], layout);
             links
                 .track_results(
                     id,
-                    &batch.functions[&id],
-                    (!explicit_outputs.contains_key(&id)).then_some(STACK),
+                    body,
                     &outputs,
+                    |_| true,
                     |callee, index| {
                         // Extended outputs follow the ordinary registers and
                         // are always retained, including in compact signatures.
@@ -928,6 +937,7 @@ pub(super) fn lower(
         }
     }
 
+    drop(result_bodies);
     // Rebuild with compact result slots. No dead register plumbing and no
     // assumption that a non-EAX register is preserved by a calling convention.
     for (&id, outputs) in &needed {
@@ -961,8 +971,16 @@ pub(super) fn lower(
             batch.extra_registers.insert(id, extra);
         }
     }
-    let mut bodies = BTreeMap::new();
-    for (id, f) in &mut batch.functions {
+    // Both the ABI table and the output demands are fixed. Each relift owns
+    // its context and budget, and the image cache memoizes only fixed proofs.
+    let entries: Vec<_> = std::mem::take(&mut batch.functions).into_keys().collect();
+    let frame_blocks = &batch.frame_blocks;
+    // Test replay records mismatches and queues comparisons in entry order.
+    #[cfg(test)]
+    let check_replay = replay::TALLY.lock().unwrap().is_some();
+    #[cfg(test)]
+    let threads = if check_replay { 1 } else { threads };
+    let compact = |id: &u32| {
         let context = |mark| {
             let mut cx = Context::new(
                 &abis,
@@ -981,11 +999,11 @@ pub(super) fn lower(
                 cx.fp_contract = abi.fp_contract;
                 cx.xmm_outputs = abi.xmm_outputs;
             }
-            if !batch.frame_blocks.contains_key(id) {
+            if !frame_blocks.contains_key(id) {
                 cx.states = settled.get(id);
                 cx.settled = true;
             }
-            cx.frame_bytes = batch.frame_blocks.get(id).map_or(0, |&(_, depth)| depth);
+            cx.frame_bytes = frame_blocks.get(id).map_or(0, |&(_, depth)| depth);
             cx.image = Some(image);
             cx.indirect = profile.analysis.bridge_calls;
             cx.slots = Some(slots);
@@ -996,27 +1014,24 @@ pub(super) fn lower(
             cx
         };
         let mut cx = context(false);
-        *f = lift::lift(*id, &d.code, &mut cx)
+        let mut f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
         let named = lift::RESULTS.into_iter().zip(cx.abi.changed);
-        bodies.insert(
-            *id,
-            results::Body {
-                changed: (named.filter(|(_, changed)| *changed))
-                    .map(|(reg, _)| lift::INPUTS[reg])
-                    .collect(),
-                cleanup: cx.abi.cleanup(),
-            },
-        );
-        if profile.analysis.access_sites
+        let body = results::Body {
+            changed: (named.filter(|(_, changed)| *changed))
+                .map(|(reg, _)| lift::INPUTS[reg])
+                .collect(),
+            cleanup: cx.abi.cleanup(),
+        };
+        let instructions = if profile.analysis.access_sites
             && let Ok(marked) = lift::lift(*id, &d.code, &mut context(true))
         {
-            batch
-                .instructions
-                .insert(*id, super::regions::instructions(&marked.body));
-        }
+            Some(super::regions::instructions(&marked.body))
+        } else {
+            None
+        };
         #[cfg(test)]
-        if (!blocks.contains(id) || split.contains(id)) && replay::TALLY.lock().unwrap().is_some() {
+        if check_replay && (!blocks.contains(id) || split.contains(id)) {
             // Give the block form the same contracts, then compare the two.
             let mut other = Context::new(&abis, needed[id], profile);
             other.stops = cx.stops;
@@ -1048,11 +1063,27 @@ pub(super) fn lower(
             }
             replay::check(*id, &plain, block, &|at| image_byte(image, at));
         }
-        if guarded.contains(id) && !guard_frame(f, &abis) {
+        if guarded.contains(id) && !guard_frame(&mut f, &abis) {
             return Err(format!("lost stack check at {id:#x}"));
         }
-        for (site, cleanup) in cx.indirect_sites {
-            batch.indirect_sites.insert((*id, site), cleanup);
+        Ok((*id, f, body, instructions, cx.indirect_sites))
+    };
+    let parts = workers::chunks(&entries, threads, |chunk| {
+        chunk.iter().map(compact).collect::<Result<Vec<_>, _>>()
+    });
+    let mut bodies = BTreeMap::new();
+    for part in parts {
+        for (id, f, body, instructions, indirect_sites) in part? {
+            batch.functions.insert(id, f);
+            bodies.insert(id, body);
+            if let Some(instructions) = instructions {
+                batch.instructions.insert(id, instructions);
+            }
+            batch.indirect_sites.extend(
+                indirect_sites
+                    .into_iter()
+                    .map(|(site, cleanup)| ((id, site), cleanup)),
+            );
         }
     }
     #[cfg(test)]
@@ -1064,20 +1095,28 @@ pub(super) fn lower(
         batch.unproven_lanes = recovery.unproven;
     }
     let none = BTreeSet::new();
+    let mut result_bodies = ResultBodies::default();
     if !profile.analysis.bridge_calls {
         if batch.clean.is_none() {
             batch.outside = outside(d, &batch, None);
         }
         if profile.analysis.recover_frames {
-            recover_frames(&mut batch, profile, false)?;
+            recover_frames(&mut batch, profile, false, &mut result_bodies)?;
         } else if profile.analysis.drop_results {
-            drop_results(&mut batch, profile, &none, false, &BTreeMap::new())?;
+            drop_results(
+                &mut batch,
+                profile,
+                &none,
+                false,
+                &BTreeMap::new(),
+                &mut result_bodies,
+            )?;
         }
         return Ok(batch);
     }
     let mut same = restored(&batch);
     if profile.analysis.recover_frames {
-        recover_frames(&mut batch, profile, false)?;
+        recover_frames(&mut batch, profile, false, &mut result_bodies)?;
     }
     // Without either option only the proven registers go.
     let trim = profile.analysis.drop_results || profile.analysis.recover_frames;
@@ -1085,7 +1124,7 @@ pub(super) fn lower(
     let pinned = if trim { &none } else { &every };
     // A register that comes back unchanged is no result, whoever calls.
     same.retain(|id, _| batch.outside.contains(id) || batch.address_taken.contains(id));
-    drop_results(&mut batch, profile, pinned, false, &same)?;
+    drop_results(&mut batch, profile, pinned, false, &same, &mut result_bodies)?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
     Ok(batch)
@@ -1097,6 +1136,7 @@ pub(super) fn recover_frames(
     batch: &mut Batch,
     profile: &Profile,
     clean: bool,
+    result_bodies: &mut ResultBodies,
 ) -> Result<(), String> {
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -1109,6 +1149,7 @@ pub(super) fn recover_frames(
         &batch.extra_registers,
         &batch.extents,
         &mut kept,
+        |id, previous, next| result_bodies.replacing(id, previous, next),
     );
     if cfg!(test) {
         println!("{stuck} frames never settled");
@@ -1123,7 +1164,7 @@ pub(super) fn recover_frames(
                 .collect();
         }
     }
-    drop_results(batch, profile, &BTreeSet::new(), clean, &BTreeMap::new())
+    drop_results(batch, profile, &BTreeSet::new(), clean, &BTreeMap::new(), result_bodies)
 }
 
 /// Extra registers that always equal their input at the return, by the rules
@@ -1139,6 +1180,7 @@ fn restored(batch: &Batch) -> Restored {
         &batch.extra_registers,
         &batch.extents,
         &mut BTreeMap::new(),
+        |_, _, _| {},
     );
     let mut out = Restored::new();
     for (id, names) in &batch.extra_registers {
@@ -1162,7 +1204,14 @@ type Restored = BTreeMap<u32, BTreeSet<&'static str>>;
 
 /// Record readers from the whole image before clean selects its output group.
 pub(super) fn clean_results(batch: &mut Batch, profile: &Profile) -> Result<(), String> {
-    drop_results(batch, profile, &BTreeSet::new(), true, &BTreeMap::new())
+    drop_results(
+        batch,
+        profile,
+        &BTreeSet::new(),
+        true,
+        &BTreeMap::new(),
+        &mut ResultBodies::default(),
+    )
 }
 
 /// Functions with a caller whose register reads are unknown.
@@ -1237,18 +1286,22 @@ fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -> BTreeSet<
 
 /// Give a function that is reported as failed a body that says nothing, but
 /// returns as many words, so that its callers still link.
-fn blank(batch: &mut Batch, id: u32) {
+fn blank(batch: &mut Batch, id: u32, result_bodies: &mut ResultBodies) {
     use crate::ir::{Block, Exit, Value};
     let Some(f) = batch.functions.get_mut(&id) else {
         return;
     };
     let more = batch.extra_registers.get(&id).map_or(0, Vec::len);
-    f.body = Block::returning(0u32.into());
+    let mut body = Block::returning(0u32.into());
     if more != 0 {
-        f.body.exit = Exit::ReturnMany {
+        body.exit = Exit::ReturnMany {
             values: vec![Value::from(0u32); 1 + more],
             pointer: None,
         };
+    }
+    if f.body != body {
+        result_bodies.invalidate(id);
+        f.body = body;
     }
 }
 
@@ -1260,13 +1313,14 @@ pub(super) fn drop_results(
     pinned: &BTreeSet<u32>,
     clean: bool,
     restored: &Restored,
+    result_bodies: &mut ResultBodies,
 ) -> Result<(), String> {
     let failed: Vec<_> = batch.failed.keys().copied().collect();
     for id in failed {
         if clean && let Some(f) = batch.functions.get(&id) {
             batch.outside.extend(super::regions::targets(&f.body));
         }
-        blank(batch, id);
+        blank(batch, id, result_bodies);
     }
     let order = super::regions::callee_first(&batch.functions);
     // These run inside another function's frame.
@@ -1309,70 +1363,96 @@ pub(super) fn drop_results(
         flags.extend(names.iter().map(|&name| odd || keeps(name) && !same(name)));
         keep.insert(id, flags);
     }
-    let readers = loop {
-        let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
-        let mut changed = false;
-        let mut readers = BTreeMap::<_, BTreeSet<_>>::new();
-        for id in &order {
-            let outputs = keep[id].clone();
-            let tracked = links
-                .track_results(
-                    *id,
-                    &batch.functions[id],
-                    (!batch.stack_results.contains(id)).then_some(STACK),
-                    &outputs,
-                    |callee, index| {
-                        if let Some(slot) = keep.get_mut(&callee).and_then(|f| f.get_mut(index)) {
-                            changed |= !*slot;
-                            *slot = true;
-                        }
-                        if clean
-                            && let Some(n) = index.checked_sub(1)
-                            && let Some(&name) = batch
-                                .extra_registers
-                                .get(&callee)
-                                .and_then(|names| names.get(n))
-                            && !name.starts_with("out_")
-                        {
-                            readers.entry((callee, name)).or_default().insert(*id);
-                        }
-                    },
-                )
-                .map_err(|e| format!("result analysis at {id:#x}: {e}"));
-            match tracked {
-                Err(why) if batch.tolerant => {
-                    // The first reason is the one to know.
-                    if !batch.failed.contains_key(id) {
-                        batch.failed.insert(*id, why);
-                        if clean {
-                            // Without the caller's body, its targets may need
-                            // every result they can supply.
-                            for target in super::regions::targets(&batch.functions[id].body) {
-                                batch.outside.insert(target);
-                                let declared = batch
-                                    .clean
-                                    .as_ref()
-                                    .is_some_and(|c| c.declared.contains(&target));
-                                if !declared && let Some(flags) = keep.get_mut(&target) {
-                                    flags.fill(true);
-                                }
-                            }
-                        }
-                        blank(batch, *id);
-                        changed = true;
-                    }
-                }
-                tracked => _ = tracked?,
+    let positions: BTreeMap<_, _> = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut callers = vec![Vec::new(); order.len()];
+    for (i, id) in order.iter().enumerate() {
+        for callee in super::regions::targets(&batch.functions[id].body) {
+            if let Some(&j) = positions.get(&callee)
+                && j < i
+            {
+                callers[j].push(i);
             }
         }
-        if !changed {
-            break readers;
+    }
+    let mut links = linker(profile, &batch.host_reasons, &batch.stack_results);
+    // Keep the old sweeps' order and visibility. Tracking reads the body's
+    // own output flags and signatures of earlier callees. A changed flag
+    // revisits its owner, and a changed signature revisits its later callers.
+    // With identical inputs, its demands are already set and errors already seen.
+    let mut work: BTreeSet<_> = (0..order.len()).map(|i| (0, i)).collect();
+    let mut readers = vec![BTreeSet::new(); order.len()];
+    while let Some((round, i)) = work.pop_first() {
+        let id = order[i];
+        readers[i].clear();
+        let outputs = keep[&id].clone();
+        let layout = (!batch.stack_results.contains(&id)).then_some(STACK);
+        let body = result_bodies.prepare(id, &batch.functions[&id], layout);
+        let tracked = links.track_results(
+            id,
+            body,
+            &outputs,
+            |callee| positions.get(&callee).is_some_and(|&j| j < i),
+            |callee, index| {
+                if clean
+                    && let Some(n) = index.checked_sub(1)
+                    && let Some(&name) = batch.extra_registers.get(&callee).and_then(|names| names.get(n))
+                    && !name.starts_with("out_")
+                {
+                    readers[i].insert((callee, name));
+                }
+                if let Some(slot) = keep.get_mut(&callee).and_then(|f| f.get_mut(index))
+                    && !*slot
+                {
+                    *slot = true;
+                    work.insert((round + 1, positions[&callee]));
+                }
+            },
+        );
+        let changed = match tracked {
+            Ok(changed) => changed,
+            Err(error) => {
+                let why = || format!("result analysis at {id:#x}: {error}");
+                if !batch.tolerant {
+                    return Err(why());
+                }
+                // The first reason is the one to know. The replacement can
+                // register at its next turn, just as in the next full sweep.
+                if let std::collections::btree_map::Entry::Vacant(failed) = batch.failed.entry(id) {
+                    failed.insert(why());
+                    if clean {
+                        for target in super::regions::targets(&batch.functions[&id].body) {
+                            batch.outside.insert(target);
+                            let declared = batch.clean.as_ref()
+                                .is_some_and(|c| c.declared.contains(&target));
+                            if !declared && let Some(flags) = keep.get_mut(&target)
+                                && flags.contains(&false)
+                            {
+                                flags.fill(true);
+                                work.insert((round + 1, positions[&target]));
+                            }
+                        }
+                    }
+                    blank(batch, id, result_bodies);
+                    work.insert((round + 1, i));
+                }
+                links.forget_results(id)
+            }
+        };
+        if changed {
+            work.extend(callers[i].iter().map(|&j| (round, j)));
         }
-    };
-    batch.result_readers = readers;
+    }
+    batch.result_readers.clear();
+    for (id, results) in order.into_iter().zip(readers) {
+        for result in results {
+            batch.result_readers.entry(result).or_default().insert(id);
+        }
+    }
     keep.retain(|_, flags| flags.contains(&false));
     for (&id, f) in &mut batch.functions {
-        super::frames::drop_results(f, id, &keep);
+        if super::frames::drop_results(f, id, &keep) {
+            result_bodies.invalidate(id);
+        }
         if let Some(flags) = keep.get(&id)
             && let Some(names) = batch.extra_registers.get_mut(&id)
         {

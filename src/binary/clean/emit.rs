@@ -395,26 +395,47 @@ impl Emit<'_> {
             .collect()
     }
 
-    pub fn replay_locals(&self, b: &mut syn::Block, references: &BTreeSet<&str>) {
-        super::locals::addresses(b, |name, ty, at| {
-            if references.is_empty() {
-                return Vec::new();
+    pub fn replay_locals(
+        &self,
+        id: u32,
+        b: &mut syn::Block,
+        references: &BTreeSet<&str>,
+    ) -> BTreeMap<u32, (u32, String)> {
+        let all = self.tables.locals.get(&id).map_or(&[][..], Vec::as_slice);
+        let mut observe = Vec::new();
+        let mut initializers = BTreeMap::new();
+        let end = super::locals::addresses(b, |name, init, at| {
+            let ty = super::locals::cleared(init);
+            if let Some(l) = all.iter().find(|l| l.address == at) {
+                let bytes = l.bytes;
+                initializers.insert(at, (bytes, text(init)));
+                *init = parse_quote!(crate::random_local(#at, || #init));
+                observe.push(parse_quote!(crate::observe_local(#at, #bytes, &#name);));
             }
+            let Some(ty) = ty.filter(|_| !references.is_empty()) else {
+                return Vec::new();
+            };
             let guards = quote::format_ident!("__oxidise_local_{at}");
+            let base = quote::format_ident!("__oxidise_base_{at}");
             let kind = Kind::Owner(ty.into());
             let records = self.local_addresses(
                 &kind,
                 &parse_quote!(#name),
-                &parse_quote!(#at),
+                &parse_quote!(#base),
                 &guards,
                 references,
             );
             if records.is_empty() {
                 return records;
             }
-            let start: Stmt = parse_quote!(let mut #guards = Vec::new(););
-            std::iter::once(start).chain(records).collect()
+            let start: [Stmt; 2] = [
+                parse_quote!(let #base = crate::virtual_arguments::frame_address(#at);),
+                parse_quote!(let mut #guards = Vec::new();),
+            ];
+            start.into_iter().chain(records).collect()
         });
+        super::locals::on_return(b, end, observe);
+        initializers
     }
 
     fn local_addresses(
@@ -1398,6 +1419,7 @@ impl Emit<'_> {
                 continue;
             }
             if let Some(inner) = ty.strip_prefix('&') {
+                let name = format!("object_{n}");
                 let inner = inner.trim_start_matches("mut ");
                 let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
                 if let Some(element) = super::own::element(inner) {
@@ -1411,7 +1433,7 @@ impl Emit<'_> {
                 _ = writeln!(
                     out,
                     "let mut {name} = {inner}::random(r); {} let {raw_name} = a.take({inner}::SIZE); {name}.store(a, {raw_name});",
-                    self.tables.closed.lend(inner, name, &available)
+                    self.tables.closed.lend(inner, &name, &available)
                 );
                 // The original takes the object that this one owns.
                 let given = raw_name.trim_start_matches("raw_").to_owned();
@@ -1453,7 +1475,7 @@ impl Emit<'_> {
         if fallible {
             raw_args.push("a".into());
         }
-        _ = writeln!(out, "a.arm(strict);");
+        _ = writeln!(out, "r.value(); a.local_seed = u64::from(r.next()); LOCAL_SEED.with(|seed| seed.set(a.local_seed)); a.arm(strict);");
         _ = writeln!(
             out,
             "let raw = {open}lifted::{}({}){close};\nif a.deep {{ return Verdict::Skip; }}",
@@ -1478,7 +1500,7 @@ impl Emit<'_> {
         }
         _ = writeln!(
             out,
-            "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
+            "CALLS.with(|c| c.borrow_mut().clear()); SELECTS.with(|s| s.borrow_mut().clear()); HITS.with(|h| h.borrow_mut().clear()); KINDS.with(|k| k.borrow_mut().clear()); LOCAL_RESULTS.with(|r| r.borrow_mut().clear()); STEPS.with(|s| s.set(0)); BEYOND.with(|b| b.set(false)); {high}"
         );
         if reference_arguments {
             out.push_str("virtual_arguments::start(&a.placed);\n");
@@ -1593,10 +1615,11 @@ impl Emit<'_> {
         // No input may end in a panic, whether or not there is a result to
         // compare with.
         let mut stores = String::from("w.store(b);");
-        for (name, ty) in f.inputs.iter().skip(f.owners) {
+        for (n, (_, ty)) in f.inputs.iter().enumerate().skip(f.owners) {
             let Some(inner) = ty.strip_prefix('&') else {
                 continue;
             };
+            let name = format!("object_{n}");
             let inner = inner.trim_start_matches("mut ");
             stores += &match super::own::element(inner) {
                 Some(_) => format!("store_row(&{name}, b);"),
@@ -1714,6 +1737,8 @@ pub trait Memory {
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), Self::Error>;
     /// A function starts, and these are its locals.
     fn clear(&mut self, at: u32, bytes: u32);
+    /// Record a local after its callees have run.
+    fn observe_local(&mut self, _at: u32, _bytes: u32) {}
 }
 
 /// A jump through a table led somewhere the lifted code does not go.
