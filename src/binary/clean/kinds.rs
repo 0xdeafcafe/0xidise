@@ -79,9 +79,10 @@ pub(super) fn settle(
 }
 
 /// The methods of a reader's enum. With `note`, each says which kind it read.
-pub(super) fn methods(readers: &BTreeMap<String, Reader>, note: bool) -> String {
-    let mut out = String::new();
+pub(super) fn methods(readers: &BTreeMap<String, Reader>, note: bool) -> super::tree::Declarations {
+    let mut declarations = super::tree::Declarations::default();
     for (name, r) in readers {
+        let mut out = String::new();
         _ = writeln!(
             out,
             "impl {} {{\n/// What the payload has in this place, for every kind with a word there.\npub fn {name}(&self) -> Result<{}, Outside> {{ match self {{",
@@ -102,6 +103,7 @@ pub(super) fn methods(readers: &BTreeMap<String, Reader>, note: bool) -> String 
             };
         }
         out.push_str("#[allow(unreachable_patterns)]\n_ => Err(Outside::Tag),\n} }\n}\n\n");
+        declarations.push(&r.union, out);
     }
-    out
+    declarations
 }

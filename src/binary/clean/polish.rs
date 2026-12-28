@@ -16,7 +16,13 @@ use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{BinOp, Block, Expr, Pat, Stmt, parse_quote};
 
-pub(super) fn settle(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
+/// Guest addresses of locals in the chosen body and the function it replaces.
+pub(super) type LocalAliases = BTreeMap<u32, Vec<(u32, u32)>>;
+
+pub(super) fn settle(
+    group: &mut BTreeMap<u32, Owned>,
+    symbols: &BTreeMap<String, u32>,
+) -> LocalAliases {
     // What each function returns, where that is one number.
     let returns: BTreeMap<u32, String> = (group.iter())
         .filter_map(|(&id, f)| match &f.results[..] {
@@ -24,7 +30,7 @@ pub(super) fn settle(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String
             _ => None,
         })
         .collect();
-    same(group, symbols);
+    let aliases = same(group, symbols);
     for f in group.values_mut() {
         let types: BTreeMap<String, String> = super::context::locals(f);
         Casts { symbols, returns: &returns }.visit_block_mut(&mut f.block);
@@ -35,16 +41,28 @@ pub(super) fn settle(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String
         Picks(&types).visit_block_mut(&mut f.block);
         last(&mut f.block);
     }
+    aliases
 }
 
 /// A function with the body of another calls it.
-fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
-    struct Plain<'a>(&'a BTreeMap<String, String>);
+fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) -> LocalAliases {
+    struct Plain<'a> {
+        names: &'a BTreeMap<String, String>,
+        addresses: Vec<u32>,
+    }
     impl VisitMut for Plain<'_> {
         fn visit_ident_mut(&mut self, i: &mut syn::Ident) {
-            if let Some(to) = self.0.get(&i.to_string()) {
+            if let Some(to) = self.names.get(&i.to_string()) {
                 *i = super::surface::ident(to);
             }
+        }
+
+        fn visit_local_mut(&mut self, l: &mut syn::Local) {
+            if let Some((mark, at)) = super::locals::address(l) {
+                self.addresses.push(at);
+                l.attrs[mark] = parse_quote!(#[__oxidise_address(0)]);
+            }
+            visit_mut::visit_local_mut(self, l);
         }
     }
     let names: BTreeMap<u32, &String> = symbols.iter().map(|(name, &id)| (id, name)).collect();
@@ -54,33 +72,58 @@ fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
             *calls.entry(to).or_default() += 1;
         }
     }
-    let mut bodies: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut bodies = BTreeMap::<_, Vec<_>>::new();
     for (&id, f) in group.iter() {
         let to: BTreeMap<String, String> = (f.inputs.iter().enumerate())
             .map(|(n, (name, _))| (name.clone(), format!("input_{n}")))
             .collect();
         let mut block = f.block.clone();
-        Plain(&to).visit_block_mut(&mut block);
+        let mut plain = Plain {
+            names: &to,
+            addresses: Vec::new(),
+        };
+        plain.visit_block_mut(&mut block);
         let kinds: Vec<&String> = f.inputs.iter().map(|(_, ty)| ty).collect();
         // A body of one line is as short as a call of it.
         if block.stmts.len() > 1 {
-            let key = format!("{kinds:?} {:?} {} {}", f.results, f.stops, text(&block));
-            bodies.entry(key).or_default().push(id);
+            let key = format!(
+                "{kinds:?} {:?} {} {} {} {}",
+                f.results, f.stops, f.context, f.owners, text(&block)
+            );
+            bodies.entry(key).or_default().push((id, plain.addresses));
         }
     }
+    let mut aliases = LocalAliases::new();
     for mut all in bodies.into_values().filter(|all| all.len() > 1) {
         // The one the others call already, else the first.
-        all.sort_by_key(|id| (std::cmp::Reverse(calls.get(id).copied().unwrap_or(0)), *id));
-        let Some(name) = names.get(&all[0]) else {
+        all.sort_by_key(|(id, _)| {
+            (std::cmp::Reverse(calls.get(id).copied().unwrap_or(0)), *id)
+        });
+        let (chosen, originals) = &all[0];
+        let Some(name) = names.get(chosen) else {
             continue;
         };
         let name = super::surface::ident(name);
-        for id in &all[1..] {
+        for (id, addresses) in &all[1..] {
+            if !originals.is_empty() {
+                let addresses = originals.iter().copied().zip(addresses.iter().copied());
+                aliases.insert(*id, addresses.collect());
+            }
             let f = group.get_mut(id).unwrap();
-            let args = f.inputs.iter().map(|(name, _)| super::surface::ident(name));
+            let context = f
+                .context
+                .then(|| super::surface::ident(super::context::NAME));
+            let own = if f.context { f.owners } else { 0 };
+            let args = f
+                .inputs
+                .iter()
+                .skip(own)
+                .map(|(name, _)| super::surface::ident(name));
+            let args = context.into_iter().chain(args);
             f.block = parse_quote!({ #name(#(#args),*) });
         }
     }
+    aliases
 }
 
 /// `f(x) as T` where `f` returns `T`.
@@ -564,5 +607,49 @@ mod tests {
         same(&mut group, &symbols);
         assert_eq!(text(&group[&0].block), before);
         assert_eq!(text(&group[&1].block), "{ x (value) }");
+    }
+
+    #[test]
+    fn equal_bodies_with_different_local_addresses_share_one_implementation() {
+        let make = |at| {
+            example(
+                &format!(
+                    "fn finish() {{
+                        #[__oxidise_address({at})]
+                        let pocket = Pocket::cleared();
+                        inspect(&pocket);
+                    }}"
+                ),
+                &[],
+            )
+        };
+        let mut group: BTreeMap<u32, Owned> = [(1, make(16)), (2, make(32))].into();
+        let symbols = [("finish".into(), 1), ("again".into(), 2)].into();
+        let before = text(&group[&1].block);
+        let aliases = same(&mut group, &symbols);
+        assert_eq!(text(&group[&1].block), before);
+        assert_eq!(text(&group[&2].block), "{ finish () }");
+        assert_eq!(aliases[&2], [(16, 32)]);
+    }
+
+    #[test]
+    fn equal_bodies_pass_the_shared_context_in_place_of_owners() {
+        let body = "{ let n = amount + 1; context.log.count = n; }";
+        let mut f = example(
+            &format!("fn one(log: &mut Log, pocket: &Pocket, amount: u32) {body}"),
+            &[],
+        );
+        let mut g = example(
+            &format!("fn two(log: &mut Log, pocket: &Pocket, amount: u32) {body}"),
+            &[],
+        );
+        for f in [&mut f, &mut g] {
+            f.owners = 2;
+            f.context = true;
+        }
+        let mut group = [(1, f), (2, g)].into();
+        let symbols = [("one".into(), 1), ("two".into(), 2)].into();
+        same(&mut group, &symbols);
+        assert_eq!(text(&group[&2].block), "{ one (context , amount) }");
     }
 }

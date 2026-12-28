@@ -165,6 +165,68 @@ struct Edge {
     last: Option<Value>,
 }
 
+impl Edge {
+    fn direct(&self, linker: &Linker) -> Option<u32> {
+        let Value::Literal(Type::U32, n) = self.target else {
+            return None;
+        };
+        let id = n as u32;
+        (!linker.is_host(id, self.arity)).then_some(id)
+    }
+}
+
+fn refuse_link(
+    refused: &mut Option<&mut BTreeMap<u32, String>>,
+    id: u32,
+    error: Error,
+) -> Result<(), (u32, Error)> {
+    let Some(refused) = refused.as_deref_mut() else {
+        return Err((id, error));
+    };
+    refused.insert(id, format!("link at {id:#x}: {error}"));
+    Ok(())
+}
+
+fn link_dependency(to: u32) -> String {
+    format!("calls {to:08x}, which is refused")
+}
+
+fn reject_link_callers(
+    graph: &LinkedGraph,
+    bodies: &[(u32, Function, validate::Plan)],
+    refused: &mut BTreeMap<u32, String>,
+) {
+    let mut callers = BTreeMap::<u32, Vec<u32>>::new();
+    for (&id, function) in &graph.functions {
+        for &to in &function.linked_targets {
+            callers.entry(to).or_default().push(id);
+        }
+    }
+    for (id, _, plan) in bodies {
+        let mut work = vec![plan];
+        while let Some(plan) = work.pop() {
+            if let Some(to) = &plan.link {
+                callers.entry(to.target).or_default().push(*id);
+            }
+            work.extend(&plan.children);
+        }
+    }
+    for edge in &graph.boundaries {
+        if let HostTarget::Recursive(to) = edge.target {
+            callers.entry(to).or_default().push(edge.caller);
+        }
+    }
+    let mut lost: Vec<_> = refused.keys().copied().collect();
+    while let Some(to) = lost.pop() {
+        for &id in callers.get(&to).into_iter().flatten() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = refused.entry(id) {
+                entry.insert(link_dependency(to));
+                lost.push(id);
+            }
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct TransferShape {
     tail: bool,
@@ -352,7 +414,7 @@ impl Linker {
         roots: impl IntoIterator<Item = u32>,
         mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
-        self.discover(roots, Style::Raw, |id| {
+        self.discover(roots, Style::Raw, None, |id| {
             Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
         })
     }
@@ -364,7 +426,7 @@ impl Linker {
         roots: impl IntoIterator<Item = u32>,
         mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
-        self.discover(roots, Style::Views, |id| {
+        self.discover(roots, Style::Views, None, |id| {
             Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
         })
     }
@@ -377,7 +439,7 @@ impl Linker {
         roots: impl IntoIterator<Item = u32>,
         mut resolve: impl FnMut(u32) -> Result<Option<(Function, Option<StackLayout>)>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
-        self.discover(roots, Style::Named, |id| {
+        self.discover(roots, Style::Named, None, |id| {
             Ok(resolve(id)?.map(|(f, layout)| (Cow::Owned(f), layout)))
         })
     }
@@ -388,7 +450,7 @@ impl Linker {
         &mut self,
         batch: &BTreeMap<u32, (Function, Option<StackLayout>)>,
     ) -> Result<BTreeMap<u32, RustFunction>, (u32, Error)> {
-        self.discover(batch.keys().copied(), Style::Raw, |id| {
+        self.discover(batch.keys().copied(), Style::Raw, None, |id| {
             Ok(batch
                 .get(&id)
                 .map(|(f, layout)| (Cow::Borrowed(f), *layout)))
@@ -396,10 +458,25 @@ impl Linker {
         .map(|graph| graph.functions)
     }
 
+    /// Link a clean batch once, keeping the refusal of each failed function.
+    pub(crate) fn link_clean(
+        &mut self,
+        batch: &BTreeMap<u32, Function>,
+        named: bool,
+    ) -> Result<(LinkedGraph, BTreeMap<u32, String>), (u32, Error)> {
+        let style = if named { Style::Named } else { Style::Raw };
+        let mut refused = BTreeMap::new();
+        let graph = self.discover(batch.keys().copied(), style, Some(&mut refused), |id| {
+            Ok(batch.get(&id).map(|f| (Cow::Borrowed(f), None)))
+        })?;
+        Ok((graph, refused))
+    }
+
     fn discover<'a>(
         &mut self,
         roots: impl IntoIterator<Item = u32>,
         style: Style,
+        mut refused: Option<&mut BTreeMap<u32, String>>,
         mut resolve: impl FnMut(u32) -> Result<Option<Definition<'a>>, Error>,
     ) -> Result<LinkedGraph, (u32, Error)> {
         let roots: BTreeSet<_> = roots.into_iter().collect();
@@ -412,8 +489,24 @@ impl Linker {
         let mut calls = BTreeMap::new();
         let mut edges = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        let mut work: Vec<_> = roots.iter().rev().copied().collect();
-        while let Some(id) = work.pop() {
+        enum Work {
+            Visit(u32),
+            Finish(u32),
+        }
+        let mut work: Vec<_> = roots.iter().rev().copied().map(Work::Visit).collect();
+        let mut active = BTreeSet::new();
+        let mut order = Vec::new();
+        let mut cyclic = false;
+        while let Some(step) = work.pop() {
+            let id = match step {
+                Work::Visit(id) => id,
+                Work::Finish(id) => {
+                    active.remove(&id);
+                    order.push(id);
+                    continue;
+                }
+            };
+            cyclic |= active.contains(&id);
             if !seen.insert(id) {
                 continue;
             }
@@ -429,27 +522,49 @@ impl Linker {
                 }
                 continue;
             };
-            let plan = validate::analyse(&function, layout, &first, false).map_err(|e| (id, e))?;
+            let plan = match validate::analyse(&function, layout, &first, false) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    refuse_link(&mut refused, id, error)?;
+                    continue;
+                }
+            };
             let body = simplify::run(&function, &plan);
             let mut transfers_from = Vec::new();
             transfers(&body.body, &mut transfers_from);
             let loop_tail = pending.can_loop(&body, layout);
-            let targets: BTreeSet<_> = transfers_from
+            let targets: Vec<_> = transfers_from
                 .iter()
                 .filter(|edge| {
-                    !(loop_tail && edge.kind == Transfer::Tail && pending.direct(edge) == Some(id))
+                    !(loop_tail && edge.kind == Transfer::Tail && edge.direct(&pending) == Some(id))
                 })
-                .filter_map(|edge| pending.direct(edge))
+                .filter_map(|edge| edge.direct(&pending))
                 .collect();
-            work.extend(targets.iter().rev().copied());
-            calls.insert(id, targets);
+            active.insert(id);
+            work.push(Work::Finish(id));
+            work.extend(targets.iter().rev().copied().map(Work::Visit));
+            calls.insert(id, targets.into_iter().collect::<BTreeSet<_>>());
             edges.insert(id, transfers_from);
             definitions.insert(id, (body, layout));
         }
-        let nodes = definitions.keys().copied().collect();
-        for group in super::components(&calls, &nodes) {
+        let groups = if cyclic {
+            super::components(&calls, &definitions.keys().copied().collect())
+        } else {
+            order.into_iter().map(|id| vec![id]).collect()
+        };
+        for group in groups {
+            if let Some(refused) = refused.as_deref_mut()
+                && let Some(to) = group.iter().flat_map(|id| &edges[id])
+                    .filter_map(|edge| edge.direct(&pending))
+                    .find(|to| refused.contains_key(to))
+            {
+                for &id in &group {
+                    refused.insert(id, link_dependency(to));
+                }
+                continue;
+            }
             let recursive = group.len() > 1 || calls[&group[0]].contains(&group[0]);
-            let plans = pending.settle_group(
+            let plans = match pending.settle_group(
                 &group,
                 recursive,
                 |id| {
@@ -457,7 +572,19 @@ impl Linker {
                     (f, *layout)
                 },
                 |linker, id, f, layout| linker.plan(id, f, layout),
-            )?;
+            ) {
+                Ok(plans) => plans,
+                Err((failed, error)) => {
+                    refuse_link(&mut refused, failed, error)?;
+                    for id in group {
+                        pending.definitions.remove(&id);
+                        if id != failed && let Some(refused) = refused.as_deref_mut() {
+                            refused.insert(id, link_dependency(failed));
+                        }
+                    }
+                    continue;
+                }
+            };
             for (id, plan) in group.into_iter().zip(plans) {
                 let (body, layout) = definitions.remove(&id).unwrap();
                 for edge in edges.remove(&id).unwrap() {
@@ -507,6 +634,19 @@ impl Linker {
                     bodies.push((id, body, plan));
                 }
             }
+        }
+        if let Some(refused) = refused.filter(|refused| !refused.is_empty()) {
+            // A recursive host edge can reach an ancestor that failed after its caller.
+            reject_link_callers(&graph, &bodies, refused);
+            pending
+                .definitions
+                .retain(|id, _| !refused.contains_key(id));
+            graph.functions.retain(|id, _| !refused.contains_key(id));
+            graph
+                .boundaries
+                .retain(|edge| !refused.contains_key(&edge.caller));
+            graph.host_sites.retain(|(id, _)| !refused.contains_key(id));
+            bodies.retain(|(id, _, _)| !refused.contains_key(id));
         }
         if style != Style::Raw {
             if style == Style::Named {
@@ -649,14 +789,6 @@ impl Linker {
         }
     }
 
-    fn direct(&self, edge: &Edge) -> Option<u32> {
-        let Value::Literal(Type::U32, target) = edge.target else {
-            return None;
-        };
-        let target = target as u32;
-        (!self.is_host(target, edge.arity)).then_some(target)
-    }
-
     fn plan(
         &self,
         id: u32,
@@ -750,7 +882,7 @@ impl Linker {
             .map(|(&id, f)| {
                 let mut edges = Vec::new();
                 transfers(&f.body, &mut edges);
-                (id, edges.iter().filter_map(|e| self.direct(e)).collect())
+                (id, edges.iter().filter_map(|e| e.direct(self)).collect())
             })
             .collect();
         let nodes = functions.keys().copied().collect();
@@ -817,6 +949,44 @@ fn link_error(message: &'static str) -> Error {
 mod tests {
     use super::*;
     use Value::Slot;
+
+    #[test]
+    fn clean_link_keeps_unrelated_functions_and_names_refused_callees() {
+        let call = |to: u32, result: Value| Function {
+            inputs: vec![],
+            body: Block {
+                ops: vec![],
+                exit: Exit::Call {
+                    target: to.into(),
+                    arguments: vec![],
+                    next: Box::new(Block::returning(result)),
+                },
+            },
+        };
+        let leaf = |value| Function {
+            inputs: vec![],
+            body: Block::returning(value),
+        };
+        let batch = BTreeMap::from([
+            (1, call(2, Slot(0))),
+            (2, leaf(Slot(7))),
+            (3, call(4, Value::Literal(Type::U8, 1))),
+            (4, call(3, Slot(0))),
+            (5, call(4, Slot(0))),
+            (6, leaf(7u32.into())),
+        ]);
+
+        for named in [false, true] {
+            let (graph, refused) = Linker::default().link_clean(&batch, named).unwrap();
+            assert_eq!(graph.functions.keys().copied().collect::<Vec<_>>(), [6]);
+            assert_eq!(refused[&1], "calls 00000002, which is refused");
+            assert!(refused[&2].starts_with("link at 0x2"));
+            assert!(refused[&3].starts_with("link at 0x3"));
+            assert_eq!(refused[&4], "calls 00000003, which is refused");
+            assert_eq!(refused[&5], "calls 00000004, which is refused");
+            assert!(graph.boundaries.is_empty());
+        }
+    }
 
     #[test]
     fn named_link_recovers_both_arms_and_one_call_after_the_join() {
