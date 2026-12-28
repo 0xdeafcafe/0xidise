@@ -64,39 +64,51 @@ impl Signature {
 }
 
 #[derive(Default)]
-pub(crate) struct ResultBodies(BTreeMap<u32, ResultBody>);
+pub(crate) struct ResultBodies(BTreeMap<u32, CachedBody>);
 
-pub(crate) struct ResultBody {
-    function: Function,
+struct CachedBody {
     layout: Option<StackLayout>,
     analysis: validate::BodyAnalysis,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ResultBody<'a> {
+    function: &'a Function,
+    analysis: &'a validate::BodyAnalysis,
+}
+
 impl ResultBodies {
-    pub(crate) fn prepare(
-        &mut self,
+    /// The caller invalidates an entry when its function is edited or replaced.
+    pub(crate) fn prepare<'a>(
+        &'a mut self,
         id: u32,
-        f: &Function,
+        f: &'a Function,
         layout: Option<StackLayout>,
-    ) -> &ResultBody {
-        let analyse = || ResultBody {
-            function: f.clone(),
+    ) -> ResultBody<'a> {
+        let analyse = || CachedBody {
             layout,
             analysis: validate::BodyAnalysis::new(f, layout),
         };
-        let entry = self.0.entry(id);
-        match entry {
-            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(analyse()),
-            std::collections::btree_map::Entry::Occupied(slot) => {
-                let cached = slot.into_mut();
-                if cached.layout != layout
-                    || cached.function.inputs != f.inputs
-                    || cached.function.body != f.body
-                {
-                    *cached = analyse();
-                }
-                cached
-            }
+        let cached = self.0.entry(id).or_insert_with(&analyse);
+        if cached.layout != layout {
+            *cached = analyse();
+        }
+        ResultBody {
+            function: f,
+            analysis: &cached.analysis,
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, id: u32) {
+        self.0.remove(&id);
+    }
+
+    /// Both bodies are available at replacement, so a cache entry needs no copy.
+    pub(crate) fn replacing(&mut self, id: u32, previous: &Function, next: &Function) {
+        if let std::collections::btree_map::Entry::Occupied(entry) = self.0.entry(id)
+            && previous != next
+        {
+            entry.remove();
         }
     }
 }
@@ -824,7 +836,7 @@ impl Linker {
     pub(crate) fn track_results(
         &mut self,
         id: u32,
-        body: &ResultBody,
+        body: ResultBody<'_>,
         outputs: &[bool],
         visible: impl Fn(u32) -> bool,
         mut demand: impl FnMut(u32, usize),
@@ -839,7 +851,7 @@ impl Linker {
             p.count_live(b, outputs);
             if let Some(link) = &p.link {
                 for i in 0..b.exit.call_results().len() {
-                    if p.children[0].uses[p.types.len() + i] != 0 {
+                    if p.children[0].uses[p.slots + i] != 0 {
                         demand(link.target, i);
                     }
                 }
@@ -847,7 +859,7 @@ impl Linker {
         }
         // Provisional ABIs don't apply emission transforms or turn tail
         // calls into loops. The signature uses the full-output effects.
-        let f = &body.function;
+        let f = body.function;
         let mut plan = body.analysis.link(&f.body, self, visible)?;
         let mut signature = Self::signature(id, f, &plan)?;
         visit(&f.body, &mut plan, outputs, &mut demand);
@@ -898,6 +910,40 @@ impl Linker {
 mod tests {
     use super::*;
     use Value::Slot;
+
+    #[test]
+    fn result_cache_refreshes_after_body_and_layout_changes() {
+        let mut f = Function {
+            inputs: vec![("word".into(), Type::U32)],
+            body: Block::returning(0u32.into()),
+        };
+        let mut bodies = ResultBodies::default();
+        let mut links = Linker::default();
+        let mut track = |bodies: &mut ResultBodies, f: &Function, layout| {
+            let body = bodies.prepare(1, f, layout);
+            links.track_results(1, body, &[true], |_| true, |_, _| {})
+        };
+        assert!(track(&mut bodies, &f, None).unwrap());
+
+        let next = Function {
+            inputs: f.inputs.clone(),
+            body: Block::returning(Slot(0)),
+        };
+        bodies.replacing(1, &f, &next);
+        f = next;
+        assert!(track(&mut bodies, &f, None).unwrap());
+        assert!(!track(&mut bodies, &f, None).unwrap());
+
+        let layout = StackLayout {
+            pointer: 0,
+            first_argument: 4,
+            argument_stride: 4,
+        };
+        let error = track(&mut bodies, &f, Some(layout)).unwrap_err();
+        assert_eq!(error.message, "return requires a stack pointer");
+        assert_eq!(track(&mut bodies, &f, Some(layout)).unwrap_err(), error);
+        assert!(!track(&mut bodies, &f, None).unwrap());
+    }
 
     #[test]
     fn cached_body_checks_keep_the_first_error_in_call_order() {

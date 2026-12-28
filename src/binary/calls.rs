@@ -1089,6 +1089,7 @@ pub(super) fn recover_frames(
         &batch.extra_registers,
         &batch.extents,
         &mut kept,
+        |id, previous, next| result_bodies.replacing(id, previous, next),
     );
     if cfg!(test) {
         println!("{stuck} frames never settled");
@@ -1126,6 +1127,7 @@ fn restored(batch: &Batch) -> Restored {
         &batch.extra_registers,
         &batch.extents,
         &mut BTreeMap::new(),
+        |_, _, _| {},
     );
     let mut out = Restored::new();
     for (id, names) in &batch.extra_registers {
@@ -1188,18 +1190,22 @@ pub(super) fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -
 
 /// Give a function that is reported as failed a body that says nothing, but
 /// returns as many words, so that its callers still link.
-fn blank(batch: &mut Batch, id: u32) {
+fn blank(batch: &mut Batch, id: u32, result_bodies: &mut ResultBodies) {
     use crate::ir::{Block, Exit, Value};
     let Some(f) = batch.functions.get_mut(&id) else {
         return;
     };
     let more = batch.extra_registers.get(&id).map_or(0, Vec::len);
-    f.body = Block::returning(0u32.into());
+    let mut body = Block::returning(0u32.into());
     if more != 0 {
-        f.body.exit = Exit::ReturnMany {
+        body.exit = Exit::ReturnMany {
             values: vec![Value::from(0u32); 1 + more],
             pointer: None,
         };
+    }
+    if f.body != body {
+        result_bodies.invalidate(id);
+        f.body = body;
     }
 }
 
@@ -1215,7 +1221,9 @@ pub(super) fn drop_results(
     result_bodies: &mut ResultBodies,
 ) -> Result<(), String> {
     let failed: Vec<_> = batch.failed.keys().copied().collect();
-    failed.into_iter().for_each(|id| blank(batch, id));
+    for id in failed {
+        blank(batch, id, result_bodies);
+    }
     let order = super::regions::callee_first(&batch.functions);
     // These run inside another function's frame.
     let mut fixed = batch.stack_results.clone();
@@ -1290,7 +1298,7 @@ pub(super) fn drop_results(
                 // register at its next turn, just as in the next full sweep.
                 if let std::collections::btree_map::Entry::Vacant(failed) = batch.failed.entry(id) {
                     failed.insert(why());
-                    blank(batch, id);
+                    blank(batch, id, result_bodies);
                     work.insert((round + 1, i));
                 }
                 links.forget_results(id)
@@ -1302,7 +1310,9 @@ pub(super) fn drop_results(
     }
     keep.retain(|_, flags| flags.contains(&false));
     for (&id, f) in &mut batch.functions {
-        super::frames::drop_results(f, id, &keep);
+        if super::frames::drop_results(f, id, &keep) {
+            result_bodies.invalidate(id);
+        }
         if let Some(flags) = keep.get(&id)
             && let Some(names) = batch.extra_registers.get_mut(&id)
         {

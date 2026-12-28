@@ -1196,7 +1196,14 @@ fn run(
             .collect();
         for _ in 0..ROUNDS {
             rewrite(&mut batch, &passed);
-            calls::recover_frames(&mut batch, profile, &pinned, true, &mut result_bodies)?;
+            // This round's recovered bodies will be replaced by the originals.
+            calls::recover_frames(
+                &mut batch,
+                profile,
+                &pinned,
+                true,
+                &mut ir::ResultBodies::default(),
+            )?;
             let typed = |id: u32, name: &str| binding.inputs.contains_key(&(id, name.to_owned()));
             let mut found = passed::find(&batch.functions, typed);
             // Calls in a cycle keep the form of the host.

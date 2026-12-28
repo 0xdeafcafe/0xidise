@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 /// A downward-growing stack with 32-bit wrapping addresses. Offsets and
 /// argument spacing are in bytes. Naming describes locations, not ownership.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StackLayout {
     /// Index of the u32 input containing the entry stack pointer.
     pub pointer: usize,

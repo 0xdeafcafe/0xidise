@@ -26,6 +26,7 @@ pub(super) struct Plan {
     /// Inputs emitted with a shared handle type. Set on the root plan only.
     pub nominal: std::collections::BTreeMap<usize, String>,
     pub frame: Option<Frame>,
+    pub slots: usize,
     pub types: Vec<Type>,
     pub uses: Vec<usize>,
     pub outputs: Vec<Type>,
@@ -822,8 +823,10 @@ fn block(
         stack_words: None,
         nominal: Default::default(),
         frame: frame.filter(|_| linker.is_some()),
-        uses: vec![0; types.len()],
-        types,
+        slots: types.len(),
+        // Result tracking only needs the slot count after body validation.
+        types: if linker.is_some() { types } else { Vec::new() },
+        uses: Vec::new(),
         outputs,
         reads: false,
         writes: false,
@@ -873,6 +876,7 @@ impl Plan {
             self.checks_frame |= child.checks_frame;
             self.checks_target |= child.checks_target;
         }
+        self.uses.resize(self.slots, 0);
         self.count_uses(body);
     }
 
@@ -891,7 +895,7 @@ impl Plan {
             // Start with just the observable effects and exits. A value used
             // this iteration makes its incoming updates live, which can in
             // turn make another parameter live on the preceding iteration.
-            let start = self.types.len();
+            let start = self.slots;
             let child = &mut self.children[0];
             let mut live = vec![false; initial.len()];
             loop {
@@ -950,7 +954,7 @@ impl Plan {
             let [left, right, next] = self.children.as_mut_slice() else {
                 unreachable!()
             };
-            let values: Vec<_> = next.uses[self.types.len()..][..left.outputs.len()]
+            let values: Vec<_> = next.uses[self.slots..][..left.outputs.len()]
                 .iter()
                 .map(|&count| count != 0)
                 .collect();
@@ -965,7 +969,7 @@ impl Plan {
         match &body.exit {
             Exit::Loop { initial, .. } => {
                 for (i, &v) in initial.iter().enumerate() {
-                    if self.children[0].uses[self.types.len() + i] != 0 {
+                    if self.children[0].uses[self.slots + i] != 0 {
                         mark(v);
                     }
                 }
@@ -1020,7 +1024,7 @@ impl Plan {
             }
         }
         // All memory effects remain live. Stores and fences have no result slot.
-        let mut slot = self.types.len();
+        let mut slot = self.slots;
         for (index, &op) in body.ops.iter().enumerate().rev() {
             if op.produces_value() {
                 slot -= 1;
