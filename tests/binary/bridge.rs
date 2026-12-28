@@ -597,6 +597,29 @@ fn main(){
 }
 
 #[test]
+fn bridged_lifting_keeps_results_for_pointers_in_code_and_unaligned_data() {
+    let profile = Profile::from_toml(&format!("{OPT_IN}\ndrop_results=true")).unwrap();
+    let target = &[
+        0xba, 5, 0, 0, 0, // mov edx,5
+        0xf3, 0x0f, 0x2a, 0xda, // cvtsi2ss xmm3,edx
+        0xc3,
+    ];
+    let in_code = caller(
+        &[
+            0xc7, 0, 0x20, 0x10, 0, 0, // mov dword [eax],1020
+            0xe8, 0x15, 0, 0, 0, 0xc3, // call 1020; ret
+        ],
+        target,
+    );
+    let mut unaligned = caller(&[0xe8, 27, 0, 0, 0, 0xc3], target); // call 1020; ret
+    put(&mut unaligned, 0x201, 0x1020);
+    for image in [in_code, unaligned] {
+        let t = translate_with_profile(&image, &profile).unwrap();
+        assert_eq!(t.extra_registers[&0x1020], ["edx", "xmm3_0"]);
+    }
+}
+
+#[test]
 fn the_result_table_gives_a_proof_for_every_register_left_out() {
     // 1000: call 1020; call [esi]; ret 8
     // 1020: push esi; mov esi,1; mov edx,5; pop esi; ret

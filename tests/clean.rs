@@ -981,13 +981,120 @@ fn a_declared_word_keeps_the_callee_and_refuses_a_reader_of_ecx() {
 
 #[test]
 fn a_function_in_a_pointer_slot_keeps_its_single_word_interface() {
-    let code = &[0x8d, 0x42, 1, 0x31, 0xd2, 0xc3]; // lea eax,[edx+1]; xor edx,edx; ret
-    let image = with_data(image(&[(0x20, code)]), &[0x1020]);
-    let export = bound("address-only-result", &image, &[0x1020], &[]);
+    // lea eax,[edx+1]; xor ecx,ecx; xor edx,edx; ret
+    let code = &[0x8d, 0x42, 1, 0x31, 0xc9, 0x31, 0xd2, 0xc3];
+    let pointer = with_data(image(&[(0x20, code)]), &[0x1020]);
+    let export = bound("address-only-result", &pointer, &[0x1020], &[]);
     let [f] = &export.functions[..] else {
         panic!("{:?}", export.refused);
     };
     assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
+
+    let code = &[0x8d, 0x42, 1, 0x31, 0xed, 0xc3]; // lea eax,[edx+1]; xor ebp,ebp; ret
+    let image = with_data(image(&[(0x20, code)]), &[0x1020]);
+    let export = bound("address-only-ebp", &image, &[0x1020], &[]);
+    let why = &export.refused[&0x1020];
+    assert_eq!(why, "returns ebp, and its callers through a pointer are unknown");
+    assert_eq!(
+        oxidise::binary::clean::survey::class(why),
+        "possible integer register result through a pointer"
+    );
+}
+
+#[test]
+fn address_taken_float_results_stay_even_when_direct_callers_ignore_them() {
+    for (register, code, ignored, class) in [
+        (
+            "st0",
+            &[0x8d, 0x42, 1, 0xd9, 0xe8, 0xc3][..], // lea eax,[edx+1]; fld1; ret
+            &[0xdd, 0xd8][..],                      // fstp st(0)
+            "possible x87 result through a pointer",
+        ),
+        (
+            "xmm0_0",
+            &[0x8d, 0x42, 1, 0x0f, 0x57, 0xc0, 0xc3],
+            &[0x0f, 0x57, 0xc0], // xorps xmm0,xmm0
+            "possible XMM result through a pointer",
+        ),
+    ] {
+        let direct = [CALL_SCRATCH, ignored, &[0xc3]].concat();
+        let stored = [
+            &[0xc7, 0, 0x20, 0x10, 0, 0][..], // mov dword [eax],1020
+            &[0xe8, 0x15, 0, 0, 0],           // call 1020
+            ignored,
+            &[0xc3],
+        ]
+        .concat();
+        // A stored address can be used by another caller even if the visible
+        // call overwrites the register or pops the unused x87 value.
+        let cases = [
+            ("slot", with_data(image(&[(0x20, code)]), &[0x1020])),
+            (
+                "slot-and-direct",
+                with_data(image(&[(0, &direct), (0x20, code)]), &[0x1020]),
+            ),
+            ("store-and-direct", image(&[(0, &stored), (0x20, code)])),
+        ];
+        for (case, image) in cases {
+            let export = bound(&format!("{case}-{register}"), &image, &[0x1020], &[]);
+            let why = &export.refused[&0x1020];
+            assert_eq!(
+                why,
+                &format!("returns {register}, and its callers through a pointer are unknown")
+            );
+            assert_eq!(oxidise::binary::clean::survey::class(why), class);
+        }
+        let declared = Binding {
+            results: [(0x1020, 32)].into(),
+            ..Binding::default()
+        };
+        let image = with_data(image(&[(0x20, code)]), &[0x1020]);
+        let export = clean(
+            &image,
+            &[0x1020].into(),
+            &profile(),
+            None,
+            &BTreeMap::new(),
+            Some(&declared),
+        )
+        .unwrap();
+        let [f] = &export.functions[..] else {
+            panic!("{:?}", export.refused);
+        };
+        assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
+    }
+}
+
+#[test]
+fn an_interior_decode_cannot_supply_a_caller_for_clean_results() {
+    let target = &[0x8d, 0x42, 1, 0x31, 0xc9, 0xc3]; // lea eax,[edx+1]; xor ecx,ecx; ret
+    let mut profile = profile();
+    profile.analysis.exclude_instruction_interiors = true;
+    // At 1001 the bytes decode as call 1020; ret. The accepted entry at 1000
+    // instead starts with mov eax,1ae8h.
+    let only_interior = &[0xb8, 0xe8, 0x1a, 0, 0, 0x90, 0xc3];
+    let also_direct = &[
+        0xb8, 0xe8, 0x1a, 0, 0, 0, 0xc3, // mov eax,1ae8h; add bl,al
+        0xe8, 0x14, 0, 0, 0, // call 1020
+        0x31, 0xc9, 0xc3, // xor ecx,ecx; ret
+    ];
+    for (root, known) in [(&only_interior[..], false), (&also_direct[..], true)] {
+        let image = with_data(image(&[(0, root), (0x20, target)]), &[0x1001, 0x1001]);
+        let export = clean(
+            &image,
+            &[0x1020].into(),
+            &profile,
+            None,
+            &BTreeMap::new(),
+            Some(&Binding::default()),
+        )
+        .unwrap();
+        if known {
+            assert_eq!(export.functions.len(), 1, "{:?}", export.refused);
+        } else {
+            assert_eq!(export.refused[&0x1020], "also returns ecx");
+        }
+    }
 }
 
 #[test]

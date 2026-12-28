@@ -60,6 +60,8 @@ pub(super) struct Batch {
     /// The size of what an input points to, where a table says so.
     pub extents: super::frames::Extents,
     pub clean: Option<CleanResults>,
+    /// Possible pointer targets in a clean run, including bound table entries.
+    pub address_taken: BTreeSet<u32>,
     /// Callers that need each register in the last result analysis.
     pub result_readers: BTreeMap<(u32, &'static str), BTreeSet<u32>>,
     /// A caller outside clean's export tree that needs this register.
@@ -116,10 +118,12 @@ pub(super) fn lower(
         }
     }
     let vectors = lift::xmm_input::consumed(&d.entries, &d.code);
-    let mut batch = Batch {
-        clean,
-        ..Batch::default()
-    };
+    let mut batch = Batch::default();
+    if let Some(clean) = clean {
+        batch.address_taken = image.mentioned(d.entries.iter().copied());
+        batch.address_taken.extend(&clean.table_targets);
+        batch.clean = Some(clean);
+    }
     if profile.analysis.exclude_instruction_interiors {
         for (&entry, source) in &d.evidence {
             if source.call_site.is_none()
@@ -645,7 +649,9 @@ pub(super) fn lower(
                 let float = batch.clean.as_ref().is_some_and(|c| c.floats.contains(&id));
                 let lanes = if float && abi.fp_contract.1 == 0 {
                     words.lanes & 1
-                } else if !declared && batch.outside.contains(&id) {
+                } else if !declared
+                    && (batch.outside.contains(&id) || batch.address_taken.contains(&id))
+                {
                     words.lanes
                 } else {
                     0
@@ -855,14 +861,21 @@ pub(super) fn lower(
     if profile.analysis.bridge_calls || batch.clean.is_some() {
         // An opaque caller can observe every register the function changes.
         batch.outside = outside(d, &batch, Some(image));
-        for id in &batch.outside {
+        for (&id, outputs) in &mut needed {
             let declared = batch
                 .clean
                 .as_ref()
-                .is_some_and(|c| c.declared.contains(id));
-            if !declared && let (Some(outputs), Some(abi)) = (needed.get_mut(id), abis.get(id)) {
-                for (output, changed) in outputs.iter_mut().zip(abi.changed) {
-                    *output |= changed;
+                .is_some_and(|c| c.declared.contains(&id));
+            let outside = batch.outside.contains(&id);
+            let address_taken = batch.address_taken.contains(&id);
+            if !declared
+                && (outside || address_taken)
+                && let Some(abi) = abis.get(&id)
+            {
+                for (index, (output, changed)) in outputs.iter_mut().zip(abi.changed).enumerate() {
+                    if outside || !matches!(index, 1 | 2) {
+                        *output |= changed;
+                    }
                 }
             }
         }
@@ -1056,7 +1069,7 @@ pub(super) fn lower(
     let every = batch.functions.keys().copied().collect();
     let pinned = if trim { &none } else { &every };
     // A register that comes back unchanged is no result, whoever calls.
-    same.retain(|id, _| batch.outside.contains(id));
+    same.retain(|id, _| batch.outside.contains(id) || batch.address_taken.contains(id));
     drop_results(&mut batch, profile, pinned, false, &same)?;
     batch.results = results::report(d, image, &batch, &bodies, &same);
     batch.lanes = vectors::report(&batch, &vectors::written(d, image, &batch));
@@ -1144,34 +1157,40 @@ fn outside(d: &Discovery, batch: &Batch, image: Option<&Image<'_>>) -> BTreeSet<
         .map(|&(_, target)| target)
         .collect();
     if let Some(image) = image {
-        out.extend(&image.original_seeds);
         out.extend(results::called_from_unknown_code(d, image, batch));
-        let taken = image.mentioned(d, batch.functions.keys().copied());
         if let Some(clean) = &batch.clean {
+            out.extend(&image.original_seeds);
+            let taken = image.pointer_slots(d, batch.functions.keys().copied());
             let callers = results::callers(batch);
+            // Count inlined calls as well, but only on decoded paths from
+            // accepted functions. Competing instruction decodes are not roots.
+            let reached =
+                super::regions::reach(image, &d.code, batch.functions.keys().copied().collect());
+            let direct: BTreeSet<_> = reached
+                .iter()
+                .filter_map(|pc| {
+                    let i = &d.code[pc];
+                    let target = i.near_branch32();
+                    (i.is_call_near() && target != i.next_ip32()).then_some(target)
+                })
+                .collect();
             // Known pointer slots keep the clean call conventions used for
             // callbacks and virtual methods. Other callerless entries are open.
             out.extend(batch.functions.keys().copied().filter(|id| {
-                // A direct call can also be inlined during lifting.
-                let direct = d
-                    .evidence
-                    .get(id)
-                    .and_then(|e| e.call_site)
-                    .and_then(|pc| d.code.get(&pc))
-                    .is_some_and(|i| i.next_ip32() != *id);
-                !direct
+                !direct.contains(id)
                     && !callers.contains_key(id)
                     && !taken.contains(id)
                     && !clean.table_targets.contains(id)
             }));
             // A tail jump can forward the register file without an IR call.
-            out.extend(d.code.values().filter_map(|i| {
+            out.extend(reached.iter().filter_map(|pc| {
+                let i = &d.code[pc];
                 let target = i.near_branch32();
                 (lift::direct_branch(i) && batch.functions.contains_key(&target))
                 .then_some(target)
             }));
         } else {
-            out.extend(taken);
+            out.extend(image.mentioned(batch.functions.keys().copied()));
         }
     }
     // No code starts inside an instruction, so nothing is called from there.
@@ -1258,6 +1277,7 @@ pub(super) fn drop_results(
         let same = restored.get(&id);
         let same = |name: &str| same.is_some_and(|r| r.contains(name));
         let all = pinned.contains(&id) || !declared && batch.outside.contains(&id);
+        let address_taken = !declared && batch.address_taken.contains(&id);
         let odd = fixed.contains(&id) || super::frames::results(&f.body) != Some(names.len() + 1);
         let mut flags = vec![true];
         let float = if names.contains(&"st0") {
@@ -1267,6 +1287,7 @@ pub(super) fn drop_results(
         };
         let keeps = |name: &'static str| {
             all || !plain(name)
+                || address_taken && !matches!(name, "ecx" | "edx")
                 || name == float && contract.is_some_and(|c| c.floats.contains(&id))
                 || batch.external_readers.contains_key(&(id, name))
         };

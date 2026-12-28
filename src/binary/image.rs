@@ -142,8 +142,20 @@ impl<'a> Image<'a> {
             .filter(|s| addr - s.base < s.bytes.len() as u32)
     }
 
+    /// Possible pointer values anywhere in the image, including in code and
+    /// in unaligned data. Guest calls may rely on any of their results.
+    pub(super) fn mentioned(&self, addresses: impl Iterator<Item = u32>) -> BTreeSet<u32> {
+        let wanted: std::collections::HashSet<_> = addresses.collect();
+        self.sections
+            .iter()
+            .flat_map(|s| s.bytes.windows(4))
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .filter(|word| wanted.contains(word))
+            .collect()
+    }
+
     /// Addresses stored as aligned data words or discovered as callback pointers.
-    pub(super) fn mentioned(
+    pub(super) fn pointer_slots(
         &self,
         discovery: &super::discover::Discovery,
         addresses: impl Iterator<Item = u32>,

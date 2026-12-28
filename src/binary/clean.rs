@@ -1023,11 +1023,23 @@ fn run(
     }
     if let Some(survey) = &mut survey {
         batch.tolerant = true;
-        let named = image.mentioned(&discovery, entries.iter().copied());
+        let slots = image.pointer_slots(&discovery, entries.iter().copied());
+        let named = batch.address_taken.intersection(entries).map(|&id| {
+            let table = batch
+                .clean
+                .as_ref()
+                .is_some_and(|c| c.table_targets.contains(&id));
+            let why = if table || slots.contains(&id) {
+                "known pointer slot"
+            } else {
+                "possible pointer value in the image"
+            };
+            (id, why)
+        });
         let unknown = calls::results::called_from_unknown_code(&discovery, &image, &batch);
         survey.roots = (unknown.into_iter())
             .map(|id| (id, "called from code that is not decoded"))
-            .chain(named.into_iter().map(|id| (id, "address in the image")))
+            .chain(named)
             .filter(|(id, _)| entries.contains(id))
             .collect();
     }
@@ -1243,6 +1255,7 @@ fn run(
             extra_registers,
             failed,
             outside,
+            address_taken,
             ..
         } = &mut batch;
         singles = singles::settle(functions, extra_registers, |id| {
@@ -1250,7 +1263,7 @@ fn run(
             match declared(&id) {
                 _ if fixed => None,
                 Some(Some(Scalar::Float)) => Some(true),
-                None => (!outside.contains(&id)).then_some(false),
+                None => (!outside.contains(&id) && !address_taken.contains(&id)).then_some(false),
                 Some(_) => None,
             }
         });
@@ -1313,6 +1326,23 @@ fn run(
             }
             if let Some(why) = obstacle(&f, &done, &export.refused, binding.is_some()) {
                 return Err(why);
+            }
+            if returns.is_none()
+                && known.is_none()
+                && batch.address_taken.contains(&id)
+                && let Some(register) = extra
+                    .iter()
+                    .copied()
+                    .filter(|name| !matches!(*name, "ecx" | "edx") && !name.starts_with("out_"))
+                    .min_by_key(|name| match *name {
+                        "st0" => 0,
+                        "xmm0_0" => 1,
+                        _ => 2,
+                    })
+            {
+                return Err(format!(
+                    "returns {register}, and its callers through a pointer are unknown"
+                ));
             }
             // Results the interface leaves out must not matter to a caller.
             let face = {
