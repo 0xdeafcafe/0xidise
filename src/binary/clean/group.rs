@@ -140,15 +140,11 @@ fn spoken(
         let contract = around.signatures.and_then(|t| t.contracts.get(&id));
         let typed = contract.map(|c| c.typed_words()).unwrap_or_default();
         let mut inputs = vec![None; f.owners];
-        let mut lifted = raw[&id].sig.inputs.iter().filter_map(|i| match i {
+        let lifted = raw[&id].sig.inputs.iter().filter_map(|i| match i {
             syn::FnArg::Typed(t) => Some(flow::text(&t.pat)).filter(|name| name != "memory"),
             syn::FnArg::Receiver(_) => None,
         });
-        for (given, ty) in f.inputs.iter().skip(f.owners) {
-            let Some(name) = lifted.next() else { break };
-            if ty == "u64" {
-                let _ = lifted.next();
-            }
+        for (name, (given, _)) in lifted.zip(f.inputs.iter().skip(f.owners)) {
             let word = name.strip_prefix("arg_").and_then(|n| n.parse::<u32>().ok());
             let key = (id, name);
             let said = (binding.names.get(&key))
@@ -369,12 +365,18 @@ pub(super) fn group(
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
     polish::settle(&mut good, &symbols);
     peek("polish", &good);
-    wide::settle(&mut good, &symbols, &raw, around.edx_eax);
+    let mut spoken = spoken(binding, &tables, around, &raw, &good);
+    wide::settle(
+        &mut good,
+        &symbols,
+        &raw,
+        around.edx_eax,
+        &mut spoken.inputs,
+    );
     let found_by = handles.declare(&found)
         + &context::methods(&found, &handles, |owner, field| emit.element(owner, field));
     // The fields without a name get one from the finished code.
     let fields = {
-        let spoken = spoken(binding, &tables, around, &raw, &good);
         let uses = unnamed::uses(&good, &symbols, &spoken);
         let mut written: Vec<_> = good.values().map(|f| flow::text(&f.block)).collect();
         written.push(found_by.clone());

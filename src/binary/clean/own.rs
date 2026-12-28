@@ -2964,6 +2964,8 @@ pub(super) struct Owned {
     pub block: Block,
     /// Owners first, then the other inputs: name, type.
     pub inputs: Vec<(String, String)>,
+    /// Old input names for each parameter that now holds both words.
+    pub wide_inputs: BTreeMap<String, [String; 2]>,
     /// How many of them are owners.
     pub owners: usize,
     pub answer: Answer,
@@ -3124,6 +3126,7 @@ pub(super) fn group(
                 block: f.block,
                 owners: known.roots[&id].len(),
                 inputs: f.inputs,
+                wide_inputs: BTreeMap::new(),
                 answer: known.answers[&id].clone(),
                 results: f.results,
                 stops: false,
@@ -3146,6 +3149,7 @@ pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
     });
     Owned {
         inputs: inputs.collect(),
+        wide_inputs: BTreeMap::new(),
         block: *f.block,
         owners: 0,
         answer: Answer::Unit,
