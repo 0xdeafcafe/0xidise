@@ -25,6 +25,8 @@ pub(super) struct State {
     pub order: Vec<u32>,
     pub plain: BTreeMap<u32, String>,
     pub survey: Option<SurveyLift>,
+    pub external: BTreeSet<u32>,
+    pub externals_check: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]

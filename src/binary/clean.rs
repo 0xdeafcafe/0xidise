@@ -111,10 +111,12 @@ pub struct Binding {
     pub modules: String,
     /// Fields of the tables without a name of their own.
     pub unnamed: unnamed::Unnamed,
-    /// The externals table for imports of the image, as text.
+    /// The externals table for platform calls, as text.
     pub externals: String,
     /// The method of the imports object for each import slot.
     pub imports: BTreeMap<u32, u32>,
+    /// The method of the imports object for each declared in-image entry.
+    pub external_entries: BTreeMap<u32, u32>,
     /// Fields that hold a function.
     pub callbacks: callbacks::Callbacks,
     /// Where a call can go through one of those, or through a table of
@@ -850,7 +852,7 @@ pub fn plain(
     cache: Option<&LiftCache>,
 ) -> Result<String, String> {
     let mut state = lift_state(
-        bytes, entries, profile, signatures, names, binding, surveyed, cache, true,
+        bytes, entries, profile, signatures, names, binding, surveyed, cache, true, &mut None,
     )?;
     state
         .plain
@@ -869,13 +871,17 @@ fn lift_state(
     survey: bool,
     cache: Option<&LiftCache>,
     list_plain: bool,
+    externals_check: &mut Option<String>,
 ) -> Result<lift_cache::State, String> {
     let key = cache.map(|input| input.key(bytes, entries, binding, survey));
     let state = match cache
         .zip(key.as_deref())
         .and_then(|(cache, key)| cache.load(key))
     {
-        Some(state) => state,
+        Some(mut state) => {
+            *externals_check = state.externals_check.take();
+            state
+        }
         None => {
             let lifted = lifting::run(
                 bytes,
@@ -886,6 +892,7 @@ fn lift_state(
                 binding,
                 survey,
                 list_plain || cache.is_some(),
+                externals_check,
             );
             if lifted.is_err() && cache.is_some() {
                 eprintln!("lift cache: miss");
@@ -912,6 +919,7 @@ fn run(
     export: &mut Export,
     cache: Option<&LiftCache>,
 ) -> Result<(), String> {
+    let mut externals_check = None;
     let state = lift_state(
         bytes,
         entries,
@@ -922,7 +930,15 @@ fn run(
         survey.is_some(),
         cache,
         false,
-    )?;
+        &mut externals_check,
+    );
+    if let Some(report) = externals_check {
+        if let Some(survey) = &mut survey {
+            survey.externals_check = Some(report);
+        } else {
+            export.extra.push(("externals-check.tsv".into(), report));
+        }
+    }
     let lift_cache::State {
         batch,
         closed,
@@ -936,9 +952,14 @@ fn run(
         order,
         survey: surveyed,
         plain,
-    } = state;
+        external,
+        ..
+    } = state?;
     drop(plain);
+    let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
+    let entries = &wanted;
     if let (Some(survey), Some(saved)) = (&mut survey, surveyed) {
+        survey.wanted.retain(|id| !external.contains(id));
         survey.calls = saved.calls;
         survey.roots = saved.roots;
     }
@@ -1517,8 +1538,13 @@ fn refuse_callers(
 }
 
 fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: &calls::Batch) {
+    let skipped = |id: &u32| {
+        batch.skipped.get(id).map(|why| {
+            batch.failed.get(id).map_or(*why, String::as_str)
+        })
+    };
     for id in entries {
-        if let Some(why) = batch.skipped.get(id) {
+        if let Some(why) = skipped(id) {
             refused.insert(*id, why.to_string());
         } else if !batch.functions.contains_key(id) {
             refused.insert(*id, "no function starts here".into());
@@ -1532,7 +1558,7 @@ fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: 
             .and_then(|rest| rest.strip_suffix(" through the host"))
             .and_then(|target| u32::from_str_radix(target, 16).ok());
         let target = if let Some(target) = host {
-            if let Some(reason) = batch.skipped.get(&target) {
+            if let Some(reason) = skipped(&target) {
                 *why = format!("{why}: {reason}");
             } else if let Some(reason) = batch.host_reasons.get(&(id, target)) {
                 *why = format!("{why}: {reason}");
@@ -1540,14 +1566,14 @@ fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: 
             target
         } else if let Some(cause) = batch.blocked_by.get(&id) {
             let target = cause.target;
-            if let Some(reason) = batch.skipped.get(&target) {
+            if let Some(reason) = skipped(&target) {
                 *why = format!("calls {target:08x}, which could not be lowered: {reason}");
             }
             target
         } else {
             continue;
         };
-        if let Some(reason) = batch.skipped.get(&target)
+        if let Some(reason) = skipped(&target)
             && let std::collections::btree_map::Entry::Vacant(slot) = refused.entry(target)
         {
             slot.insert(reason.to_string());

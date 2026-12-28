@@ -2,6 +2,7 @@
 //! Their RET deliberately changes ESP, so a normal callee ABI cannot describe
 //! them. Specialize only the path selected by a known allocation size.
 use super::{B, Builder, Code, CodeSize, Context, Instruction, Op, Register, Result, Type, Value};
+use crate::binary::externals::{Slots, entry_at};
 use std::collections::BTreeMap;
 
 enum Probe {
@@ -13,12 +14,16 @@ enum Probe {
 
 struct Path<'a> {
     code: &'a BTreeMap<u32, Instruction>,
+    slots: Option<&'a Slots>,
     pc: u32,
     cost: usize,
 }
 
 impl<'a> Path<'a> {
     fn take(&mut self, code: Code, dst: Register, src: Register) -> Option<&'a Instruction> {
+        if self.slots.and_then(|s| entry_at(s, self.pc)).is_some() {
+            return None;
+        }
         let i = self.code.get(&self.pc)?;
         if i.ip32() != self.pc
             || i.code_size() != CodeSize::Code32
@@ -126,6 +131,7 @@ pub(super) fn inline(
     };
     let mut path = Path {
         code,
+        slots: cx.slots,
         pc: i.near_branch32(),
         cost: 0,
     };

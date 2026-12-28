@@ -131,8 +131,20 @@ const LOCALS: u32 = 0xe9a50000;
 /// Where the object for the imports stands above the mark, the word of a
 /// method that makes the call, and what the list of calls has for it.
 const IMPORTS: u32 = 0x0800_0000;
+const TABLES: u32 = 0x0900_0000;
+const IMPORT_STRIDE: u32 = 64;
+const IMPORT_CALL: u32 = 62;
+const IMPORT_RESULT: u32 = 63;
 const CALL: u32 = 14;
 const MADE: u32 = 0xca11_ca11;
+
+fn external_word(rest: u32) -> (u32, u32, u32, u32) {
+    if rest < TABLES - IMPORTS {
+        (rest / IMPORT_STRIDE, rest % IMPORT_STRIDE, IMPORT_CALL, IMPORT_RESULT)
+    } else {
+        (rest >> 4, rest & 15, CALL, 15)
+    }
+}
 /// What is added to the address of a field that holds a function: for the next
 /// argument of a call through it, for the call and for what it returned.
 const ARGUMENT: u32 = 0x8000_0000;
@@ -438,7 +450,8 @@ impl Memory for Mem {
     fn read(&mut self, at: u32, width: u32) -> Result<u32, ()> {
         if at >= MARK {
             if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
-                return if rest & 15 == 15 { Ok(self.imported) } else { Err(()) };
+                let (_, word, _, result) = external_word(rest);
+                return if word == result { Ok(self.imported) } else { Err(()) };
             }
             if let Some((id, 15, arguments, result, call)) = self.direct_at(at - MARK) {
                 // Without a result, its last argument made the call.
@@ -486,8 +499,8 @@ impl Memory for Mem {
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), ()> {
         if at >= MARK {
             if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
-                let (method, word) = (rest >> 4, rest & 15);
-                if word == CALL {
+                let (method, word, call, _) = external_word(rest);
+                if word == call {
                     self.calls.push((IMPORTS + method, MADE));
                     let nth = self.calls.iter().filter(|c| c.1 == MADE && c.0 >= IMPORTS).count() as u32;
                     self.imported = import_answer(method, self.importing, nth);

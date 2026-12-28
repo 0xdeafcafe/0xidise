@@ -745,8 +745,8 @@ pub fn translate_with_knowledge(
 #[cfg(test)]
 fn lower_only(bytes: &[u8], profile: &Profile) -> Result<(), String> {
     let image = Image::parse(bytes)?;
-    let slots = Externals::default().resolve(&image, profile)?;
     let discovery = image.discover(&profile.analysis)?;
+    let slots = Externals::default().resolve(&image, profile, &discovery)?;
     calls::lower(&discovery, profile, &slots, &image).map(drop)
 }
 
@@ -769,8 +769,9 @@ fn translate_impl(
         }
     }
     external.seed(&mut image)?;
-    let slots = external.resolve(&image, profile)?;
     let discovery = image.discover(&profile.analysis)?;
+    let slots = external.resolve(&image, profile, &discovery)?;
+    externals::check(&slots, &discovery, &image, profile)?;
     let calls::Batch {
         instructions,
         mut functions,
@@ -792,6 +793,7 @@ fn translate_impl(
         tolerant: _,
         extents: _,
         floats: _,
+        abi_results: _,
     } = calls::lower(&discovery, profile, &slots, &image)?;
     let covered = regions::covered(&image, &discovery, &functions, &skipped);
     let regions = regions::measure(
@@ -816,7 +818,12 @@ fn translate_impl(
                 .keys()
                 .filter(|id| table.contracts.contains_key(id))
         })
-        .filter_map(|&id| Some((id, calls::return_cleanup(&discovery, id, profile, &image)?)))
+        .filter_map(|&id| {
+            Some((
+                id,
+                calls::return_cleanup(&discovery, id, profile, &image, &slots)?,
+            ))
+        })
         .collect();
     let words = owners
         .as_ref()

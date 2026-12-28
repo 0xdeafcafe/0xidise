@@ -1542,7 +1542,9 @@ fn pass(
                         reach: vec![
                             Reach {
                                 range: None,
-                                moves: true
+                                moves: true,
+                                // Unknown: with no range nothing reads it.
+                                width: 0,
                             };
                             count
                         ],
@@ -2650,8 +2652,8 @@ mod tests {
             externals.add_entries(&listed).unwrap();
             externals.seed(&mut image).unwrap();
         }
-        let slots = externals.resolve(&image, &profile).unwrap();
         let found = image.discover(&profile.analysis).unwrap();
+        let slots = externals.resolve(&image, &profile, &found).unwrap();
         let mut batch = calls::lower(&found, &profile, &slots, &image).unwrap();
         let time = std::time::Instant::now();
         let [before, after] = worlds(&mut batch, &profile);

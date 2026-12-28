@@ -30,8 +30,6 @@ pub(super) fn inline(
         && linked
         && cx.abi.leaf_outputs
         && cx.bridge(call.ip32(), target).is_none()
-        && !import_slot(call, code)
-            .is_some_and(|slot| cx.slots.is_some_and(|s| s.contains_key(&slot)))
         && (expected == Direction::Unknown || b.state.direction == expected);
     if !live && linked && !recover {
         return false;
@@ -49,6 +47,9 @@ pub(super) fn inline(
         32
     };
     for used in 1..=cx.budget.min(limit) {
+        if cx.external_entry(pc).is_some() {
+            return false;
+        }
         let Some(i) = code.get(&pc) else {
             return false;
         };
@@ -178,6 +179,7 @@ pub(super) fn branched(
     profile.analysis.max_branch_depth = profile.analysis.max_branch_depth.min(6);
     let empty = BTreeMap::new();
     let mut child = Context::new(&empty, [true; 7], &profile);
+    child.slots = cx.slots;
     let limit = cx.budget.min(128);
     child.budget = limit;
     let mut trial = Builder {
@@ -242,10 +244,13 @@ pub(super) struct Followed {
 }
 
 /// The whole helper, if it makes no calls and never jumps back.
-fn body(code: &BTreeMap<u32, Instruction>, target: u32) -> Option<BTreeSet<u32>> {
+fn body(code: &BTreeMap<u32, Instruction>, target: u32, cx: &Context<'_>) -> Option<BTreeSet<u32>> {
     let mut seen = BTreeSet::new();
     let mut work = vec![target];
     while let Some(pc) = work.pop() {
+        if cx.external_entry(pc).is_some() {
+            return None;
+        }
         let i = code.get(&pc)?;
         if !seen.insert(pc) {
             continue;
@@ -307,7 +312,7 @@ pub(super) fn follow(
         return None;
     }
     let target = call.near_branch32();
-    if !body(code, target)?.is_disjoint(path) {
+    if !body(code, target, cx)?.is_disjoint(path) {
         return None;
     }
     let (outside, inside) = b.push_continuation(call);
@@ -329,6 +334,7 @@ pub(super) fn leave(
     cleanup: u16,
     code: &BTreeMap<u32, Instruction>,
     path: &mut BTreeSet<u32>,
+    cx: &Context<'_>,
 ) -> Result<u32> {
     b.restore_stack_slot(helper.inside);
     if b.state.regs[4] != helper.inside {
@@ -341,7 +347,7 @@ pub(super) fn leave(
     };
     b.state.followed = None;
     // The caller can call it again.
-    for pc in body(code, helper.target).into_iter().flatten() {
+    for pc in body(code, helper.target, cx).into_iter().flatten() {
         path.remove(&pc);
     }
     Ok(helper.next)

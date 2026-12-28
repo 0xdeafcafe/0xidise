@@ -77,7 +77,7 @@ impl<'a, 'data> Starts<'a, 'data> {
         }
         if self.walked.insert(caller) {
             // Include private switch arms and the continuation of this call.
-            exits_walk(d, caller, self.profile, image, false, |i| {
+            exits_walk(d, caller, self.profile, image, self.slots, false, |i| {
                 self.claimed.insert(i.ip32(), i.next_ip32());
                 true
             });
@@ -108,7 +108,7 @@ impl<'a, 'data> Starts<'a, 'data> {
         }
         let mut body = BTreeMap::new();
         let mut overlap = false;
-        let exits = exits_walk(d, target, self.profile, image, true, |i| {
+        let exits = exits_walk(d, target, self.profile, image, self.slots, true, |i| {
             let (pc, end) = (i.ip32(), i.next_ip32());
             // A new body cannot join an existing one or overlap an
             // instruction range, even if its own first byte was unclaimed.

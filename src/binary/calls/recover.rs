@@ -201,7 +201,7 @@ impl Recovery {
             }
             // No direct caller needs any of these.
             let optional = wanted & !vouched == 0;
-            if pc == 0 || cx.is_import(code, pc) {
+            if pc == 0 || cx.is_external(code, pc) {
                 failed = true;
                 gone |= wanted;
             } else if let Some(target) = cx.linked_at(code, pc) {
@@ -336,7 +336,7 @@ impl Recovery {
     /// A path without the promised result ends in a call that has to leave it.
     fn supply(&mut self, cx: &Context<'_>, code: &Code, id: u32) -> Step {
         let pc = cx.lost.call;
-        if pc == 0 || cx.is_import(code, pc) {
+        if pc == 0 || cx.is_external(code, pc) {
             return Step::Stuck;
         }
         if let Some(target) = cx.linked_at(code, pc) {
@@ -359,7 +359,10 @@ impl Recovery {
     // one, the value came from this function's own caller.
     fn operand(&mut self, id: u32, cx: &Context<'_>, code: &Code) -> Step {
         let pc = cx.lost.call;
-        if pc != 0 && !cx.is_import(code, pc) && cx.linked_at(code, pc).is_none() {
+        if pc != 0 && cx.is_external(code, pc) {
+            return Step::Stuck;
+        }
+        if pc != 0 && cx.linked_at(code, pc).is_none() {
             let site = self.site(id, pc);
             if site.x87 < 2 {
                 site.x87 += 1;

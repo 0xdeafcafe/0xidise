@@ -131,21 +131,23 @@ fn helper(name: &str) -> Option<Interface> {
 
 /// The entries that the code of a function calls or jumps to. Another entry can
 /// lie inside its body, so its code does not end at the next one.
-fn near(d: &Discovery, id: u32) -> BTreeSet<u32> {
+fn near(d: &Discovery, id: u32, external: &BTreeSet<u32>) -> BTreeSet<u32> {
     let end = d.entries.range(id + 1..).next().copied();
     // Cases of a switch are not followed, but mostly lie before the next entry.
     let listed = d.code.range(id..end.unwrap_or(u32::MAX));
     let mut work: Vec<u32> = listed.map(|(&at, _)| at).collect();
     let (mut seen, mut out) = (BTreeSet::new(), BTreeSet::new());
     while let Some(at) = work.pop() {
-        if !seen.insert(at) {
+        if external.contains(&at) || !seen.insert(at) {
             continue;
         }
         let Some(i) = d.code.get(&at) else { continue };
         let to = i.near_branch_target() as u32;
         let flow = i.flow_control();
         if d.entries.contains(&to) {
-            out.insert(to);
+            if !external.contains(&to) {
+                out.insert(to);
+            }
         } else if to != 0 && flow != FlowControl::Call {
             work.push(to);
         }
@@ -163,25 +165,29 @@ fn near(d: &Discovery, id: u32) -> BTreeSet<u32> {
 }
 
 /// The wanted entries and every entry their code names, directly or not.
-fn reached(d: &Discovery, wanted: &BTreeSet<u32>) -> BTreeSet<u32> {
+fn reached(
+    d: &Discovery,
+    wanted: &BTreeSet<u32>,
+    external: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
     let mut seen = BTreeSet::new();
     let mut work: Vec<_> = wanted.iter().copied().collect();
     while let Some(id) = work.pop() {
-        if d.entries.contains(&id) && seen.insert(id) {
-            work.extend(near(d, id));
+        if !external.contains(&id) && d.entries.contains(&id) && seen.insert(id) {
+            work.extend(near(d, id, external));
         }
     }
     seen
 }
 
 /// Direct calls and jumps between the known functions.
-fn direct(d: &Discovery) -> BTreeMap<u32, BTreeSet<u32>> {
+fn direct(d: &Discovery, external: &BTreeSet<u32>) -> BTreeMap<u32, BTreeSet<u32>> {
     let calls = |&id: &u32| {
-        let mut to = near(d, id);
+        let mut to = near(d, id, external);
         to.remove(&id);
         (id, to)
     };
-    d.entries.iter().map(calls).collect()
+    d.entries.difference(external).map(calls).collect()
 }
 
 pub(super) fn declared(
@@ -199,6 +205,7 @@ pub(super) fn declared(
     Some(Some(Scalar::Integer { bits, signed }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     bytes: &[u8],
     entries: &BTreeSet<u32>,
@@ -208,6 +215,7 @@ pub(super) fn run(
     binding: Option<&Binding>,
     surveyed: bool,
     list_plain: bool,
+    externals_check: &mut Option<String>,
 ) -> Result<State, String> {
     let mut survey = surveyed.then(SurveyLift::default);
     let mut image = Image::parse(bytes)?;
@@ -228,8 +236,16 @@ pub(super) fn run(
         Some(b) if !b.externals.is_empty() => Externals::from_toml(&b.externals)?,
         _ => Externals::default(),
     };
-    let slots = externals.resolve(&image, profile)?;
+    externals.seed(&mut image)?;
     let mut discovery = image.discover(&profile.analysis)?;
+    let mut slots = externals.resolve(&image, profile, &discovery)?;
+    *externals_check = crate::binary::externals::check(&slots, &discovery, &image, profile)?;
+    let external: BTreeSet<_> = slots.values().filter_map(|sig| sig.entry).collect();
+    let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
+    let entries = &wanted;
+    for sig in slots.values_mut() {
+        sig.clean = true;
+    }
     let original_entries = list_plain.then(|| discovery.entries.clone());
     let mut plain = original_entries
         .as_ref()
@@ -238,13 +254,13 @@ pub(super) fn run(
         });
     let imports = image.imports().unwrap_or_default();
     if let Some(survey) = &mut survey {
-        survey.calls = direct(&discovery);
+        survey.calls = direct(&discovery, &external);
         for &id in entries {
             survey.calls.entry(id).or_default();
         }
     }
     if binding.is_some() {
-        discovery.entries = reached(&discovery, &entries_and_tables);
+        discovery.entries = reached(&discovery, &entries_and_tables, &external);
     }
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
@@ -265,6 +281,7 @@ pub(super) fn run(
         for f in batch.functions.values() {
             for target in regions::targets(&f.body) {
                 if !batch.functions.contains_key(&target)
+                    && crate::binary::externals::entry_at(&slots, target).is_none()
                     && (slots.contains_key(&target) || imports.contains_key(&target))
                 {
                     batch.skipped.insert(target, "import has no guest body");
@@ -279,9 +296,17 @@ pub(super) fn run(
     // These are written for direct callers in Rust. A register that only a call
     // by address could read is no result here.
     batch.outside = calls::outside(&discovery, &batch, None);
-    if let Some(binding) = binding.filter(|b| !b.imports.is_empty()) {
-        for f in batch.functions.values_mut() {
-            methods::imports(&mut f.body, &binding.imports);
+    if let Some(binding) = binding {
+        let methods: BTreeMap<_, _> = binding
+            .imports
+            .iter()
+            .chain(&binding.external_entries)
+            .map(|(&target, &method)| (target, method))
+            .collect();
+        if !methods.is_empty() {
+            for f in batch.functions.values_mut() {
+                methods::imports(&mut f.body, &methods);
+            }
         }
     }
     if let Some(binding) = binding
@@ -364,7 +389,7 @@ pub(super) fn run(
             .filter_map(|&id| {
                 Some((
                     id,
-                    calls::return_cleanup(&discovery, id, &lowering, &image)?,
+                    calls::return_cleanup(&discovery, id, &lowering, &image, &slots)?,
                 ))
             })
             .collect();
@@ -574,5 +599,7 @@ pub(super) fn run(
         order,
         survey,
         plain,
+        external,
+        externals_check: externals_check.clone(),
     })
 }
