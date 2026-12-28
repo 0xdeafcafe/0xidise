@@ -121,7 +121,7 @@ fn whole(e: &Expr, types: &Types) -> bool {
 }
 
 /// The opposite test. Floats keep theirs, as neither may hold for a NaN.
-fn opposite(e: &Expr, types: &Types) -> Expr {
+pub(super) fn opposite(e: &Expr, types: &Types) -> Expr {
     let e = bare(e);
     match e {
         Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => return bare(&u.expr).clone(),

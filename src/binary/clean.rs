@@ -21,6 +21,7 @@ mod loops;
 mod names;
 mod options;
 mod own;
+mod polish;
 pub mod pass;
 mod prepare;
 mod read;

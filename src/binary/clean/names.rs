@@ -494,7 +494,7 @@ impl<'a> Visit<'a> for Paths {
     }
 }
 
-fn paths(s: &Stmt) -> Vec<String> {
+pub(super) fn paths(s: &Stmt) -> Vec<String> {
     let mut paths = Paths(Vec::new());
     paths.visit_stmt(s);
     paths.0

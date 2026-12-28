@@ -4,7 +4,7 @@
 use super::closed::Closed;
 use super::{
     Binding, Clean, Export, absent, context, declared, emit, flags, floats, flow, handles, hoist,
-    idioms, kinds, loops, options, own, states, surface, tidy, total, tree,
+    idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -200,6 +200,8 @@ pub(super) fn group(
     let groups = tidy::groups(&mut good, &emit.groups());
     good.values_mut().for_each(|f| closed.name(&mut f.block));
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
+    polish::settle(&mut good, &symbols);
+    peek("polish", &good);
     let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
     let emit = emit::Emit {
         placed: placed.as_ref(),
