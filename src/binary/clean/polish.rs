@@ -6,7 +6,7 @@
 //! conversion to the type a value already has, and a loop that counts the
 //! elements that pass a test. Each is written here the short way.
 
-use super::flow::text;
+use super::flow::{names, text};
 use super::names::paths;
 use super::own::Owned;
 use super::surface::{bare, number, path_name};
@@ -357,7 +357,7 @@ fn more(e: &Expr, count: &str) -> Option<Option<Expr>> {
         Expr::Block(b) => only(&b.block)?,
         e => e,
     };
-    if text(&i.cond).contains(count) {
+    if names(&i.cond, count) {
         return None;
     }
     let cond = &*i.cond;
@@ -416,7 +416,7 @@ impl VisitMut for Counts {
                 continue;
             };
             let walk = &f.expr;
-            if text(&test).contains(&format!("* {}", item.ident)) || text(walk).contains(&count) {
+            if text(&test).contains(&format!("* {}", item.ident)) || names(walk, &count) {
                 continue;
             }
             let (name, item) = (&p.ident, &item.ident);
@@ -494,6 +494,7 @@ fn last(b: &mut Block) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::own::example;
     use super::*;
 
     #[test]
@@ -513,5 +514,55 @@ mod tests {
         let mut b: Block = syn::parse_str("{ if !a { false } else if b { true } else { c } }").unwrap();
         Picks(&BTreeMap::new()).visit_block_mut(&mut b);
         assert_eq!(text(&b), "{ a && (b || c) }");
+    }
+
+    #[test]
+    fn a_search_with_an_unused_counter_becomes_any() {
+        let mut b: Block = syn::parse_str(
+            "{ for (n, item) in (0u32..).zip(x.rows.iter()) { \
+             if item.used { return true; } } false }",
+        )
+        .unwrap();
+        Any.visit_block_mut(&mut b);
+        assert_eq!(text(&b), "{ x . rows . iter () . any (| item | item . used) }");
+    }
+
+    #[test]
+    fn a_search_that_uses_the_counter_keeps_it() {
+        let mut b: Block = syn::parse_str(
+            "{ for (n, item) in (0u32..).zip(x.rows.iter()) { \
+             if n > 1 && item.used { return true; } } false }",
+        )
+        .unwrap();
+        let before = text(&b);
+        Any.visit_block_mut(&mut b);
+        assert_eq!(text(&b), before);
+    }
+
+    #[test]
+    fn a_field_used_once_is_read_at_its_use() {
+        let mut b: Block = syn::parse_str("{ let item = x.item; x.other = 1; item == 2 }").unwrap();
+        Inline.visit_block_mut(&mut b);
+        assert_eq!(text(&b), "{ x . other = 1 ; x . item == 2 }");
+    }
+
+    #[test]
+    fn a_field_written_before_its_use_stays_in_a_local() {
+        let mut b: Block = syn::parse_str("{ let item = x.item; x.item = 1; item == 2 }").unwrap();
+        let before = text(&b);
+        Inline.visit_block_mut(&mut b);
+        assert_eq!(text(&b), before);
+    }
+
+    #[test]
+    fn two_equal_bodies_share_one_implementation() {
+        let x = example("fn x(item: u32) { let n = item + 1; let _ = n; }", &[]);
+        let rows = example("fn rows(value: u32) { let n = value + 1; let _ = n; }", &[]);
+        let before = text(&x.block);
+        let mut group = BTreeMap::from([(0, x), (1, rows)]);
+        let symbols = BTreeMap::from([("x".to_owned(), 0), ("rows".to_owned(), 1)]);
+        same(&mut group, &symbols);
+        assert_eq!(text(&group[&0].block), before);
+        assert_eq!(text(&group[&1].block), "{ x (value) }");
     }
 }

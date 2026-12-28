@@ -662,4 +662,22 @@ mod tests {
         let out = run("{ if 429u32 <= 421u32 { return 1; } else { return 2; } }");
         assert_eq!(out, "{ return 2 ; }");
     }
+
+    #[test]
+    fn two_half_stores_become_one_store() {
+        let out = run(
+            "{ x.item = x.item & 0xffff_ffff_0000_0000 | u64::from(low); \
+             x.item = x.item & 0xffff_ffff | u64::from(high) << 32; }",
+        );
+        assert_eq!(out, "{ x . item = u64 :: from (low) | u64 :: from (high) << 32 ; }");
+    }
+
+    #[test]
+    fn a_read_between_half_stores_keeps_them_separate() {
+        let source = "{ x.item = x.item & 0xffff_ffff_0000_0000 | u64::from(low); \
+                      x.other = x.item; \
+                      x.item = x.item & 0xffff_ffff | u64::from(high) << 32; }";
+        let before: Block = syn::parse_str(source).unwrap();
+        assert_eq!(run(source), text(&before));
+    }
 }

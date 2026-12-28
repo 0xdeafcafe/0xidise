@@ -720,3 +720,32 @@ pub(super) fn half(a: &syn::ExprAssign) -> Option<(&Expr, bool)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_half_store_needs_the_mask_for_its_shift() {
+        let cases = [
+            (
+                "{ x.item = x.item & 0xffff_ffff_0000_0000 | u64::from(low); }",
+                Some(("low", false)),
+            ),
+            (
+                "{ x.item = x.item & 0xffff_ffff | u64::from(high) << 32; }",
+                Some(("high", true)),
+            ),
+            ("{ x.item = x.item & 0xffff_ffff | u64::from(low); }", None),
+        ];
+        for (source, want) in cases {
+            let b: Block = syn::parse_str(source).unwrap();
+            let [Stmt::Expr(Expr::Assign(a), Some(_))] = &b.stmts[..] else {
+                panic!("expected one assignment in {source}");
+            };
+            let found = half(a).map(|(value, high)| (text(value), high));
+            let want = want.map(|(value, high)| (value.to_owned(), high));
+            assert_eq!(found, want, "{source}");
+        }
+    }
+}
