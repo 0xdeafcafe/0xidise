@@ -492,6 +492,7 @@ Door\t8\tclose\t0\t\t
             name: "local_1".into(),
             address: LOCALS,
             bytes: 4,
+            width: 4,
             uses: vec![Use {
                 offset: 0,
                 callee: 2,
@@ -527,6 +528,64 @@ Door\t8\tclose\t0\t\t
         drop(local);
         let why = std::panic::catch_unwind(|| replay::word(&latch)).unwrap_err();
         assert!(why.is::<replay::UnrecordedArgument>());
+    }
+
+    #[test]
+    fn replay_compares_a_byte_row_written_by_two_callees() {
+        let caller = format!(
+            "pub fn lifted_shape<E>(memory: &mut impl Memory<Error = E>) -> Result<u32, E> {{
+                let _ = lifted_stamp({LOCALS}u32, memory)?;
+                let _ = lifted_trim({LOCALS}u32, memory)?;
+                Ok(0u32)
+            }}"
+        );
+        let stamp = "pub fn lifted_stamp<E>(row: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(row.wrapping_add(5u32), 1u32, 7u32)?;
+            Ok(0u32)
+        }";
+        let trim = "pub fn lifted_trim<E>(row: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(row, 1u32, 9u32)?;
+            Ok(0u32)
+        }";
+        let uses = [(2, 6), (3, 1)].map(|(callee, bytes)| Use {
+            offset: 0,
+            callee,
+            input: "row".into(),
+            bytes,
+        });
+        let local = Local {
+            name: "local_1".into(),
+            address: LOCALS,
+            bytes: 6,
+            width: 1,
+            uses: uses.into(),
+        };
+        let sources = [
+            (1, "shape", caller),
+            (2, "stamp", stamp.into()),
+            (3, "trim", trim.into()),
+        ];
+        let out = export(
+            &Binding::default(),
+            &sources,
+            &[],
+            &[(1, vec![local])].into(),
+        );
+        assert!(out.refused.is_empty(), "{:?}", out.refused);
+        let clean = &out.functions.iter().find(|f| f.entry == 1).unwrap().source;
+        let clean = clean.replace(char::is_whitespace, "");
+        assert!(
+            clean.contains("[0u8;6]") && clean.matches("&mut").count() == 2,
+            "{clean}"
+        );
+        assert!(!clean.contains("observe_local"), "{clean}");
+        let typed = file(&out, "replay/src/shape.rs");
+        let lifted = file(&out, "replay/lifted/src/lib.rs");
+        syn::parse_file(typed).unwrap();
+        syn::parse_file(lifted).unwrap();
+        assert!(typed.contains("crate::observe_local("), "{typed}");
+        assert!(lifted.contains("memory.observe_local("), "{lifted}");
+        assert!(file(&out, "replay/src/main.rs").contains("self.local_results.get(at)"));
     }
 
     #[test]

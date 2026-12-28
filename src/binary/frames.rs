@@ -23,12 +23,13 @@
 //! bytes apart. The lower one counts from [ROUNDED]. That holds while no
 //! access from the entry stack pointer can meet it. Where one can, a rounded
 //! address stays unknown.
+pub(super) mod bounds;
 mod extent;
 
 use super::STACK;
 use super::lift::{INPUTS, RESULTS};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value};
-pub(super) use extent::{Reach, reaches};
+pub(super) use extent::{Reach, local_reaches, reaches};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bytes behind an input, by function and name of the input, as a table gives

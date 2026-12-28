@@ -115,6 +115,11 @@ fn started(f: &syn::ItemFn, locals: &[Local]) -> syn::ItemFn {
     let memory =
         |a: &syn::FnArg| matches!(a, syn::FnArg::Typed(t) if flow::text(&t.pat) == "memory");
     if f.sig.inputs.iter().any(memory) {
+        let observe = locals.iter().filter(|l| !l.uses.is_empty()).map(|l| {
+            let (at, bytes) = (l.address, l.bytes);
+            syn::parse_quote!(memory.observe_local(#at, #bytes);)
+        });
+        super::locals::on_return(&mut f.block, 0, observe.collect());
         let clear = locals.iter().map(|l| -> syn::Stmt {
             let (at, bytes) = (l.address, l.bytes.next_multiple_of(4));
             syn::parse_quote!(memory.clear(#at, #bytes);)
@@ -498,7 +503,7 @@ pub(super) fn group(
         });
         closed.note(&mut block);
         emit::instrument(id, &mut block);
-        emit.replay_locals(&mut block, &reference_arguments);
+        emit.replay_locals(id, &mut block, &reference_arguments);
         let uses: String = to
             .iter()
             .map(|to| format!("use crate::{0}::{0};\n", homes[to].1))
