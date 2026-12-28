@@ -31,17 +31,6 @@ impl Atomic {
     }
 }
 
-/// A jump through a table led somewhere the lifted code does not go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TargetError {
-    pub expected: u32,
-    pub actual: u32,
-}
-
-impl From<TargetError> for () {
-    fn from(_: TargetError) {}
-}
-
 /// The memory of the original program, for the functions that still work on
 /// it by address. An error stops the function at once.
 pub trait Memory {

@@ -908,7 +908,7 @@ Valve\topen\t0\t4\tu32\t\tt
         }";
         let caller =
             "pub fn caller<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
-            reset(ecx, memory)?;
+            let _ = reset(ecx, memory)?;
             Ok(0u32)
         }";
         let sources = [(1, ("reset", reset)), (2, ("caller", caller))].into();
@@ -934,7 +934,11 @@ Valve\topen\t0\t4\tu32\t\tt
             &mut export,
         )
         .unwrap();
-        assert!(export.refused[&2].contains("passes Valve"));
+        assert!(
+            export.refused[&2].contains("passes Valve"),
+            "{:?}",
+            export.refused
+        );
         assert_eq!(export.functions.len(), 1);
         assert_eq!(export.functions[0].signature, "fn reset(&mut self)");
         let source = export.functions[0].source.replace(char::is_whitespace, "");

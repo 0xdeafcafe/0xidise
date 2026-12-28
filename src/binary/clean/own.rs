@@ -1677,7 +1677,11 @@ impl<'a> Walk<'a> {
                             let declared = self.tables.inputs.get(&key);
                             // A raised input takes its owner in place of the declared object.
                             let declared_type = declared.filter(|_| !raised);
-                            let old = declared_type.or_else(|| self.next.inputs.get(&key)).cloned();
+                            let guessed = self.next.guessed.contains(&key);
+                            let inferred = self.next.inputs.get(&key);
+                            // A guessed frame row cannot dictate how a known object is passed.
+                            let inferred = inferred.filter(|_| !guessed || local == Some(true));
+                            let old = declared_type.or(inferred).cloned();
                             let old = old.as_ref();
                             let row = self.known.rows.contains(&key)
                                 || old.is_some_and(|ty| element(ty).is_some());
@@ -1713,7 +1717,6 @@ impl<'a> Walk<'a> {
                             // A disagreement can only update an inferred input.
                             // A local takes its type from its callees and can
                             // only replace another guess.
-                            let guessed = self.next.guessed.contains(&key);
                             if !other
                                 || declared.is_none()
                                     && (local.is_none() || local == Some(false) && guessed)
@@ -2512,16 +2515,15 @@ impl<'a> Walk<'a> {
             Expr::Call(c) if path_name(&c.func).as_deref() == Some("Ok") => c.args[0].clone(),
             e => e.clone(),
         };
-        let mut parts: Vec<Expr> = match bare(&value) {
+        let parts: Vec<Expr> = match bare(&value) {
             Expr::Tuple(t) => t.elems.iter().cloned().collect(),
             e => vec![e.clone()],
         };
-        let outs: Vec<_> = parts
-            .split_off(1)
-            .into_iter()
-            .map(|e| self.expr(e))
-            .collect();
-        let first = parts.pop().unwrap();
+        let mut parts = parts.into_iter();
+        let Some(first) = parts.next() else {
+            return parse_quote!(());
+        };
+        let outs: Vec<_> = parts.map(|e| self.expr(e)).collect();
         let sum = self.linear(&first);
         let mut pointer = None;
         let void = self.tables.closed.is_void(self.id);
@@ -3820,7 +3822,7 @@ Door\t12\tclose\t0\t
         let caller = out[0].as_ref().unwrap();
         let start = "{letmutlocal_1=Door::cleared();local_1.state=7u32;fill(&mutlocal_1);";
         assert!(caller.starts_with(start), "{caller}");
-        assert!(caller.contains("letv=local_1.state;"), "{caller}");
+        assert!(caller.ends_with("local_1.state}"), "{caller}");
         let fill = out[1].as_ref().unwrap();
         assert!(fill.contains("x.state=1u32;"), "{fill}");
     }
@@ -3831,7 +3833,7 @@ Door\t12\tclose\t0\t
         let caller = out[0].as_ref().unwrap();
         let start = "{letmutlocal_1=[0u32;2];local_1[1]=7u32;fill(&mutlocal_1);";
         assert!(caller.starts_with(start), "{caller}");
-        assert!(caller.contains("letv=local_1[1];"), "{caller}");
+        assert!(caller.ends_with("local_1[1]}"), "{caller}");
         let fill = out[1].as_ref().unwrap();
         assert!(fill.contains("x[1]=1u32;"), "{fill}");
     }

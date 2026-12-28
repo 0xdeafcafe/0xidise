@@ -703,14 +703,6 @@ pub trait Layout: Sized {
     fn random(r: &mut Rng) -> Self;
     fn store(&self, m: &mut Mem, at: u32);
 }
-macro_rules! words {
-    ($($t:ty)*) => { $(impl Layout for $t {
-        const SIZE: u32 = size_of::<$t>() as u32;
-        fn random(r: &mut Rng) -> Self { r.leaf(); r.word() as $t }
-        fn store(&self, m: &mut Mem, at: u32) { m.leaves.push((at, Self::SIZE)); m.put(at, Self::SIZE, *self as u32) }
-    })* };
-}
-words!(u8 i8 u16 i16 u32 i32);
 impl Layout for u64 {
     const SIZE: u32 = 8;
     fn random(r: &mut Rng) -> Self { u64::from(u32::random(r)) | u64::from(u32::random(r)) << 32 }

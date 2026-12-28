@@ -571,9 +571,10 @@ Door\to20\t20\t4\tu32\t\tt
         let names = Names::new(&b.unnamed, &uses, [text.as_str()].into_iter(), taken);
         assert_eq!(
             names.settle("oxf0x oxf1x oxf2x oxf3x oxf4x"),
-            "force unknown_1 locks state_2 unknown_2"
+            "force unknown_1 locks unknown_2 unknown_3"
         );
         assert!(names.is_unknown("oxf1x") && !names.is_unknown("oxf0x"));
+        assert!(names.is_unknown("oxf3x"));
         // In a longer name the number is no offset either.
         assert_eq!(names.settle("at_oxf4x + 0xf4"), "at_unnamed_5 + 0xf4");
     }

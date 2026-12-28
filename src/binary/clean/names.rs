@@ -71,7 +71,7 @@ fn element(name: &str) -> String {
         .filter(|stem| {
             !stem.is_empty()
                 && ![
-                    "ss", "us", "is", "ies", "ves", "ches", "shes", "xes", "zzes", "oes",
+                    "ss", "us", "is", "ies", "ves", "ches", "shes", "sses", "xes", "zzes", "oes",
                 ]
                 .iter()
                 .any(|&end| name.ends_with(end))

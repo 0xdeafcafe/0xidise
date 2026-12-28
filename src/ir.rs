@@ -43,6 +43,7 @@ include!("ir/machine.rs");
 /// Include after [MEMORY_SOURCE] for functions that use [Machine].
 pub const MACHINE_SOURCE: &str = include_str!("ir/machine.rs");
 mod memory;
+mod memory_errors;
 mod naming;
 mod project;
 pub(crate) use project::World;
@@ -75,7 +76,8 @@ pub(crate) use components::components;
 pub use islands::Island;
 pub use link::{HostBoundary, HostTarget, LinkedGraph, Linker};
 pub(crate) use link::{ResultBodies, ResultGroup, reserved_arity, state_arity};
-pub use memory::{Atomic, FrameError, Memory, TargetError, WideMemory};
+pub use memory::{Atomic, Memory, WideMemory};
+pub use memory_errors::{FrameError, TargetError};
 pub use stack::StackLayout;
 pub(crate) use stack::{Frame, guard_returns, return_paths};
 pub(crate) use validate::infer;
@@ -137,7 +139,11 @@ pub const HOST_SOURCE: &str = include_str!("ir/host.rs");
 
 /// Include this once in a standalone module containing writers or calls.
 /// A caller linked to Oxidise can instead import [Memory].
-pub const MEMORY_SOURCE: &str = include_str!("ir/memory.rs");
+pub const MEMORY_SOURCE: &str = concat!(
+    include_str!("ir/memory_errors.rs"),
+    "\n",
+    include_str!("ir/memory.rs"),
+);
 
 /// Include once for standalone [RustFunction]s that use [Float32].
 /// Linked graphs and workspaces include the helper automatically.

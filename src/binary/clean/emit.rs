@@ -903,6 +903,16 @@ impl Emit<'_> {
     ) -> String {
         let kept = |ty: &str| !refused.contains_key(ty);
         let mut out = String::from(HARNESS);
+        for ty in ["u8", "i8", "u16", "i16", "u32", "i32"] {
+            _ = writeln!(
+                out,
+                "impl Layout for {ty} {{
+    const SIZE: u32 = size_of::<{ty}>() as u32;
+    fn random(r: &mut Rng) -> Self {{ r.leaf(); r.word() as {ty} }}
+    fn store(&self, m: &mut Mem, at: u32) {{ m.leaves.push((at, Self::SIZE)); m.put(at, Self::SIZE, *self as u32) }}
+}}"
+            );
+        }
         out.push_str("\nmod virtual_arguments {\n");
         out.push_str(include_str!("replay/virtual_arguments.rs"));
         out.push_str("}\n");
@@ -2051,17 +2061,9 @@ pub trait Memory {
     fn observe_local(&mut self, _at: u32, _bytes: u32) {}
 }
 
-/// A jump through a table led somewhere the lifted code does not go.
-pub struct TargetError {
-    pub expected: u32,
-    pub actual: u32,
-}
-
-impl From<TargetError> for () {
-    fn from(_: TargetError) {}
-}
-
 "#,
+    include_str!("../../ir/memory_errors.rs"),
+    "\n",
     include_str!("replay/limits.rs"),
     "\n",
     include_str!("../../ir/float32.rs"),
@@ -2270,7 +2272,7 @@ Door\t16\tlamp\t0\tLamp
         let complete = emit.replay(&names, &raw, &functions, &BTreeMap::new());
         assert!(complete.contains("rack: Rack"));
         assert!(complete.contains("w.latch.lend(r, &w.rack)"));
-        assert!(complete.contains("local.lend(r, &w.rack)"));
+        assert!(complete.contains("object_0.lend(r, &w.rack)"));
 
         let mut owners = emit.owners(false);
         owners.push("Rack", "pub struct Rack { rows: [u32; }");

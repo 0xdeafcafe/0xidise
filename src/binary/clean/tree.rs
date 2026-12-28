@@ -1436,7 +1436,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sse_arithmetic_can_call_its_helper_from_another_file() {
+    fn sse_arithmetic_keeps_its_operators_with_their_type() {
         let tree = Tree::default();
         let closed = Closed::default();
         let mut group = [(1, example("fn weigh() {}", &[]))].into();
@@ -1454,7 +1454,11 @@ mod tests {
         owners.push("SseFloat", super::super::floats::DECLARED);
         let files: BTreeMap<_, _> = placed
             .files(
-                &mut [(1, "pub fn weigh() {}".into())].into(),
+                &mut [(
+                    1,
+                    "pub fn weigh(x: f32) -> f32 { (SseFloat(x) * SseFloat(2.0)).0 }".into(),
+                )]
+                .into(),
                 &mut owners,
                 &mut BTreeMap::new(),
                 &mut BTreeMap::new(),
@@ -1465,9 +1469,13 @@ mod tests {
             .collect();
         let scales = files["src/scales.rs"].replace(char::is_whitespace, "");
         assert!(scales.contains("usecrate::owners::{SseFloat};"), "{scales}");
-        assert!(scales.contains("sse!(Addadd+"), "{scales}");
         let owners = files["src/owners.rs"].replace(char::is_whitespace, "");
-        assert!(owners.contains("pub(crate)fnresult("), "{owners}");
+        for op in ["Add", "Sub", "Mul", "Div"] {
+            assert!(
+                owners.contains(&format!("implstd::ops::{op}forSseFloat")),
+                "{owners}"
+            );
+        }
     }
 
     #[test]

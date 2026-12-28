@@ -22,8 +22,7 @@ pub(super) const DECLARED: &str = r#"
 pub struct SseFloat(pub f32);
 
 impl SseFloat {
-    // The operator impls can be expanded in another module.
-    pub(crate) fn result(value: f32, a: f32, b: f32) -> Self {
+    fn result(value: f32, a: f32, b: f32) -> Self {
         let quiet = |nan: f32| f32::from_bits(nan.to_bits() | 0x40_0000);
         Self(match (value.is_nan(), a.is_nan(), b.is_nan()) {
             (false, ..) => value,
@@ -34,29 +33,37 @@ impl SseFloat {
     }
 }
 
-macro_rules! sse {
-    ($($trait:ident $name:ident $op:tt),*) => {$(
-        impl std::ops::$trait for SseFloat {
-            type Output = Self;
-            fn $name(self, other: Self) -> Self {
-                Self::result(self.0 $op other.0, self.0, other.0)
-            }
-        }
-        impl std::ops::$trait<f32> for SseFloat {
-            type Output = Self;
-            fn $name(self, other: f32) -> Self {
-                self $op Self(other)
-            }
-        }
-        impl std::ops::$trait<SseFloat> for f32 {
-            type Output = SseFloat;
-            fn $name(self, other: SseFloat) -> SseFloat {
-                SseFloat(self) $op other
-            }
-        }
-    )*};
+impl std::ops::Add for SseFloat {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self::result(self.0 + other.0, self.0, other.0)
+    }
 }
-sse!(Add add +, Sub sub -, Mul mul *, Div div /);
+
+impl std::ops::Sub for SseFloat {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self::result(self.0 - other.0, self.0, other.0)
+    }
+}
+
+impl std::ops::Mul for SseFloat {
+    type Output = Self;
+
+    fn mul(self, other: Self) -> Self {
+        Self::result(self.0 * other.0, self.0, other.0)
+    }
+}
+
+impl std::ops::Div for SseFloat {
+    type Output = Self;
+
+    fn div(self, other: Self) -> Self {
+        Self::result(self.0 / other.0, self.0, other.0)
+    }
+}
 
 "#;
 
@@ -152,10 +159,11 @@ impl Walk<'_> {
             Expr::Group(g) => self.tree(&mut g.expr),
             Expr::Binary(b) if arithmetic(&b.op) => {
                 self.count += 1;
-                let left = self.tree(&mut b.left);
-                if !self.tree(&mut b.right) && !left {
-                    let (a, ty) = (&b.left, quote::format_ident!("{TYPE}"));
-                    b.left = Box::new(parse_quote!(#ty(#a)));
+                for operand in [&mut b.left, &mut b.right] {
+                    if !self.tree(operand) {
+                        let ty = quote::format_ident!("{TYPE}");
+                        **operand = parse_quote!(#ty(#operand));
+                    }
                 }
                 true
             }
@@ -370,8 +378,11 @@ mod tests {
         let (out, count) = settled(
             "fn f(node: &mut Node, x: f32, y: f32) { let d = (x - node.at[0]) * y; node.depth = 0.0 - d; }",
         );
-        assert!(out.contains("letd=(SseFloat(x)-node.at[0])*y;"), "{out}");
-        assert!(out.contains("node.depth=(0.0-d).0;"), "{out}");
+        assert!(
+            out.contains("letd=(SseFloat(x)-SseFloat(node.at[0]))*SseFloat(y);"),
+            "{out}"
+        );
+        assert!(out.contains("node.depth=(SseFloat(0.0)-d).0;"), "{out}");
         assert_eq!(count, 3);
     }
 
@@ -404,11 +415,11 @@ mod tests {
         settle(&mut group, &symbols, &BTreeSet::new());
         let out = |id| super::super::flow::text(&group[&id].block).replace(' ', "");
         assert!(
-            out(1).contains("node.depth=(SseFloat(d)+1.0).0;"),
+            out(1).contains("node.depth=(SseFloat(d)+SseFloat(1.0)).0;"),
             "{}",
             out(1)
         );
-        assert!(out(2).contains("(SseFloat(w)*w).0"), "{}", out(2));
+        assert!(out(2).contains("(SseFloat(w)*SseFloat(w)).0"), "{}", out(2));
         // A sum of words is none.
         let (out, count) = settled("fn f(node: &mut Node) { let w = g(); node.depth = h(w + w); }");
         assert_eq!((out.contains("SseFloat"), count), (false, 0), "{out}");

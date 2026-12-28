@@ -919,6 +919,35 @@ pub fn split(export: &mut Export, binding: &Binding) -> Result<(), String> {
 }
 
 #[cfg(test)]
+pub(super) fn check_workspace<'a>(
+    fixture: &str,
+    files: impl IntoIterator<Item = (&'a String, &'a String)>,
+) {
+    let name = format!("oxidise-{fixture}-{}", std::process::id());
+    let root = std::env::temp_dir().join(name);
+    let mut sources = BTreeSet::new();
+    for (path, source) in files {
+        let file = std::path::PathBuf::from(path);
+        let path = root.join(&file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, source).unwrap();
+        if path.extension().is_some_and(|e| e == "rs") {
+            sources.insert(file);
+        }
+    }
+    layout::format_sources(&root, sources).unwrap();
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(["check", "--offline", "--quiet", "--workspace"])
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{errors}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1168,39 +1197,6 @@ pub struct Yard<'a> { pub barn: &'a mut Barn, pub hen: &'a Hen, }
 
     #[test]
     fn every_crate_compiles() {
-        let made = example();
-        let name = format!("oxidise-crates-{}", std::process::id());
-        let root = std::env::temp_dir().join(name);
-        let mut sources = Vec::new();
-        for (path, source) in &made.files {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, source).unwrap();
-            if path.extension().is_some_and(|e| e == "rs") {
-                // As the command does it.
-                let status = std::process::Command::new("rustfmt")
-                    .args(["--edition", "2024"])
-                    .arg(&path)
-                    .status()
-                    .unwrap();
-                assert!(status.success(), "{}", path.display());
-                sources.push(path);
-            }
-        }
-        for path in sources {
-            let text = std::fs::read_to_string(&path).unwrap();
-            std::fs::write(&path, layout::space(&text)).unwrap();
-        }
-        for krate in &made.crates {
-            let out = std::process::Command::new(env!("CARGO"))
-                .args(["check", "--offline", "--quiet", "-p", krate])
-                .env("CARGO_TARGET_DIR", root.join("target"))
-                .current_dir(&root)
-                .output()
-                .unwrap();
-            let errors = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success(), "{krate}: {errors}");
-        }
-        std::fs::remove_dir_all(root).unwrap();
+        check_workspace("crates", &example().files);
     }
 }

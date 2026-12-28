@@ -5,14 +5,56 @@
 //! it into one or drops it in the formatted text.
 
 use super::flow::{names, text};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 use syn::visit_mut::{self, VisitMut};
 use syn::{Block, Expr, ItemFn, Pat, Stmt, parse_quote};
 
-const NOTE: &str = "__gap!(";
+const NOTE: &str = "let _ = \"__gap:";
 /// A function with fewer lines has no empty ones.
 const SHORT: usize = 6;
+
+/// Format the written sources, given their paths relative to the export.
+pub fn format_sources(root: &Path, sources: BTreeSet<PathBuf>) -> Result<(), String> {
+    let mut crates = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    for path in sources {
+        let krate = if let Ok(path) = path.strip_prefix("crates")
+            && let Some(name) = path.components().next()
+        {
+            Path::new("crates").join(name.as_os_str())
+        } else if path.starts_with("replay") {
+            PathBuf::from("replay")
+        } else {
+            PathBuf::new()
+        };
+        let file = path.strip_prefix(&krate).unwrap().to_owned();
+        crates.entry(krate).or_default().push(file);
+    }
+
+    for (krate, files) in crates {
+        let dir = root.join(krate);
+        let status = std::process::Command::new("rustfmt")
+            .args(["--edition", "2024", "--config", "skip_children=true"])
+            .args(&files)
+            .current_dir(&dir)
+            .status()
+            .map_err(|e| format!("rustfmt: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "rustfmt could not read the generated files in {}",
+                dir.display()
+            ));
+        }
+        for file in files {
+            let path = dir.join(file);
+            let error = |e| format!("{}: {e}", path.display());
+            let text = std::fs::read_to_string(&path).map_err(error)?;
+            std::fs::write(&path, space(&text)).map_err(error)?;
+        }
+    }
+    Ok(())
+}
 
 fn block_like(s: &Stmt) -> bool {
     let Stmt::Expr(e, _) = s else { return false };
@@ -102,8 +144,8 @@ impl VisitMut for Mark {
                     why.push('F');
                 }
                 if !why.is_empty() {
-                    let why = quote::format_ident!("{why}");
-                    b.stmts.push(parse_quote!(__gap!(#why);));
+                    let why = format!("__gap:{why}");
+                    b.stmts.push(parse_quote!(let _ = #why;));
                 }
             }
             b.stmts.push(s.clone());
@@ -284,27 +326,26 @@ mod tests {
             "fn f(n: u32) -> u32 { if n == 0 { return 1; } let a = g(n); let b = g(a); h(a, b); if a < b { h(b, a); h(a, a); } let c = g(b); c }",
         );
         assert_eq!(marked.matches("__gap").count(), 5, "{marked}");
-        let formatted = "\
-fn f(n: u32) -> u32 {
+        let formatted = r#"fn f(n: u32) -> u32 {
     if n == 0 {
         return 1;
     }
-    __gap!(AB);
+    let _ = "__gap:AB";
     let a = g(n);
     let b = g(a);
-    __gap!(A);
+    let _ = "__gap:A";
     h(a, b);
-    __gap!(C);
+    let _ = "__gap:C";
     if a < b {
         h(b, a);
         h(a, a);
     }
-    __gap!(B);
+    let _ = "__gap:B";
     let c = g(b);
-    __gap!(F);
+    let _ = "__gap:F";
     c
 }
-";
+"#;
         let want = "\
 fn f(n: u32) -> u32 {
     if n == 0 {
@@ -337,7 +378,8 @@ fn f(n: u32) -> u32 {
 
     #[test]
     fn a_short_function_or_test_has_none() {
-        let formatted = "fn f() {\n    if a {\n        b();\n    }\n    __gap!(AB);\n    c()\n}\n";
+        let formatted =
+            "fn f() {\n    if a {\n        b();\n    }\n    let _ = \"__gap:AB\";\n    c()\n}\n";
         assert!(!space(formatted).contains("\n\n"));
     }
 }

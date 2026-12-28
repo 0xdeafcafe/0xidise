@@ -23,6 +23,7 @@ const PRIMITIVES: [&str; 8] = ["bool", "u8", "i8", "u16", "i16", "u32", "i32", "
 
 const DECLARED: &str = concat!(
     include_str!("guest.rs.txt"),
+    include_str!("../../ir/memory_errors.rs"),
     include_str!("../../ir/float32.rs"),
     "\n",
     include_str!("../../ir/division.rs"),
@@ -949,6 +950,7 @@ Hen\tage\t0\t4\tu32\t\tt
     /// A finished file with one clean method, and lifted functions to add.
     fn written() -> Export {
         let mut binding = binding();
+        binding.all = true;
         (binding.inputs).insert((4, "ecx".into()), "Barn".into());
         (binding.inputs).insert((3, "arg_1".into()), "Hen".into());
         let table = Table::from_tsv(SYMBOLS).unwrap();
@@ -959,8 +961,24 @@ Hen\tage\t0\t4\tu32\t\tt
         };
         let bodies = [
             (1, "pub fn sub_1(ecx: u32) -> u32 { sub_1(ecx) }"),
-            (3, "pub fn sub_3(arg_1: u32, memory: &mut dyn Memory<Error = ()>) -> Result<u32, ()> { Ok(Float32::add(memory.read(arg_1, 4)?, 1u32)) }"),
-            (4, "pub fn sub_4(ecx: u32, memory: &mut dyn Memory<Error = ()>) -> Result<u32, ()> { memory.write(ecx, 4, 0u32)?; Ok(0u32) }"),
+            (
+                3,
+                "pub fn sub_3(arg_1: u32, memory: &mut dyn Memory<Error = ()>) -> Result<u32, ()> {
+                if arg_1 < 4 { return Err(FrameError { expected: 4, actual: arg_1 }.into()); }
+                Ok(Float32::add(memory.read(arg_1, 4)?, 1u32))
+            }",
+            ),
+            (
+                4,
+                "pub fn sub_4(ecx: u32, memory: &mut dyn Memory<Error = ()>) -> Result<u32, ()> {
+                let expected = 8;
+                if ecx < expected { return Err(FrameError { expected, actual: ecx }.into()); }
+                if ecx > expected { return Err(TargetError { expected, actual: ecx }.into()); }
+                let word = DivideError::unsigned(0, ecx, expected)? as u32;
+                memory.write(ecx, 4, word)?;
+                Ok(0u32)
+            }",
+            ),
         ]
         .map(|(id, source)| (id, lifted(source)));
         let names = [(1, "open"), (3, "sweep"), (4, "x"), (9, "gone")];
@@ -987,7 +1005,10 @@ Hen\tage\t0\t4\tu32\t\tt
         };
         let barn = file("src/farm/barn.rs");
         assert_eq!(barn.matches("implBarn{").count(), 1, "{barn}");
-        assert!(barn.contains("usecrate::guest_memory::{Memory};"), "{barn}");
+        assert!(
+            barn.contains("usecrate::guest_memory::{DivideError,FrameError,Memory,TargetError};"),
+            "{barn}"
+        );
         assert!(barn.contains("pubfncount(&self)->u32{self.hens}"), "{barn}");
         assert!(
             barn.contains("pubfnclose(&mutself,memory:&mutdynMemory)"),
@@ -1001,7 +1022,7 @@ Hen\tage\t0\t4\tu32\t\tt
         );
         assert!(yard.contains("pubfnsweep(hen:&Hen,memory:"), "{yard}");
         assert!(
-            yard.contains("usecrate::guest_memory::{Float32,Memory};"),
+            yard.contains("usecrate::guest_memory::{Float32,FrameError,Memory};"),
             "{yard}"
         );
         // Nothing clean uses this type, so it is declared for the signature.
@@ -1145,6 +1166,38 @@ Hen\tage\t0\t4\tu32\t\tt
         }
         assert_eq!(export.functions.len(), 4);
         assert!(export.lifted.iter().all(|f| !f.file.is_empty()));
+    }
+
+    #[test]
+    fn the_whole_workspace_compiles_without_generated_macros() {
+        let mut export = written();
+        let barn = export
+            .extra
+            .iter_mut()
+            .find(|(path, _)| path == "src/farm/barn.rs")
+            .unwrap();
+        barn.1.insert_str(0, "use crate::arithmetic::SseFloat;\n");
+        barn.1.push_str("impl Barn { pub fn blend(&self, x: f32, y: f32) -> f32 { (SseFloat(x) + SseFloat(y)).0 } }\n");
+        export.extra.push((
+            "src/arithmetic.rs".into(),
+            super::super::floats::DECLARED.into(),
+        ));
+        crates::split(&mut export, &binding()).unwrap();
+
+        for (path, source) in export
+            .extra
+            .iter()
+            .filter(|(path, _)| path.ends_with(".rs"))
+        {
+            let source = close(source);
+            for entry in ["macro_rules", "__gap!(", "sse!(", "words!("] {
+                assert!(!source.contains(entry), "{path} contains {entry}");
+            }
+        }
+        crates::check_workspace(
+            "whole",
+            export.extra.iter().map(|(path, source)| (path, source)),
+        );
     }
 
     #[test]

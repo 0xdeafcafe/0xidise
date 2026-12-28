@@ -1364,18 +1364,22 @@ fn write_clean_sources(
     all: bool,
     base: &str,
 ) -> Result<(), String> {
+    use oxidise::binary::clean::layout;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
 
     let write = write_clean_file;
     let mut modules = BTreeMap::<&str, Vec<&str>>::new();
+    let mut sources = BTreeSet::new();
     for f in &export.functions {
         if f.placed {
             continue;
         }
         let (module, _) = f.file.split_once('/').unwrap();
         modules.entry(module).or_default().push(&f.name);
-        let marked = oxidise::binary::clean::layout::mark(&f.source);
-        write(&out.join("src").join(&f.file), &marked)?;
+        let path = Path::new("src").join(&f.file);
+        write(&out.join(&path), &layout::mark(&f.source))?;
+        sources.insert(path);
         if let Some(adapter) = &f.adapter {
             write(&out.join(format!("binds/{:08x}.rs", f.entry)), adapter)?;
         }
@@ -1394,9 +1398,14 @@ fn write_clean_sources(
         let file = (path.strip_prefix("src/")).and_then(|p| p.strip_suffix(".rs"));
         let Some(file) = file else {
             write(&out.join(path), text)?;
+            // The lifted code is only there to be compared with.
+            if path.ends_with(".rs") && !path.contains("/lifted/") {
+                sources.insert(PathBuf::from(path));
+            }
             continue;
         };
-        write(&out.join(path), &oxidise::binary::clean::layout::mark(text))?;
+        write(&out.join(path), &layout::mark(text))?;
+        sources.insert(PathBuf::from(path));
         let parts: Vec<&str> = file.split('/').collect();
         for (n, name) in parts.iter().enumerate() {
             match n {
@@ -1413,10 +1422,13 @@ fn write_clean_sources(
     }
     for (module, names) in below {
         let list: String = names.iter().map(|n| format!("pub mod {n};\n")).collect();
-        write(&out.join(format!("src/{module}/mod.rs")), &list)?;
+        let path = PathBuf::from(format!("src/{module}/mod.rs"));
+        write(&out.join(&path), &list)?;
+        sources.insert(path);
     }
     if !crates {
         write(&out.join("src/lib.rs"), &lib)?;
+        sources.insert(PathBuf::from("src/lib.rs"));
     }
     for (module, mut names) in modules {
         names.sort_unstable();
@@ -1428,10 +1440,9 @@ fn write_clean_sources(
             .iter()
             .map(|n| format!("mod {n};\n"))
             .collect::<String>();
-        write(
-            &out.join(format!("src/{module}/mod.rs")),
-            &format!("{text}\n{uses}"),
-        )?;
+        let path = PathBuf::from(format!("src/{module}/mod.rs"));
+        write(&out.join(&path), &format!("{text}\n{uses}"))?;
+        sources.insert(path);
     }
     if !crates {
         write(
@@ -1456,42 +1467,5 @@ fn write_clean_sources(
         &out.join("idioms.tsv"),
         &format!("entry\tidiom\tproof\n{}", idioms.collect::<String>()),
     )?;
-    // The lifted code is only there to be compared with.
-    let extra = export.extra.iter().map(|(path, _)| path);
-    let extra = extra.filter(|p| p.ends_with(".rs") && !p.contains("/lifted/"));
-    let sources = export
-        .functions
-        .iter()
-        .map(|f| out.join(base).join(&f.file))
-        .chain(extra.map(|p| out.join(p)))
-        .collect::<BTreeSet<_>>();
-    if sources.is_empty() {
-        // Without a file rustfmt waits for one on its input.
-        return Ok(());
-    }
-    let rustfmt = |files: &[&std::path::PathBuf]| {
-        let mut command = std::process::Command::new("rustfmt");
-        let status = command.args(["--edition", "2024"]).args(files).status();
-        status.map(|s| s.success()).map_err(|e| format!("rustfmt: {e}"))
-    };
-    let files: Vec<_> = sources.iter().collect();
-    // The files are large with every function in them.
-    for some in files.chunks(if all { 64 } else { files.len() }) {
-        if rustfmt(some)? {
-            continue;
-        }
-        let mut names = String::new();
-        for one in some.iter().filter(|_| all) {
-            if !rustfmt(&[*one])? {
-                names.push_str(&format!(" {}", one.display()));
-            }
-        }
-        return Err(format!("rustfmt could not read the generated files{names}"));
-    }
-    for path in sources {
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        write(&path, &oxidise::binary::clean::layout::space(&text))?;
-    }
-    Ok(())
+    layout::format_sources(out, sources)
 }
