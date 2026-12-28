@@ -41,6 +41,7 @@ pub mod unnamed;
 mod virtuals;
 mod walk;
 pub mod whole;
+mod wide;
 mod words;
 use super::image::Image;
 use super::lift::INPUTS;
@@ -1520,11 +1521,27 @@ fn run(
             .map(|(id, result)| (id, result.rust()))
             .collect();
         results.extend(singles.keys().map(|&id| (id, Scalar::Float.rust())));
+        let edx_eax = batch
+            .extra_registers
+            .iter()
+            .filter(|(id, extra)| {
+                extra.as_slice() == ["edx"]
+                    && matches!(
+                        declared(id),
+                        None | Some(Some(Scalar::Integer {
+                            bits: 64,
+                            signed: false
+                        }))
+                    )
+            })
+            .map(|(&id, _)| id)
+            .collect();
         let around = group::Around {
             signatures: signatures.as_ref(),
             homes: &homes,
             program: names,
             results: &results,
+            edx_eax: &edx_eax,
             locals: &passed_locals,
             extra: &extra,
         };

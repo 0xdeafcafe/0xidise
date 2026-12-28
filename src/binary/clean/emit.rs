@@ -1359,8 +1359,17 @@ impl Emit<'_> {
                 });
                 continue;
             }
-            // Both list the inputs in the same order.
+            // Both list the inputs in the same order. A u64 consumes two words.
             let raw_name = lifted.next().unwrap();
+            if ty == "u64" {
+                let high = lifted.next().unwrap();
+                _ = writeln!(
+                    out,
+                    "let {raw_name}: u32 = r.word(); let {high}: u32 = r.word();"
+                );
+                args.push(format!("u64::from({raw_name}) | (u64::from({high}) << 32)"));
+                continue;
+            }
             if let Some(inner) = ty.strip_prefix('&') {
                 let inner = inner.trim_start_matches("mut ");
                 let by = if ty.starts_with("&mut") { "&mut " } else { "&" };
@@ -1470,6 +1479,9 @@ impl Emit<'_> {
                 )
             }
             Answer::Word if f.results[0] == "f32" => format!("{raw_first} == {first}.to_bits()"),
+            Answer::Word if f.results[0] == "u64" => {
+                format!("raw.0 == {first} as u32 && raw.1 == ({first} >> 32) as u32")
+            }
             // Callers read no more than this type of it.
             Answer::Word => format!("{raw_first} as {} == {first}", f.results[0]),
             Answer::Index {
@@ -1893,6 +1905,38 @@ Door\t16\tlamp\t0\tLamp
             let out = emit.replay(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
             syn::parse_file(&out).unwrap();
             assert!(out.contains("m.object(at);"), "{out}");
+        });
+    }
+
+    #[test]
+    fn replay_keeps_two_raw_words_for_a_wide_input_and_result() {
+        with(|emit| {
+            let raw = syn::parse_str(
+                "fn lifted_exchange(arg_1: u32, arg_2: u32, arg_3: u32) -> (u32, u32) {
+                    (arg_1, arg_2 ^ arg_3)
+                }",
+            )
+            .unwrap();
+            let mut f = super::super::own::example(
+                "fn exchange(serial: u64, tag: u32) { serial ^ (u64::from(tag) << 32) }",
+                &[],
+            );
+            f.answer = Answer::Word;
+            f.results = vec!["u64".into()];
+            assert_eq!(
+                emit.signature("exchange", &f),
+                "pub fn exchange(serial: u64, tag: u32) -> u64"
+            );
+            let mut out = String::new();
+            emit.case(&mut out, "exchange", 1, &raw, &f);
+            syn::parse_file(&out).unwrap();
+            for want in [
+                "lifted::lifted_exchange(raw_arg_1, raw_arg_2, raw_arg_3)",
+                "exchange::exchange(u64::from(raw_arg_1) | (u64::from(raw_arg_2) << 32), raw_arg_3)",
+                "raw.0 == own as u32 && raw.1 == (own >> 32) as u32",
+            ] {
+                assert!(out.contains(want), "{want} in {out}");
+            }
         });
     }
 

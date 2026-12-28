@@ -361,8 +361,8 @@ pub(super) struct Placement<'a> {
     direct: BTreeMap<u32, Foot>,
     /// The type that what is written speaks for, and why.
     narrow: BTreeMap<u32, (String, String)>,
-    /// Type of each input that is a field of a small struct now.
-    kinds: BTreeMap<String, String>,
+    /// Bundle type and the name and type of each field.
+    bundles: BTreeMap<String, Vec<(String, String)>>,
     constants: BTreeMap<String, String>,
 }
 
@@ -523,6 +523,15 @@ pub(super) fn settle<'a>(
     }
     let mut placed = BTreeMap::new();
     let mut paths = BTreeMap::new();
+    let mut layouts = BTreeMap::new();
+    let reserved: BTreeSet<_> = tree
+        .bundles
+        .iter()
+        .map(|b| b.name.as_str())
+        .chain(tree.views.iter().map(|v| v.name.as_str()))
+        .chain(tree.types.values().map(|(name, _)| name.as_str()))
+        .chain(places.values().map(|p| p.owner.as_str()))
+        .collect();
     for (&id, f) in group.iter() {
         let place = places[&id].clone();
         let written = |name: &str| {
@@ -580,12 +589,25 @@ pub(super) fn settle<'a>(
                 }
             }
         }
-        let mut bundles = tree.bundles.clone();
-        let has = |input: &str| f.inputs[f.owners..].iter().any(|(n, _)| n == input);
-        bundles.retain(|b| {
-            let free = !has(&b.input) && !hides(&f.block, b);
-            free && b.fields.iter().all(|(_, input)| has(input))
-        });
+        let bundles: Vec<_> = tree
+            .bundles
+            .iter()
+            .filter_map(|b| bind_bundle(f, b))
+            .map(|(mut b, fields)| {
+                if layouts.get(&b.name).is_some_and(|known| *known != fields) {
+                    // A bundle can still take separate words in another function.
+                    b.name = (2..)
+                        .map(|n| format!("{}{n}", b.name))
+                        .find(|name| {
+                            !reserved.contains(name.as_str())
+                                && layouts.get(name).is_none_or(|known| *known == fields)
+                        })
+                        .unwrap();
+                }
+                layouts.entry(b.name.clone()).or_insert(fields);
+                b
+            })
+            .collect();
         for b in &bundles {
             for (field, input) in &b.fields {
                 to.insert(input.clone(), format!("{}.{field}", b.input));
@@ -608,15 +630,6 @@ pub(super) fn settle<'a>(
         );
     }
     let counts: BTreeMap<u32, usize> = group.iter().map(|(&id, f)| (id, f.owners)).collect();
-    let mut kinds = BTreeMap::new();
-    for (id, f) in group.iter() {
-        for b in &placed[id].bundles {
-            for (_, input) in &b.fields {
-                let ty = f.inputs.iter().find(|(n, _)| n == input);
-                kinds.extend(ty.cloned());
-            }
-        }
-    }
     let types: BTreeMap<u32, Vec<String>> = (group.iter())
         .map(|(&id, f)| (id, f.inputs.iter().map(|(_, ty)| ty.clone()).collect()))
         .collect();
@@ -642,9 +655,40 @@ pub(super) fn settle<'a>(
         feet,
         direct,
         narrow,
-        kinds,
+        bundles: layouts,
         constants,
     }
+}
+
+/// Resolve the configured inputs to what the function now takes.
+fn bind_bundle(f: &Owned, bundle: &Bundle) -> Option<(Bundle, Vec<(String, String)>)> {
+    let inputs = &f.inputs[f.owners..];
+    let mut bound = Bundle {
+        fields: Vec::new(),
+        ..bundle.clone()
+    };
+    let mut fields = Vec::new();
+    for (field, parameter) in &bundle.fields {
+        let (name, ty) = inputs
+            .iter()
+            .find(|(name, _)| name == parameter)
+            .or_else(|| {
+                inputs.iter().find(|(name, _)| {
+                    f.wide_inputs
+                        .get(name)
+                        .is_some_and(|words| words.contains(parameter))
+                })
+            })?;
+        if f.wide_inputs.contains_key(name) && bound.fields.iter().any(|(_, input)| input == name) {
+            continue;
+        }
+        bound.fields.push((field.clone(), name.clone()));
+        fields.push((field.clone(), ty.clone()));
+    }
+    let replaced = f.wide_inputs.contains_key(&bundle.input)
+        && bound.fields.iter().any(|(_, input)| *input == bundle.input);
+    let free = !inputs.iter().any(|(name, _)| *name == bundle.input) && !hides(&f.block, &bound);
+    (replaced || free).then_some((bound, fields))
 }
 
 /// Whether a local of its name would hide a struct that is still needed. One
@@ -760,17 +804,13 @@ impl Placement<'_> {
             }
             out.push_str("}\n\n");
         }
-        for b in &self.tree.bundles {
-            if !self.placed.values().any(|p| p.bundles.contains(b)) {
-                continue;
-            }
+        for (name, fields) in &self.bundles {
             _ = writeln!(
                 out,
-                "#[derive(Clone, Copy, Debug)]\npub struct {} {{",
-                b.name
+                "#[derive(Clone, Copy, Debug)]\npub struct {name} {{"
             );
-            for (field, input) in &b.fields {
-                _ = writeln!(out, "pub {field}: {},", self.kinds[input]);
+            for (field, ty) in fields {
+                _ = writeln!(out, "pub {field}: {ty},");
             }
             out.push_str("}\n\n");
         }
@@ -1116,6 +1156,53 @@ mod tests {
         assert!(hides(
             "{ if a { let levels = 1; f(levels); } f(allowed_levels); }"
         ));
+    }
+
+    #[test]
+    fn either_old_word_can_select_the_wide_bundle_field() {
+        for word in ["serial_low", "serial_high"] {
+            let filter = Bundle {
+                name: "Filter".into(),
+                input: "serial".into(),
+                fields: vec![("item".into(), word.into()), ("tag".into(), "tag".into())],
+            };
+            let tree = Tree {
+                bundles: vec![filter],
+                ..Tree::default()
+            };
+            let mut wide = example(
+                "fn select(serial: u64, tag: u32) { use_it(serial, tag); }",
+                &[],
+            );
+            wide.wide_inputs
+                .insert("serial".into(), ["serial_low".into(), "serial_high".into()]);
+            let narrow = example(
+                &format!("fn mask({word}: u32, tag: u32) {{ mask_it({word}, tag); }}"),
+                &[],
+            );
+            let caller = example(
+                "fn caller(serial: u64, tag: u32) { select(serial, tag); }",
+                &[],
+            );
+            let mut group = [(1, wide), (2, narrow), (3, caller)].into();
+            let homes = [(1, "select"), (2, "mask"), (3, "caller")]
+                .map(|(id, name)| (id, ("pocket".into(), name.into())))
+                .into();
+            let symbols = [
+                ("select".into(), 1),
+                ("mask".into(), 2),
+                ("caller".into(), 3),
+            ]
+            .into();
+            let closed = Closed::default();
+            let placed = settle(&tree, &closed, &mut group, &symbols, &homes);
+            let body = |id| text(&group[&id].block).replace(' ', "");
+            assert_eq!(body(1), "{use_it(serial.item,serial.tag);}");
+            assert_eq!(body(3), "{select(Filter{item:serial,tag});}");
+            let declarations = placed.declare();
+            assert!(declarations.contains("pub struct Filter {\npub item: u64,"));
+            assert!(declarations.contains("pub struct Filter2 {\npub item: u32,"));
+        }
     }
 
     const ADD: &str = "fn add(tag_table: &TagTable, faces: &mut Faces, list: &mut List, kind: u32) { faces.model.select(kind); list.count = tag_table.size; }";

@@ -6,7 +6,7 @@ use super::locals::Local;
 use super::{
     Binding, Clean, Export, absent, callbacks, context, declared, emit, flags, floats, flow,
     handles, hoist, idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
-    unnamed, virtuals,
+    unnamed, virtuals, wide,
 };
 use crate::signatures::{Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +29,8 @@ pub(super) struct Around<'a> {
     pub program: &'a BTreeMap<u32, String>,
     /// The declared integers, and every function that returns a float.
     pub results: &'a BTreeMap<u32, String>,
+    /// Functions with exactly EAX and EDX as integer results.
+    pub edx_eax: &'a BTreeSet<u32>,
     /// What each function passes from its frame.
     pub locals: &'a BTreeMap<u32, Vec<Local>>,
     /// Functions that are only wanted if another one calls them.
@@ -364,6 +366,14 @@ pub(super) fn group(
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
     polish::settle(&mut good, &symbols);
     peek("polish", &good);
+    let mut spoken = spoken(binding, &tables, around, &raw, &good);
+    wide::settle(
+        &mut good,
+        &symbols,
+        &raw,
+        around.edx_eax,
+        &mut spoken.inputs,
+    );
     let found_by = handles.declare(&found)
         + &context::methods(&found, &handles, |owner, field| emit.element(owner, field));
     virtuals::retain_called(&mut tables.boxes, good.values_mut().map(|f| &mut f.block));
@@ -377,7 +387,6 @@ pub(super) fn group(
     let tree = Some(&tree).filter(|t| !t.is_empty());
     // The fields without a name get one from the finished code.
     let fields = {
-        let spoken = spoken(binding, &tables, around, &raw, &good);
         let uses = unnamed::uses(&good, &symbols, &spoken);
         let mut written: Vec<_> = good.values().map(|f| flow::text(&f.block)).collect();
         written.push(found_by.clone());
@@ -600,4 +609,71 @@ pub(super) fn group(
         *why = binding.unnamed.original(why);
     }
     Ok(export)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bound_getter_and_setter_keep_one_value_in_the_method_signatures() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource
+Pocket\tpocket\t8\ta\tb\tt
+";
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Pocket\tserial\t0\t8\tu64\t\tt
+";
+        let places = "entry\tfile\towner\tname
+00000001\tpocket\tPocket\tget_serial
+00000002\tpocket\tPocket\tset_serial
+";
+        let binding = Binding {
+            owners: crate::owners::Table::from_tsv(owners, fields).unwrap(),
+            inputs: [(1, "ecx"), (2, "ecx")]
+                .map(|(id, name)| ((id, name.into()), "Pocket".into()))
+                .into(),
+            tree: tree::Tree::from_tsv(places, "", "", "").unwrap(),
+            ..Binding::default()
+        };
+        let getter = "pub fn get_serial<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<(u32, u32), E> {
+            let low = memory.read(ecx, 4u32)?;
+            let high = memory.read(ecx.wrapping_add(4u32), 4u32)?;
+            Ok((low, high))
+        }";
+        let setter = "pub fn set_serial<E>(ecx: u32, arg_1: u32, arg_2: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(ecx, 4u32, arg_1)?;
+            memory.write(ecx.wrapping_add(4u32), 4u32, arg_2)?;
+            Ok(0u32)
+        }";
+        let sources = [(1, getter.into()), (2, setter.into())].into();
+        let homes = [
+            (1, ("pocket".into(), "get_serial".into())),
+            (2, ("pocket".into(), "set_serial".into())),
+        ]
+        .into();
+        let export = group(
+            &binding,
+            &Closed::default(),
+            &sources,
+            &Around {
+                signatures: None,
+                homes: &homes,
+                program: &BTreeMap::new(),
+                results: &BTreeMap::new(),
+                edx_eax: &[1].into(),
+                locals: &BTreeMap::new(),
+                extra: &BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        assert_eq!(export.functions[0].signature, "fn get_serial(&self) -> u64");
+        assert_eq!(
+            export.functions[1].signature,
+            "fn set_serial(&mut self, serial: u64)"
+        );
+        let source = export.functions[0].source.replace(char::is_whitespace, "");
+        assert!(source.contains("->u64{self.serial}"), "{source}");
+        assert!(source.contains("{self.serial=serial;}"), "{source}");
+    }
 }

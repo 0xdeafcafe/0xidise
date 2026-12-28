@@ -64,7 +64,10 @@ fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
         let kinds: Vec<&String> = f.inputs.iter().map(|(_, ty)| ty).collect();
         // A body of one line is as short as a call of it.
         if block.stmts.len() > 1 {
-            let key = format!("{kinds:?} {:?} {} {}", f.results, f.stops, text(&block));
+            let key = format!(
+                "{kinds:?} {:?} {} {} {} {}",
+                f.results, f.stops, f.context, f.owners, text(&block)
+            );
             bodies.entry(key).or_default().push(id);
         }
     }
@@ -77,7 +80,16 @@ fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) {
         let name = super::surface::ident(name);
         for id in &all[1..] {
             let f = group.get_mut(id).unwrap();
-            let args = f.inputs.iter().map(|(name, _)| super::surface::ident(name));
+            let context = f
+                .context
+                .then(|| super::surface::ident(super::context::NAME));
+            let own = if f.context { f.owners } else { 0 };
+            let args = f
+                .inputs
+                .iter()
+                .skip(own)
+                .map(|(name, _)| super::surface::ident(name));
+            let args = context.into_iter().chain(args);
             f.block = parse_quote!({ #name(#(#args),*) });
         }
     }
@@ -564,5 +576,26 @@ mod tests {
         same(&mut group, &symbols);
         assert_eq!(text(&group[&0].block), before);
         assert_eq!(text(&group[&1].block), "{ x (value) }");
+    }
+
+    #[test]
+    fn equal_bodies_pass_the_shared_context_in_place_of_owners() {
+        let body = "{ let n = amount + 1; context.log.count = n; }";
+        let mut f = example(
+            &format!("fn one(log: &mut Log, pocket: &Pocket, amount: u32) {body}"),
+            &[],
+        );
+        let mut g = example(
+            &format!("fn two(log: &mut Log, pocket: &Pocket, amount: u32) {body}"),
+            &[],
+        );
+        for f in [&mut f, &mut g] {
+            f.owners = 2;
+            f.context = true;
+        }
+        let mut group = [(1, f), (2, g)].into();
+        let symbols = [("one".into(), 1), ("two".into(), 2)].into();
+        same(&mut group, &symbols);
+        assert_eq!(text(&group[&2].block), "{ one (context , amount) }");
     }
 }
