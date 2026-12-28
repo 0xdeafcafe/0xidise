@@ -1726,6 +1726,9 @@ impl Builder {
         i: &Instruction,
         cx: &mut Context<'a>,
     ) -> Result<Option<(u32, &'a super::externals::Signature)>> {
+        if cx.slots.is_none_or(BTreeMap::is_empty) {
+            return Ok(None);
+        }
         let cell = match i.op0_kind() {
             OpKind::Register => {
                 match self.state.regs[index(i.op0_register())?] {
@@ -1763,7 +1766,7 @@ impl Builder {
         };
         let fixed = !section.writable && cx.image.is_some_and(|image| {
             image.imports().is_ok_and(|slots| {
-                !slots.range(cell.saturating_sub(3)..=cell.saturating_add(3)).any(|_| true)
+                slots.range(cell.saturating_sub(3)..=cell.saturating_add(3)).next().is_none()
             })
         });
         if !fixed {

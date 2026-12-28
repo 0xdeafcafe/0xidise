@@ -48,6 +48,7 @@ struct Uses {
 struct Scan<'a> {
     known: &'a BTreeMap<u32, Uses>,
     seen: Uses,
+    count_return: bool,
 }
 
 /// Slot in the lifter's register order holding the stack pointer.
@@ -176,6 +177,16 @@ impl Scan<'_> {
                 spills.clear();
             }
         }
+        if self.count_return {
+            let value = match &body.exit {
+                Exit::Return(value) | Exit::ReturnWithStack { value, .. } => Some(value),
+                Exit::ReturnMany { values, .. } => values.first(),
+                _ => None,
+            };
+            if let Some(Value::Slot(slot)) = value {
+                self.seen.used.extend(scope[*slot]);
+            }
+        }
         let start = scope.len();
         let mut visit = |child: &Block, p: &Plan, extra: usize, spills| {
             scope.resize(start + extra, None);
@@ -208,16 +219,16 @@ fn gather(bodies: &[(u32, Function, Plan)]) -> BTreeMap<u32, Uses> {
     let mut known = BTreeMap::new();
     // Bodies arrive callee first, so a direct callee is already known.
     for (id, f, plan) in bodies {
-        known.insert(*id, scan(f, plan, &known));
+        known.insert(*id, scan(f, plan, &known, false));
     }
     known
 }
 
-fn scan(f: &Function, plan: &Plan, known: &BTreeMap<u32, Uses>) -> Uses {
+fn scan(f: &Function, plan: &Plan, known: &BTreeMap<u32, Uses>, count_return: bool) -> Uses {
     let roots: Vec<_> = (0..f.inputs.len())
         .map(|i| DATA.contains(&i).then_some(Source::Register(i)))
         .collect();
-    let mut scan = Scan { known, seen: Uses::default() };
+    let mut scan = Scan { known, seen: Uses::default(), count_return };
     scan.block(&f.body, plan, &roots, BTreeMap::new());
     scan.seen.used.extend(&scan.seen.addresses);
     scan.seen
@@ -257,7 +268,7 @@ pub(crate) fn observed_inputs<'a>(
         let Ok(plan) = linker.register(id, body, Some(layout)) else {
             continue;
         };
-        let used = scan(body, &plan, &known);
+        let used = scan(body, &plan, &known, true);
         out.insert(id, used.evidence(None, plan.outputs.contains(&Type::F80)));
         known.insert(id, used);
     }

@@ -573,13 +573,25 @@ result = "i32"
 ```
 
 For `oxidise clean --owners DIR`, put the declarations in `DIR/externals.toml`.
-A fixed `slot` or an in-image `entry` becomes a method of the `Kernel` trait.
-Use `entry = 0x401040` for the address of a function in file-backed code.
-`library` and `symbol` are optional labels for an entry.
-The exporter skips that body and uses its declared `cdecl`, `stdcall` or
-`fastcall` convention at direct calls and tail jumps. The `Kernel` interface
-takes and returns `u32` words, including pointers. Replay records the calls
-and their argument words and gives both sides the same simulated results.
+Use `entry = 0x401040` in place of `slot` for a function in file-backed code.
+`library` and `symbol` are optional labels for an entry. Declare its effects
+on program memory with `effects = "none"` or `effects = "memory"`. The clean
+export refuses callers of entries with memory effects. With `effects = "none"`,
+any `ptr` argument requires `pointer_args = "opaque"`. Only use that setting
+for values such as handles that the callee never dereferences.
+
+A fixed `slot` or an entry without memory effects becomes a method of the
+`Kernel` trait. Direct calls, tail jumps and indirect transfers with a proven
+target use the declared ABI. Arguments and results are `u32` words, including
+pointers. Replay compares the call and its argument words and supplies the same
+simulated result on both sides.
+
+The exporter checks the declared stack cleanup against the image. When the
+body lifts, it also compares the observed stack arguments, ECX and EDX inputs,
+and result locations. The clean export writes `externals-check.tsv` with
+columns `entry`, `name`, `verdict` and `detail`. An `unverified` row means
+the body could not be checked beyond cleanup. Such an entry can still be used.
+The exporter refuses floating-point external signatures.
 
 | Option | What gets emitted |
 |---|---|

@@ -240,7 +240,8 @@ impl super::Binding {
             true => crate::binary::Externals::default(),
             false => crate::binary::Externals::from_toml(&externals)?,
         };
-        if declared.fixed().next().is_some() {
+        let callable = || declared.fixed().filter(|(_, sig)| !sig.uses_memory());
+        if callable().next().is_some() {
             // External calls are methods of one object that the caller supplies.
             let (owner, at) = (super::methods::IMPORTS_OWNER, super::methods::IMPORTS);
             let note = "externals.toml";
@@ -273,7 +274,7 @@ impl super::Binding {
         let mut methods = super::methods::from_tsv(&read("methods.tsv")?)?;
         let mut imports = BTreeMap::new();
         let mut external_entries = BTreeMap::new();
-        for (n, (address, sig)) in declared.fixed().enumerate() {
+        for (n, (address, sig)) in callable().enumerate() {
             let n = n as u32;
             let method = super::methods::Method {
                 owner: super::methods::IMPORTS_OWNER.into(),
