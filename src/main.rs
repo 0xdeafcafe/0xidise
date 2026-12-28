@@ -1025,7 +1025,7 @@ fn clean() -> Result<(), String> {
         let read = |p: &String| {
             let data = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
             if let Some(cache) = &cache
-                && flag != "--entries"
+                && matches!(flag, "--profile" | "--signatures" | "--names")
             {
                 cache.input(flag, data.as_bytes());
             }

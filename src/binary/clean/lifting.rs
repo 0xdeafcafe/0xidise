@@ -1,5 +1,5 @@
 //! Compute the state consumed by the clean export.
-use super::lift_cache::{State, SurveyLift};
+use super::lift_cache::{Dependencies, State, SurveyLift};
 use super::{Binding, closed, fixed, machine, singles, virtuals};
 use crate::binary::discover::Discovery;
 use crate::binary::image::Image;
@@ -165,11 +165,7 @@ fn near(d: &Discovery, id: u32, external: &BTreeSet<u32>) -> BTreeSet<u32> {
 }
 
 /// The wanted entries and every entry their code names, directly or not.
-fn reached(
-    d: &Discovery,
-    wanted: &BTreeSet<u32>,
-    external: &BTreeSet<u32>,
-) -> BTreeSet<u32> {
+fn reached(d: &Discovery, wanted: &BTreeSet<u32>, external: &BTreeSet<u32>) -> BTreeSet<u32> {
     let mut seen = BTreeSet::new();
     let mut work: Vec<_> = wanted.iter().copied().collect();
     while let Some(id) = work.pop() {
@@ -338,6 +334,7 @@ pub(super) fn run(
     // The functions that a place in a table can lead to. Which type the
     // object has shows only later.
     let mut through = BTreeSet::new();
+    let mut dependencies = Dependencies::default();
     let mut gather = |single: &virtuals::Direct| {
         let mut tree = BTreeSet::new();
         let mut work: Vec<_> = entries.iter().copied().collect();
@@ -345,11 +342,16 @@ pub(super) fn run(
             if let Some(f) = batch.functions.get(&id)
                 && tree.insert(id)
             {
-                regions::callees(&f.body, &batch.functions, &mut work);
-                // The rules below can turn a call in host form into a plain one.
-                if binding.is_some() {
-                    work.extend(regions::targets(&f.body));
-                }
+                let direct = dependencies.direct.entry(id).or_insert_with(|| {
+                    let mut callees = Vec::new();
+                    regions::callees(&f.body, &batch.functions, &mut callees);
+                    // The rules below can turn a call in host form into a plain one.
+                    if binding.is_some() {
+                        callees.extend(regions::targets(&f.body));
+                    }
+                    callees.into_iter().collect()
+                });
+                work.extend(direct.iter().copied());
                 if single.is_empty() {
                     continue;
                 }
@@ -358,6 +360,7 @@ pub(super) fn run(
                     let arguments = binding.map_or(0, |b| b.methods[key].arguments);
                     if places.contains(&(key.0, u64::from(arguments * 4))) {
                         through.insert(to);
+                        dependencies.virtuals.entry(id).or_default().insert(to);
                         work.push(to);
                     }
                 }
@@ -601,5 +604,6 @@ pub(super) fn run(
         plain,
         external,
         externals_check: externals_check.clone(),
+        dependencies,
     })
 }

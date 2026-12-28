@@ -852,7 +852,16 @@ pub fn plain(
     cache: Option<&LiftCache>,
 ) -> Result<String, String> {
     let mut state = lift_state(
-        bytes, entries, profile, signatures, names, binding, surveyed, cache, true, &mut None,
+        bytes,
+        entries,
+        profile,
+        signatures,
+        names,
+        binding,
+        surveyed,
+        cache,
+        true,
+        &mut None,
     )?;
     state
         .plain
@@ -873,13 +882,16 @@ fn lift_state(
     list_plain: bool,
     externals_check: &mut Option<String>,
 ) -> Result<lift_cache::State, String> {
-    let key = cache.map(|input| input.key(bytes, entries, binding, survey));
+    let key = cache.map(|input| input.key(bytes, binding, survey));
     let state = match cache
         .zip(key.as_deref())
-        .and_then(|(cache, key)| cache.load(key))
+        .and_then(|(cache, key)| cache.load(key, entries))
     {
-        Some(mut state) => {
+        Some((covered, mut state)) => {
             *externals_check = state.externals_check.take();
+            if !list_plain && entries != &covered {
+                state.restrict(entries);
+            }
             state
         }
         None => {
@@ -899,7 +911,7 @@ fn lift_state(
             }
             let state = lifted?;
             if let Some((cache, key)) = cache.zip(key.as_deref()) {
-                cache.save(key, &state);
+                cache.save(key, entries, &state);
             }
             state
         }
@@ -953,9 +965,10 @@ fn run(
         survey: surveyed,
         plain,
         external,
+        dependencies,
         ..
     } = state?;
-    drop(plain);
+    drop((plain, dependencies));
     let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
     let entries = &wanted;
     if let (Some(survey), Some(saved)) = (&mut survey, surveyed) {

@@ -1,5 +1,5 @@
 use super::{Binding, closed, lifting::Interface, singles::Singles};
-use crate::binary::calls::Batch;
+use crate::binary::{calls::Batch, regions};
 use crate::signatures::Contract;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,6 +27,65 @@ pub(super) struct State {
     pub survey: Option<SurveyLift>,
     pub external: BTreeSet<u32>,
     pub externals_check: Option<String>,
+    pub dependencies: Dependencies,
+}
+
+/// Call edges before frame recovery and method rewriting can erase them.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Dependencies {
+    pub direct: BTreeMap<u32, BTreeSet<u32>>,
+    pub virtuals: BTreeMap<u32, BTreeSet<u32>>,
+}
+
+impl State {
+    fn reachable(&self, entries: &BTreeSet<u32>, virtuals: bool) -> BTreeSet<u32> {
+        let mut reached = BTreeSet::new();
+        let mut work: Vec<_> = entries.iter().copied().collect();
+        while let Some(id) = work.pop() {
+            if !self.tree.contains(&id) || !reached.insert(id) {
+                continue;
+            }
+            let direct = self.dependencies.direct.get(&id);
+            let methods = self.dependencies.virtuals.get(&id);
+            work.extend(direct.into_iter().flatten().copied());
+            if virtuals {
+                work.extend(methods.into_iter().flatten().copied());
+            }
+            // Frame recovery can also expose a direct edge. Keep its callee
+            // available when relinking the selected bodies.
+            if let Some(function) = self.batch.functions.get(&id) {
+                work.extend(regions::targets(&function.body).into_iter().filter(|to| {
+                    virtuals
+                        || !methods.is_some_and(|targets| targets.contains(to))
+                        || direct.is_some_and(|targets| targets.contains(to))
+                }));
+            }
+        }
+        reached
+    }
+
+    pub(super) fn restrict(&mut self, entries: &BTreeSet<u32>) {
+        let ordinary = self.reachable(entries, false);
+        let selected = self.reachable(entries, true);
+        self.extra = selected.difference(&ordinary).copied().collect();
+        self.batch.functions.retain(|id, _| selected.contains(id));
+        self.batch
+            .extra_registers
+            .retain(|id, _| selected.contains(id));
+        self.shared.retain(|id| selected.contains(id));
+        self.blocks.retain(|id| selected.contains(id));
+        self.contracts.retain(|id, _| selected.contains(id));
+        self.helpers.retain(|id, _| selected.contains(id));
+        self.singles.retain(|id, _| selected.contains(id));
+        self.order.retain(|id| selected.contains(id));
+        if let Some(survey) = &mut self.survey {
+            // Keep the discovery graph as evidence of callers outside the
+            // selection. Only the requested entries get reported as roots.
+            survey.roots.retain(|id, _| entries.contains(id));
+        }
+        // Keep failure evidence for missing callees and chains of refusals.
+        self.tree = selected;
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -36,8 +95,8 @@ pub(super) struct SurveyLift {
     pub roots: BTreeMap<u32, &'static str>,
 }
 
-/// Cache inputs collected while the CLI reads its files. The image and sorted
-/// entry set are added at the point where they enter lifting.
+/// Cache inputs collected while the CLI reads its files. Requested entries
+/// describe coverage in the cache file and are independent of its input key.
 pub struct LiftCache {
     directory: PathBuf,
     inputs: RefCell<Sha256>,
@@ -64,36 +123,28 @@ impl LiftCache {
         part(&mut self.inputs.borrow_mut(), name, bytes);
     }
 
-    pub(super) fn key(
-        &self,
-        image: &[u8],
-        entries: &BTreeSet<u32>,
-        binding: Option<&Binding>,
-        survey: bool,
-    ) -> String {
+    pub(super) fn key(&self, image: &[u8], binding: Option<&Binding>, survey: bool) -> String {
         let mut hash = self.inputs.borrow().clone();
         part(&mut hash, "source", env!("OXIDISE_LIFT_SOURCE").as_bytes());
         part(&mut hash, "image", image);
-        let entries: Vec<_> = entries.iter().flat_map(|id| id.to_le_bytes()).collect();
-        part(&mut hash, "entries", &entries);
         let flags = [binding.is_some(), binding.is_some_and(|b| b.all), survey];
         part(&mut hash, "mode", &flags.map(u8::from));
         format!("{:x}", hash.finalize())
     }
 
-    pub(super) fn load(&self, key: &str) -> Option<State> {
+    pub(super) fn load(
+        &self,
+        key: &str,
+        entries: &BTreeSet<u32>,
+    ) -> Option<(BTreeSet<u32>, State)> {
         let mut file = BufReader::new(File::open(self.directory.join(key)).ok()?);
-        let (stored, state): (String, State) =
-            bincode::serde::decode_from_std_read(&mut file, bincode::config::standard()).ok()?;
-        if stored != key || file.read(&mut [0]).ok()? != 0 {
-            return None;
-        }
+        let saved = read_state(&mut file, key, entries)?;
         eprintln!("lift cache: loaded {key}");
-        Some(state)
+        Some(saved)
     }
 
-    pub(super) fn save(&self, key: &str, state: &State) {
-        match self.write(key, state) {
+    pub(super) fn save(&self, key: &str, entries: &BTreeSet<u32>, state: &State) {
+        match self.write(key, entries, state) {
             Some(size) => eprintln!(
                 "lift cache: wrote {key} ({:.1} MB)",
                 size as f64 / 1_000_000.0
@@ -102,7 +153,7 @@ impl LiftCache {
         }
     }
 
-    fn write(&self, key: &str, state: &State) -> Option<usize> {
+    fn write(&self, key: &str, entries: &BTreeSet<u32>, state: &State) -> Option<usize> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(&self.directory).ok()?;
         let (path, file) = loop {
@@ -118,7 +169,7 @@ impl LiftCache {
         };
         let mut file = BufWriter::new(file);
         let size = bincode::serde::encode_into_std_write(
-            (key, state),
+            (key, entries, state),
             &mut file,
             bincode::config::standard(),
         )
@@ -131,6 +182,21 @@ impl LiftCache {
         let _ = fs::remove_file(path);
         None
     }
+}
+
+fn read_state(
+    file: &mut impl Read,
+    key: &str,
+    entries: &BTreeSet<u32>,
+) -> Option<(BTreeSet<u32>, State)> {
+    let config = bincode::config::standard();
+    let (stored, covered): (String, BTreeSet<u32>) =
+        bincode::serde::decode_from_std_read(file, config).ok()?;
+    if stored != key || !entries.is_subset(&covered) {
+        return None;
+    }
+    let state = bincode::serde::decode_from_std_read(file, config).ok()?;
+    (file.read(&mut [0]).ok()? == 0).then_some((covered, state))
 }
 
 #[cfg(test)]
@@ -149,12 +215,10 @@ mod tests {
             cache
         };
         let first = cache(b"first");
-        let entries = BTreeSet::from([1, 2]);
-        let key = first.key(b"image", &entries, None, false);
-        assert_ne!(key, first.key(b"other image", &entries, None, false));
-        assert_ne!(key, first.key(b"image", &BTreeSet::from([1]), None, false));
-        assert_ne!(key, first.key(b"image", &entries, None, true));
-        assert_ne!(key, cache(b"second").key(b"image", &entries, None, false));
+        let key = first.key(b"image", None, false);
+        assert_ne!(key, first.key(b"other image", None, false));
+        assert_ne!(key, first.key(b"image", None, true));
+        assert_ne!(key, cache(b"second").key(b"image", None, false));
     }
 
     #[test]
@@ -190,5 +254,45 @@ mod tests {
             bincode::serde::encode_to_vec(&after, config).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn a_saved_lift_covers_subsets_and_keeps_their_callees() {
+        let mut state = State::default();
+        let leaf = Function {
+            inputs: vec![],
+            body: Block::returning(0u32.into()),
+        };
+        state.batch.functions = (1..=5).map(|id| (id, leaf.clone())).collect();
+        state.batch.functions.get_mut(&4).unwrap().body.exit = crate::ir::Exit::TailCall {
+            target: 5u32.into(),
+            arguments: vec![],
+            pointer: None,
+        };
+        state
+            .batch
+            .extra_registers
+            .insert(2, vec!["kept_by_another_caller"]);
+        state.batch.skipped.insert(7, "invented refusal");
+        state.tree = (1..=5).collect();
+        state.order = vec![5, 4, 2, 1, 3];
+        state.dependencies.direct.insert(1, BTreeSet::from([2]));
+        state.dependencies.virtuals.insert(2, BTreeSet::from([4]));
+        let covered = BTreeSet::from([1, 3, 4, 7]);
+        let bytes =
+            bincode::serde::encode_to_vec(("key", &covered, &state), bincode::config::standard())
+                .unwrap();
+
+        assert!(read_state(&mut bytes.as_slice(), "key", &BTreeSet::from([6])).is_none());
+        let requested = BTreeSet::from([1, 7]);
+        let (saved, mut state) = read_state(&mut bytes.as_slice(), "key", &requested).unwrap();
+        assert_eq!(saved, covered);
+        state.restrict(&requested);
+        assert_eq!(state.tree, BTreeSet::from([1, 2, 4, 5]));
+        assert_eq!(state.extra, BTreeSet::from([4, 5]));
+        assert_eq!(state.order, [5, 4, 2, 1]);
+        assert!(!state.batch.functions.contains_key(&3));
+        assert_eq!(state.batch.extra_registers[&2], ["kept_by_another_caller"]);
+        assert_eq!(state.batch.skipped[&7], "invented refusal");
     }
 }
