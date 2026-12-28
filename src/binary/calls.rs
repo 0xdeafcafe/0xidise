@@ -931,6 +931,7 @@ pub(super) fn lower(
                     id,
                     body,
                     &outputs,
+                    batch.clean.is_some(),
                     |_| true,
                     |callee, index| {
                         // Extended outputs follow the ordinary registers and
@@ -1405,6 +1406,7 @@ pub(super) fn drop_results(
             id,
             body,
             &outputs,
+            batch.clean.is_some(),
             |callee| positions.get(&callee).is_some_and(|&j| j < i),
             |callee, index| {
                 if clean

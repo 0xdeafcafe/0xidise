@@ -838,15 +838,22 @@ impl Linker {
         id: u32,
         body: ResultBody<'_>,
         outputs: &[bool],
+        settled_demands: bool,
         visible: impl Fn(u32) -> bool,
         mut demand: impl FnMut(u32, usize),
     ) -> Result<bool, Error> {
-        fn count(b: &Block, p: &mut validate::Plan, outputs: &[bool]) {
-            views::children(b, p, |child, plan| count(child, plan, outputs));
+        fn count(
+            b: &Block,
+            p: &mut validate::Plan,
+            outputs: &[bool],
+            after: &mut dyn FnMut(&Block, &validate::Plan),
+        ) {
+            views::children(b, p, |child, plan| count(child, plan, outputs, after));
             p.count_live(b, outputs);
+            after(b, p);
         }
 
-        fn readers(b: &Block, p: &mut validate::Plan, demand: &mut dyn FnMut(u32, usize)) {
+        fn demand_here(b: &Block, p: &validate::Plan, demand: &mut dyn FnMut(u32, usize)) {
             if let Some(link) = &p.link {
                 for i in 0..b.exit.call_results().len() {
                     if p.children[0].uses[p.slots + i] != 0 {
@@ -854,6 +861,10 @@ impl Linker {
                     }
                 }
             }
+        }
+
+        fn readers(b: &Block, p: &mut validate::Plan, demand: &mut dyn FnMut(u32, usize)) {
+            demand_here(b, p, demand);
             views::children(b, p, |child, plan| readers(child, plan, demand));
         }
         // Provisional ABIs don't apply emission transforms or turn tail
@@ -861,9 +872,15 @@ impl Linker {
         let f = body.function;
         let mut plan = body.analysis.link(&f.body, self, visible)?;
         let mut signature = Self::signature(id, f, &plan)?;
-        count(&f.body, &mut plan, outputs);
-        // A join or loop can recount its children with a narrower live set.
-        readers(&f.body, &mut plan, &mut demand);
+        if settled_demands {
+            // A join or loop can recount its children with a narrower live set.
+            count(&f.body, &mut plan, outputs, &mut |_, _| {});
+            readers(&f.body, &mut plan, &mut demand);
+        } else {
+            count(&f.body, &mut plan, outputs, &mut |b, p| {
+                demand_here(b, p, &mut demand)
+            });
+        }
         signature.parameters.retain(|&(i, _)| plan.uses[i] != 0);
         let changed = self.definitions.get(&id) != Some(&signature);
         self.definitions.insert(id, signature);
@@ -924,7 +941,11 @@ mod tests {
                 },
             },
         };
-        for (result, wanted) in [(0u32.into(), &[][..]), (Slot(1), &[(2, 1)][..])] {
+        for (result, settled, wanted) in [
+            (0u32.into(), false, &[(2, 1)][..]),
+            (0u32.into(), true, &[][..]),
+            (Slot(1), true, &[(2, 1)][..]),
+        ] {
             let body = Block {
                 ops: vec![],
                 exit: Exit::CallMany {
@@ -957,13 +978,25 @@ mod tests {
             let mut bodies = ResultBodies::default();
             let mut links = Linker::default();
             links
-                .track_results(2, bodies.prepare(2, &leaf, None), &[true, true], |_| true, |_, _| {})
+                .track_results(
+                    2,
+                    bodies.prepare(2, &leaf, None),
+                    &[true, true],
+                    settled,
+                    |_| true,
+                    |_, _| {},
+                )
                 .unwrap();
             let mut seen = Vec::new();
             links
-                .track_results(1, bodies.prepare(1, &caller, None), &[true], |_| true, |callee, index| {
-                    seen.push((callee, index));
-                })
+                .track_results(
+                    1,
+                    bodies.prepare(1, &caller, None),
+                    &[true],
+                    settled,
+                    |_| true,
+                    |callee, index| seen.push((callee, index)),
+                )
                 .unwrap();
             assert_eq!(seen.as_slice(), wanted);
         }
@@ -979,7 +1012,7 @@ mod tests {
         let mut links = Linker::default();
         let mut track = |bodies: &mut ResultBodies, f: &Function, layout| {
             let body = bodies.prepare(1, f, layout);
-            links.track_results(1, body, &[true], |_| true, |_, _| {})
+            links.track_results(1, body, &[true], false, |_| true, |_, _| {})
         };
         assert!(track(&mut bodies, &f, None).unwrap());
 
@@ -1034,6 +1067,7 @@ mod tests {
                 2,
                 bodies.prepare(2, &callee, None),
                 &[true; 2],
+                false,
                 |_| true,
                 |_, _| {},
             )
@@ -1041,7 +1075,7 @@ mod tests {
         let caller = bodies.prepare(1, &caller, None);
         let mut error = |visible| {
             links
-                .track_results(1, caller, &[true], |_| visible, |_, _| {})
+                .track_results(1, caller, &[true], false, |_| visible, |_, _| {})
                 .unwrap_err()
                 .message
         };
