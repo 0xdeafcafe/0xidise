@@ -52,7 +52,8 @@ pub(super) fn inline(
         let Some(i) = code.get(&pc) else {
             return Ok(false);
         };
-        if body.len() >= 32
+        if cx.external_entry(pc).is_some()
+            || body.len() >= 32
             || i.ip32() != pc
             || i.code_size() != CodeSize::Code32
             || i.has_lock_prefix()

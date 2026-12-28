@@ -1,7 +1,7 @@
 //! A signature is supplied by the caller. An import name alone says nothing
 //! about the callee's stack cleanup, parameter types or return value.
 mod stubs;
-use super::{Image, Profile, profile};
+use super::{Image, Profile, STACK, calls, discover::Discovery, profile, regions};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -18,13 +18,31 @@ pub struct Externals {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Signature {
-    name: String,
+    pub(super) name: String,
     library: Option<String>,
     symbol: Option<String>,
     slot: Option<u32>,
+    pub(super) entry: Option<u32>,
     abi: Convention,
     args: Vec<Word>,
     result: Word,
+    effects: Option<Effects>,
+    pointer_args: Option<PointerArgs>,
+    #[serde(skip)]
+    pub(super) clean: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Effects {
+    None,
+    Memory,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PointerArgs {
+    Opaque,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -37,12 +55,14 @@ enum Convention {
     Fastcall,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Word {
     U32,
     I32,
     Ptr,
+    F32,
+    F64,
 }
 
 impl Word {
@@ -51,6 +71,7 @@ impl Word {
             Self::U32 => "u32",
             Self::I32 => "i32",
             Self::Ptr => "GuestPtr",
+            Self::F32 | Self::F64 => unreachable!("floating-point externals are rejected"),
         }
     }
     fn decode(self, arg: usize) -> String {
@@ -58,11 +79,16 @@ impl Word {
             Self::U32 => format!("*a{arg}"),
             Self::I32 => format!("*a{arg} as i32"),
             Self::Ptr => format!("GuestPtr(*a{arg})"),
+            Self::F32 | Self::F64 => unreachable!("floating-point externals are rejected"),
         }
     }
 }
 
 impl Signature {
+    pub(super) fn uses_memory(&self) -> bool {
+        self.effects == Some(Effects::Memory)
+    }
+
     pub(super) fn argc(&self) -> usize {
         self.args.len()
     }
@@ -83,12 +109,16 @@ impl Signature {
     fn label(&self) -> String {
         match (&self.library, &self.symbol) {
             (Some(lib), Some(symbol)) => format!("{lib}!{symbol}"),
-            _ => format!("{}@{:#010x}", self.name, self.slot.unwrap()),
+            _ => format!("{}@{:#010x}", self.name, self.entry.or(self.slot).unwrap()),
         }
     }
 }
 
 pub(super) type Slots = BTreeMap<u32, Signature>;
+
+pub(super) fn entry_at(slots: &Slots, addr: u32) -> Option<&Signature> {
+    slots.get(&addr).filter(|sig| sig.entry.is_some())
+}
 
 impl Externals {
     pub fn from_toml(input: &str) -> Result<Self, String> {
@@ -108,15 +138,35 @@ impl Externals {
             if sig.argc() > 32 {
                 return Err(format!("too many arguments for {}", sig.name));
             }
-            match (&sig.library, &sig.symbol, sig.slot) {
-                (Some(l), Some(s), None)
-                    if [l, s].iter().all(|t| {
-                        !t.is_empty() && t.bytes().all(|b| b.is_ascii_graphic() && b != b'!')
-                    }) => {}
-                (None, None, Some(1..=0xffff_fffc)) => (),
+            for label in sig.library.iter().chain(&sig.symbol) {
+                if label.is_empty() || !label.bytes().all(|b| b.is_ascii_graphic() && b != b'!') {
+                    return Err(format!("invalid library or symbol for {}", sig.name));
+                }
+            }
+            match (&sig.library, &sig.symbol, sig.slot, sig.entry) {
+                (Some(_), Some(_), None, None)
+                | (None, None, Some(1..=0xffff_fffc), None)
+                | (_, _, None, Some(1..)) => {}
                 _ => {
                     return Err(format!(
-                        "{} needs library and symbol, or an absolute slot",
+                        "{} needs library and symbol, an absolute slot, or an entry",
+                        sig.name
+                    ));
+                }
+            }
+            if matches!(sig.result, Word::F32 | Word::F64) {
+                return Err(format!("{} declares an unsupported float result {:?}", sig.label(), sig.result));
+            }
+            if sig.args.iter().any(|arg| matches!(arg, Word::F32 | Word::F64)) {
+                return Err(format!("{} declares an unsupported float argument", sig.label()));
+            }
+            if let Some(entry) = sig.entry {
+                let effects = sig.effects.ok_or_else(|| {
+                    format!("{} entry {entry:#010x} requires effects", sig.name)
+                })?;
+                if effects == Effects::None && sig.args.contains(&Word::Ptr) && sig.pointer_args.is_none() {
+                    return Err(format!(
+                        "{} entry {entry:#010x}: pointer arguments with effects = \"none\" require pointer_args = \"opaque\"",
                         sig.name
                     ));
                 }
@@ -150,19 +200,52 @@ impl Externals {
                 return Err(format!("listed entry {addr:#x} outside file-backed code"));
             }
         }
+        for sig in &self.external {
+            if let Some(entry) = sig.entry && !image.seed(entry) {
+                return Err(format!("{} hook entry {entry:#010x} outside file-backed code", sig.name));
+            }
+        }
         Ok(())
     }
 
-    pub(super) fn resolve(&self, image: &Image<'_>, profile: &Profile) -> Result<Slots, String> {
-        let imports = if self.external.iter().any(|s| s.library.is_some()) {
+    pub(super) fn resolve(
+        &self,
+        image: &Image<'_>,
+        profile: &Profile,
+        discovery: &Discovery,
+    ) -> Result<Slots, String> {
+        let imports = if self
+            .external
+            .iter()
+            .any(|s| s.entry.is_none() && s.library.is_some())
+        {
             image.imports()?
         } else {
             BTreeMap::new()
         };
+        let empty = Slots::new();
         let mut slots = Slots::new();
         for sig in &self.external {
             if sig.cleanup() != 0 && profile.target.abi == profile::Abi::Cdecl {
                 return Err(format!("{} conflicts with cdecl profile", sig.name));
+            }
+            if let Some(entry) = sig.entry {
+                if !image.section(entry).is_some_and(|s| s.code) {
+                    return Err(format!("hook entry {entry:#x} outside file-backed code"));
+                }
+                let expected = sig.cleanup() as u16;
+                let found = calls::return_cleanup(discovery, entry, profile, image, &empty);
+                if found != Some(expected) {
+                    let found = found.map_or("unknown".to_owned(), |bytes| bytes.to_string());
+                    return Err(format!(
+                        "{} entry {entry:#010x}: declared cleanup {expected} bytes, body cleanup {found}",
+                        sig.name
+                    ));
+                }
+                if slots.insert(entry, sig.clone()).is_some() {
+                    return Err(format!("duplicate hook entry {entry:#x}"));
+                }
+                continue;
             }
             let slot = if let Some(slot) = sig.slot {
                 slot
@@ -192,6 +275,56 @@ impl Externals {
         }
         Ok(slots)
     }
+}
+
+/// Check the declared bodies in a separate lift with no host substitutions.
+pub(super) fn check(
+    slots: &Slots,
+    discovery: &Discovery,
+    image: &Image<'_>,
+    profile: &Profile,
+) -> Result<Option<String>, String> {
+    let entries: BTreeSet<_> = slots.values().filter_map(|sig| sig.entry).collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut profile = *profile;
+    profile.target.result = profile::ResultRegisters::Eax;
+    profile.analysis.bridge_calls = false;
+    profile.analysis.learned_reconstruction = false;
+    profile.analysis.recover_frames = false;
+    profile.analysis.drop_results = false;
+    profile.analysis.stack_results = false;
+    profile.analysis.runtime_stack_checks = false;
+    let batch = calls::lower_for(discovery, &profile, &Slots::new(), image, &entries)?;
+    let order = regions::callee_first(&batch.functions);
+    let bodies = order.iter().map(|id| (*id, &batch.functions[id]));
+    let inputs = crate::ir::observed_inputs(bodies, STACK);
+    let mut rows = String::from("entry\tname\tverdict\tdetail\n");
+    for entry in entries {
+        let sig = &slots[&entry];
+        let (Some(input), Some(result)) = (inputs.get(&entry), batch.abi_results.get(&entry)) else {
+            let reason = batch.skipped.get(&entry).copied().unwrap_or("no validated body");
+            writeln!(rows, "{entry:08x}\t{}\tunverified\t{reason}", sig.name).unwrap();
+            continue;
+        };
+        let expected_stack = (sig.argc() - sig.registers()) as u32;
+        let expected_regs = [sig.registers() >= 1, sig.registers() >= 2];
+        let found_regs = [input.used_registers.contains(&1), input.used_registers.contains(&2)];
+        let registers = |regs: [bool; 2]| {
+            let names: Vec<_> = ["ecx", "edx"].into_iter().zip(regs)
+                .filter_map(|(name, used)| used.then_some(name))
+                .collect();
+            if names.is_empty() { "none".into() } else { names.join(", ") }
+        };
+        let expected = format!("{expected_stack} stack words, inputs {}, result eax", registers(expected_regs));
+        let found = format!("{} stack words, inputs {}, result {}", input.stack_words, registers(found_regs), result);
+        if input.stack_words != expected_stack || found_regs != expected_regs || result != "eax" {
+            return Err(format!("{} entry {entry:#010x}: declared {expected}; body uses {found}", sig.name));
+        }
+        writeln!(rows, "{entry:08x}\t{}\tverified\t{found}", sig.name).unwrap();
+    }
+    Ok(Some(rows))
 }
 
 pub(super) fn runtime(slots: &Slots, divides: bool, machine: bool, workspace: bool) -> String {
@@ -261,6 +394,7 @@ impl<E> From<DivideError> for HookError<E> {
             Word::U32 => "",
             Word::I32 => ".map(|v| v as u32)",
             Word::Ptr => ".map(|v| v.0)",
+            Word::F32 | Word::F64 => unreachable!("floating-point externals are rejected"),
         };
         writeln!(out,"            (Transfer::Call, {slot:#010x}, [{pattern}]) => self.on_{}.call(&mut self.memory, ({}), {:?}, args, &mut self.log, {stub}){convert},",sig.name,values.trim_end(),sig.label()).unwrap();
     }
@@ -287,6 +421,7 @@ fn reload_method(out: &mut String, slots: &Slots) {
             Word::I32 => "_value.parse::<i32>().map_err(|_| \"invalid i32 result\")",
             Word::U32 => "fallback_word(_value).ok_or(\"invalid u32 result\")",
             Word::Ptr => "fallback_word(_value).map(GuestPtr).ok_or(\"invalid pointer result\")",
+            Word::F32 | Word::F64 => unreachable!("floating-point externals are rejected"),
         };
         writeln!(
             out,
@@ -303,10 +438,8 @@ fn reload_method(out: &mut String, slots: &Slots) {
 }
 
 impl Externals {
-    /// Slot, name and argument words of every import with a fixed slot.
-    pub(crate) fn fixed(&self) -> Vec<(u32, String, u32)> {
-        let rows = self.external.iter();
-        rows.filter_map(|s| Some((s.slot?, s.name.clone(), s.argc() as u32)))
-            .collect()
+    /// External calls named by an address, in declaration order.
+    pub(super) fn fixed(&self) -> impl Iterator<Item = (u32, &Signature)> {
+        self.external.iter().filter_map(|s| Some((s.entry.or(s.slot)?, s)))
     }
 }

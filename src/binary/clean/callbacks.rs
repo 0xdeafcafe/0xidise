@@ -434,8 +434,14 @@ pub(super) fn closure(
     f: &Owned,
     given: impl Fn(&str, &str, &str) -> String,
     call: impl Fn(&[String]) -> String,
+    reserved: &BTreeSet<String>,
 ) -> Result<Expr, String> {
-    let names = c.arguments();
+    let mut taken = BTreeSet::new();
+    let names: Vec<_> = c
+        .arguments()
+        .iter()
+        .map(|name| super::names::free(name, &mut taken, reserved))
+        .collect();
     let order = order(c, raw).ok_or("a stored function takes other arguments")?;
     if f.stops || f.owners > 0 {
         return Err("a stored function came to need an owner".into());
@@ -459,7 +465,8 @@ pub(super) fn closure(
             _ => format!("({call}) as u32"),
         },
     };
-    let source = format!("Box::new(|{}| {body})", c.parameters());
+    let params: Vec<_> = names.iter().map(|name| format!("{name}: u32")).collect();
+    let source = format!("Box::new(|{}| {body})", params.join(", "));
     syn::parse_str(&source).map_err(|e| format!("{source}: {e}"))
 }
 
@@ -545,12 +552,43 @@ mod tests {
         all.fill(&mut b, &mut |c, id| {
             assert_eq!(id, 0x1234);
             let given = |_: &str, ty: &str, word: &str| format!("{word} as {ty}");
-            closure(c, &raw, &f, given, |args| format!("f({})", args.join(", "))).unwrap()
+            closure(
+                c,
+                &raw,
+                &f,
+                given,
+                |args| format!("f({})", args.join(", ")),
+                &BTreeSet::new(),
+            )
+            .unwrap()
         });
         let want: syn::Block = parse_quote!({
             door.on_open = Some(Box::new(|argument_1: u32| (f(argument_1 as i32)) as u32));
         });
         assert_eq!(text(&b), text(&want));
+    }
+
+    #[test]
+    fn a_closure_input_cannot_hide_its_target() {
+        let all = door();
+        let raw = parse_quote!(
+            fn f(arg_1: u32) -> u32 {
+                arg_1
+            }
+        );
+        let mut f = example("fn f(n: u32) -> u32 { n }", &[]);
+        (f.answer, f.results) = (Answer::Word, vec!["u32".into()]);
+        let body = closure(
+            &all.0[0],
+            &raw,
+            &f,
+            |_, _, word| word.into(),
+            |args| format!("argument_1({})", args.join(", ")),
+            &["argument_1".into()].into(),
+        )
+        .unwrap();
+        let want: Expr = parse_quote!(Box::new(|argument_1_2: u32| argument_1(argument_1_2)));
+        assert_eq!(text(&body), text(&want));
     }
 
     #[test]
@@ -575,6 +613,7 @@ mod tests {
                     &body,
                     |_, _, word| word.into(),
                     |_| "type()".into(),
+                    &BTreeSet::new(),
                 )
             })
             .unwrap_err();

@@ -5,7 +5,57 @@ use lifted::Memory;
 include!("list.rs");
 use owners::*;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use virtual_arguments::place;
+
+/// One snapshot for each completed invocation of the frame that owns a local.
+type LocalResults = BTreeMap<u32, Vec<Vec<u8>>>;
+type LocalInitializer = fn(u32, u32, u64) -> Vec<u8>;
+thread_local! {
+    static LOCAL_RESULTS: RefCell<LocalResults> = const { RefCell::new(BTreeMap::new()) };
+    static LOCAL_SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn local_padding(at: u32, bytes: u32, seed: u64) -> Vec<u8> {
+    let mut state = (seed ^ u64::from(at).rotate_left(17)) | 1;
+    (0..bytes).map(|_| (step(&mut state) >> 56) as u8).collect()
+}
+
+fn local_value<T: Layout>(at: u32, seed: u64, _: fn() -> T) -> T {
+    let mut r = Rng::new(Vec::new(), seed ^ u64::from(at).rotate_left(32));
+    r.local = true;
+    T::random(&mut r)
+}
+
+pub fn random_local<T: Layout>(at: u32, kind: fn() -> T) -> T {
+    let at = virtual_arguments::frame_address(at);
+    local_value(at, LOCAL_SEED.with(|seed| seed.get()), kind)
+}
+
+fn local_bytes<T: Layout>(at: u32, bytes: u32, seed: u64, value: &T) -> Vec<u8> {
+    let mut memory = Mem::with_sizes(T::SIZE as usize, 0);
+    value.store(&mut memory, LOW);
+    let mut snapshot = local_padding(at, bytes, seed);
+    for (field, width) in memory.leaves {
+        let from = (field - LOW) as usize;
+        let to = (from + width as usize).min(snapshot.len());
+        if from < to {
+            snapshot[from..to].copy_from_slice(&memory.low[from..to]);
+        }
+    }
+    snapshot
+}
+
+fn initialized_local<T: Layout>(at: u32, bytes: u32, seed: u64, kind: fn() -> T) -> Vec<u8> {
+    local_bytes(at, bytes, seed, &local_value(at, seed, kind))
+}
+
+pub fn observe_local<T: Layout>(at: u32, bytes: u32, value: &T) {
+    let at = virtual_arguments::frame_address(at);
+    let bytes = local_layout(at).map_or(bytes, |(size, _)| size);
+    let snapshot = local_bytes(at, bytes, LOCAL_SEED.with(|seed| seed.get()), value);
+    LOCAL_RESULTS.with(|r| r.borrow_mut().entry(at).or_default().push(snapshot));
+}
 
 thread_local! {
     static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
@@ -35,8 +85,11 @@ fn one<T>(answers: &[T], now: usize) -> &T {
         std::panic::resume_unwind(Box::new(()))
     })
 }
-fn ended(why: Box<dyn std::any::Any + Send>) -> Verdict {
-    if why.is::<virtual_arguments::UnrecordedArgument>() { Verdict::UnrecordedVirtualArgument }
+fn ended(why: Box<dyn std::any::Any + Send>, original_returned: bool) -> Verdict {
+    if let Some(&limit) = why.downcast_ref::<lifted::replay_limit::Limit>() {
+        if original_returned { Verdict::LimitDifference(limit) } else { Verdict::Skip }
+    }
+    else if why.is::<virtual_arguments::UnrecordedArgument>() { Verdict::UnrecordedVirtualArgument }
     else if BEYOND.with(|b| b.get()) { Verdict::Skip }
     else { Verdict::Panic }
 }
@@ -95,8 +148,20 @@ const LOCALS: u32 = 0xe9a50000;
 /// Where the object for the imports stands above the mark, the word of a
 /// method that makes the call, and what the list of calls has for it.
 const IMPORTS: u32 = 0x0800_0000;
+const TABLES: u32 = 0x0900_0000;
+const IMPORT_STRIDE: u32 = 64;
+const IMPORT_CALL: u32 = 62;
+const IMPORT_RESULT: u32 = 63;
 const CALL: u32 = 14;
 const MADE: u32 = 0xca11_ca11;
+
+fn external_word(rest: u32) -> (u32, u32, u32, u32) {
+    if rest < TABLES - IMPORTS {
+        (rest / IMPORT_STRIDE, rest % IMPORT_STRIDE, IMPORT_CALL, IMPORT_RESULT)
+    } else {
+        (rest >> 4, rest & 15, CALL, 15)
+    }
+}
 /// What is added to the address of a field that holds a function: for the next
 /// argument of a call through it, for the call and for what it returned.
 const ARGUMENT: u32 = 0x8000_0000;
@@ -207,7 +272,7 @@ pub struct Mem {
     given: Vec<u32>,
     /// How many of them run inside each other, and whether that was too many.
     depth: u32,
-    deep: bool,
+    limit: Option<lifted::replay_limit::Limit>,
     calls: Vec<(u32, u32)>,
     /// The arguments of the import being called, mixed, and its answer.
     importing: u32,
@@ -222,15 +287,19 @@ pub struct Mem {
     selects: Vec<(u32, u32)>,
     /// Fields with a function that cannot be told.
     unknown: Vec<u32>,
-    /// The locals of every function, and how often one was used. They are
-    /// variables of the typed code, so nothing compares them.
+    /// The locals of every function, and how often one was used.
     locals: Vec<u8>,
     used: u32,
+    local_results: LocalResults,
+    local_seed: u64,
 }
 
 impl Mem {
     fn new() -> Self {
-        Self { low: vec![0; LOW_SIZE as usize], heap: vec![0; HEAP_SIZE as usize], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), directs: Vec::new(), given: Vec::new(), depth: 0, deep: false, calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), used: 0 }
+        Self::with_sizes(LOW_SIZE as usize, HEAP_SIZE as usize)
+    }
+    fn with_sizes(low: usize, heap: usize) -> Self {
+        Self { low: vec![0; low], heap: vec![0; heap], next: HEAP, touched: Vec::new(), leaves: Vec::new(), links: Vec::new(), reads: Vec::new(), writes: Vec::new(), objects: Vec::new(), methods: Vec::new(), directs: Vec::new(), given: Vec::new(), depth: 0, limit: None, calls: Vec::new(), importing: 0, imported: 0, armed: false, strict: false, placed: Default::default(), watched: Vec::new(), selects: Vec::new(), unknown: Vec::new(), locals: Vec::new(), used: 0, local_results: BTreeMap::new(), local_seed: 0 }
     }
     fn reset(&mut self) {
         for (at, width) in std::mem::take(&mut self.touched) {
@@ -242,7 +311,7 @@ impl Mem {
         self.directs.clear();
         self.given.clear();
         self.depth = 0;
-        self.deep = false;
+        self.limit = None;
         self.calls.clear();
         self.importing = 0;
         self.imported = 0;
@@ -257,6 +326,7 @@ impl Mem {
         self.selects.clear();
         self.unknown.clear();
         self.used = 0;
+        self.local_results.clear();
     }
     /// Put a function in a field.
     fn hold(&mut self, at: u32, function: Option<u32>) {
@@ -324,6 +394,13 @@ impl Mem {
         let calls = CALLS.with(|c| c.borrow().clone());
         if calls != self.calls { return Verdict::Calls; }
         if marked() && SELECTS.with(|s| *s.borrow() != self.selects) { return Verdict::Selects; }
+        if marked() && let Some(at) = LOCAL_RESULTS.with(|r| {
+            let clean = r.borrow();
+            self.local_results.keys().chain(clean.keys()).copied()
+                .find(|at| self.local_results.get(at) != clean.get(at))
+        }) {
+            return Verdict::Memory(at);
+        }
         for list in [self.touched.clone(), other.touched.clone()] {
             for (at, width) in list {
                 if self.unknown.contains(&at) || other.unknown.contains(&at) { continue; }
@@ -353,7 +430,7 @@ impl Mem {
         let given = std::mem::take(&mut self.given);
         // The typed form would not come back from this either.
         if self.depth == 32 {
-            self.deep = true;
+            self.limit = Some(lifted::replay_limit::Limit::Depth);
             return Err(());
         }
         self.depth += 1;
@@ -379,12 +456,19 @@ impl Memory for Mem {
         let from = (at - LOCALS) as usize;
         let to = from + bytes as usize;
         if self.locals.len() < to { self.locals.resize(to, 0); }
-        self.locals[from..to].fill(0);
+        let init = local_layout(at).map_or(local_padding as LocalInitializer, |(_, init)| init);
+        self.locals[from..to].copy_from_slice(&init(at, bytes, self.local_seed));
+    }
+    fn observe_local(&mut self, at: u32, bytes: u32) {
+        let from = (at - LOCALS) as usize;
+        let snapshot = self.locals[from..from + bytes as usize].to_vec();
+        self.local_results.entry(at).or_default().push(snapshot);
     }
     fn read(&mut self, at: u32, width: u32) -> Result<u32, ()> {
         if at >= MARK {
             if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
-                return if rest & 15 == 15 { Ok(self.imported) } else { Err(()) };
+                let (_, word, _, result) = external_word(rest);
+                return if word == result { Ok(self.imported) } else { Err(()) };
             }
             if let Some((id, 15, arguments, result, call)) = self.direct_at(at - MARK) {
                 // Without a result, its last argument made the call.
@@ -419,7 +503,10 @@ impl Memory for Mem {
             return if at & 0xe000_0000 == ANSWER { Ok(self.imported) } else { Err(()) };
         }
         // No case needs nearly as many. It loops through memory of others.
-        if self.reads.len() > 20_000 { return Err(()); }
+        if self.reads.len() >= 20_000 {
+            self.limit = Some(lifted::replay_limit::Limit::Reads);
+            return Err(());
+        }
         self.reads.push((at, width));
         if self.strict && at >= self.next { return Err(()); }
         let mut bytes = [0; 4];
@@ -429,8 +516,8 @@ impl Memory for Mem {
     fn write(&mut self, at: u32, width: u32, value: u32) -> Result<(), ()> {
         if at >= MARK {
             if let Some(rest) = (at - MARK).checked_sub(IMPORTS) {
-                let (method, word) = (rest >> 4, rest & 15);
-                if word == CALL {
+                let (method, word, call, _) = external_word(rest);
+                if word == call {
                     self.calls.push((IMPORTS + method, MADE));
                     let nth = self.calls.iter().filter(|c| c.1 == MADE && c.0 >= IMPORTS).count() as u32;
                     self.imported = import_answer(method, self.importing, nth);
@@ -493,7 +580,7 @@ impl Memory for Mem {
 /// Draws the values of a case. Each value takes one entry of `tape`, so a kept
 /// tape gives the same case again, and changing an entry changes one value.
 /// Small words come mostly from `pool`, so that indices agree.
-pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32, passed: Vec<usize>, depth: u32 }
+pub struct Rng { state: u64, fresh: u64, tape: Vec<u64>, at: usize, leaves: Vec<Option<usize>>, quiet: bool, pool: [u32; 2], group: u32, passed: Vec<usize>, depth: u32, local: bool }
 
 fn step(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -505,7 +592,7 @@ fn pick(state: &mut u64, n: usize) -> usize { (step(state) >> 32) as usize % n }
 
 impl Rng {
     fn new(tape: Vec<u64>, fresh: u64) -> Self {
-        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0, passed: Vec::new(), depth: 0 };
+        let mut r = Self { state: 1, fresh: fresh | 1, tape, at: 0, leaves: Vec::new(), quiet: false, pool: [0; 2], group: 0, passed: Vec::new(), depth: 0, local: false };
         r.value();
         r.pool = [r.next() % 8, r.next() % 8];
         r
@@ -568,6 +655,7 @@ impl Rng {
     fn word(&mut self) -> u32 {
         if self.quiet { return 0; }
         self.value();
+        if self.local { return self.next(); }
         self.small()
     }
     fn small(&mut self) -> u32 {
@@ -597,6 +685,7 @@ impl Rng {
     fn float(&mut self) -> f32 {
         if self.quiet { return 0.0; }
         self.value();
+        if self.local { return f32::from_bits(self.next()); }
         // Often enough for two infinities to meet.
         match self.next() % 64 {
             // Quiet and signalling, with either sign.
@@ -656,7 +745,7 @@ impl<T: Layout, const N: usize> Layout for [T; N] {
     const SIZE: u32 = T::SIZE * N as u32;
     fn random(r: &mut Rng) -> Self {
         let before = r.quiet;
-        let all = std::array::from_fn(|n| { r.quiet = before || n >= 8; T::random(r) });
+        let all = std::array::from_fn(|n| { r.quiet = before || !r.local && n >= 8; T::random(r) });
         r.quiet = before;
         all
     }
@@ -675,7 +764,7 @@ impl<T: Layout> Layout for Vec<T> {
 }
 
 #[derive(Debug)]
-pub enum Verdict { Selects, Error, Same, Skip, Stopped(&'static str), Panic, Result, Calls, UnrecordedVirtualArgument, Memory(u32) }
+pub enum Verdict { Selects, Error, Same, Skip, Limit(lifted::replay_limit::Limit), LimitDifference(lifted::replay_limit::Limit), Stopped(&'static str), Panic, Result, Calls, UnrecordedVirtualArgument, Memory(u32) }
 
 /// The function returned an error instead of a result.
 /// An error is right if the original used something that is no field of the
@@ -720,6 +809,16 @@ fn stopped(why: Outside, both: bool, a: &mut Mem, b: &mut Mem) -> Verdict {
     })
 }
 
+fn on_replay_stack(run: fn()) {
+    let thread = std::thread::Builder::new()
+        .stack_size(256 * 1024 * 1024)
+        .spawn(run)
+        .expect("start replay thread");
+    if let Err(why) = thread.join() {
+        std::panic::resume_unwind(why);
+    }
+}
+
 fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &mut Mem, &mut Mem) -> Verdict) {
     if !only.is_empty() && !only.iter().any(|o| o == name) { return; }
     // Those of the functions under test are counted, others are mistakes here.
@@ -727,6 +826,7 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
     std::panic::set_hook(Box::new(move |why| if !why.location().is_some_and(|l| TYPED.contains(&l.file())) { show(why) }));
     let (mut a, mut b) = (Mem::new(), Mem::new());
     let (mut same, mut total, mut skipped) = (0, 0, 0);
+    let mut limits = std::collections::BTreeMap::new();
     let mut refused = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     // For each path: equal cases, those that end there, and the first one.
@@ -810,6 +910,7 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         let mut r = Rng::new(tape, step(&mut state));
         match case(&mut r, &mut a, &mut b) {
             Verdict::Skip => { skipped += 1; continue; }
+            Verdict::Limit(limit) => { *limits.entry(limit).or_insert(0) += 1; continue; }
             Verdict::Stopped(why) => {
                 *refused.entry(why).or_insert(0) += 1;
                 KINDS.with(|k| k.borrow().iter().for_each(|kind| *stopped_at.entry((*kind, why)).or_insert(0) += 1));
@@ -866,7 +967,8 @@ fn run(only: &[String], name: &str, id: u32, blocks: usize, case: fn(&mut Rng, &
         let text: Vec<_> = good.iter().map(|g| line(&g.0)).collect();
         std::fs::write(at, text.join("\n")).expect("the kept cases can be written");
     }
-    println!("{name}\t{same}/{total}\t{}/{blocks}\toriginal left memory {skipped}, errors {refused:?}\tmissed {missed:?}", seen.len());
+    if !limits.is_empty() { println!("  {name} left out at replay limits: {limits:?}"); }
+    println!("{name}	{same}/{total}\t{}/{blocks}\toriginal left memory {skipped}, errors {refused:?}\tmissed {missed:?}", seen.len());
 }
 
 

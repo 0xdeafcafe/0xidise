@@ -21,6 +21,13 @@ pub(super) fn memory(f: &mut syn::ItemFn) {
     struct Rewrite(bool);
     impl VisitMut for Rewrite {
         fn visit_expr_mut(&mut self, e: &mut Expr) {
+            if let Expr::Reference(r) = e
+                && let Expr::Closure(c) = bare(&r.expr)
+                && is_reader(c)
+            {
+                *e = parse_quote!(memory);
+                return;
+            }
             visit_mut::visit_expr_mut(self, e);
             match e {
                 Expr::Closure(c) if is_reader(c) => *e = parse_quote!(memory),

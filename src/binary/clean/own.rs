@@ -11,7 +11,9 @@ use super::locals::Local;
 use super::states::Enums;
 use super::surface::{bare, ident, number, path_name, place_key};
 use crate::binary::methods::held::{ANSWER, TABLES_OWNER, Table as Dispatch};
-use crate::binary::methods::{BASE, CALL, Declared, IMPORTS};
+use crate::binary::methods::{
+    BASE, CALL, Declared, IMPORT_CALL, IMPORT_RESULT, IMPORT_STRIDE, IMPORTS, IMPORTS_OWNER,
+};
 use crate::owners::{Kind, Table};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
@@ -31,8 +33,6 @@ pub(super) struct Tables<'a> {
     pub inputs: &'a BTreeMap<(u32, String), String>,
     /// What a pointer to one of several types may lead to.
     pub variants: &'a BTreeMap<String, Vec<String>>,
-    /// Names for inputs that nothing in the code explains.
-    pub names: &'a BTreeMap<(u32, String), String>,
     /// Pointer fields that own a run-time buffer, and what it holds.
     pub buffers: &'a BTreeMap<(String, String), super::bind::Buffer>,
     /// Pointer fields that lead into the buffer of a field beside them.
@@ -67,6 +67,7 @@ pub(super) struct Tables<'a> {
     pub direct: super::virtuals::Direct,
     /// Name and type of every argument of the other methods.
     pub arguments: BTreeMap<(u32, String), Vec<(String, String)>>,
+    pub argument_names: BTreeMap<(u32, String), Vec<Option<String>>>,
 }
 
 /// The field that holds the virtual methods, in place of the table's address.
@@ -671,10 +672,8 @@ impl<'a> Walk<'a> {
                     let Stmt::Local(mut decl) = parse_quote!(let mut #x = #value;) else {
                         unreachable!()
                     };
-                    if matches!(&kept.to, To::One(_)) {
-                        let at = local.address;
-                        decl.attrs.push(parse_quote!(#[__oxidise_address(#at)]));
-                    }
+                    let at = local.address;
+                    decl.attrs.push(parse_quote!(#[__oxidise_address(#at)]));
                     out.push(Stmt::Local(decl));
                     self.locals.insert(local.name.clone(), kept);
                 }
@@ -687,9 +686,9 @@ impl<'a> Walk<'a> {
     /// The type of a local, which is what its callees take, and its zeros.
     fn kept(&self, local: &'a Local) -> Outcome<(Kept<'a>, Expr)> {
         let owners = self.tables.owners;
-        // The largest object, a row of numbers, and what nothing has typed.
+        // A declared object takes precedence over an inferred row.
         let mut object: Option<(u32, String)> = None;
-        let (mut row, mut open) = (None, None);
+        let mut row = None;
         let mut short = None;
         for u in &local.uses {
             let key = (u.callee, u.input.clone());
@@ -700,11 +699,6 @@ impl<'a> Walk<'a> {
             let learnt = self.next.inputs.get(&key);
             let learnt = learnt.filter(|_| !self.next.guessed.contains(&key));
             let Some(ty) = ty.or(learnt) else {
-                open.get_or_insert(match u.bytes {
-                    1 => "u8",
-                    2 => "u16",
-                    _ => "u32",
-                });
                 continue;
             };
             let one = element(ty).unwrap_or(ty);
@@ -712,42 +706,77 @@ impl<'a> Walk<'a> {
                 row.get_or_insert(one.to_owned());
                 continue;
             }
-            let size = size_of(owners, &named(ty)).unwrap_or(0);
-            if u.offset != 0 || size < local.bytes || !matches!(named(ty), Kind::Owner(_)) {
-                short.get_or_insert(ty);
+            let kind = named(ty);
+            let size = size_of(owners, &kind).unwrap_or(0);
+            if u.offset != 0 || size < local.bytes {
+                if matches!(kind, Kind::Scalar(_))
+                    && size != 0
+                    && u.bytes <= size
+                    && u.offset % size == 0
+                {
+                    row.get_or_insert(ty.clone());
+                } else {
+                    short.get_or_insert(ty);
+                }
             } else if object.as_ref().is_none_or(|(most, _)| *most < size) {
                 object = Some((size, ty.clone()));
             }
         }
         if let Some((_, ty)) = object {
-            self.clears(&ty)?;
-            let x = ident(&ty);
+            let value = match named(&ty) {
+                Kind::Owner(_) => {
+                    self.clears(&ty)?;
+                    let x = ident(&ty);
+                    parse_quote!(#x::cleared())
+                }
+                _ => Self::zero_local(&ty)?,
+            };
             let kept = Kept {
                 local,
                 to: To::One(ty),
                 guess: false,
             };
-            return Ok((kept, parse_quote!(#x::cleared())));
+            return Ok((kept, value));
         }
         if let Some(ty) = short.filter(|_| row.is_none()) {
             let bytes = local.bytes;
             return Err(format!("passes a local of {bytes} bytes as one {ty}"));
         }
         let guess = row.is_none();
-        let ty = row.unwrap_or_else(|| open.unwrap_or("u32").to_owned());
-        let zero = match (named(&ty), ty.as_str()) {
-            (Kind::Owner(_), _) => return Err(format!("passes locals as a row of {ty}")),
-            (_, "bool") => "false".to_owned(),
-            (_, "f32" | "f64") => format!("0.0{ty}"),
-            _ => format!("0{ty}"),
+        let fallback = match local.width {
+            1 => "u8",
+            2 => "u16",
+            _ => "u32",
         };
+        let ty = row.unwrap_or_else(|| fallback.to_owned());
         let size = size_of(owners, &named(&ty)).unwrap_or(4);
-        let zero: Expr = syn::parse_str(&zero).map_err(|_| format!("{ty} is no number"))?;
-        let count = local.bytes.div_ceil(size).to_string();
-        let count: syn::LitInt = syn::parse_str(&count).unwrap();
+        if size == 0 {
+            return Err(format!("has no size for a row of {ty}"));
+        }
+        let count: syn::LitInt = syn::parse_str(&local.bytes.div_ceil(size).to_string()).unwrap();
+        let value = match named(&ty) {
+            Kind::Owner(_) => {
+                self.clears(&ty)?;
+                let x = ident(&ty);
+                parse_quote!(std::array::from_fn::<_, #count, _>(|_| #x::cleared()))
+            }
+            _ => {
+                let zero = Self::zero_local(&ty)?;
+                parse_quote!([#zero; #count])
+            }
+        };
         let to = To::Many(ty);
         let kept = Kept { local, to, guess };
-        Ok((kept, parse_quote!([#zero; #count])))
+        Ok((kept, value))
+    }
+
+    fn zero_local(ty: &str) -> Outcome<Expr> {
+        let zero = match ty {
+            "bool" => "false".to_owned(),
+            "f32" | "f64" => format!("0.0{ty}"),
+            _ => format!("0{ty}"),
+        };
+        syn::parse_str(&zero).map_err(|_| format!("{ty} is no number"))
     }
 
     /// Whether zeros are a value of an owner, so that a local can start as
@@ -817,6 +846,26 @@ impl<'a> Walk<'a> {
             let inside = at.checked_sub(kept.local.address)?;
             (inside < kept.local.bytes).then_some((kept, inside))
         })
+    }
+
+    fn frame_base(&self, e: &Expr) -> Option<&Kept<'a>> {
+        let Expr::Call(c) = bare(e) else { return None };
+        if text(&c.func).replace(' ', "") != "core::convert::identity" || c.args.len() != 1 {
+            return None;
+        }
+        let at = u32::try_from(number(c.args.first()?)?).ok()?;
+        self.locals.values().find(|kept| kept.local.address == at)
+    }
+
+    fn local_pointer(kept: &Kept<'_>) -> Pointer {
+        let x = ident(&kept.local.name);
+        Pointer {
+            to: kept.to.clone(),
+            path: parse_quote!(#x),
+            reference: false,
+            root: kept.local.name.clone(),
+            held: None,
+        }
     }
 
     fn lead(&self, ty: String) -> To {
@@ -1027,18 +1076,16 @@ impl<'a> Walk<'a> {
                 .map(|(_, t)| (t.0, t.2.clone()))
                 .collect::<Vec<_>>()
         };
+        if let Some((i, kept)) = sum.terms.iter().enumerate().find_map(|(i, (scale, _, e))| {
+            (*scale == 1).then(|| self.frame_base(e).map(|k| (i, k))).flatten()
+        }) {
+            return Ok(Some((Self::local_pointer(kept), sum.constant, rest(Some(i)))));
+        }
         match &found[..] {
             [(i, p)] => Ok(Some((p.clone(), sum.constant, rest(Some(*i))))),
             [] => {
                 if let Some((kept, inside)) = self.local(sum.constant) {
-                    let x = ident(&kept.local.name);
-                    let pointer = Pointer {
-                        to: kept.to.clone(),
-                        path: parse_quote!(#x),
-                        reference: false,
-                        root: kept.local.name.clone(),
-                        held: None,
-                    };
+                    let pointer = Self::local_pointer(kept);
                     return Ok(Some((pointer, inside, rest(None))));
                 }
                 let at = |g: &&Global| {
@@ -1081,7 +1128,7 @@ impl<'a> Walk<'a> {
             mut path,
             root,
             held,
-            ..
+            reference,
         } = base;
         // The word of a pointer global is the pointer.
         if let Some((owner, field)) = held.clone()
@@ -1137,6 +1184,9 @@ impl<'a> Walk<'a> {
         let mut from = held;
         let mut pointee = None;
         let mut link = None;
+        if width.is_some() && reference && matches!(&kind, Kind::Scalar(_)) {
+            path = parse_quote!((*#path));
+        }
         loop {
             match kind {
                 Kind::Array(element, _) => {
@@ -1194,17 +1244,17 @@ impl<'a> Walk<'a> {
                 }
                 Kind::Scalar(rust) => {
                     let size = size_of(self.tables.owners, &Kind::Scalar(rust.clone()));
-                    if width.is_none()
-                        && at == 0
-                        && terms.is_empty()
-                        && matches!(path, Expr::Index(_))
-                    {
+                    if width.is_none() && at == 0 && terms.is_empty() {
+                        let rust = match path {
+                            Expr::Index(_) => format!("[{rust}]"),
+                            _ => rust,
+                        };
                         return Ok(Place {
                             path,
                             root,
-                            rust: format!("[{rust}]"),
+                            rust,
                             pointee: None,
-                            link: None,
+                            link,
                             held: from,
                             part: None,
                             function: None,
@@ -1294,6 +1344,10 @@ impl<'a> Walk<'a> {
             return Ok(p);
         }
         let place = self.place(sum, None)?;
+        // Whoever has it could change the handle, and nothing would tell here.
+        if place.link.is_some() {
+            return Err(format!("uses the address of the handle {}", text(&place.path)));
+        }
         let path = match element(&place.rust) {
             Some(_) => from_here(&place.path),
             None => place.path,
@@ -1313,6 +1367,7 @@ impl<'a> Walk<'a> {
             t.0 == 1 && self.vars.get(&t.1).is_some_and(|v| v.pointer.is_some())
         };
         sum.terms.iter().any(base)
+            || sum.terms.iter().any(|(scale, _, e)| *scale == 1 && self.frame_base(e).is_some())
             || self.local(sum.constant).is_some()
             || self.tables.globals.iter().any(|g| {
                 sum.constant
@@ -1495,17 +1550,22 @@ impl<'a> Walk<'a> {
 
     /// The same for an object at a fixed address that is only its methods.
     fn global_method(&self, sum: &Sum) -> Option<(Pointer, u32, u32)> {
-        let split = |rest: u32| (rest >> 4, rest & 15);
         if !sum.terms.is_empty() {
             return None;
         }
         let at = sum.constant.checked_sub(BASE)?;
         let traits = |g: &&Global| self.tables.traits.contains(&g.rust_type);
         self.tables.globals.iter().filter(traits).find_map(|g| {
-            let (slot, n) = split(at.checked_sub(g.address)?);
+            let (stride, call, result) = if g.rust_type == IMPORTS_OWNER {
+                (IMPORT_STRIDE, IMPORT_CALL, IMPORT_RESULT)
+            } else {
+                (16, CALL, 15)
+            };
+            let rest = at.checked_sub(g.address)?;
+            let (slot, n) = (rest / stride, rest % stride);
             let m = self.tables.methods.get(&(slot, g.rust_type.clone()))?;
             // The next object can be closer than one slot.
-            if m.owner != g.rust_type || n >= m.arguments && n != 15 && n != CALL {
+            if m.owner != g.rust_type || n >= m.arguments && n != result && n != call {
                 return None;
             }
             let (owner, field) = (ident(&snake(&g.owner)), ident(&g.field));
@@ -1518,6 +1578,16 @@ impl<'a> Walk<'a> {
             };
             Some((pointer, slot, n))
         })
+    }
+
+    fn method_result(&self, sum: &Sum) -> Option<(Pointer, u32)> {
+        let (p, slot, word) = self.method(sum)?;
+        let result = if p.to.owner() == IMPORTS_OWNER {
+            IMPORT_RESULT
+        } else {
+            15
+        };
+        (word == result).then_some((p, slot))
     }
 
     /// The address and width of `memory.read(..)?`.
@@ -1614,10 +1684,23 @@ impl<'a> Walk<'a> {
                     }
                     match found {
                         Ok(p) => {
-                            let old = self.next.inputs.get(&key).cloned();
+                            let local = self.locals.get(&p.root).map(|kept| kept.guess);
+                            let old = local
+                                .and_then(|_| self.tables.inputs.get(&key))
+                                .or_else(|| self.next.inputs.get(&key))
+                                .cloned();
                             let row = self.known.rows.contains(&key)
                                 || old.as_ref().is_some_and(|ty| element(ty).is_some());
                             let mut p = p;
+                            if local.is_some()
+                                && !row
+                                && let To::Many(ty) = &p.to
+                                && old.as_ref() == Some(ty)
+                            {
+                                let path = &p.path;
+                                p.path = parse_quote!(#path[0]);
+                                p.to = To::One(ty.clone());
+                            }
                             let ty = match p.to.clone() {
                                 To::Many(ty) => format!("[{ty}]"),
                                 To::One(ty) if row => {
@@ -1638,7 +1721,6 @@ impl<'a> Walk<'a> {
                             let other = old.is_some_and(|old| one(&old) != one(&ty));
                             // The type of a local comes from its callees, so it
                             // is no evidence against what another caller passes.
-                            let local = self.locals.get(&p.root).map(|kept| kept.guess);
                             let guessed = self.next.guessed.contains(&key);
                             if !other || local.is_none() || local == Some(false) && guessed {
                                 self.next.inputs.insert(key.clone(), ty.clone());
@@ -1703,7 +1785,7 @@ impl<'a> Walk<'a> {
                 self.vars.entry(name.into()).or_default().function = Some(false);
                 return Vec::new();
             }
-            if let Some((p, slot, 15)) = self.method(&sum) {
+            if let Some((p, slot)) = self.method_result(&sum) {
                 let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
                 if let Some(result) = self.returned.take() {
                     // The word that the import just returned.
@@ -2601,7 +2683,7 @@ impl<'a> Walk<'a> {
                                 // Nobody reads what the function in a field returned, or
                                 // the call says by an index which function it is.
                                 let answer = matches!(self.marked(&sum), Some((ANSWER, _)));
-                                if let Some((p, slot, 15)) = self.method(&sum) {
+                                if let Some((p, slot)) = self.method_result(&sum) {
                                     out.extend(self.unread(&p, slot));
                                 } else if !(answer && self.returned.take().is_some()
                                     || self.in_table(&sum, width)
@@ -2863,7 +2945,12 @@ impl<'a> Walk<'a> {
         }
         if let Some((p, slot, n)) = self.method(&sum) {
             let m = &self.tables.methods[&(slot, p.to.owner().to_owned())];
-            if n == CALL {
+            let call_word = if m.owner == IMPORTS_OWNER {
+                IMPORT_CALL
+            } else {
+                CALL
+            };
+            if n == call_word {
                 // An import: every argument is written, and this makes the call.
                 let call = self.virtual_call(&p, m, slot);
                 self.returned = None;
@@ -3193,6 +3280,8 @@ pub(super) struct Owned {
     pub block: Block,
     /// Owners first, then the other inputs: name, type.
     pub inputs: Vec<(String, String)>,
+    /// Lifted name of each input, indexed by its name before any words join.
+    pub lifted_inputs: BTreeMap<String, String>,
     /// Old input names for each parameter that now holds both words.
     pub wide_inputs: BTreeMap<String, [String; 2]>,
     /// How many of them are owners.
@@ -3238,6 +3327,7 @@ pub(super) fn group(
     symbols: &BTreeMap<String, u32>,
     functions: &mut BTreeMap<u32, syn::ItemFn>,
     results: &BTreeMap<u32, String>,
+    spelling: &super::names::Spelling,
 ) -> (Known, BTreeMap<u32, Result<Owned, String>>) {
     ready(functions, symbols);
     let (known, bound) = bind(tables, symbols, functions);
@@ -3300,6 +3390,7 @@ pub(super) fn group(
             id,
             super::words::Typed {
                 block: b.block,
+                owners: known.roots[&id].len(),
                 inputs,
                 types: b.types,
                 results,
@@ -3341,12 +3432,31 @@ pub(super) fn group(
         };
         Some((id, snake(ty)))
     });
-    super::names::choose(&mut typed, symbols, &answers.collect(), tables.names);
+    let lifted: BTreeMap<u32, Vec<String>> = typed
+        .iter()
+        .map(|(&id, f)| {
+            (
+                id,
+                f.inputs
+                    .iter()
+                    .skip(f.owners)
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    super::names::choose(
+        &mut typed,
+        |_| symbols,
+        &answers.collect(),
+        spelling,
+        &tables.argument_names,
+    );
     for (id, mut f) in typed {
         let mutable = f.inputs.iter().filter(|(_, t)| t.starts_with("&mut"));
         let mutable = mutable.map(|(n, _)| n.clone()).collect();
         super::names::inline(&mut f.block, &mutable);
-        super::names::renumber(&mut f);
+        super::names::renumber(&mut f, &spelling.reserved);
         let mut types = f.types.clone();
         types.extend(f.inputs.iter().cloned());
         super::surface::tidy(&mut f.block, &types);
@@ -3362,6 +3472,13 @@ pub(super) fn group(
             Ok(Owned {
                 block: f.block,
                 owners: known.roots[&id].len(),
+                lifted_inputs: f
+                    .inputs
+                    .iter()
+                    .skip(f.owners)
+                    .map(|(name, _)| name.clone())
+                    .zip(lifted[&id].iter().cloned())
+                    .collect(),
                 inputs: f.inputs,
                 wide_inputs: BTreeMap::new(),
                 answer: known.answers[&id].clone(),
@@ -3380,12 +3497,21 @@ pub(super) fn group(
 pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
     let of = |ty: &syn::Type| text(ty).replace(' ', "").replace("&mut", "&mut ");
     let f: syn::ItemFn = syn::parse_str(source).unwrap();
-    let inputs = f.sig.inputs.iter().map(|i| match i {
-        syn::FnArg::Typed(t) => (text(&t.pat), of(&t.ty)),
-        syn::FnArg::Receiver(_) => unreachable!(),
-    });
+    let inputs: Vec<_> = f
+        .sig
+        .inputs
+        .iter()
+        .map(|i| match i {
+            syn::FnArg::Typed(t) => (text(&t.pat), of(&t.ty)),
+            syn::FnArg::Receiver(_) => unreachable!(),
+        })
+        .collect();
     Owned {
-        inputs: inputs.collect(),
+        lifted_inputs: inputs
+            .iter()
+            .map(|(name, _)| (name.clone(), name.clone()))
+            .collect(),
+        inputs,
         wide_inputs: BTreeMap::new(),
         block: *f.block,
         owners: 0,
@@ -3652,6 +3778,7 @@ Door\t12\tclose\t0\t
             name: "local_1".into(),
             address: LOCALS,
             bytes,
+            width: 4,
             uses: vec![Use {
                 offset: 0,
                 callee: 2,
@@ -3697,6 +3824,39 @@ Door\t12\tclose\t0\t
         assert!(caller.contains("letv=local_1[1];"), "{caller}");
         let fill = out[1].as_ref().unwrap();
         assert!(fill.contains("x[1]=1u32;"), "{fill}");
+    }
+
+    #[test]
+    fn a_subtracted_index_keeps_its_frame_region() {
+        use super::super::locals::LOCALS;
+        let second = LOCALS + 96;
+        let source = format!(
+            "fn check<M: Memory>(memory: &mut M, c: u32) -> Result<u32, M::Error> {{
+                let i = c.wrapping_sub(65);
+                if i < 26 {{
+                    let v = memory.read(core::convert::identity({second}u32).wrapping_add(i), 1u32)?;
+                    Ok(v)
+                }} else {{ Ok(0) }}
+            }}"
+        );
+        let make = |n, address, bytes| Local {
+            name: format!("local_{n}"),
+            address,
+            bytes,
+            width: 1,
+            uses: Vec::new(),
+        };
+        let locals = vec![make(1, LOCALS, 80), make(2, second, 26)];
+        let functions = [(1, syn::parse_str(&source).unwrap())].into();
+        let binding = Binding::default();
+        let closed = Closed::default();
+        let tables = Tables {
+            locals: [(1, locals)].into(),
+            ..group::tables(&binding, &closed, None).unwrap()
+        };
+        let (_, all) = bind(&tables, &BTreeMap::new(), &functions);
+        let body = text(&all[&1].as_ref().unwrap().block).replace(char::is_whitespace, "");
+        assert!(body.contains("local_2[") && !body.contains("local_1["), "{body}");
     }
 
     #[test]

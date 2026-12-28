@@ -22,6 +22,7 @@ pub(super) type LocalAliases = BTreeMap<u32, Vec<(u32, u32)>>;
 pub(super) fn settle(
     group: &mut BTreeMap<u32, Owned>,
     symbols: &BTreeMap<String, u32>,
+    called: &BTreeMap<u32, String>,
 ) -> LocalAliases {
     // What each function returns, where that is one number.
     let returns: BTreeMap<u32, String> = (group.iter())
@@ -30,7 +31,7 @@ pub(super) fn settle(
             _ => None,
         })
         .collect();
-    let aliases = same(group, symbols);
+    let aliases = same(group, symbols, called);
     for f in group.values_mut() {
         let types: BTreeMap<String, String> = super::context::locals(f);
         Casts { symbols, returns: &returns }.visit_block_mut(&mut f.block);
@@ -45,7 +46,11 @@ pub(super) fn settle(
 }
 
 /// A function with the body of another calls it.
-fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) -> LocalAliases {
+fn same(
+    group: &mut BTreeMap<u32, Owned>,
+    symbols: &BTreeMap<String, u32>,
+    called: &BTreeMap<u32, String>,
+) -> LocalAliases {
     struct Plain<'a> {
         names: &'a BTreeMap<String, String>,
         addresses: Vec<u32>,
@@ -99,17 +104,23 @@ fn same(group: &mut BTreeMap<u32, Owned>, symbols: &BTreeMap<String, u32>) -> Lo
         all.sort_by_key(|(id, _)| {
             (std::cmp::Reverse(calls.get(id).copied().unwrap_or(0)), *id)
         });
-        let (chosen, originals) = &all[0];
-        let Some(name) = names.get(chosen) else {
+        let (target, originals) = &all[0];
+        let Some(name) = names.get(target) else {
             continue;
         };
+        let shown = called.get(target).map_or(name.as_str(), String::as_str);
         let name = super::surface::ident(name);
         for (id, addresses) in &all[1..] {
+            let f = group.get_mut(id).unwrap();
+            if f.inputs.iter().any(|(input, _)| input == shown)
+                || f.context && shown == super::context::NAME
+            {
+                continue;
+            }
             if !originals.is_empty() {
                 let addresses = originals.iter().copied().zip(addresses.iter().copied());
                 aliases.insert(*id, addresses.collect());
             }
-            let f = group.get_mut(id).unwrap();
             let context = f
                 .context
                 .then(|| super::surface::ident(super::context::NAME));
@@ -604,9 +615,20 @@ mod tests {
         let before = text(&x.block);
         let mut group = BTreeMap::from([(0, x), (1, rows)]);
         let symbols = BTreeMap::from([("x".to_owned(), 0), ("rows".to_owned(), 1)]);
-        same(&mut group, &symbols);
+        same(&mut group, &symbols, &BTreeMap::new());
         assert_eq!(text(&group[&0].block), before);
         assert_eq!(text(&group[&1].block), "{ x (value) }");
+    }
+
+    #[test]
+    fn a_parameter_does_not_hide_a_new_forwarding_call() {
+        let x = example("fn x(item: u32) { let n = item + 1; let _ = n; }", &[]);
+        let rows = example("fn rows(a: u32) { let n = a + 1; let _ = n; }", &[]);
+        let before = text(&rows.block);
+        let mut group = BTreeMap::from([(0, x), (1, rows)]);
+        let symbols = BTreeMap::from([("x".to_owned(), 0), ("rows".to_owned(), 1)]);
+        same(&mut group, &symbols, &[(0, "a".to_owned())].into());
+        assert_eq!(text(&group[&1].block), before);
     }
 
     #[test]
@@ -626,7 +648,7 @@ mod tests {
         let mut group: BTreeMap<u32, Owned> = [(1, make(16)), (2, make(32))].into();
         let symbols = [("finish".into(), 1), ("again".into(), 2)].into();
         let before = text(&group[&1].block);
-        let aliases = same(&mut group, &symbols);
+        let aliases = same(&mut group, &symbols, &BTreeMap::new());
         assert_eq!(text(&group[&1].block), before);
         assert_eq!(text(&group[&2].block), "{ finish () }");
         assert_eq!(aliases[&2], [(16, 32)]);
@@ -649,7 +671,7 @@ mod tests {
         }
         let mut group = [(1, f), (2, g)].into();
         let symbols = [("one".into(), 1), ("two".into(), 2)].into();
-        same(&mut group, &symbols);
+        same(&mut group, &symbols, &BTreeMap::new());
         assert_eq!(text(&group[&2].block), "{ one (context , amount) }");
     }
 }

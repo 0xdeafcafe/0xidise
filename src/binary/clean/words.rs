@@ -399,6 +399,8 @@ impl<'a> Visit<'a> for Locals {
 
 pub(super) struct Typed {
     pub block: Block,
+    /// Leading inputs that carry the function's globals.
+    pub owners: usize,
     /// Every input in order, with its type.
     pub inputs: Vec<(String, String)>,
     /// Types of places.
@@ -1012,6 +1014,7 @@ mod tests {
     #[test]
     fn a_function_known_to_return_a_float_does() {
         let typed = |source: &str| Typed {
+            owners: 0,
             block: *syn::parse_str::<syn::ItemFn>(source).unwrap().block,
             inputs: Vec::new(),
             types: BTreeMap::new(),

@@ -674,6 +674,9 @@ pub(super) fn discover(
     let mut linear = true;
     while let Some(((position, pc), (mut defined, mut stack))) = pending.pop_first() {
         remaining = remaining.checked_sub(1)?;
+        if cx.external_entry(pc).is_some() {
+            return None;
+        }
         let i = code.get(&pc).or_else(|| order.as_ref()?.private.get(&pc))?;
         if pc != start && stack.offset == 0 && (order.is_some() || cx.headers?.contains_key(&pc)) {
             balanced_headers.insert(pc, defined);
@@ -738,9 +741,7 @@ pub(super) fn discover(
                 Some(i.memory_displacement32() as i32)
             }
             Code::Call_rel32_32 | Code::Call_rm32 if call => {
-                if import_slot(i, code)
-                    .is_some_and(|s| cx.slots.is_some_and(|slots| slots.contains_key(&s)))
-                {
+                if cx.external_call(i, code).is_some() {
                     return None;
                 }
                 // A backward jump into a shared epilogue also seeds a
@@ -791,7 +792,7 @@ pub(super) fn discover(
                     // An earlier arm may reach the latch before the normal
                     // walk visits this call. Ask the linker for its cleanup
                     // here and retry the entire loop with a known ABI.
-                    let Some(abi) = cx.callees.get(&target) else {
+                    let Some(abi) = cx.callee(target) else {
                         cx.missing = Some(target);
                         cx.pc = pc;
                         return None;
