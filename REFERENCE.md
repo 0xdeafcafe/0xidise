@@ -97,7 +97,7 @@ An error from the rewrite matches only a division fault in the original. A case 
 
 Without a symbol, a parameter is a register or stack word that the code reads, and the result is what some caller reads back. `binds` holds an adapter for each of those, for `oxidise replay --bind`. Known 64-bit helpers such as `_allmul` get their documented types. `refused.tsv` gives the reason for everything left out.
 
-The [frame pass](src/binary/frames.rs) behind it is also available for a normal export as `--recover-frames`, or `analysis.recover_frames`. Private stack slots become variables, stack arguments become parameters named `arg_1` and up, and registers that no caller reads are dropped. A slot stays in memory if its address leaves the function. It assumes that no other pointer reaches a private slot, and that a host callee keeps EBX, EBP, ESI and EDI.
+The [frame pass](src/binary/frames.rs) behind it is also available for a normal export as `--recover-frames`, or `analysis.recover_frames`. Private stack slots become variables, stack arguments become parameters named `arg_1` and up, and registers that no caller reads are dropped. A slot stays in memory if its address leaves the function. A slot that restores EBX, EBP, ESI or EDI stays a variable even beside such a local. It assumes that no other pointer reaches a private slot, that a pointer to a local never reaches a saved register, and that a host callee keeps EBX, EBP, ESI and EDI.
 
 Check each function against the original. `--root` compiles the whole crate, so calls between its files work.
 

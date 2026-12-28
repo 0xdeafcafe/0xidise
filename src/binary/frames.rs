@@ -4,9 +4,15 @@
 //!
 //! A slot is private if every access to it has a constant distance from the
 //! entry stack pointer and its address goes nowhere. Everything else stays in
-//! memory. Two assumptions cannot be proved from one function: a pointer from
-//! elsewhere never points into a private slot, and a host callee keeps EBX,
-//! EBP, ESI and EDI and leaves its caller's saved registers alone.
+//! memory. Three assumptions cannot be proved from one function: a pointer from
+//! elsewhere never points into a private slot, a host callee keeps EBX, EBP,
+//! ESI and EDI and leaves its caller's saved registers alone, and a pointer to
+//! a local never reaches a saved-register slot.
+//!
+//! A saved-register slot is the only place that gets the entry value of EBX,
+//! EBP, ESI or EDI, gets it once and nothing else, and is what restores that
+//! register at every return. A field or an argument that holds the entry value
+//! restores nothing, so it stays in memory.
 use super::STACK;
 use super::lift::{INPUTS, RESULTS};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value};
@@ -72,6 +78,14 @@ struct Facts {
     /// And these single bytes.
     bytes: BTreeSet<i32>,
 
+    /// Slots that get the entry value of a register, and that register.
+    saved: BTreeMap<i32, usize>,
+    /// Those that something else uses, or that restore nothing.
+    unsaved: BTreeSet<i32>,
+    /// Keep the other saved slots private wherever locals are exposed. Off
+    /// until it is known which registers come back from memory.
+    keep: bool,
+
     arguments: BTreeSet<i32>,
     writes_arguments: bool,
     memory: Option<(i32, i32)>,
@@ -91,6 +105,10 @@ impl Facts {
             low: 0,
             high: if arguments { i32::MAX } else { 4 },
             bytes: BTreeSet::new(),
+
+            saved: BTreeMap::new(),
+            unsaved: BTreeSet::new(),
+            keep: false,
 
             arguments: BTreeSet::new(),
             writes_arguments: false,
@@ -127,6 +145,9 @@ impl Facts {
 
     /// An address left the function, or a computed offset was added to it.
     fn escape(&mut self, known: Known) {
+        if let Exact(at) = known {
+            self.unsave(at);
+        }
         match known {
             Exact(at) | From(at) => self.expose(at),
             Any => {
@@ -155,16 +176,58 @@ impl Facts {
         }
     }
 
+    /// A store to a local. `again` if the slot already holds that value.
+    fn save(&mut self, at: i32, value: Value, again: bool) {
+        let Value::Slot(register @ (3 | 5 | 6 | 7)) = value else {
+            return self.unsave(at);
+        };
+        let first = *self.saved.entry(at).or_insert_with(|| {
+            self.changed |= self.keep;
+            register
+        });
+        if first != register || again {
+            self.unsave(at);
+        }
+        // One of them is an argument or a field. Which one is unknown.
+        let same = self.saved.iter().filter(|s| *s.1 == register);
+        let same: Vec<_> = same.map(|s| *s.0).collect();
+        if same.len() > 1 {
+            same.into_iter().for_each(|at| self.unsave(at));
+        }
+    }
+
+    fn unsave(&mut self, at: i32) {
+        if self.saved.contains_key(&at) {
+            self.changed |= self.unsaved.insert(at) && self.keep;
+        }
+    }
+
+    /// Saved slots that nothing rules out.
+    fn saves(&self) -> Vec<(i32, usize)> {
+        let open = |s: &(i32, usize)| !self.unsaved.contains(&s.0);
+        self.saved
+            .iter()
+            .map(|(&at, &r)| (at, r))
+            .filter(open)
+            .collect()
+    }
+
     fn private(&self, at: i32, bytes: i32) -> bool {
         let end = at.saturating_add(bytes);
         let inside = if self.whole {
             false
         } else if at < 0 {
-            end <= 0 && end <= self.low
+            end <= 0 && (end <= self.low || self.keeps(at, bytes))
         } else {
             at >= 4 && end <= self.high
         };
         inside && self.bytes.range(at..end).next().is_none()
+    }
+
+    /// Whether this is all of a saved slot.
+    fn keeps(&self, at: i32, bytes: i32) -> bool {
+        let saved = self.saved.contains_key(&at) && !self.unsaved.contains(&at);
+        self.keep && bytes == 4 && saved
     }
 }
 
@@ -329,6 +392,10 @@ impl Walk<'_> {
 
         if ty == Type::F80 {
             self.facts.spill(at, 10);
+        }
+        if at < 0 {
+            let again = cells.get(&at).is_some_and(|c| c.value == v.0);
+            self.facts.save(at, v.0, again);
         }
         if !self.facts.private(at, bytes) {
             return false;
@@ -588,6 +655,16 @@ impl Walk<'_> {
             match sp {
                 Exact(sp) => self.facts.expose(sp),
                 sp => self.facts.escape(sp),
+            }
+            // A host callee reads the words that it pops. They follow the
+            // return address, and their size follows the registers.
+            if let (Exact(sp), None, Some(&(Value::Literal(_, bytes), _))) =
+                (sp, f, arguments.get(INPUTS.len() + 1))
+            {
+                let bytes = i32::try_from(bytes).unwrap_or(i32::MAX);
+                let words = sp + 4..(sp + 4).saturating_add(bytes);
+                let slots: Vec<_> = self.facts.saved.range(words).map(|s| *s.0).collect();
+                slots.into_iter().for_each(|at| self.facts.unsave(at));
             }
             // EBP and the stack pointer are frame addresses at every call.
             let shared = if f.is_some() { arguments.len() } else { 3 };
@@ -948,16 +1025,21 @@ const ATTEMPTS: usize = 200;
 
 type Recovered = (Function, Summary, Vec<Option<usize>>);
 
+/// `registers` has the register of each result. Saved slots are kept in a
+/// second round, for the registers that the first one finds only in memory.
 fn recover(
     f: &Function,
     functions: &BTreeMap<u32, Function>,
     done: &BTreeMap<u32, Summary>,
+    registers: &[usize],
     arguments: bool,
     whole: bool,
     layout: Option<ir::StackLayout>,
 ) -> Option<Recovered> {
     let mut facts = Facts::new(arguments && !whole);
     facts.whole = whole;
+    // What to fall back on when no saved slot can be kept.
+    let mut plain = None;
     for _ in 0..ATTEMPTS {
         facts.changed = false;
 
@@ -1000,7 +1082,6 @@ fn recover(
         if facts.changed {
             continue;
         }
-        let f = Function { inputs, body };
         let same: Vec<_> = walk
             .returns
             .unwrap_or_default()
@@ -1010,6 +1091,34 @@ fn recover(
                 _ => None,
             })
             .collect();
+        let restored = |register: usize| {
+            let at = registers.iter().position(|&r| r == register);
+            at.map(|at| same.get(at) == Some(&Some(register)))
+        };
+        let saves = facts.saves();
+        let mut next = None;
+        if facts.keep {
+            let lost = |s: &&(i32, usize)| restored(s.1) != Some(true);
+            let lost: Vec<_> = saves.iter().filter(lost).map(|s| s.0).collect();
+            if !lost.is_empty() {
+                facts.unsaved.extend(lost);
+                continue;
+            }
+            if saves.is_empty() {
+                return plain;
+            }
+        } else if !facts.whole {
+            let wanted = |s: &&(i32, usize)| !facts.private(s.0, 4) && restored(s.1) == Some(false);
+            let wanted: BTreeSet<_> = saves.iter().filter(wanted).map(|s| s.0).collect();
+            if !wanted.is_empty() {
+                let mut new = Facts::new(arguments);
+                new.unsaved = facts.saved.keys().copied().collect();
+                new.unsaved.retain(|at| !wanted.contains(at));
+                (new.saved, new.keep) = (facts.saved.clone(), true);
+                next = Some(new);
+            }
+        }
+        let f = Function { inputs, body };
         // Callers use their own value, so returning it is not a use.
         let mut bare = f.clone();
         each_return(&mut bare.body, &mut |values| {
@@ -1025,7 +1134,7 @@ fn recover(
                 if cfg!(test) {
                     println!("unchecked: whole {whole} {e}");
                 }
-                return None;
+                return plain;
             }
         };
         let summary = Summary {
@@ -1036,12 +1145,15 @@ fn recover(
             writes_arguments: facts.writes_arguments,
             memory: facts.memory,
         };
-        return Some((f, summary, walk.kept));
+        let found = Some((f, summary, walk.kept));
+        let Some(next) = next else { return found };
+        plain = found;
+        facts = next;
     }
     if cfg!(test) {
         println!("unsettled: whole {whole}");
     }
-    None
+    plain
 }
 
 /// Rewrite every function it can, callees first. `fixed` functions run inside
@@ -1096,15 +1208,16 @@ fn pass(
         let whole = fixed.contains(&id);
         let layout = (!unbalanced.contains(&id)).then_some(STACK);
         let open = !called.contains(&id);
-        let attempt = |whole| recover(f, functions, &done, open, whole, layout);
+        let register = |name: &&str| INPUTS.iter().position(|n| n == name);
+        let extra = names.get(&id).into_iter().flatten().map_while(register);
+        let registers: Vec<_> = std::iter::once(0).chain(extra).collect();
+        let attempt = |whole| recover(f, functions, &done, &registers, open, whole, layout);
         let found = attempt(whole).or_else(|| {
             stuck += usize::from(!whole);
             attempt(true)
         });
         if let Some((f, mut summary, kept)) = found {
-            let register = |name: &&str| INPUTS.iter().position(|n| n == name);
-            let extra = names.get(&id).into_iter().flatten().map_while(register);
-            summary.registers = std::iter::once(0).chain(extra).collect();
+            summary.registers = registers;
             accesses.insert(id, kept);
             result.insert(id, f);
             if !whole {
@@ -1686,6 +1799,106 @@ mod tests {
             calls::recover_frames(batch, profile, &none, false).unwrap();
         }
         [before, world(batch)]
+    }
+
+    /// Push EBP, pass the address of a local and `argument` to a host function
+    /// that pops `bytes`, then return the local and `ebp`, by default the
+    /// popped one. `also` goes to the slot of the push.
+    fn saves(argument: Value, bytes: u32, also: Option<Value>, ebp: Option<Value>) -> Function {
+        let slot = |n: u32| Op::Binary(Binary::Sub, Value::Slot(4), n.into());
+        let put = |at, value| Op::Store {
+            address: Value::Slot(at),
+            value,
+        };
+        let get = |at| Op::Load {
+            address: Value::Slot(at),
+            ty: Type::U32,
+        };
+        // Slots 8 to 12: the push, the local, two arguments, the return address.
+        let mut ops: Vec<_> = [4, 8, 12, 16, 20].map(slot).into();
+        ops.extend([
+            put(8, Value::Slot(5)),
+            put(10, argument),
+            put(11, Value::Slot(9)),
+        ]);
+        ops.extend(also.map(|v| put(8, v)));
+        ops.push(put(12, 0x1000u32.into()));
+        let mut arguments: Vec<_> = (0..8).map(Value::Slot).collect();
+        arguments[4] = Value::Slot(12);
+        arguments[5] = 7u32.into();
+        arguments.extend([0x1000, bytes].map(Value::from));
+        // Its results are slots 13 to 19.
+        let next = Block {
+            ops: vec![
+                get(9),
+                get(8),
+                Op::Binary(Binary::Add, Value::Slot(4), 4u32.into()),
+            ],
+            exit: Exit::ReturnMany {
+                values: vec![Value::Slot(20), ebp.unwrap_or(Value::Slot(21))],
+                pointer: Some(Value::Slot(22)),
+            },
+        };
+        let exit = Exit::CallMany {
+            target: 0x2000u32.into(),
+            arguments,
+            results: vec![Type::U32; RESULTS.len()],
+            next: Box::new(next),
+        };
+        Function {
+            inputs: INPUTS.map(|name| (name.into(), Type::U32)).into(),
+            body: Block { ops, exit },
+        }
+    }
+
+    /// What it returns as EBP after the pass, and how many stores and loads
+    /// are left.
+    fn kept(f: Function) -> (Value, usize, usize) {
+        let mut functions = BTreeMap::from([(1, f)]);
+        let none = BTreeSet::new();
+        let names = BTreeMap::from([(1, vec!["ebp"])]);
+        let stuck = super::run(&mut functions, &none, &none, &names, &mut BTreeMap::new());
+        assert_eq!(stuck, 0);
+        let Exit::CallMany { next, .. } = &functions[&1].body.exit else {
+            panic!("the call stays");
+        };
+        let Exit::ReturnMany { values, .. } = &next.exit else {
+            panic!("both results stay");
+        };
+        let ops = || functions[&1].body.ops.iter().chain(&next.ops);
+        (
+            values[1],
+            ops().filter(|op| matches!(op, Op::Store { .. })).count(),
+            ops().filter(|op| matches!(op, Op::Load { .. })).count(),
+        )
+    }
+
+    const EBP: Value = Value::Slot(5);
+
+    #[test]
+    fn a_saved_register_stays_a_value_beside_an_exposed_local() {
+        // Both arguments and the return address are stored, the local is read.
+        assert_eq!(kept(saves(3u32.into(), 8, None, None)), (EBP, 3, 1));
+        assert_eq!(kept(saves(3u32.into(), 0, None, None)), (EBP, 3, 1));
+    }
+
+    #[test]
+    fn a_saved_slot_with_another_store_stays_in_memory() {
+        let (ebp, stores, loads) = kept(saves(3u32.into(), 8, Some(9u32.into()), None));
+        assert_ne!(ebp, EBP);
+        assert_eq!((stores, loads), (5, 2));
+    }
+
+    #[test]
+    fn a_stored_register_that_restores_nothing_stays_in_memory() {
+        // The argument holds the entry value too.
+        let (ebp, stores, loads) = kept(saves(EBP, 0, None, None));
+        assert_ne!(ebp, EBP);
+        assert_eq!((stores, loads), (4, 2));
+        // The register never changed, so the slot is no save.
+        assert_eq!(kept(saves(3u32.into(), 0, None, Some(EBP))), (EBP, 4, 2));
+        // The host callee pops the slot with its arguments.
+        assert_eq!(kept(saves(3u32.into(), 16, None, None)).1, 4);
     }
 
     /// OXIDISE_IMAGE=game.xbe OXIDISE_PROFILE=p.toml cargo test --release
