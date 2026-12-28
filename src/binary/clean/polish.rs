@@ -623,7 +623,7 @@ mod tests {
                 &[],
             )
         };
-        let mut group = [(1, make(16)), (2, make(32))].into();
+        let mut group: BTreeMap<u32, Owned> = [(1, make(16)), (2, make(32))].into();
         let symbols = [("finish".into(), 1), ("again".into(), 2)].into();
         let before = text(&group[&1].block);
         let aliases = same(&mut group, &symbols);
