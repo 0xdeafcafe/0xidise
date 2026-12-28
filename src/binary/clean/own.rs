@@ -11,7 +11,7 @@ use super::locals::Local;
 use super::states::Enums;
 use super::surface::{bare, ident, number, path_name, place_key};
 use crate::binary::methods::held::{ANSWER, TABLES_OWNER, Table as Dispatch};
-use crate::binary::methods::{BASE, CALL, Declared, IMPORTS, IMPORTS_OWNER};
+use crate::binary::methods::{BASE, CALL, Declared, IMPORTS};
 use crate::owners::{Kind, Table};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
@@ -49,13 +49,22 @@ pub(super) struct Tables<'a> {
     pub enums: &'a Enums,
     /// Locals that a function passes by address, which have made-up ones.
     pub locals: BTreeMap<u32, Vec<Local>>,
+    /// Functions that return a float, which no caller finds in EAX.
+    pub floats: BTreeSet<u32>,
     /// Functions that were refused before. Their bodies say nothing.
     pub stubs: BTreeSet<u32>,
     /// Owners with virtual methods that have fields or functions too. Each is
-    /// a struct that holds its methods as a trait object.
+    /// a struct.
     pub split: BTreeSet<String>,
+    /// Those that hold methods without a single known function as a trait
+    /// object.
+    pub boxes: BTreeSet<String>,
     /// Owners that are nothing but their virtual methods.
     pub traits: BTreeSet<String>,
+    /// The one function that each place in the table of an owner has.
+    pub direct: super::virtuals::Direct,
+    /// Name and type of every argument of the other methods.
+    pub arguments: BTreeMap<(u32, String), Vec<(String, String)>>,
 }
 
 /// The field that holds the virtual methods, in place of the table's address.
@@ -66,54 +75,6 @@ pub(super) const INTERFACE: &str = "Methods";
 /// The trait with the virtual methods of an owner that is a struct.
 pub(super) fn interface(ty: &str) -> String {
     format!("{ty}{INTERFACE}")
-}
-
-/// Which owners with virtual methods are structs, and which are only traits.
-pub(super) fn split(
-    binding: &super::Binding,
-) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
-    let (mut split, mut traits) = (BTreeSet::new(), BTreeSet::new());
-    let all: BTreeSet<&String> = binding.methods.values().map(|m| &m.owner).collect();
-    for ty in all {
-        // The word that holds the address of the table is no field.
-        let table = |f: &&crate::owners::Field| {
-            (f.offset, f.width) == (0, 4) && binding.callbacks.field(ty, &f.name).is_none()
-        };
-        let owner = binding.owners.types.get(ty);
-        let fields = owner.map_or(&[][..], |o| &o.fields).iter();
-        let fields: Vec<_> = fields
-            .filter(|f| !table(f) && !f.name.starts_with("pad_"))
-            .collect();
-        let functions = binding.tree.places.values().any(|p| p.owner == *ty);
-        // These have a form of their own.
-        let other = ty == IMPORTS_OWNER
-            || ty == TABLES_OWNER
-            || binding.variants.contains_key(ty)
-            || binding.globals.iter().any(|g| g.owner == *ty);
-        if other || fields.is_empty() && !functions {
-            traits.insert(ty.clone());
-            continue;
-        }
-        let first = fields.iter().find(|f| f.offset < 4);
-        let why = if let Some(f) = first {
-            format!("its field `{}` is where the table's address is", f.name)
-        } else if fields.iter().any(|f| f.name == METHODS) {
-            format!("it has another field `{METHODS}`")
-        } else if binding.owners.types.contains_key(&interface(ty))
-            || binding.callbacks.named(&interface(ty)).is_some()
-        {
-            format!("{} is another type", interface(ty))
-        } else {
-            split.insert(ty.clone());
-            continue;
-        };
-        if functions {
-            return Err(format!("{ty} has functions and virtual methods, but {why}"));
-        }
-        // What uses its fields is refused.
-        traits.insert(ty.clone());
-    }
-    Ok((split, traits))
 }
 
 /// `constant + Σ factor * term`, modulo 2^32.
@@ -413,6 +374,10 @@ pub(super) struct Walk<'a> {
     pub error: Option<String>,
     /// Arguments of a method call seen so far.
     pushed: Vec<Expr>,
+    /// The same for a call that leads to one known function, as they came.
+    given: Vec<Expr>,
+    /// Functions that return more than one word.
+    pairs: &'a BTreeSet<u32>,
     /// Calls of imports so far, and the name of what the last one returned.
     calls: usize,
     returned: Option<syn::Ident>,
@@ -427,6 +392,13 @@ pub(super) struct Walk<'a> {
     /// It returns more than EAX.
     several: bool,
     answers: Vec<Seen>,
+}
+
+/// An argument of a call.
+enum Given {
+    Word(Expr),
+    /// The object of a virtual call.
+    Object(Pointer),
 }
 
 enum Seen {
@@ -530,6 +502,7 @@ impl<'a> Walk<'a> {
         symbols: &'a BTreeMap<String, u32>,
         signatures: &'a BTreeMap<u32, Vec<String>>,
         known: &'a Known,
+        pairs: &'a BTreeSet<u32>,
         id: u32,
     ) -> Self {
         Self {
@@ -544,6 +517,8 @@ impl<'a> Walk<'a> {
             types: BTreeMap::new(),
             error: None,
             pushed: Vec::new(),
+            given: Vec::new(),
+            pairs,
             calls: 0,
             returned: None,
             tested: BTreeSet::new(),
@@ -1331,7 +1306,9 @@ impl<'a> Walk<'a> {
     }
 
     /// `[object] + slot`, as [crate::binary::methods] marks it. None if the
-    /// address could stand for methods of several objects.
+    /// address could stand for methods of several objects. The pointer leads to
+    /// what has the method: the object if that is [Self::direct], and the trait
+    /// object that it holds if not.
     fn method(&self, sum: &Sum) -> Option<(Pointer, u32, u32)> {
         let at = sum.constant.checked_sub(BASE)?;
         if let [(1, name, _)] = &sum.terms[..]
@@ -1362,6 +1339,10 @@ impl<'a> Walk<'a> {
                     if ty != *owner {
                         continue;
                     }
+                    if self.direct(&p, *slot).is_some() {
+                        found.push((p, *slot, n));
+                        continue;
+                    }
                     let (path, field) = (&p.path, ident(METHODS));
                     let pointer = Pointer {
                         to: To::Methods(ty),
@@ -1376,6 +1357,51 @@ impl<'a> Walk<'a> {
         }
         let one = found.pop()?;
         found.is_empty().then_some(one)
+    }
+
+    /// The one function that a method of an object leads to.
+    fn direct(&self, p: &Pointer, slot: u32) -> Option<u32> {
+        let key = (slot, p.to.owner().to_owned());
+        self.tables.direct.get(&key).copied()
+    }
+
+    /// Call that function, with the arguments written so far.
+    fn direct_call(&mut self, p: &Pointer, id: u32) -> Option<Expr> {
+        let words = std::mem::take(&mut self.given);
+        let signatures = self.signatures;
+        let symbol = self.symbols.iter().find(|(_, to)| **to == id);
+        let (Some(names), Some((symbol, _))) = (signatures.get(&id), symbol) else {
+            self.fail(format!("calls {id:08x}, which is refused"));
+            return None;
+        };
+        if self.pairs.contains(&id) {
+            self.fail(format!("calls {id:08x} as a method, which returns several words"));
+            return None;
+        }
+        let tables = self.tables;
+        let read =
+            |(key, to): (&(u32, String), &u32)| *to == id && tables.methods[key].result.is_some();
+        if tables.floats.contains(&id) && tables.direct.iter().any(read) {
+            self.fail(format!("calls {id:08x} as a method, which returns a float"));
+            return None;
+        }
+        let mut given = Vec::new();
+        for name in names {
+            let word = || name.strip_prefix("arg_")?.parse::<usize>().ok()?.checked_sub(1);
+            given.push(match word().and_then(|n| words.get(n)) {
+                _ if name == "ecx" => Given::Object(p.clone()),
+                Some(e) => Given::Word(e.clone()),
+                // A call through a table leaves nothing in these. What reads
+                // one only hands it back as a result that nobody uses.
+                _ if ["eax", "edx"].contains(&name.as_str()) => Given::Word(parse_quote!(0u32)),
+                None => {
+                    self.fail(format!("calls {id:08x} as a method, which also reads {name}"));
+                    return None;
+                }
+            });
+        }
+        let f = ident_expr(symbol);
+        Some(self.call_with(&f, id, given))
     }
 
     /// The same for an object at a fixed address that is only its methods.
@@ -1443,6 +1469,14 @@ impl<'a> Walk<'a> {
             e => e,
         };
         let Expr::Call(c) = e else { unreachable!() };
+        let given = (c.args.iter())
+            .filter(|a| path_name(a).as_deref() != Some("memory"))
+            .cloned()
+            .map(Given::Word);
+        self.call_with(&c.func, id, given.collect())
+    }
+
+    fn call_with(&mut self, f: &Expr, id: u32, given: Vec<Given>) -> Expr {
         let signatures = self.signatures;
         self.next.called.insert(id);
         let mut args: Vec<Expr> = Vec::new();
@@ -1451,69 +1485,76 @@ impl<'a> Walk<'a> {
             self.touch(root, *mutable);
             args.push(ident_expr(root));
         }
-        let given = c
-            .args
-            .iter()
-            .filter(|a| path_name(a).as_deref() != Some("memory"));
         for (name, a) in signatures[&id].iter().zip(given) {
             let key = (id, name.clone());
-            let sum = self.linear(a);
-            if self.address(&sum) || self.next.inputs.contains_key(&key) {
-                let mut found = self.pointer(sum);
-                let raised = self.known.raised.contains(&key);
-                if raised && let Ok(p) = &found {
-                    found = self.raise(&p.clone());
-                }
-                match found {
-                    Ok(p) => {
-                        let old = self.next.inputs.get(&key).cloned();
-                        let row = self.known.rows.contains(&key)
-                            || old.as_ref().is_some_and(|ty| element(ty).is_some());
-                        let mut p = p;
-                        let ty = match p.to.clone() {
-                            To::Many(ty) => format!("[{ty}]"),
-                            To::One(ty) if row => {
-                                if !matches!(p.path, Expr::Index(_)) {
-                                    self.fail(format!("passes one {ty} as a row"));
-                                }
-                                p.path = from_here(&p.path);
-                                format!("[{ty}]")
-                            }
-                            To::One(ty) | To::Methods(ty) => ty,
-                            To::Functions => {
-                                self.fail("passes a table of functions".into());
-                                continue;
-                            }
-                        };
-                        let one = |ty: &str| element(ty).unwrap_or(ty).to_owned();
-                        let new = old.is_none();
-                        let other = old.is_some_and(|old| one(&old) != one(&ty));
-                        // The type of a local comes from its callees, so it is
-                        // no evidence against what another caller passes.
-                        let local = self.locals.get(&p.root).map(|kept| kept.guess);
-                        let guessed = self.next.guessed.contains(&key);
-                        if !other || local.is_none() || local == Some(false) && guessed {
-                            self.next.inputs.insert(key.clone(), ty.clone());
-                        }
-                        match local {
-                            Some(true) if new => _ = self.next.guessed.insert(key.clone()),
-                            Some(true) => {}
-                            _ => _ = self.next.guessed.remove(&key),
-                        }
-                        if other {
-                            self.fail(format!("passes {ty} for `{name}` of {id:08x}"));
-                        }
-                        let mutable = self.known.written.contains(&key);
-                        self.touch(&p.root, mutable);
-                        args.push(self.borrow(&p, mutable));
+            let found = match a {
+                Given::Object(p) => Ok(Ok(p)),
+                Given::Word(a) => {
+                    let sum = self.linear(&a);
+                    if self.address(&sum) || self.next.inputs.contains_key(&key) {
+                        Ok(self.pointer(sum))
+                    } else {
+                        Err(a)
                     }
-                    Err(why) => self.fail(why),
                 }
-                continue;
-            }
-            args.push(self.expr(a.clone()));
+            };
+            let word = match found {
+                Err(word) => word,
+                Ok(mut found) => {
+                    let raised = self.known.raised.contains(&key);
+                    if raised && let Ok(p) = &found {
+                        found = self.raise(&p.clone());
+                    }
+                    match found {
+                        Ok(p) => {
+                            let old = self.next.inputs.get(&key).cloned();
+                            let row = self.known.rows.contains(&key)
+                                || old.as_ref().is_some_and(|ty| element(ty).is_some());
+                            let mut p = p;
+                            let ty = match p.to.clone() {
+                                To::Many(ty) => format!("[{ty}]"),
+                                To::One(ty) if row => {
+                                    if !matches!(p.path, Expr::Index(_)) {
+                                        self.fail(format!("passes one {ty} as a row"));
+                                    }
+                                    p.path = from_here(&p.path);
+                                    format!("[{ty}]")
+                                }
+                                To::One(ty) | To::Methods(ty) => ty,
+                                To::Functions => {
+                                    self.fail("passes a table of functions".into());
+                                    continue;
+                                }
+                            };
+                            let one = |ty: &str| element(ty).unwrap_or(ty).to_owned();
+                            let new = old.is_none();
+                            let other = old.is_some_and(|old| one(&old) != one(&ty));
+                            // The type of a local comes from its callees, so it
+                            // is no evidence against what another caller passes.
+                            let local = self.locals.get(&p.root).map(|kept| kept.guess);
+                            let guessed = self.next.guessed.contains(&key);
+                            if !other || local.is_none() || local == Some(false) && guessed {
+                                self.next.inputs.insert(key.clone(), ty.clone());
+                            }
+                            match local {
+                                Some(true) if new => _ = self.next.guessed.insert(key.clone()),
+                                Some(true) => {}
+                                _ => _ = self.next.guessed.remove(&key),
+                            }
+                            if other {
+                                self.fail(format!("passes {ty} for `{name}` of {id:08x}"));
+                            }
+                            let mutable = self.known.written.contains(&key);
+                            self.touch(&p.root, mutable);
+                            args.push(self.borrow(&p, mutable));
+                        }
+                        Err(why) => self.fail(why),
+                    }
+                    continue;
+                }
+            };
+            args.push(self.expr(word));
         }
-        let f = &c.func;
         parse_quote!(#f(#(#args),*))
     }
 
@@ -1561,6 +1602,12 @@ impl<'a> Walk<'a> {
                 if m.result.is_none() {
                     self.fail(format!("uses the result of {}, which has none", m.name));
                     return Vec::new();
+                }
+                if let Some(id) = self.direct(&p, slot) {
+                    return match self.direct_call(&p, id) {
+                        Some(call) => self.answered(name, id, &call),
+                        None => Vec::new(),
+                    };
                 }
                 let scalar = m.result.as_deref() == Some("u32");
                 let call = ident(&m.name);
@@ -1700,65 +1747,7 @@ impl<'a> Walk<'a> {
         }
         if let Some(id) = self.target(init) {
             let call = self.call(init, id);
-            self.next.kept.insert(id);
-            if self.whole.contains(name) {
-                self.next.wide.insert(id);
-            }
-            if self.tables.stubs.contains(&id) {
-                self.vars.entry(name.into()).or_default().given = Some(id);
-                return vec![parse_quote!(let #x = #call;)];
-            }
-            let answer = self.known.answers.get(&id).cloned().unwrap_or_default();
-            let (pointer, nullable) = match answer {
-                Answer::Index {
-                    owner,
-                    field,
-                    ty,
-                    nullable,
-                } => {
-                    let (o, f) = (ident(&snake(&owner)), ident(&field));
-                    let pointer = Pointer {
-                        to: To::One(ty),
-                        path: parse_quote!(#o.#f[#x]),
-                        reference: false,
-                        root: snake(&owner),
-                        held: None,
-                    };
-                    (pointer, nullable)
-                }
-                Answer::Object { ty, nullable, root } => {
-                    let pointer = Pointer {
-                        to: self.lead(ty.clone()),
-                        path: parse_quote!(#x),
-                        reference: true,
-                        root: if root == LENT { root } else { name.into() },
-                        held: None,
-                    };
-                    (pointer, nullable)
-                }
-                Answer::Unit => {
-                    // The same number whatever happens.
-                    let zero = Sum::default();
-                    self.vars.entry(name.into()).or_default().sum = Some(zero);
-                    return vec![parse_quote!(#call;)];
-                }
-                Answer::Bool => {
-                    return vec![parse_quote!(let #x = u32::from(#call);)];
-                }
-                Answer::Word => return vec![parse_quote!(let #x = #call;)],
-            };
-            let var = self.vars.entry(name.into()).or_default();
-            if !nullable {
-                var.pointer = Some(pointer);
-                return vec![parse_quote!(let #x = #call;)];
-            }
-            if self.tested.contains(name) {
-                var.maybe = Some(pointer);
-                return vec![parse_quote!(let #x = #call;)];
-            }
-            var.pointer = Some(pointer);
-            let why = "the caller tested for this case";
-            return vec![parse_quote!(let #x = #call.expect(#why);)];
+            return self.answered(name, id, &call);
         }
         if let Expr::If(i) = bare(init) {
             return self.choose(&parse_quote!(#x), i);
@@ -1786,6 +1775,70 @@ impl<'a> Walk<'a> {
         vec![parse_quote!(let #x = #value;)]
     }
 
+    /// Bind a variable to what a function of the group returns.
+    fn answered(&mut self, name: &str, id: u32, call: &Expr) -> Vec<Stmt> {
+        let x = ident(name);
+        self.next.kept.insert(id);
+        if self.whole.contains(name) {
+            self.next.wide.insert(id);
+        }
+        if self.tables.stubs.contains(&id) {
+            self.vars.entry(name.into()).or_default().given = Some(id);
+            return vec![parse_quote!(let #x = #call;)];
+        }
+        let answer = self.known.answers.get(&id).cloned().unwrap_or_default();
+        let (pointer, nullable) = match answer {
+            Answer::Index {
+                owner,
+                field,
+                ty,
+                nullable,
+            } => {
+                let (o, f) = (ident(&snake(&owner)), ident(&field));
+                let pointer = Pointer {
+                    to: To::One(ty),
+                    path: parse_quote!(#o.#f[#x]),
+                    reference: false,
+                    root: snake(&owner),
+                    held: None,
+                };
+                (pointer, nullable)
+            }
+            Answer::Object { ty, nullable, root } => {
+                let pointer = Pointer {
+                    to: self.lead(ty.clone()),
+                    path: parse_quote!(#x),
+                    reference: true,
+                    root: if root == LENT { root } else { name.into() },
+                    held: None,
+                };
+                (pointer, nullable)
+            }
+            Answer::Unit => {
+                // The same number whatever happens.
+                let zero = Sum::default();
+                self.vars.entry(name.into()).or_default().sum = Some(zero);
+                return vec![parse_quote!(#call;)];
+            }
+            Answer::Bool => {
+                return vec![parse_quote!(let #x = u32::from(#call);)];
+            }
+            Answer::Word => return vec![parse_quote!(let #x = #call;)],
+        };
+        let var = self.vars.entry(name.into()).or_default();
+        if !nullable {
+            var.pointer = Some(pointer);
+            return vec![parse_quote!(let #x = #call;)];
+        }
+        if self.tested.contains(name) {
+            var.maybe = Some(pointer);
+            return vec![parse_quote!(let #x = #call;)];
+        }
+        var.pointer = Some(pointer);
+        let why = "the caller tested for this case";
+        vec![parse_quote!(let #x = #call.expect(#why);)]
+    }
+
     /// The call that reads its result, where nothing uses that.
     fn unread(&mut self, p: &Pointer, slot: u32) -> Option<Stmt> {
         if self.returned.take().is_some() {
@@ -1796,6 +1849,10 @@ impl<'a> Walk<'a> {
         if m.result.is_none() && m.arguments != 0 {
             // Its last argument made the call.
             return None;
+        }
+        if let Some(id) = self.direct(p, slot) {
+            let call = self.direct_call(p, id)?;
+            return Some(parse_quote!(#call;));
         }
         let args = std::mem::take(&mut self.pushed);
         let pure = m.result.as_deref().is_some_and(|r| r != "u32") && args.is_empty();
@@ -2592,12 +2649,27 @@ impl<'a> Walk<'a> {
                 self.returned = Some(result.clone());
                 return vec![parse_quote!(let #result = #path.#call(#(#args),*);)];
             }
-            let value = self.expr((*value).clone());
-            self.pushed.push(value);
+            let direct = self.direct(&p, slot);
+            if direct.is_some() {
+                self.given.push((*value).clone());
+            } else {
+                let value = self.expr((*value).clone());
+                let key = (slot, p.to.owner().to_owned());
+                let all = self.tables.arguments.get(&key);
+                let signed = all.and_then(|all| all.get(n as usize));
+                self.pushed.push(match signed {
+                    Some((_, ty)) if ty == "i32" => typed(value, ty),
+                    _ => value,
+                });
+            }
             if n + 1 < m.arguments || m.result.is_some() || m.owner == TABLES_OWNER {
                 // With a result, the read of it makes the call. A table has a
                 // write of its own for that.
                 return Vec::new();
+            }
+            if let Some(id) = direct {
+                let call = self.direct_call(&p, id);
+                return call.map(|call| parse_quote!(#call;)).into_iter().collect();
             }
             let args = std::mem::take(&mut self.pushed);
             self.touch(&p.root, true);
@@ -2803,6 +2875,11 @@ impl VisitMut for Words<'_, '_> {
     }
 }
 
+/// Whether a function returns more than one word.
+pub(super) fn several(output: &syn::ReturnType) -> bool {
+    text(output).replace("()", "").contains("(u")
+}
+
 /// Bind every function of a group. Runs until nothing new is learnt about any
 /// of them, because each depends on what the others take and return.
 pub(super) fn bind(
@@ -2823,6 +2900,8 @@ pub(super) fn bind(
             (id, names.filter(|n| n != "memory").collect())
         })
         .collect();
+    let pairs = functions.iter().filter(|(_, f)| several(&f.sig.output));
+    let pairs: BTreeSet<u32> = pairs.map(|(&id, _)| id).collect();
     let mut known = Known::default();
     let mut round = 0;
     // Each function sees what those before it showed. For a whole program that
@@ -2837,9 +2916,9 @@ pub(super) fn bind(
             if n % step == 0 {
                 seen.clone_from(&learnt);
             }
-            let mut walk = Walk::new(tables, symbols, &signatures, &seen, id);
+            let mut walk = Walk::new(tables, symbols, &signatures, &seen, &pairs, id);
             walk.next = std::mem::take(&mut learnt);
-            walk.several = text(&f.sig.output).replace("()", "").contains("(u");
+            walk.several = pairs.contains(&id);
             let bound = walk.run(&f.block);
             let result = match walk.error.take() {
                 Some(why) => Err(why),
@@ -3082,6 +3161,7 @@ pub(super) fn example(source: &str, types: &[(&str, &str)]) -> Owned {
 
 #[cfg(test)]
 mod tests {
+    use super::super::virtuals::settle;
     use super::super::{Binding, bind::globals, closed::Closed, group, tree::Tree};
     use super::*;
 
@@ -3116,13 +3196,34 @@ Door\t12\tclose\t0\t
 
     /// The bound text of a function that takes `x` and `n`.
     fn bound(binding: &Binding, body: &str) -> Result<String, String> {
+        beside(binding, body, &[], &[])
+    }
+
+    /// The same beside other functions, which are 2, 3 and so on. Those in
+    /// `floats` return one.
+    fn beside(
+        binding: &Binding,
+        body: &str,
+        others: &[&str],
+        floats: &[u32],
+    ) -> Result<String, String> {
         let source = format!(
             "fn f<M: Memory>(memory: &mut M, x: u32, n: u32) -> Result<u32, M::Error> {{ {body} }}"
         );
-        let functions = [(1, syn::parse_str(&source).unwrap())].into();
+        let mut functions: BTreeMap<u32, syn::ItemFn> =
+            [(1, syn::parse_str(&source).unwrap())].into();
+        let mut symbols = BTreeMap::new();
+        for (id, other) in (2..).zip(others) {
+            let f: syn::ItemFn = syn::parse_str(other).unwrap();
+            symbols.insert(f.sig.ident.to_string(), id);
+            functions.insert(id, f);
+        }
         let closed = Closed::default();
-        let tables = group::tables(binding, &closed).unwrap();
-        let (_, mut all) = bind(&tables, &BTreeMap::new(), &functions);
+        let tables = Tables {
+            floats: floats.iter().copied().collect(),
+            ..group::tables(binding, &closed, None).unwrap()
+        };
+        let (_, mut all) = bind(&tables, &symbols, &functions);
         let out = all.remove(&1).unwrap()?;
         Ok(text(&out.block).replace(char::is_whitespace, ""))
     }
@@ -3136,26 +3237,27 @@ Door\t12\tclose\t0\t
     fn an_owner_with_fields_or_functions_is_a_struct() {
         let names = |all: &[&str]| all.iter().map(|n| (*n).to_owned()).collect::<BTreeSet<_>>();
         let mut b = binding(FIELDS, METHODS, &[]);
-        assert_eq!(split(&b).unwrap(), (names(&["Door"]), names(&["Bell"])));
+        let split = |b: &Binding| settle(b, None).map(|v| (v.split, v.traits)).unwrap();
+        assert_eq!(split(&b), (names(&["Door"]), names(&["Bell"])));
         // The address of the table alone is no field.
         let bare = FIELDS.replace("Door\tstate\t4\t4\tu32\t\tt\n", "");
         let only = binding(&bare, METHODS, &[]);
-        assert_eq!(split(&only).unwrap(), (names(&[]), names(&["Bell", "Door"])));
+        assert_eq!(split(&only), (names(&[]), names(&["Bell", "Door"])));
         let places = "entry\tfile\towner\tname\n00000001\thall\tBell\tmute\n";
         b.tree = Tree::from_tsv(places, "", "", "").unwrap();
-        assert_eq!(split(&b).unwrap(), (names(&["Bell", "Door"]), names(&[])));
+        assert_eq!(split(&b), (names(&["Bell", "Door"]), names(&[])));
     }
 
     #[test]
     fn something_else_in_place_of_the_table_keeps_a_trait() {
         let wide = FIELDS.replace("Door\ttable\t0\t4\tu32", "Door\tsides\t0\t2\tu16");
         let mut b = binding(&wide, METHODS, &[("x", "Door")]);
-        assert!(split(&b).unwrap().1.contains("Door"));
+        assert!(settle(&b, None).unwrap().traits.contains("Door"));
         let why = bound(&b, "let v = memory.read(x.wrapping_add(4u32), 4u32)?; Ok(v)");
         assert!(why.unwrap_err().contains("only by its virtual methods"));
         let places = "entry\tfile\towner\tname\n00000001\thall\tDoor\topen\n";
         b.tree = Tree::from_tsv(places, "", "", "").unwrap();
-        assert!(split(&b).unwrap_err().contains("`sides`"));
+        assert!(settle(&b, None).unwrap_err().contains("`sides`"));
     }
 
     #[test]
@@ -3176,6 +3278,39 @@ Door\t12\tclose\t0\t
         let out = bound(&b, &body).unwrap();
         assert!(out.contains("letv=x.methods.check(n);x.state=v;"), "{out}");
         assert!(out.contains("x.methods.close();"), "{out}");
+    }
+
+    const CHECK: &str = "fn check<M: Memory>(memory: &mut M, ecx: u32, arg_1: u32) -> Result<u32, M::Error> { let v = memory.read(ecx.wrapping_add(4u32), 4u32)?; Ok(v.wrapping_add(arg_1)) }";
+    const CLOSE: &str = "fn close<M: Memory>(memory: &mut M, ecx: u32) -> Result<u32, M::Error> { memory.write(ecx.wrapping_add(4u32), 4u32, 0u32)?; Ok(0u32) }";
+
+    #[test]
+    fn a_method_with_one_function_is_a_plain_call() {
+        let mut b = binding(FIELDS, METHODS, &[("x", "Door")]);
+        let places = "entry\tfile\towner\tname\n00000002\thall\tDoor\tcheck\n00000003\thall\tDoor\tclose\n";
+        b.tree = Tree::from_tsv(places, "", "", "").unwrap();
+        let body = format!(
+            "memory.write({}, 4u32, n)?;
+            let v = memory.read({}, 4u32)?;
+            let _ = memory.read({}, 4u32)?;
+            Ok(v)",
+            mark(0, 8, 0),
+            mark(0, 8, 15),
+            mark(0, 12, 15)
+        );
+        let out = beside(&b, &body, &[CHECK, CLOSE], &[]).unwrap();
+        assert!(out.contains("=check(x,n);"), "{out}");
+        assert!(out.contains("close(x);"), "{out}");
+        assert!(!out.contains("methods"), "{out}");
+        // One that needs more than the object and its arguments is no method.
+        let more = CHECK.replace("arg_1: u32", "arg_1: u32, edi: u32");
+        let why = beside(&b, &body, &[&more, CLOSE], &[]).unwrap_err();
+        assert!(why.contains("also reads edi"), "{why}");
+        // The caller of a method finds its result in EAX, and a float is not there.
+        let why = beside(&b, &body, &[CHECK, CLOSE], &[2]).unwrap_err();
+        assert!(why.contains("which returns a float"), "{why}");
+        assert!(beside(&b, &body, &[CHECK, CLOSE], &[3]).is_ok());
+        // Without the function there is nothing to call.
+        assert!(bound(&b, &body).unwrap_err().contains("00000002, which is refused"));
     }
 
     #[test]
@@ -3259,7 +3394,7 @@ Door\t12\tclose\t0\t
         let closed = Closed::default();
         let tables = Tables {
             locals: [(1, vec![local])].into(),
-            ..group::tables(b, &closed).unwrap()
+            ..group::tables(b, &closed, None).unwrap()
         };
         let symbols = [("fill".to_owned(), 2)].into();
         let (_, all) = bind(&tables, &symbols, &functions);
@@ -3339,7 +3474,7 @@ Door\t12\tclose\t0\t
         let b = binding(FIELDS, NO_METHODS, &[]);
         let closed = Closed::default();
         let emit = super::super::emit::Emit {
-            tables: &group::tables(&b, &closed).unwrap(),
+            tables: &group::tables(&b, &closed, None).unwrap(),
             known: &Known::default(),
             shared: None,
             handles: None,
@@ -3347,13 +3482,15 @@ Door\t12\tclose\t0\t
             placed: None,
             options: None,
             states: None,
+            names: None,
         };
         let source = "fn f() { let mut local = Hall::cleared(); g(&mut local); }";
         let f = example(source, &[]);
         let out = emit.cleared(&[(1, f)].into());
         assert!(out.contains("front: Door::cleared(),"), "{out}");
         assert!(out.contains("impl Door {"), "{out}");
-        assert!(out.contains("gap_8: [0; 56],"), "{out}");
+        // Neither has the bytes that no field covers.
+        assert!(!out.contains("gap_") && !out.contains("[0; "), "{out}");
         assert!(syn::parse_file(&out).is_ok(), "{out}");
     }
 

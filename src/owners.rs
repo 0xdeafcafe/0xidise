@@ -59,6 +59,19 @@ pub struct Field {
     opaque: bool,
 }
 
+/// Whether a program called a field after its offset, such as `o28`.
+pub(crate) fn generated(name: &str) -> bool {
+    let digits = name.strip_prefix('o').unwrap_or_default();
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl Field {
+    /// Whether its name says what it is, and not only where.
+    pub fn named(&self) -> bool {
+        !generated(&self.name)
+    }
+}
+
 /// Elements at the end of a record, as many as something else says. Nothing
 /// follows them, so a step over them needs no bound.
 #[derive(Clone, Debug, PartialEq, Eq)]

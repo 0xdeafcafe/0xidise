@@ -63,6 +63,29 @@ pub struct Closed {
 }
 
 impl Closed {
+    /// Call every field by the name that `new` has for it.
+    pub(super) fn rename(&mut self, globals: &[Global], new: impl Fn(&str, &str) -> String) {
+        self.field = new(&self.owner, &self.field);
+        for ((owner, field), mut l) in std::mem::take(&mut self.loans) {
+            l.list = new(&l.lender, &l.list);
+            let list = globals.iter().find(|g| g.owner == l.lender && g.field == l.list);
+            if let Some(g) = list {
+                l.part = new(&g.rust_type, &l.part);
+            }
+            l.index = new(&owner, &l.index);
+            let field = new(&owner, &field);
+            self.loans.insert((owner, field), l);
+        }
+    }
+
+    /// Every field that its own tables name, which the written form needs.
+    pub(super) fn fields(&self) -> impl Iterator<Item = &str> {
+        let loans = self.loans.iter().flat_map(|((_, field), l)| {
+            [field.as_str(), l.list.as_str(), l.part.as_str(), l.index.as_str()]
+        });
+        loans.chain([self.field.as_str()])
+    }
+
     /// Whether objects of this type have a table of functions.
     pub(super) fn has_table(&self, ty: &str) -> bool {
         self.owner == ty

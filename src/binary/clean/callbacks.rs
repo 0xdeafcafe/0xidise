@@ -149,6 +149,13 @@ impl Callbacks {
         Ok(Self(out))
     }
 
+    /// Give each field the name that `new` has for it.
+    pub(super) fn rename(&mut self, new: impl Fn(&str, &str) -> String) {
+        for c in &mut self.0 {
+            c.field = new(&c.owner, &c.field);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

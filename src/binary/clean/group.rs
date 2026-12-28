@@ -6,7 +6,9 @@ use super::locals::Local;
 use super::{
     Binding, Clean, Export, absent, callbacks, context, declared, emit, flags, floats, flow,
     handles, hoist, idioms, kinds, loops, options, own, polish, states, surface, tidy, total, tree,
+    unnamed, virtuals,
 };
+use crate::signatures::{Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -16,6 +18,21 @@ pub(super) fn words(source: &str) -> Vec<&str> {
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|word| !word.is_empty())
         .collect()
+}
+
+/// What is known about the functions of a group beside their code.
+pub(super) struct Around<'a> {
+    pub signatures: Option<&'a Table>,
+    /// Module and name of each function.
+    pub homes: &'a BTreeMap<u32, (String, String)>,
+    /// The names of all functions of the program.
+    pub program: &'a BTreeMap<u32, String>,
+    /// The declared integers, and every function that returns a float.
+    pub results: &'a BTreeMap<u32, String>,
+    /// What each function passes from its frame.
+    pub locals: &'a BTreeMap<u32, Vec<Local>>,
+    /// Functions that are only wanted if another one calls them.
+    pub extra: &'a BTreeSet<u32>,
 }
 
 /// What a file that imports the owners can name: their types, constants and
@@ -29,13 +46,15 @@ fn declared(owners: &str) -> BTreeSet<&str> {
 }
 
 /// The first thing that keeps each function from a clean form. `stubs` have a
-/// reason already, and a body that stands for nothing.
+/// reason already, and a body that stands for nothing. `floats` return one.
 pub(super) fn reasons(
     binding: &Binding,
     closed: &Closed,
+    signatures: Option<&Table>,
     sources: &BTreeMap<u32, String>,
     stubs: BTreeSet<u32>,
     locals: &BTreeMap<u32, Vec<Local>>,
+    floats: BTreeSet<u32>,
 ) -> Result<BTreeMap<u32, String>, String> {
     let (mut symbols, mut functions) = (BTreeMap::new(), BTreeMap::new());
     for (&id, source) in sources {
@@ -48,8 +67,9 @@ pub(super) fn reasons(
     }
     let tables = own::Tables {
         stubs,
+        floats,
         locals: locals.clone(),
-        ..tables(binding, closed)?
+        ..tables(binding, closed, signatures)?
     };
     let mut out = own::reasons(&tables, &symbols, &mut functions);
     out.retain(|id, _| !tables.stubs.contains(id));
@@ -59,11 +79,15 @@ pub(super) fn reasons(
 pub(super) fn tables<'a>(
     binding: &'a Binding,
     closed: &'a Closed,
+    signatures: Option<&Table>,
 ) -> Result<own::Tables<'a>, String> {
-    let (split, traits) = own::split(binding)?;
+    let known = virtuals::settle(binding, signatures)?;
     Ok(own::Tables {
-        split,
-        traits,
+        split: known.split,
+        boxes: known.boxes,
+        traits: known.traits,
+        direct: known.direct,
+        arguments: known.arguments,
         closed,
         owners: &binding.owners,
         globals: &binding.globals,
@@ -79,6 +103,7 @@ pub(super) fn tables<'a>(
         dispatch: &binding.held.tables,
         enums: &binding.enums,
         locals: BTreeMap::new(),
+        floats: BTreeSet::new(),
         stubs: BTreeSet::new(),
     })
 }
@@ -99,18 +124,82 @@ fn started(f: &syn::ItemFn, locals: &[Local]) -> syn::ItemFn {
     f
 }
 
-/// `sources` holds the lifted function of each entry, `homes` its module and
-/// name. `program` has the names of all functions, `results` the declared
-/// integers and floats, and `locals` what each function passes from its frame.
+/// What the tables and symbols call the values around each call. `raw` has the
+/// inputs in the order of the finished functions.
+fn spoken(
+    binding: &Binding,
+    tables: &own::Tables<'_>,
+    around: &Around<'_>,
+    raw: &BTreeMap<u32, syn::ItemFn>,
+    good: &BTreeMap<u32, own::Owned>,
+) -> unnamed::Declared {
+    let mut out = unnamed::Declared::default();
+    for (&id, f) in good {
+        let contract = around.signatures.and_then(|t| t.contracts.get(&id));
+        let typed = contract.map(|c| c.typed_words()).unwrap_or_default();
+        let mut inputs = vec![None; f.owners];
+        let lifted = raw[&id].sig.inputs.iter().filter_map(|i| match i {
+            syn::FnArg::Typed(t) => Some(flow::text(&t.pat)).filter(|name| name != "memory"),
+            syn::FnArg::Receiver(_) => None,
+        });
+        for (name, (given, _)) in lifted.zip(f.inputs.iter().skip(f.owners)) {
+            let word = name.strip_prefix("arg_").and_then(|n| n.parse::<u32>().ok());
+            let key = (id, name);
+            let said = (binding.names.get(&key))
+                .or_else(|| typed.get(&word?))
+                .or_else(|| binding.inputs.contains_key(&key).then_some(given));
+            inputs.push(said.map(|name| snake(name)));
+        }
+        out.inputs.insert(id, inputs);
+        let name = (binding.tree.places.get(&id).map(|p| p.name.clone()))
+            .or_else(|| contract.map(|c| c.name.clone()))
+            .or_else(|| around.program.get(&id).map(|n| super::plain_name(n, id)));
+        if let Some(name) = name {
+            out.results.insert(id, unnamed::result(&name));
+        }
+        if f.context {
+            out.contexts.insert(id, f.owners);
+        }
+    }
+    for (key, arguments) in &tables.arguments {
+        let names = arguments.iter().map(|(name, _)| {
+            let says = !name.starts_with("argument");
+            says.then(|| name.clone())
+        });
+        let names: Vec<_> = names.collect();
+        let known = out.methods.entry(tables.methods[key].name.clone());
+        let known = known.or_insert_with(|| names.clone());
+        if *known != names {
+            // Methods of one name that do not agree say nothing.
+            known.iter_mut().for_each(|name| *name = None);
+        }
+    }
+    out
+}
+
+/// The names that a type has without its unnamed fields.
+fn taken(binding: &Binding, ty: &str) -> BTreeSet<String> {
+    let owner = binding.owners.types.get(ty);
+    let fields = owner.into_iter().flat_map(|o| &o.fields).map(|f| &f.name);
+    let globals = binding.globals.iter().filter(|g| g.owner == ty);
+    let buffers = binding.buffers.keys().filter(|(owner, _)| owner == ty);
+    fields
+        .chain(globals.map(|g| &g.field))
+        .chain(buffers.map(|(_, name)| name))
+        .cloned()
+        .chain([own::METHODS.to_owned()])
+        .collect()
+}
+
+/// `sources` holds the lifted function of each entry.
 pub(super) fn group(
     binding: &Binding,
     closed: &Closed,
     sources: &BTreeMap<u32, String>,
-    homes: &BTreeMap<u32, (String, String)>,
-    program: &BTreeMap<u32, String>,
-    results: &BTreeMap<u32, String>,
-    locals: &BTreeMap<u32, Vec<Local>>,
+    around: &Around<'_>,
 ) -> Result<Export, String> {
+    let (homes, program, results) = (around.homes, around.program, around.results);
+    let locals = around.locals;
     let mut export = Export::default();
     let mut raw = BTreeMap::new();
     let mut symbols = BTreeMap::new();
@@ -127,11 +216,13 @@ pub(super) fn group(
     }
     let mut functions = raw.clone();
     functions.values_mut().for_each(flow::simplify);
+    let floats = results.iter().filter(|(_, ty)| *ty == "f32");
     let tables = own::Tables {
         locals: locals.clone(),
-        ..tables(binding, closed)?
+        floats: floats.map(|(&id, _)| id).collect(),
+        ..tables(binding, closed, around.signatures)?
     };
-    let (known, bound) = own::group(&tables, &symbols, &mut functions, results);
+    let (mut known, bound) = own::group(&tables, &symbols, &mut functions, results);
     let mut good = BTreeMap::new();
     for (id, result) in bound {
         match result {
@@ -168,6 +259,24 @@ pub(super) fn group(
         good.remove(&id);
         export.refused.insert(id, why);
     }
+    // Of what came along, only what something calls or keeps after all is
+    // written.
+    let mut called = BTreeSet::new();
+    let mut work: Vec<u32> = (good.keys().copied())
+        .filter(|id| !around.extra.contains(id))
+        .collect();
+    while let Some(id) = work.pop() {
+        if called.insert(id) {
+            let block = &good[&id].block;
+            work.extend(emit::callees(block, &symbols));
+            work.extend(callbacks::kept(block).into_iter().map(|(_, to)| to));
+        }
+    }
+    good.retain(|id, _| called.contains(id));
+    let written = |id: &u32| called.contains(id) || !around.extra.contains(id);
+    known.inputs.retain(|(id, _), _| written(id));
+    known.roots.retain(|id, _| written(id));
+    let known = known;
     let emit = emit::Emit {
         tables: &tables,
         known: &known,
@@ -177,6 +286,7 @@ pub(super) fn group(
         placed: None,
         options: None,
         states: None,
+        names: None,
     };
     loops::settle(&mut good, &|owner, field| emit.field_type(owner, field));
     peek("loops", &good);
@@ -198,7 +308,11 @@ pub(super) fn group(
     handles::arguments(&mut good, &binding.methods, &handles);
     let mut bytes = emit.words("u8");
     // These are read by kind, as a number.
-    bytes.retain(|name| !readers.contains_key(name));
+    let by_kind: BTreeSet<&String> = (readers.values())
+        .flat_map(|r| r.cases.iter().map(|(_, field, _)| field))
+        .filter(|field| unnamed::index(field).is_some())
+        .collect();
+    bytes.retain(|name| !readers.contains_key(name) && !by_kind.contains(name));
     peek("handles", &good);
     let flags = flags::settle(&mut good, &symbols, &bytes);
     peek("flags", &good);
@@ -211,7 +325,7 @@ pub(super) fn group(
         v.fields.retain(|(_, owner)| roots.contains(owner));
     }
     // The trait of an owner is named after it, and goes to the same file.
-    for ty in &tables.split {
+    for ty in &tables.boxes {
         if let Some((name, file)) = tree.types.get(ty).cloned() {
             let new = (own::interface(&name), file);
             tree.types.entry(own::interface(ty)).or_insert(new);
@@ -249,6 +363,21 @@ pub(super) fn group(
     let states = states::settle(&mut good, &binding.enums, &binding.owners, homes);
     polish::settle(&mut good, &symbols);
     peek("polish", &good);
+    let found_by = handles.declare(&found)
+        + &context::methods(&found, &handles, |owner, field| emit.element(owner, field));
+    // The fields without a name get one from the finished code.
+    let fields = {
+        let spoken = spoken(binding, &tables, around, &raw, &good);
+        let uses = unnamed::uses(&good, &symbols, &spoken);
+        let mut written: Vec<_> = good.values().map(|f| flow::text(&f.block)).collect();
+        written.push(found_by.clone());
+        written.push(kinds::methods(&readers, false));
+        if !closed.is_empty() {
+            written.extend(closed.fields().map(str::to_owned));
+        }
+        let written = written.iter().map(String::as_str);
+        unnamed::Names::new(&binding.unnamed, &uses, written, |ty| taken(binding, ty))
+    };
     let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
     let emit = emit::Emit {
         placed: placed.as_ref(),
@@ -257,6 +386,7 @@ pub(super) fn group(
         shared: shared.as_ref(),
         handles: Some(&handles),
         flags: Some(&flags),
+        names: Some(&fields),
         ..emit
     };
     let mut owners = emit.owners(good.values().any(|f| f.stops));
@@ -385,8 +515,14 @@ pub(super) fn group(
     }
     if !binding.enums.is_empty() {
         let report = states.report(&binding.enums);
+        // For whoever makes the tables, so with the names there.
+        let report = binding.unnamed.original(&report);
         export.extra.push(("states.tsv".into(), report));
     }
+    // `layout.tsv` says where the functions are.
+    let layout = emit.layout();
+    let layout = tree.map_or_else(|| layout.clone(), |t| t.rename(&layout));
+    export.extra.push(("types-layout.tsv".into(), layout));
     let mut main = emit.replay(&names, &raw, &good);
     if let (Some(placed), Some(tree)) = (&placed, tree) {
         let files = placed.files(&functions, &owners)?;
@@ -435,6 +571,18 @@ pub(super) fn group(
         ("replay/Cargo.toml", cargo.to_owned()),
     ] {
         export.extra.push((path.into(), text));
+    }
+    for f in &mut export.functions {
+        f.source = fields.settle(&f.source);
+        f.signature = fields.settle(&f.signature);
+    }
+    for (path, text) in &mut export.extra {
+        if !path.starts_with("replay/lifted/") {
+            *text = fields.settle(text);
+        }
+    }
+    for why in export.refused.values_mut() {
+        *why = binding.unnamed.original(why);
     }
     Ok(export)
 }

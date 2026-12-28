@@ -319,7 +319,7 @@ impl super::Binding {
             &mut methods,
         )?;
         closed.hold(&table, &globals);
-        Ok(Self {
+        let mut out = Self {
             owners: table,
             globals,
             constants: arrays.constants,
@@ -348,6 +348,7 @@ impl super::Binding {
             externals,
             modules: optional("modules.tsv")?,
             all: false,
+            unnamed: Default::default(),
             outside: (optional("outside.tsv")?.lines().skip(1))
                 .filter_map(|l| u32::from_str_radix(l.split('\t').next()?, 16).ok())
                 .collect(),
@@ -358,7 +359,9 @@ impl super::Binding {
                 }
                 out
             },
-        })
+        };
+        out.mark();
+        Ok(out)
     }
 }
 

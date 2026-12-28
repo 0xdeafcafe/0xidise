@@ -47,14 +47,24 @@ pub(super) fn settle(
             let Some(reader) = (self.find)(&kind, &name) else {
                 return;
             };
+            // A field without a name is another one in every kind, so all of
+            // them share the reader that is called after the first.
+            let first = &reader.cases[0].1;
+            let name = match super::unnamed::index(&name) {
+                Some(_) => format!("word_{first}"),
+                None => name,
+            };
             // Two kinds may use one name for different places.
             let known = self.used.get(&name);
-            if known.is_some_and(|k| k.cases != reader.cases || k.union != reader.union) {
+            if known.is_some_and(|k| {
+                k.cases != reader.cases || k.union != reader.union || k.ty != reader.ty
+            }) {
                 return;
             }
-            self.used.insert(name, reader);
             let base = &m.receiver;
+            let field = super::surface::ident(&name);
             *e = parse_quote!(#base.#field()?);
+            self.used.insert(name, reader);
         }
     }
     let mut read = Read {

@@ -8,7 +8,7 @@ use super::lift::INPUTS;
 use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
 use held::Held;
 use passed::{Passed, Region, SPAN};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Position of the stack pointer among the inputs and call arguments.
 pub(super) const STACK: usize = 4;
@@ -622,9 +622,58 @@ fn method(
     Some((slot, words, result))
 }
 
+/// Every place of a table that a body calls through, with the bytes of
+/// arguments that the callee removes.
+pub(super) fn places(f: &Function) -> BTreeSet<(u32, u64)> {
+    let mut out = BTreeSet::new();
+    let mut work = vec![(&f.body, f.inputs.len(), BTreeMap::new())];
+    while let Some((b, mut next, mut defs)) = work.pop() {
+        for &op in &b.ops {
+            if op.produces_value() {
+                defs.insert(next, op);
+                next += 1;
+            }
+        }
+        let after = next + b.exit.child_slots();
+        match &b.exit {
+            Exit::Join {
+                yes,
+                no,
+                next: rest,
+                ..
+            } => work.extend([
+                (&**yes, next, defs.clone()),
+                (&**no, next, defs.clone()),
+                (&**rest, after, defs),
+            ]),
+            Exit::Branch { yes, no, .. } => {
+                work.extend([(&**yes, next, defs.clone()), (&**no, next, defs)]);
+            }
+            Exit::Loop { body, .. } => work.push((&**body, after, defs)),
+            Exit::Call { next: rest, .. } => work.push((&**rest, after, defs)),
+            Exit::CallMany {
+                target,
+                arguments,
+                next: rest,
+                ..
+            } => {
+                if let Value::Slot(i) = target
+                    && let Some(Op::Load { address, .. }) = defs.get(i)
+                    && let Some(&Value::Literal(_, cleanup)) = arguments.get(9)
+                {
+                    out.insert((root(&defs, *address).1, cleanup));
+                }
+                work.push((&**rest, after, defs));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Rewrite every declared call of a method, field or table and every host call
-/// of a function in `directs`, and store what callees now return where their pointer argument
-/// said. Returns the number of method calls.
+/// of a function in `directs`, and store what callees now return where their
+/// pointer argument said. Returns the number of method calls.
 pub(super) fn rewrite(
     f: &mut Function,
     methods: &Declared,

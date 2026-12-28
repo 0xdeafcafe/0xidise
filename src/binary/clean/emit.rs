@@ -33,6 +33,9 @@ pub(super) struct Emit<'a> {
     pub placed: Option<&'a super::tree::Placement<'a>>,
     pub options: Option<&'a super::options::Options>,
     pub states: Option<&'a super::states::States>,
+    /// Which fields are written, and what those without a name are called.
+    /// Before that is settled, every field counts.
+    pub names: Option<&'a super::unnamed::Names>,
 }
 
 /// The arguments of a call through a table of functions.
@@ -66,7 +69,26 @@ impl Emit<'_> {
             return Some(ty);
         }
         let owner = ty.strip_suffix(INTERFACE)?;
-        self.tables.split.contains(owner).then_some(owner)
+        self.tables.boxes.contains(owner).then_some(owner)
+    }
+
+    /// The methods of an owner that only its trait has, by place in the table.
+    fn open(&self, owner: &str) -> Vec<(u32, &Method)> {
+        let all = self.tables.methods.iter();
+        all.filter(|(key, m)| m.owner == owner && !self.tables.direct.contains_key(*key))
+            .map(|(key, m)| (key.0, m))
+            .collect()
+    }
+
+    /// Name and type of each argument of such a method.
+    fn arguments(&self, slot: u32, m: &Method) -> &[(String, String)] {
+        let all = self.tables.arguments.get(&(slot, m.owner.clone()));
+        all.map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a field of any type is written.
+    fn lists(&self, field: &str) -> bool {
+        self.names.is_none_or(|names| names.lists(field))
     }
 
     /// The trait in `Box<dyn T>` and the owner that its methods are listed for.
@@ -107,7 +129,8 @@ impl Emit<'_> {
         )
     }
 
-    /// The fields of a type in order, gaps included.
+    /// The fields of a type in order. The struct has no `pad`, which are the
+    /// gaps and what nothing uses.
     fn fields(&self, ty: &str) -> Vec<Field> {
         let mut out = self.plain_fields(ty);
         for f in out.iter_mut().filter(|f| f.rust == "u8") {
@@ -125,6 +148,11 @@ impl Emit<'_> {
         for f in out.iter_mut().filter(|f| f.rust == "u32") {
             if let Some(handle) = self.handles.and_then(|h| h.fields.get(&f.name)) {
                 f.rust.clone_from(handle);
+            }
+        }
+        if let Some(names) = self.names {
+            for f in out.iter_mut().filter(|f| !f.name.is_empty()) {
+                f.pad = !names.lists(&f.name);
             }
         }
         out
@@ -209,13 +237,18 @@ impl Emit<'_> {
         };
         let mut at = 0;
         if self.tables.split.contains(ty) {
-            // The original has the address of its table here.
+            // The original has the address of its table here. If one function
+            // is known for every method, nothing is left of it.
+            let held = self.tables.boxes.contains(ty);
             out.push(Field {
-                name: METHODS.into(),
+                name: if held { METHODS } else { "" }.into(),
                 offset: 0,
                 width: 4,
-                rust: format!("Box<dyn {}>", interface(ty)),
-                pad: false,
+                rust: match held {
+                    true => format!("Box<dyn {}>", interface(ty)),
+                    false => "[u8; 4]".into(),
+                },
+                pad: !held,
             });
             at = 4;
         }
@@ -224,7 +257,7 @@ impl Emit<'_> {
         let gap = |out: &mut Vec<Field>, from: u32, to: u32| {
             if from < to {
                 out.push(Field {
-                    name: format!("gap_{from:x}"),
+                    name: String::new(),
                     offset: from,
                     width: to - from,
                     rust: format!("[u8; {}]", to - from),
@@ -330,10 +363,10 @@ impl Emit<'_> {
             if let Some(all) = self.tables.variants.get(&ty) {
                 work.extend(all.iter().cloned());
             }
-            for m in self.tables.methods.values().filter(|m| m.owner == ty) {
+            for (_, m) in self.open(&ty) {
                 work.extend(m.result.clone().filter(|r| r != "u32"));
             }
-            for f in self.fields(&ty) {
+            for f in self.fields(&ty).into_iter().filter(|f| !f.pad) {
                 work.extend(self.inside(&f.rust));
             }
         }
@@ -405,7 +438,7 @@ impl Emit<'_> {
     /// The fields of these types that hold a function.
     fn held(&self, types: &BTreeSet<String>) -> Vec<&super::callbacks::Callback> {
         let fields = types.iter().flat_map(|ty| self.fields(ty));
-        let used: BTreeSet<String> = fields.map(|f| f.rust).collect();
+        let used: BTreeSet<String> = fields.filter(|f| !f.pad).map(|f| f.rust).collect();
         let all = self.tables.callbacks.iter();
         all.filter(|c| used.contains(&c.rust())).collect()
     }
@@ -416,13 +449,15 @@ impl Emit<'_> {
         let variants = &self.tables.variants;
         // The interface of a function in a field is no type of the tables.
         let holds = |ty: &String| {
-            !variants.contains_key(ty) && self.fields(ty).iter().any(|f| f.rust.contains("dyn "))
+            let object = |f: &Field| !f.pad && f.rust.contains("dyn ");
+            !variants.contains_key(ty) && self.fields(ty).iter().any(object)
         };
         let parts = |ty: &String| match variants.get(ty) {
             Some(all) => all.clone(),
             None => {
                 let fields = self.fields(ty);
-                fields.iter().flat_map(|f| self.inside(&f.rust)).collect()
+                let fields = fields.iter().filter(|f| !f.pad);
+                fields.flat_map(|f| self.inside(&f.rust)).collect()
             }
         };
         let all: Vec<_> = types.iter().map(|ty| (parts(ty), ty)).collect();
@@ -462,7 +497,7 @@ impl Emit<'_> {
                 out,
                 "impl {ty} {{\n/// One with zero in every field.\npub fn cleared() -> Self {{ Self {{"
             );
-            for f in self.fields(&ty) {
+            for f in self.fields(&ty).into_iter().filter(|f| !f.pad) {
                 let zero = self.zero(&f.rust, &mut work);
                 _ = writeln!(out, "{}: {zero},", ident(&f.name));
             }
@@ -514,41 +549,22 @@ impl Emit<'_> {
                     _ = writeln!(out, "/// The virtual methods of [{owner}].");
                 }
                 _ = writeln!(out, "pub trait {ty} {{");
-                for m in self.tables.methods.values().filter(|m| m.owner == owner) {
+                for (slot, m) in self.open(owner) {
                     if ty == TABLES_OWNER {
                         let arrow = if m.result.is_some() { " -> u32" } else { "" };
                         let args = parameters(&indexed(m));
                         _ = writeln!(out, "fn {}(&mut self{args}){arrow};", m.name);
                         continue;
                     }
-                    match &m.result {
+                    let args = self.arguments(slot, m).iter();
+                    let args: String = args.map(|(name, ty)| format!(", {name}: {ty}")).collect();
+                    _ = match &m.result {
                         Some(r) if r == "u32" => {
-                            let args = (0..m.arguments as usize).map(|n| match m.parameters.get(n) {
-                                Some((name, ty)) => format!(", {name}: {ty}"),
-                                None => format!(", argument_{}: u32", n + 1),
-                            });
-                            let args: String = args.collect();
-                            _ = writeln!(out, "fn {}(&mut self{args}) -> u32;", m.name);
+                            writeln!(out, "fn {}(&mut self{args}) -> u32;", m.name)
                         }
-                        Some(r) => {
-                            let args = (0..m.arguments as usize).map(|n| match m.parameters.get(n) {
-                                Some((name, ty)) => format!(", {name}: {ty}"),
-                                None => format!(", argument_{}: u32", n + 1),
-                            });
-                            let args: String = args.collect();
-                            _ = writeln!(out, "fn {}(&self{args}) -> &{r};", m.name);
-                        }
-                        None => {
-                            let args =
-                                (0..m.arguments as usize).map(|n| match m.parameters.get(n) {
-                                    Some((name, ty)) => format!(", {name}: {ty}"),
-                                    None if n == 0 => ", argument: u32".into(),
-                                    None => format!(", argument_{n}: u32"),
-                                });
-                            let args: String = args.collect();
-                            _ = writeln!(out, "fn {}(&mut self{args});", m.name);
-                        }
-                    }
+                        Some(r) => writeln!(out, "fn {}(&self{args}) -> &{r};", m.name),
+                        None => writeln!(out, "fn {}(&mut self{args});", m.name),
+                    };
                 }
                 out.push_str("}\n\n");
                 continue;
@@ -579,10 +595,16 @@ impl Emit<'_> {
             }
             let closed = self.tables.closed;
             _ = writeln!(out, "pub struct {} {{", closed.with_life(&ty, LENT));
-            for f in fields {
+            for f in fields.iter().filter(|f| !f.pad) {
                 let rust = closed.with_life(&f.rust, LENT);
-                // Bytes with no known use are not for other crates.
-                let open = if f.pad { "pub(crate)" } else { "pub" };
+                // What nobody can name is not for other crates.
+                let open = match self.names.is_some_and(|names| names.is_unknown(&f.name)) {
+                    true => {
+                        out.push_str("/// Not named yet.\n");
+                        "pub(crate)"
+                    }
+                    false => "pub",
+                };
                 _ = writeln!(out, "{open} {}: {rust},", ident(&f.name));
             }
             out.push_str("}\n\n");
@@ -592,6 +614,25 @@ impl Emit<'_> {
         }
         if out.contains("Outside") || stops {
             out.push_str(super::total::OUTSIDE);
+        }
+        out
+    }
+
+    /// `types-layout.tsv`: where the original keeps each written field, one row for each. A row
+    /// without a field has the size of the whole type. Those of a type with
+    /// globals have their addresses.
+    pub fn layout(&self) -> String {
+        let mut out = String::from("type\tfield\toffset\tsize\n");
+        for ty in self.types() {
+            if self.interface(&ty).is_some() || self.tables.variants.contains_key(&ty) {
+                continue;
+            }
+            if self.tables.globals.iter().all(|g| g.owner != ty) {
+                _ = writeln!(out, "{ty}\t\t0\t{}", self.size(&ty));
+            }
+            for f in self.fields(&ty).iter().filter(|f| !f.pad && f.width != 0) {
+                _ = writeln!(out, "{ty}\t{}\t{}\t{}", f.name, f.offset, f.width);
+            }
         }
         out
     }
@@ -728,7 +769,7 @@ impl Emit<'_> {
         }
         let closed = self.tables.closed;
         out.push_str(&closed.harness(|ty| {
-            let fields = self.fields(ty).into_iter();
+            let fields = self.fields(ty).into_iter().filter(|f| !f.pad);
             fields.map(|f| (f.name, f.rust)).collect()
         }));
         let types = self.types();
@@ -780,27 +821,15 @@ impl Emit<'_> {
                 // from the calls so far, the same on both sides.
                 let mut reads = String::new();
                 let mut members = String::new();
-                for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == owner) {
+                for (slot, m) in self.open(owner) {
                     let mut args = String::new();
                     let mut pushes = String::new();
-                    for n in 0..m.arguments as usize {
-                        let value = match (m.parameters.get(n), &m.result) {
-                            (Some((name, ty)), _) => {
-                                _ = write!(args, ", {name}: {ty}");
-                                format!("{name}.0")
-                            }
-                            (None, None) if n == 0 => {
-                                args.push_str(", argument: u32");
-                                "argument".to_owned()
-                            }
-                            (None, None) => {
-                                _ = write!(args, ", argument_{n}: u32");
-                                format!("argument_{n}")
-                            }
-                            (None, Some(_)) => {
-                                _ = write!(args, ", argument_{}: u32", n + 1);
-                                format!("argument_{}", n + 1)
-                            }
+                    for (n, (name, ty)) in self.arguments(slot, m).iter().enumerate() {
+                        _ = write!(args, ", {name}: {ty}");
+                        let value = match ty.as_str() {
+                            "u32" => name.clone(),
+                            "i32" => format!("{name} as u32"),
+                            _ => format!("{name}.0"),
                         };
                         _ = write!(pushes, "self.pass({}, {value}); ", slot * 16 + n as u32);
                     }
@@ -898,17 +927,15 @@ impl Emit<'_> {
                 out,
                 "fn random(r: &mut Rng) -> Self {{ let mut it = Self {{"
             );
-            for f in &fields {
+            for f in fields.iter().filter(|f| !f.pad) {
                 let name = ident(&f.name);
-                if f.pad {
-                    _ = writeln!(out, "{name}: [0; {}],", f.width);
-                } else if f.rust == format!("Box<dyn {}>", crate::binary::methods::IMPORTS_OWNER) {
+                if f.rust == format!("Box<dyn {}>", crate::binary::methods::IMPORTS_OWNER) {
                     _ = writeln!(out, "{name}: Box::new(Imports),");
                 } else if f.rust == format!("Box<dyn {TABLES_OWNER}>") {
                     _ = writeln!(out, "{name}: Box::new(Tables),");
                 } else if let Some((of, owner)) = self.boxed(&f.rust) {
                     let mut answers = String::new();
-                    for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == owner) {
+                    for (slot, m) in self.open(owner) {
                         if m.result.as_deref().is_some_and(|r| r != "u32") {
                             _ = write!(answers, "a{slot}: r.few(), ");
                         }
@@ -934,19 +961,28 @@ impl Emit<'_> {
                     _ = writeln!(out, "it.{} = {n};", ident(&f.name));
                 }
             }
-            for f in &fields {
+            for f in fields.iter().filter(|f| !f.pad) {
                 if let Some(set) = closed.object(f.offset).filter(|_| root) {
                     _ = writeln!(out, "it.{}.{set};", ident(&f.name));
                 }
                 let Some(buffer) = self.tables.positions.get(&(ty.clone(), f.name.clone())) else {
                     continue;
                 };
+                if !self.lists(buffer) {
+                    continue;
+                }
                 let name = ident(&f.name);
                 _ = writeln!(out, "it.{name} = within(it.{name}, it.{buffer}.len());");
             }
             _ = writeln!(out, "it }}\nfn store(&self, m: &mut Mem, at: u32) {{");
             if let Some([table, index, to]) = closed.watched(&ty, |f| self.at(&ty, f)) {
                 _ = writeln!(out, "m.watched.push([at + {table}, at + {index}, at + {to}]);");
+            }
+            if self.tables.split.contains(&ty) {
+                if !self.tables.boxes.contains(&ty) {
+                    _ = writeln!(out, "m.object(at);");
+                }
+                out.push_str(&self.direct(&ty, raw, group));
             }
             let led = |f: &Field| self.tables.positions.get(&(ty.clone(), f.name.clone()));
             for f in fields.iter().filter(|f| !f.pad && led(f).is_none()) {
@@ -972,7 +1008,7 @@ impl Emit<'_> {
                         out,
                         "let id = {at}; let mock = unsafe {{ &*(&raw const *self.{name} as *const Mock{of}) }}; mock.id.set(id); m.object(id);"
                     );
-                    for ((slot, _), m) in self.tables.methods.iter().filter(|(_, m)| m.owner == owner) {
+                    for (slot, m) in self.open(owner) {
                         let (place, count) = (slot * 16, m.arguments);
                         match m.result.as_deref() {
                             Some("u32") => _ = writeln!(out, "m.method(id, {place}, 2, 0, 0, {count});"),
@@ -1023,9 +1059,15 @@ impl Emit<'_> {
                 }
             }
             // The original keeps the address of the element.
-            for f in &fields {
+            for f in fields.iter().filter(|f| !f.pad) {
                 let Some(buffer) = led(f) else { continue };
                 let row = fields.iter().find(|x| x.name == *buffer);
+                if row.is_none_or(|x| x.pad && x.width == 0) {
+                    // Nothing uses the buffer, so the position is a number.
+                    let (name, at) = (ident(&f.name), f.offset);
+                    _ = writeln!(out, "self.{name}.store(m, at + {at});");
+                    continue;
+                }
                 let from = match row {
                     Some(x) if x.width != 0 => format!("at + {}", x.offset),
                     _ => format!("at_{buffer}"),
@@ -1106,6 +1148,60 @@ impl Emit<'_> {
             ty if self.is_handle(ty) => format!("{ty}({word})"),
             ty => format!("{word} as {ty}"),
         }
+    }
+
+    /// The original calls these methods through its table, so its memory leads
+    /// each one to the lifted form of the only function there.
+    fn direct(
+        &self,
+        ty: &str,
+        raw: &BTreeMap<u32, syn::ItemFn>,
+        group: &BTreeMap<u32, Owned>,
+    ) -> String {
+        let mut out = String::new();
+        for ((slot, owner), id) in &self.tables.direct {
+            // What calls one that was refused is refused itself.
+            let (true, true, Some(f)) = (owner == ty, group.contains_key(id), raw.get(id)) else {
+                continue;
+            };
+            let m = &self.tables.methods[&(*slot, owner.clone())];
+            let mut args = Vec::new();
+            for i in &f.sig.inputs {
+                let syn::FnArg::Typed(t) = i else { continue };
+                let name = text(&t.pat);
+                let word = name.strip_prefix("arg_").and_then(|n| n.parse::<u32>().ok());
+                match word {
+                    _ if name == "memory" => {}
+                    _ if name == "ecx" => args.push("id".to_owned()),
+                    // As in the typed call.
+                    _ if name == "eax" || name == "edx" => args.push("0".to_owned()),
+                    Some(n) if (1..=m.arguments).contains(&n) => args.push(format!("a[{}]", n - 1)),
+                    _ => args.push(String::new()),
+                }
+            }
+            if super::own::several(&f.sig.output) || args.contains(&String::new()) {
+                // Nor can such a function be called as a method.
+                continue;
+            }
+            let output = text(&f.sig.output);
+            let fallible = output.contains("Result");
+            if fallible {
+                args.push("m".into());
+            }
+            let call = format!("lifted::{}({})", f.sig.ident, args.join(", "));
+            let call = match (fallible, output.contains("u32")) {
+                (true, true) => call,
+                (true, false) => format!("{call}.map(|_| 0)"),
+                (false, true) => format!("Ok({call})"),
+                (false, false) => format!("{{ {call}; Ok(0) }}"),
+            };
+            let (place, count, result) = (slot * 16, m.arguments, m.result.is_some());
+            _ = writeln!(
+                out,
+                "m.direct(at, {place}, {count}, {result}, |m, id, a| {call});"
+            );
+        }
+        out
     }
 
     fn case(&self, out: &mut String, name: &str, id: u32, raw: &syn::ItemFn, f: &Owned) {
@@ -1205,7 +1301,7 @@ impl Emit<'_> {
         _ = writeln!(out, "a.arm(strict);");
         _ = writeln!(
             out,
-            "let raw = {open}lifted::{}({}){close};",
+            "let raw = {open}lifted::{}({}){close};\nif a.deep {{ return Verdict::Skip; }}",
             raw.sig.ident,
             raw_args.join(", ")
         );
@@ -1214,7 +1310,7 @@ impl Emit<'_> {
                 .tables
                 .globals
                 .iter()
-                .filter(|g| snake(&g.owner) == *root);
+                .filter(|g| snake(&g.owner) == *root && self.lists(&g.field));
             for g in held {
                 _ = writeln!(
                     out,
@@ -1299,7 +1395,7 @@ impl Emit<'_> {
                     .tables
                     .globals
                     .iter()
-                    .filter(|g| snake(&g.owner) == *root);
+                    .filter(|g| snake(&g.owner) == *root && self.lists(&g.field));
                 let arms: Vec<_> = held
                     .map(|g| {
                         format!(
@@ -1555,6 +1651,7 @@ Lamp\tlamp\t4\ta\tb\tt
     const FIELDS: &str = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
 Door\ttable\t0\t4\tu32\t\tt
 Door\tstate\t8\t4\tu32\t\tt
+Door\to12\t12\t4\tu32\t\tt
 Hall\tsize\t0\t4\tu32\t\tt
 Hall\tfront\t4\t16\tDoor\t\tt
 Lamp\tlevel\t0\t4\tu32\t\tt
@@ -1567,13 +1664,21 @@ Door\t16\tlamp\t0\tLamp
 ";
 
     fn with(run: impl FnOnce(&Emit<'_>)) {
-        let binding = Binding {
+        placed("", run);
+    }
+
+    /// The same with these rows of `places.tsv`.
+    fn placed(places: &str, run: impl FnOnce(&Emit<'_>)) {
+        let places = format!("entry\tfile\towner\tname\n{places}");
+        let mut binding = Binding {
             owners: crate::owners::Table::from_tsv(OWNERS, FIELDS).unwrap(),
             methods: crate::binary::methods::from_tsv(METHODS).unwrap(),
+            tree: super::super::tree::Tree::from_tsv(&places, "", "", "").unwrap(),
             ..Binding::default()
         };
+        binding.mark();
         let closed = Closed::default();
-        let tables = group::tables(&binding, &closed).unwrap();
+        let tables = group::tables(&binding, &closed, None).unwrap();
         let mut known = Known::default();
         for (name, ty) in [("a", "Hall"), ("b", "Bell")] {
             known.inputs.insert((1, name.into()), ty.into());
@@ -1587,6 +1692,82 @@ Door\t16\tlamp\t0\tLamp
             placed: None,
             options: None,
             states: None,
+            names: None,
+        });
+    }
+
+    /// The names after functions with this text.
+    fn names(written: &str) -> super::super::unnamed::Names {
+        let mut binding = Binding {
+            owners: crate::owners::Table::from_tsv(OWNERS, FIELDS).unwrap(),
+            ..Binding::default()
+        };
+        binding.mark();
+        super::super::unnamed::Names::new(
+            &binding.unnamed,
+            &Default::default(),
+            [written].into_iter(),
+            |_| BTreeSet::new(),
+        )
+    }
+
+    /// A type as it is written.
+    fn item<'a>(out: &'a str, head: &str) -> &'a str {
+        let from = out.find(head).unwrap_or_else(|| panic!("no {head} in {out}"));
+        let to = out[from..].find("\n}").unwrap();
+        &out[from..from + to + 2]
+    }
+
+    #[test]
+    fn a_struct_has_only_the_fields_that_say_something() {
+        // The door is the only one with an unnamed field.
+        let names = names("door.oxf0x = 1; hall.front");
+        with(|emit| {
+            let emit = Emit { names: Some(&names), ..*emit };
+            let out = names.settle(&emit.owners(false));
+            syn::parse_file(&out).unwrap();
+            let want = "pub struct Door {\npub methods: Box<dyn DoorMethods>,\npub state: u32,\n/// Not named yet.\npub(crate) unknown_1: u32,\n}";
+            assert_eq!(item(&out, "pub struct Door"), want);
+            assert_eq!(item(&out, "pub struct Lamp"), "pub struct Lamp {\npub level: u32,\n}");
+            assert!(!out.contains("gap_") && !out.contains("oxf"), "{out}");
+            let offset = |word: &&str| crate::owners::generated(word);
+            assert_eq!(group::words(&out).into_iter().find(offset), None);
+            // The offsets are in the replay and in the table.
+            let out = names.settle(&emit.replay(&Default::default(), &Default::default(), &Default::default()));
+            syn::parse_file(&out).unwrap();
+            assert!(out.contains("impl Layout for Door { const SIZE: u32 = 16;"), "{out}");
+            assert!(out.contains("self.state.store(m, at + 8);"), "{out}");
+            assert!(out.contains("self.unknown_1.store(m, at + 12);"), "{out}");
+            let out = names.settle(&emit.layout());
+            let want = "type\tfield\toffset\tsize\nDoor\t\t0\t16\nDoor\tmethods\t0\t4\nDoor\tstate\t8\t4\nDoor\tunknown_1\t12\t4\n";
+            assert!(out.starts_with(want), "{out}");
+        });
+    }
+
+    #[test]
+    fn a_method_with_one_function_is_in_no_trait() {
+        let check = "00000001\thall\tDoor\tcheck\n";
+        placed(check, |emit| {
+            let out = emit.owners(false);
+            let want = "pub trait DoorMethods {\nfn close(&mut self);\nfn lamp(&self) -> &Lamp;\n}";
+            assert_eq!(item(&out, "pub trait DoorMethods"), want);
+            let source = "fn lifted_check<M: Memory>(memory: &mut M, ecx: u32, arg_1: u32) -> Result<u32, M::Error> { Ok(arg_1) }";
+            let raw = [(1, syn::parse_str(source).unwrap())].into();
+            let group = [(1, crate::binary::clean::own::example("fn check(ecx: &Door, arg_1: u32) { }", &[]))].into();
+            let out = emit.direct("Door", &raw, &group);
+            let want = "m.direct(at, 128, 1, true, |m, id, a| lifted::lifted_check(id, a[0], m));\n";
+            assert_eq!(out, want);
+        });
+        let all = format!("{check}00000002\thall\tDoor\tclose\n00000003\thall\tDoor\tlamp\n");
+        placed(&all, |emit| {
+            let out = emit.owners(false);
+            syn::parse_file(&out).unwrap();
+            assert!(!out.contains("DoorMethods") && !out.contains("methods"), "{out}");
+            assert!(item(&out, "pub struct Door").starts_with("pub struct Door {\npub state"));
+            // Its objects are still where calls can come from.
+            let out = emit.replay(&BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+            syn::parse_file(&out).unwrap();
+            assert!(out.contains("m.object(at);"), "{out}");
         });
     }
 
@@ -1595,9 +1776,9 @@ Door\t16\tlamp\t0\tLamp
         with(|emit| {
             let out = emit.owners(false);
             syn::parse_file(&out).unwrap();
-            let want = "pub struct Door {\npub methods: Box<dyn DoorMethods>,\npub(crate) gap_4: [u8; 4],\npub state: u32,\npub(crate) gap_c: [u8; 4],\n}";
+            let want = "pub struct Door {\npub methods: Box<dyn DoorMethods>,\npub state: u32,\npub ";
             assert!(out.contains(want), "{out}");
-            let want = "pub trait DoorMethods {\nfn check(&mut self, argument_1: u32) -> u32;\nfn close(&mut self);\nfn lamp(&self) -> &Lamp;\n}";
+            let want = "pub trait DoorMethods {\nfn check(&mut self, argument: u32) -> u32;\nfn close(&mut self);\nfn lamp(&self) -> &Lamp;\n}";
             assert!(out.contains(want), "{out}");
             assert!(out.contains("pub trait Bell {"), "{out}");
             assert!(!out.contains("BellMethods"), "{out}");

@@ -575,6 +575,17 @@ const ASK: &[u8] = &[
     0x5e, // pop esi
     0xc3,
 ];
+// What it asks: a number of the object and one that is given, at 0x10e0.
+const CHECK: &[u8] = &[
+    0x8b, 0x41, 8, // mov eax,[ecx+8]
+    0x03, 0x44, 0x24, 4, // add eax,[esp+4]
+    0xc2, 4, 0, // ret 4
+];
+// Clears the answer, at 0x10f0.
+const CLOSE: &[u8] = &[
+    0xc7, 0x41, 4, 0, 0, 0, 0, // mov dword [ecx+4],0
+    0xc3,
+];
 // Does that with the object at a fixed address, at 0x10d0.
 const ASK_FIXED: &[u8] = &[
     0xb9, 0, 0, 0x46, 0, // mov ecx,460000
@@ -582,6 +593,75 @@ const ASK_FIXED: &[u8] = &[
     0x33, 0xc0, // xor eax,eax
     0xc3,
 ];
+
+/// If the tables show the one function behind each virtual method, the calls
+/// are plain ones and no trait is left. A field that nobody named has a name
+/// without its offset, and only where a function uses it.
+#[test]
+fn virtual_methods_with_one_function_are_plain_methods() {
+    let image = image(&[(0xa0, ASK), (0xd0, ASK_FIXED), (0xe0, CHECK), (0xf0, CLOSE)]);
+    let files = [
+        (
+            "globals.tsv",
+            "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t16\tHouse\tdoor\tscalar\t\t\tDoor\tt\n",
+        ),
+        (
+            "owners.tsv",
+            "type\toriginal\tsize\tcrate\tside\tsource\tstorage\tcapacity\nDoor\tdoor\t16\ta\tb\tt\t\t\n",
+        ),
+        (
+            "fields.tsv",
+            "type\tfield\toffset\twidth\trust_type\tpointee\tsource\textension\tparam\nDoor\tstate\t4\t4\tu32\t\tt\t\t\nDoor\to8\t8\t4\tu32\t\tt\t\t\nDoor\to12\t12\t4\tu32\t\tt\t\t\n",
+        ),
+        (
+            "methods.tsv",
+            "owner\tslot\tname\targuments\tresult\tparameters\nDoor\t4\tcheck\t1\tu32\t\nDoor\t8\tclose\t0\t\t\n",
+        ),
+        ("params.tsv", "entry\tinput\ttype\n000010a0\tecx\tDoor\n"),
+        (
+            "places.tsv",
+            "entry\tfile\towner\tname\n000010a0\thouse/door\tDoor\task\n000010e0\thouse/door\tDoor\tcheck\n000010f0\thouse/door\tDoor\tclose\n",
+        ),
+    ];
+    let dir = std::env::temp_dir().join(format!("oxidise-plain-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let binding = Binding::load(&dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let entries = [0x10a0, 0x10d0].into();
+    let names = BTreeMap::new();
+    let export = clean(&image, &entries, &profile(), None, &names, Some(&binding)).unwrap();
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    assert_eq!(export.functions.len(), 4);
+    let written = export.extra.iter().filter(|(path, _)| path.starts_with("src/"));
+    let written: String = written.map(|(_, text)| text.as_str()).collect();
+    let written = written.replace(char::is_whitespace, "");
+    for call in [".check(", ".close("] {
+        assert!(written.contains(call), "{written}");
+    }
+    assert_eq!(written.matches("fncheck(").count(), 1, "{written}");
+    for gone in ["methods", "trait", "dyn", "gap_", "o8", "o12", "oxf", "unknown_2"] {
+        assert!(!written.contains(gone), "{gone}: {written}");
+    }
+    assert!(written.contains("pub(crate)unknown_1:u32"), "{written}");
+    let layout = export.extra.iter().find(|(path, _)| path == "types-layout.tsv");
+    let (_, layout) = layout.unwrap();
+    let want = "Door\t\t0\t16\nDoor\tstate\t4\t4\nDoor\tunknown_1\t8\t4\n";
+    assert!(layout.contains(want), "{layout}");
+
+    let text = compared(&export, "plain");
+    let compared: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("\toriginal left"))
+        .collect();
+    assert_eq!(compared.len(), 4, "{text}");
+    for line in compared {
+        let (same, total) = line.split('\t').nth(1).unwrap().split_once('/').unwrap();
+        assert!(same == total && total != "0", "{text}");
+    }
+}
 
 /// An object with fields and functions of its own is a struct that holds its
 /// virtual methods, wherever it is.

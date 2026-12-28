@@ -37,6 +37,8 @@ pub mod survey;
 mod tidy;
 mod total;
 pub mod tree;
+pub mod unnamed;
+mod virtuals;
 mod walk;
 pub mod whole;
 mod words;
@@ -107,6 +109,8 @@ pub struct Binding {
     pub all: bool,
     /// The crate of each module, as text. Only used with `all`.
     pub modules: String,
+    /// Fields of the tables without a name of their own.
+    pub unnamed: unnamed::Unnamed,
     /// The externals table for imports of the image, as text.
     pub externals: String,
     /// The method of the imports object for each import slot.
@@ -909,7 +913,14 @@ fn run(
 ) -> Result<Export, String> {
     let mut image = Image::parse(bytes)?;
     let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
-    let entries_and_tables: BTreeSet<u32> = entries.iter().copied().chain(closed.entries()).collect();
+    // Virtual methods that lead to one function each.
+    let single = match binding {
+        Some(b) => virtuals::settle(b, signatures.as_ref())?.direct,
+        None => Default::default(),
+    };
+    let mut entries_and_tables = entries.clone();
+    entries_and_tables.extend(closed.entries());
+    entries_and_tables.extend(single.values());
     for &id in &entries_and_tables {
         image.seed(id);
     }
@@ -969,20 +980,44 @@ fn run(
             .collect();
     }
     let mut export = Export::default();
-    // Everything the wanted functions call.
-    let mut tree = BTreeSet::new();
-    let mut work: Vec<_> = entries.iter().copied().collect();
-    while let Some(id) = work.pop() {
-        if let Some(f) = batch.functions.get(&id)
-            && tree.insert(id)
-        {
-            regions::callees(&f.body, &batch.functions, &mut work);
-            // The rules below can turn a call in host form into a plain one.
-            if binding.is_some() {
-                work.extend(regions::targets(&f.body));
+    // The functions that a place in a table can lead to. Which type the
+    // object has shows only later.
+    let mut through = BTreeSet::new();
+    let mut gather = |single: &virtuals::Direct| {
+        let mut tree = BTreeSet::new();
+        let mut work: Vec<_> = entries.iter().copied().collect();
+        while let Some(id) = work.pop() {
+            if let Some(f) = batch.functions.get(&id)
+                && tree.insert(id)
+            {
+                regions::callees(&f.body, &batch.functions, &mut work);
+                // The rules below can turn a call in host form into a plain one.
+                if binding.is_some() {
+                    work.extend(regions::targets(&f.body));
+                }
+                if single.is_empty() {
+                    continue;
+                }
+                let places = methods::places(f);
+                for (key, &to) in single {
+                    let arguments = binding.map_or(0, |b| b.methods[key].arguments);
+                    if places.contains(&(key.0, u64::from(arguments * 4))) {
+                        through.insert(to);
+                        work.push(to);
+                    }
+                }
             }
         }
-    }
+        tree
+    };
+    // Everything the wanted functions call.
+    let plain = gather(&virtuals::Direct::new());
+    let tree = match single.is_empty() {
+        true => plain.clone(),
+        false => gather(&single),
+    };
+    // These come along only if a function here does call them.
+    let extra: BTreeSet<u32> = tree.difference(&plain).copied().collect();
     if let Some(survey) = &mut survey {
         for (&id, f) in &batch.functions {
             let mut to = regions::targets(&f.body);
@@ -1135,7 +1170,12 @@ fn run(
             let mut found = passed::find(&batch.functions, typed);
             // Calls in a cycle keep the form of the host.
             for (id, regions) in &mut found {
-                regions.retain(|r| !cyclic.contains(id) && (r.result() || !mixed.contains(id)));
+                // A call through a table hands over the pointer itself.
+                regions.retain(|r| {
+                    !cyclic.contains(id)
+                        && !through.contains(id)
+                        && (r.result() || !mixed.contains(id))
+                });
             }
             (batch.functions, batch.extra_registers) = original.clone();
             let mut more = false;
@@ -1387,8 +1427,19 @@ fn run(
         let sources = graph.functions.iter();
         let sources = sources.map(|(&id, f)| (id, f.source.clone())).collect();
         let stubs = export.refused.keys().copied().collect();
-        survey.own = group::reasons(binding, &closed, &sources, stubs, &passed_locals)?;
+        survey.own = group::reasons(
+            binding,
+            &closed,
+            signatures.as_ref(),
+            &sources,
+            stubs,
+            &passed_locals,
+            singles.keys().copied().collect(),
+        )?;
         survey.own.extend(std::mem::take(&mut export.refused));
+        for why in survey.own.values_mut() {
+            *why = binding.unnamed.original(why);
+        }
         // Arguments stay in memory for a callee that is refused itself.
         let shares = |why: &str| {
             let id = why.split("shares its frame with ").nth(1)?;
@@ -1459,15 +1510,15 @@ fn run(
             .map(|(id, result)| (id, result.rust()))
             .collect();
         results.extend(singles.keys().map(|&id| (id, Scalar::Float.rust())));
-        let written = group::group(
-            binding,
-            &closed,
-            &sources,
-            &homes,
-            names,
-            &results,
-            &passed_locals,
-        )?;
+        let around = group::Around {
+            signatures: signatures.as_ref(),
+            homes: &homes,
+            program: names,
+            results: &results,
+            locals: &passed_locals,
+            extra: &extra,
+        };
+        let written = group::group(binding, &closed, &sources, &around)?;
         for f in &written.functions {
             export.refused.remove(&f.entry);
         }
@@ -1475,6 +1526,14 @@ fn run(
         export.extra.extend(written.extra);
         export.refused.extend(written.refused);
         missing(&mut export, entries, &batch);
+        // What nobody asked for and nothing here calls is no loss.
+        let mentioned: BTreeSet<u32> = (export.refused.values())
+            .flat_map(|why| group::words(why))
+            .filter_map(|word| u32::from_str_radix(word, 16).ok())
+            .collect();
+        export.refused.retain(|id, _| {
+            !extra.contains(id) || entries.contains(id) || mentioned.contains(id)
+        });
         if binding.all {
             let clean: BTreeSet<u32> = export.functions.iter().map(|f| f.entry).collect();
             let mut wanted = BTreeMap::new();

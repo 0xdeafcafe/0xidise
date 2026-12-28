@@ -12,7 +12,10 @@ use syn::{Block, Expr, Pat, Stmt};
 /// The last field of a place, looking through conversions and references.
 fn field(e: &Expr) -> Option<String> {
     match bare(e) {
-        Expr::Field(f) => Some(text(&f.member)),
+        // One without a name has none to give.
+        Expr::Field(f) => {
+            Some(text(&f.member)).filter(|name| super::unnamed::index(name).is_none())
+        }
         Expr::Index(i) => {
             let name = field(&i.expr)?;
             // One of several is not called after all of them.
@@ -55,7 +58,7 @@ fn neighbour(e: &Expr) -> Option<String> {
 }
 
 /// Names the lifter makes up.
-fn made_up(name: &str) -> bool {
+pub(super) fn made_up(name: &str) -> bool {
     let stem = name.split('_').next().unwrap_or(name);
     [
         "word",
