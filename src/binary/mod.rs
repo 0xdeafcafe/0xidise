@@ -24,6 +24,7 @@ pub use regions::Regions;
 mod runner;
 #[cfg(feature = "proposal-study")]
 pub mod teacher;
+mod workers;
 use profile::ControlChange;
 pub use profile::Profile;
 

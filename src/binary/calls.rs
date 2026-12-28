@@ -15,6 +15,7 @@ use super::{
     discover::Discovery,
     lift::{self, Abi, Context, PRIMARY},
     profile::ResultRegisters,
+    workers,
 };
 use crate::ir::{self, Function, Linker, ResultBodies};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,6 +94,7 @@ pub(super) fn lower(
     slots: &super::externals::Slots,
     image: &Image<'_>,
 ) -> Result<Batch, String> {
+    let threads = workers::count();
     let mut recovery = recover::Recovery::default();
     let mut callers = BTreeMap::<u32, BTreeSet<u32>>::new();
     let mut settled = BTreeMap::<u32, BTreeMap<u32, lift::transfer::Site>>::new();
@@ -648,7 +650,7 @@ pub(super) fn lower(
             .collect();
         batch.indirect_sites.clear();
         let incoming = depths::incoming(d, &abis, &bridges, &known_sites);
-        for (&id, evidence) in &d.evidence {
+        let candidates = d.evidence.iter().filter_map(|(&id, evidence)| {
             if evidence.boundary.tier() != super::BoundaryTier::ControlFlow
                 || evidence.call_site.is_some()
                 || evidence.callback_site.is_some()
@@ -657,11 +659,13 @@ pub(super) fn lower(
                 || batch.skipped.get(&id).copied()
                     != Some("cannot establish entry stack pointer at return")
             {
-                continue;
+                return None;
             }
-            let Some(&(owner, depth)) = incoming.get(&id) else {
-                continue;
-            };
+            let &(owner, depth) = incoming.get(&id)?;
+            Some((id, owner, depth))
+        });
+        let candidates: Vec<_> = candidates.collect();
+        let continuation = |&(id, owner, depth): &(u32, u32, u32)| {
             let mut cx = Context::new(
                 &abis,
                 [true; 7],
@@ -675,14 +679,16 @@ pub(super) fn lower(
             cx.bridges = Some(&bridges);
             cx.open = Some(&open);
             // Do not reuse cleanup inferred under the rejected entry ABI.
-            let Ok(f) = lift::lift(id, &d.code, &mut cx) else {
-                continue;
-            };
-            if ir::checked_inputs(&f, STACK).is_err() {
-                continue;
-            }
+            let f = lift::lift(id, &d.code, &mut cx).ok()?;
+            ir::checked_inputs(&f, STACK).ok()?;
+            Some((id, owner, depth, f, cx.indirect_sites))
+        };
+        let parts = workers::chunks(&candidates, threads, |chunk| {
+            chunk.iter().filter_map(continuation).collect::<Vec<_>>()
+        });
+        for (id, owner, depth, f, indirect_sites) in parts.into_iter().flatten() {
             sites.remove(&id);
-            for &pc in cx.indirect_sites.keys() {
+            for pc in indirect_sites.into_keys() {
                 batch.cleanup_sources.remove(&(id, pc));
             }
             guarded.remove(&id);
@@ -901,8 +907,16 @@ pub(super) fn lower(
             batch.extra_registers.insert(id, extra);
         }
     }
-    let mut bodies = BTreeMap::new();
-    for (id, f) in &mut batch.functions {
+    // Both the ABI table and the output demands are fixed. Each relift owns
+    // its context and budget, and the image cache memoizes only fixed proofs.
+    let entries: Vec<_> = std::mem::take(&mut batch.functions).into_keys().collect();
+    let frame_blocks = &batch.frame_blocks;
+    // Test replay records mismatches and queues comparisons in entry order.
+    #[cfg(test)]
+    let check_replay = replay::TALLY.lock().unwrap().is_some();
+    #[cfg(test)]
+    let threads = if check_replay { 1 } else { threads };
+    let compact = |id: &u32| {
         let context = |mark| {
             let mut cx = Context::new(
                 &abis,
@@ -921,11 +935,11 @@ pub(super) fn lower(
                 cx.fp_contract = abi.fp_contract;
                 cx.xmm_outputs = abi.xmm_outputs;
             }
-            if !batch.frame_blocks.contains_key(id) {
+            if !frame_blocks.contains_key(id) {
                 cx.states = settled.get(id);
                 cx.settled = true;
             }
-            cx.frame_bytes = batch.frame_blocks.get(id).map_or(0, |&(_, depth)| depth);
+            cx.frame_bytes = frame_blocks.get(id).map_or(0, |&(_, depth)| depth);
             cx.image = Some(image);
             cx.indirect = profile.analysis.bridge_calls;
             cx.slots = Some(slots);
@@ -936,27 +950,24 @@ pub(super) fn lower(
             cx
         };
         let mut cx = context(false);
-        *f = lift::lift(*id, &d.code, &mut cx)
+        let mut f = lift::lift(*id, &d.code, &mut cx)
             .map_err(|e| format!("compact lift at {id:#x}: {e}"))?;
         let named = lift::RESULTS.into_iter().zip(cx.abi.changed);
-        bodies.insert(
-            *id,
-            results::Body {
-                changed: (named.filter(|(_, changed)| *changed))
-                    .map(|(reg, _)| lift::INPUTS[reg])
-                    .collect(),
-                cleanup: cx.abi.cleanup(),
-            },
-        );
-        if profile.analysis.access_sites
+        let body = results::Body {
+            changed: (named.filter(|(_, changed)| *changed))
+                .map(|(reg, _)| lift::INPUTS[reg])
+                .collect(),
+            cleanup: cx.abi.cleanup(),
+        };
+        let instructions = if profile.analysis.access_sites
             && let Ok(marked) = lift::lift(*id, &d.code, &mut context(true))
         {
-            batch
-                .instructions
-                .insert(*id, super::regions::instructions(&marked.body));
-        }
+            Some(super::regions::instructions(&marked.body))
+        } else {
+            None
+        };
         #[cfg(test)]
-        if (!blocks.contains(id) || split.contains(id)) && replay::TALLY.lock().unwrap().is_some() {
+        if check_replay && (!blocks.contains(id) || split.contains(id)) {
             // Give the block form the same contracts, then compare the two.
             let mut other = Context::new(&abis, needed[id], profile);
             other.stops = cx.stops;
@@ -988,11 +999,27 @@ pub(super) fn lower(
             }
             replay::check(*id, &plain, block, &|at| image_byte(image, at));
         }
-        if guarded.contains(id) && !guard_frame(f, &abis) {
+        if guarded.contains(id) && !guard_frame(&mut f, &abis) {
             return Err(format!("lost stack check at {id:#x}"));
         }
-        for (site, cleanup) in cx.indirect_sites {
-            batch.indirect_sites.insert((*id, site), cleanup);
+        Ok((*id, f, body, instructions, cx.indirect_sites))
+    };
+    let parts = workers::chunks(&entries, threads, |chunk| {
+        chunk.iter().map(compact).collect::<Result<Vec<_>, _>>()
+    });
+    let mut bodies = BTreeMap::new();
+    for part in parts {
+        for (id, f, body, instructions, indirect_sites) in part? {
+            batch.functions.insert(id, f);
+            bodies.insert(id, body);
+            if let Some(instructions) = instructions {
+                batch.instructions.insert(id, instructions);
+            }
+            batch.indirect_sites.extend(
+                indirect_sites
+                    .into_iter()
+                    .map(|(site, cleanup)| ((id, site), cleanup)),
+            );
         }
     }
     #[cfg(test)]
