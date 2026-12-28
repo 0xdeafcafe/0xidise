@@ -200,6 +200,23 @@ impl Global {
 }
 
 impl super::Binding {
+    /// How much an input points to, for the types where that is certain. An
+    /// object with methods can be of a larger type that has the same start,
+    /// and one of several types has the size of none.
+    pub(super) fn extents(&self) -> BTreeMap<(u32, String), u32> {
+        let mut out = BTreeMap::new();
+        for (input, ty) in &self.inputs {
+            let methods = self.methods.values().any(|m| m.owner == *ty);
+            if methods || self.closed.has_table(ty) || self.variants.contains_key(ty) {
+                continue;
+            }
+            if let Some(size) = self.owners.types.get(ty).and_then(|o| o.extent()) {
+                out.insert(input.clone(), size);
+            }
+        }
+        out
+    }
+
     /// `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv` in `dir`.
     pub fn load(dir: &std::path::Path) -> Result<Self, String> {
         let read = |name: &str| {

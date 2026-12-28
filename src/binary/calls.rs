@@ -48,6 +48,8 @@ pub(super) struct Batch {
     /// With `tolerant`, functions whose results cannot be followed, and why.
     pub failed: BTreeMap<u32, String>,
     pub tolerant: bool,
+    /// The size of what an input points to, where a table says so.
+    pub extents: super::frames::Extents,
 }
 
 // Full register file, continuation and cleanup. Distinct from the
@@ -1035,6 +1037,7 @@ pub(super) fn recover_frames(
         &fixed,
         &batch.stack_results,
         &batch.extra_registers,
+        &batch.extents,
         &mut kept,
     );
     if cfg!(test) {
@@ -1064,6 +1067,7 @@ fn restored(batch: &Batch) -> Restored {
         &fixed,
         &batch.stack_results,
         &batch.extra_registers,
+        &batch.extents,
         &mut BTreeMap::new(),
     );
     let mut out = Restored::new();

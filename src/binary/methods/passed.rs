@@ -8,6 +8,7 @@
 //! must touch nothing but its arguments, in an order that gives the same
 //! values even if two of them are the same object.
 use super::STACK;
+use crate::binary::frames::{ROUNDED, rounded};
 use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,7 +52,8 @@ pub(crate) type Passed = BTreeMap<u32, Vec<Region>>;
 enum Root {
     /// So far behind an input.
     Argument(usize, u32),
-    /// So far from the stack pointer at the entry.
+    /// So far from the stack pointer at the entry, or from the rounded one as
+    /// in the frame pass.
     Local(i32),
     Other,
 }
@@ -78,6 +80,8 @@ struct Reach {
     returns: Vec<Written>,
     /// The functions it calls and what it gives them.
     calls: Vec<(u32, Vec<Root>)>,
+    /// Where it rounds the stack pointer down, and to what.
+    alignment: Option<(i32, u64)>,
 }
 
 /// What a block that yields has written and yields.
@@ -176,6 +180,14 @@ impl Reach {
                         Root::Local(at) => Root::Local(at.wrapping_add(n as i32)),
                         Root::Other => Root::Other,
                     };
+                }
+                Op::Binary(Binary::And, x, Value::Literal(_, mask))
+                    if let Root::Local(at) = scope.root(x)
+                        && !rounded(at)
+                        && (mask as u32).wrapping_neg().is_power_of_two()
+                        && *self.alignment.get_or_insert((at, mask)) == (at, mask) =>
+                {
+                    root = Root::Local(ROUNDED);
                 }
                 Op::Load { address, ty } => match scope.root(address) {
                     Root::Argument(input, at) => self.access(input, at, ty, false, &mut written),
@@ -377,7 +389,9 @@ pub(crate) fn find(
             })
             .collect();
         let meets = |&(input, from, to): &(usize, i32, i32)| {
-            let other = |&&(n, a, b): &&(usize, i32, i32)| n != input && a < to && from < b;
+            // How far apart the two parts of a rounded frame are is not known.
+            let meet = |a, b| (a < to && from < b) || rounded(a) != rounded(from);
+            let other = |&&(n, a, b): &&(usize, i32, i32)| n != input && meet(a, b);
             spans.iter().any(|s| other(&s))
         };
         let clash: BTreeSet<_> = spans.iter().filter(|s| meets(s)).map(|s| s.0).collect();
@@ -503,6 +517,41 @@ mod tests {
         // The distance depends on a value.
         let ops = vec![Op::Binary(Binary::Add, slot(8), slot(9)), load(slot(BASE))];
         assert!(passed(function(ops, Exit::Return(0u32.into())), 0u32.into()).is_empty());
+    }
+
+    #[test]
+    fn a_local_of_a_rounded_frame_goes_as_values_too() {
+        // 16 below the entry, that rounded down, and 8 below there.
+        let caller = |other| {
+            let mut f = caller(other);
+            f.body.ops = vec![
+                Op::Binary(Binary::Sub, slot(STACK), 16u32.into()),
+                Op::Binary(Binary::And, slot(BASE), 0xffff_fff0u32.into()),
+                Op::Binary(Binary::Sub, slot(BASE + 1), 8u32.into()),
+            ];
+            let Exit::Call { arguments, .. } = &mut f.body.exit else {
+                unreachable!()
+            };
+            arguments[8] = slot(BASE + 2);
+            f
+        };
+        let found = |callee, other| {
+            let functions = [(1, callee), (2, caller(other))].into();
+            find(&functions, |_, _| false).remove(&1).unwrap_or_default()
+        };
+        let one = function(sum(), Exit::Return(0u32.into()));
+        assert_eq!(found(one, 0u32.into())[0].reads, [0, 4]);
+        // Two parts of the frame are some unknown bytes apart.
+        let ops = vec![
+            load(slot(9)),
+            store(slot(8), slot(BASE)),
+            add(slot(9), 4),
+            load(slot(BASE + 1)),
+            add(slot(8), 4),
+            store(slot(BASE + 3), slot(BASE + 2)),
+        ];
+        let two = function(ops, Exit::Return(0u32.into()));
+        assert!(found(two, slot(BASE)).is_empty());
     }
 
     #[test]

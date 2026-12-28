@@ -1,0 +1,341 @@
+//! How far behind each input a finished function reaches.
+//!
+//! A caller that passes the address of a local needs to know which bytes the
+//! callee can touch. That is certain if the callee, and all it hands the
+//! address to, only reads and writes at distances that the code gives and
+//! keeps no copy. Then nothing outside those bytes can change through it, now
+//! or later.
+use super::{Extents, Summary, mark};
+use crate::ir::{self, Binary, Block, Exit, Function, Op, Type, Value};
+use std::collections::BTreeMap;
+
+/// Position of ESP among the inputs. It has rules of its own.
+const POINTER: usize = 4;
+
+/// What a caller has to assume about one input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Reach {
+    /// The bytes behind it that can be read or written, and nothing else
+    /// happens to it. None if anything can.
+    pub range: Option<(i32, i32)>,
+    /// It moves by a distance that the code does not give, or comes back.
+    pub moves: bool,
+}
+
+/// An input, and the distance from it.
+type Origin = Option<(usize, i32)>;
+
+#[derive(Clone, Copy, Default)]
+struct Use {
+    range: Option<(i32, i32)>,
+    /// A copy goes where it cannot be followed.
+    kept: bool,
+    moves: bool,
+}
+
+struct Follow<'a> {
+    done: &'a BTreeMap<u32, Summary>,
+    uses: Vec<Use>,
+    from: Vec<Origin>,
+    types: Vec<Type>,
+    /// The parameters of each loop around this place.
+    loops: Vec<Vec<Origin>>,
+    arm: Option<Vec<(Origin, Type)>>,
+}
+
+/// One for each input of `f`, whose returns leave out what a caller already
+/// has. An extent in `declared` holds for a pointer that is kept or handed on
+/// out of sight, but not if a function here steps or indexes it: that could
+/// be the first of a row.
+pub(super) fn reaches(
+    id: u32,
+    f: &Function,
+    done: &BTreeMap<u32, Summary>,
+    declared: &Extents,
+) -> Vec<Reach> {
+    let count = f.inputs.len();
+    let mut follow = Follow {
+        done,
+        uses: vec![Use::default(); count],
+        from: (0..count)
+            .map(|i| (i != POINTER).then_some((i, 0)))
+            .collect(),
+        types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
+        loops: Vec::new(),
+        arm: None,
+    };
+    follow.block(&f.body);
+    let mut out = Vec::new();
+    for (i, (name, _)) in f.inputs.iter().enumerate() {
+        let u = follow.uses[i];
+        let moves = i == POINTER || u.moves;
+        let seen = u.range.unwrap_or((0, 0));
+        let bytes = declared.get(&(id, name.clone()));
+        let bytes = bytes.and_then(|&n| i32::try_from(n).ok());
+        let range = match (moves, u.kept) {
+            (true, _) => None,
+            (_, false) => Some(seen),
+            // What it does itself has to agree with the table.
+            _ => bytes
+                .filter(|&n| seen.0 >= 0 && seen.1 <= n)
+                .map(|n| (0, n)),
+        };
+        out.push(Reach { range, moves });
+    }
+    out
+}
+
+impl Follow<'_> {
+    fn get(&self, v: Value) -> Origin {
+        match v {
+            Value::Slot(i) => self.from[i],
+            Value::Literal(..) => None,
+        }
+    }
+
+    fn ty(&self, v: Value) -> Type {
+        match v {
+            Value::Slot(i) => self.types[i],
+            Value::Literal(ty, _) => ty,
+        }
+    }
+
+    fn push(&mut self, from: Origin, ty: Type) {
+        self.from.push(from);
+        self.types.push(ty);
+    }
+
+    fn keep(&mut self, from: Origin) {
+        if let Some((input, _)) = from {
+            self.uses[input].kept = true;
+        }
+    }
+
+    fn lose(&mut self, from: Origin) {
+        if let Some((input, _)) = from {
+            self.uses[input].moves = true;
+        }
+    }
+
+    /// The same distance both ways, or it is lost.
+    fn meet(&mut self, a: Origin, b: Origin) -> Origin {
+        if a == b {
+            return a;
+        }
+        self.lose(a);
+        self.lose(b);
+        None
+    }
+
+    fn touch(&mut self, from: Origin, start: i32, end: i32) {
+        let Some((input, at)) = from else { return };
+        let (Some(start), Some(end)) = (at.checked_add(start), at.checked_add(end)) else {
+            return self.lose(from);
+        };
+        if start >= end {
+            return;
+        }
+        let range = &mut self.uses[input].range;
+        let old = range.unwrap_or((start, end));
+        *range = Some((old.0.min(start), old.1.max(end)));
+    }
+
+    /// Where the result of an operation points.
+    fn op(&mut self, op: Op) -> Origin {
+        let bytes = |ty: Type| ty.bits() as i32 / 8;
+        match op {
+            Op::Binary(which @ (Binary::Add | Binary::Sub), a, b) => {
+                let (x, y) = (self.get(a), self.get(b));
+                let (from, by) = match (x, y, a, b) {
+                    (Some(x), _, _, Value::Literal(_, n)) => (x, n as u32 as i32),
+                    (_, Some(y), Value::Literal(_, n), _) if which == Binary::Add => {
+                        (y, n as u32 as i32)
+                    }
+                    _ => {
+                        self.lose(x);
+                        self.lose(y);
+                        return None;
+                    }
+                };
+                if which == Binary::Add && mark(by) {
+                    // The object goes to one of its methods.
+                    self.keep(Some(from));
+                    return None;
+                }
+                let at = match which {
+                    Binary::Add => from.1.checked_add(by),
+                    _ => from.1.checked_sub(by),
+                };
+                if at.is_none() {
+                    self.lose(Some(from));
+                }
+                at.map(|at| (from.0, at))
+            }
+            Op::Load { address, ty } => {
+                self.touch(self.get(address), 0, bytes(ty));
+                None
+            }
+            Op::Store { address, value } => {
+                self.touch(self.get(address), 0, bytes(self.ty(value)));
+                self.keep(self.get(value));
+                None
+            }
+            Op::Wide {
+                address,
+                width,
+                store,
+                ..
+            } => {
+                self.touch(self.get(address), 0, 4 * width.words() as i32);
+                if let Some(v) = store {
+                    self.keep(self.get(v));
+                }
+                None
+            }
+            // Whether two addresses are equal or in order leads nowhere.
+            Op::Binary(
+                Binary::Eq | Binary::Ne | Binary::Ult | Binary::Ule | Binary::Slt | Binary::Sle,
+                ..,
+            ) => None,
+            mut op => {
+                op.map_values(&mut |v| {
+                    self.lose(self.get(v));
+                    v
+                });
+                None
+            }
+        }
+    }
+
+    fn call(&mut self, target: Value, arguments: &[Value]) {
+        self.keep(self.get(target));
+        let done = self.done;
+        let callee = match target {
+            Value::Literal(_, id) => done.get(&(id as u32)),
+            Value::Slot(_) => None,
+        };
+        let callee = callee.filter(|s| s.reach.len() == arguments.len());
+        let host = ir::reserved_arity(arguments.len());
+        for (i, &v) in arguments.iter().enumerate() {
+            let from = self.get(v);
+            match callee.map(|s| s.reach[i]) {
+                Some(Reach {
+                    range: Some((start, end)),
+                    ..
+                }) => self.touch(from, start, end),
+                Some(Reach { moves: true, .. }) => self.lose(from),
+                // A host callee leaves the registers alone that it keeps, as
+                // everywhere in this pass.
+                None if host && matches!(i, 3 | 5 | 6 | 7) => {}
+                _ => self.keep(from),
+            }
+        }
+    }
+
+    fn block(&mut self, body: &Block) {
+        let outer = self.from.len();
+        let loops = self.loops.len();
+        let mut b = body;
+        loop {
+            for &op in &b.ops {
+                let from = self.op(op);
+                if op.produces_value() {
+                    let ty = ir::infer(op, &self.types).ok().flatten();
+                    self.push(from, ty.unwrap_or(Type::U32));
+                }
+            }
+            b = match &b.exit {
+                Exit::Join { yes, no, next, .. } => {
+                    self.block(yes);
+                    let yes = self.arm.take().unwrap_or_default();
+                    self.block(no);
+                    let no = self.arm.take().unwrap_or_default();
+                    // Both arms yield as many. Without a pair it is lost.
+                    for n in 0..b.exit.child_slots() {
+                        let none = (None, Type::U32);
+                        let x = yes.get(n).copied().unwrap_or(none);
+                        let y = no.get(n).copied().unwrap_or(none);
+                        let from = self.meet(x.0, y.0);
+                        self.push(from, x.1);
+                    }
+                    next
+                }
+                Exit::Branch { yes, no, .. } => {
+                    self.block(yes);
+                    no
+                }
+                Exit::Loop { initial, body } => {
+                    let from: Vec<_> = initial.iter().map(|&v| self.get(v)).collect();
+                    for (&v, &from) in initial.iter().zip(&from) {
+                        self.push(from, self.ty(v));
+                    }
+                    self.loops.push(from);
+                    body
+                }
+                Exit::Continue(values) => {
+                    let entry = self.loops.last().cloned().unwrap_or_default();
+                    for (n, &v) in values.iter().enumerate() {
+                        let from = self.get(v);
+                        self.meet(entry.get(n).copied().flatten(), from);
+                    }
+                    break;
+                }
+                Exit::Yield(values) => {
+                    let new = values.iter().map(|&v| (self.get(v), self.ty(v)));
+                    let new: Vec<_> = new.collect();
+                    if let Some(old) = self.arm.take() {
+                        for (a, b) in old.iter().zip(&new) {
+                            self.meet(a.0, b.0);
+                        }
+                    }
+                    self.arm = Some(new);
+                    break;
+                }
+                Exit::Call {
+                    target,
+                    arguments,
+                    next,
+                } => {
+                    self.call(*target, arguments);
+                    self.push(None, Type::U32);
+                    next
+                }
+                Exit::CallMany {
+                    target,
+                    arguments,
+                    results,
+                    next,
+                } => {
+                    self.call(*target, arguments);
+                    for &ty in results {
+                        self.push(None, ty);
+                    }
+                    next
+                }
+                // The callee may return it for this function.
+                Exit::TailCall {
+                    target, arguments, ..
+                } => {
+                    self.lose(self.get(*target));
+                    for &v in arguments {
+                        self.lose(self.get(v));
+                    }
+                    break;
+                }
+                Exit::Return(v) | Exit::ReturnWithStack { value: v, .. } => {
+                    self.lose(self.get(*v));
+                    break;
+                }
+                Exit::ReturnMany { values, .. } => {
+                    for &v in values {
+                        self.lose(self.get(v));
+                    }
+                    break;
+                }
+            };
+        }
+        self.from.truncate(outer);
+        self.types.truncate(outer);
+        self.loops.truncate(loops);
+    }
+}

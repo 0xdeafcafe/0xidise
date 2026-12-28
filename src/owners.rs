@@ -81,6 +81,15 @@ pub struct Owner {
     tail: Option<Tail>,
 }
 
+impl Owner {
+    /// The size of one, if it is a plain record: no registers of a device, no
+    /// elements after it and no fields that something else makes larger.
+    pub(crate) fn extent(&self) -> Option<u32> {
+        let plain = !self.device && !self.extended && self.tail.is_none();
+        self.size.filter(|_| plain)
+    }
+}
+
 /// One accepted access.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {

@@ -63,6 +63,11 @@ pub struct Closed {
 }
 
 impl Closed {
+    /// Whether objects of this type have a table of functions.
+    pub(super) fn has_table(&self, ty: &str) -> bool {
+        self.owner == ty
+    }
+
     /// `implementations.tsv` has the columns `owner field kind table variant
     /// slot entry`, `loans.tsv` has `owner field lender list part index` and
     /// `payloads.tsv` has `entry offset type`. Takes the methods of the owner

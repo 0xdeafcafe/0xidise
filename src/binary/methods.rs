@@ -604,9 +604,10 @@ pub(super) fn rewrite(
     to.found
 }
 
-/// Far below any frame, so the frame pass keeps it apart from everything.
+/// Far below any frame, also a rounded one, so the frame pass keeps it apart
+/// from everything.
 fn hidden(k: u32) -> u32 {
-    0x8000 + 2 * SPAN * k
+    0x4000_0000 + 2 * SPAN * k
 }
 
 fn return_outs(b: &mut Block, mut next: usize, cells: &[(usize, u32)]) {

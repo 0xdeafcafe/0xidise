@@ -13,10 +13,48 @@
 //! EBP, ESI or EDI, gets it once and nothing else, and is what restores that
 //! register at every return. A field or an argument that holds the entry value
 //! restores nothing, so it stays in memory.
+//!
+//! The address of a local that goes to a finished function exposes only the
+//! bytes that [extent] shows it can touch. Without that it exposes everything
+//! from there to the end of the locals: what lies above can be more of the same
+//! object, also if this function uses it as slots of their own.
+//!
+//! A frame that rounds the stack pointer down has two parts, some unknown
+//! bytes apart. The lower one counts from [ROUNDED]. That holds while no
+//! access from the entry stack pointer can meet it. Where one can, a rounded
+//! address stays unknown.
+mod extent;
+
 use super::STACK;
 use super::lift::{INPUTS, RESULTS};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Intrinsic, Op, Type, Value};
+use extent::Reach;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Bytes behind an input, by function and name of the input, as a table gives
+/// them. Whoever gets such a pointer uses nothing beyond.
+pub(super) type Extents = BTreeMap<(u32, String), u32>;
+
+/// Distance that stands for the rounded stack pointer. It is a multiple of
+/// every alignment, below any real frame and above the hidden words of
+/// [super::methods].
+pub(super) const ROUNDED: i32 = -0x0400_0000;
+/// The most bytes that a callee can use behind a pointer, to list them.
+const LONGEST: i32 = 0x1000;
+/// The largest alignment that is followed.
+const ALIGNMENT: u32 = 0x1000;
+
+/// Whether a distance counts from the rounded stack pointer.
+pub(super) fn rounded(at: i32) -> bool {
+    (ROUNDED - 0x0200_0000..ROUNDED + 0x0200_0000).contains(&at)
+}
+
+/// A step from an object to the marks that stand for its methods, which begin
+/// at [super::methods::BASE].
+fn mark(by: i32) -> bool {
+    let base = super::methods::BASE as i32;
+    (base..base + 0x0100_0000).contains(&by)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Known {
@@ -32,8 +70,27 @@ enum Known {
 use Known::*;
 
 impl Known {
+    /// One of the two. A value that is no frame address reaches no private
+    /// slot, so beside one the address alone says how far down it goes.
     fn merge(self, other: Self) -> Self {
-        if self == other { self } else { Any }
+        let (a, b) = match (self, other) {
+            _ if self == other => return self,
+            (Any, _) | (_, Any) => return Any,
+            (Exact(a) | From(a), Exact(b) | From(b)) => (a, b),
+            (Exact(a) | From(a), Other) | (Other, Exact(a) | From(a)) => (a, a),
+            (Other, Other) => return Other,
+        };
+        // Locals and arguments are exposed apart.
+        if (a < 0) == (b < 0) { From(a.min(b)) } else { Any }
+    }
+
+    /// Whether everything that `new` can be lies where this says.
+    fn covers(self, new: Self) -> bool {
+        match (self, new) {
+            (Any, _) => true,
+            (From(low), Exact(at) | From(at)) => at >= low && (at < 0) == (low < 0),
+            _ => self == new,
+        }
     }
 }
 
@@ -57,6 +114,8 @@ type Slot = (Value, Known);
 
 /// What callers need to know about a finished function.
 struct Summary {
+    /// What it does behind each input.
+    reach: Vec<Reach>,
     /// The input each result always equals.
     same: Vec<Option<usize>>,
     used: Vec<bool>,
@@ -68,6 +127,9 @@ struct Summary {
     /// Bytes at and above the entry stack pointer still read from memory.
     memory: Option<(i32, i32)>,
 }
+
+/// A loop, whether it is a slot, and the parameter or offset.
+type Carrier = (usize, bool, i32);
 
 /// What earlier attempts learned about one function. It only ever grows.
 struct Facts {
@@ -93,7 +155,18 @@ struct Facts {
     carried: BTreeSet<(usize, i32)>,
     lost: BTreeSet<(usize, i32)>,
     /// Loop parameters, then slots, whose frame offset changes.
-    moving: BTreeSet<(usize, bool, i32)>,
+    moving: BTreeSet<Carrier>,
+    /// Those that only go up, and where they start.
+    rising: BTreeMap<Carrier, i32>,
+
+    /// Where the stack pointer was when it was rounded down, and to what.
+    alignment: Option<(i32, u32)>,
+    /// That cannot be told apart from the rest of the frame.
+    mixed: bool,
+    /// The lowest use of the frame from the entry stack pointer.
+    floor: i32,
+    /// The highest end of a use from the rounded one.
+    ceiling: i32,
     changed: bool,
     /// Leave the whole frame in memory. Only calls and results change.
     whole: bool,
@@ -116,6 +189,12 @@ impl Facts {
             carried: BTreeSet::new(),
             lost: BTreeSet::new(),
             moving: BTreeSet::new(),
+            rising: BTreeMap::new(),
+
+            alignment: None,
+            mixed: false,
+            floor: 0,
+            ceiling: 0,
             changed: false,
             whole: false,
         }
@@ -130,10 +209,111 @@ impl Facts {
         self.memory = Some((old.0.min(from).max(0), old.1.max(to)));
     }
 
+    /// Something uses these bytes of the frame.
+    fn note(&mut self, at: i32, bytes: i32) {
+        if rounded(at) {
+            self.ceiling = self.ceiling.max(at.saturating_add(bytes) - ROUNDED);
+        } else if at > ROUNDED {
+            self.floor = self.floor.min(at);
+        }
+    }
+
+    /// The rounded stack pointer lies at or below where it was, by an unknown
+    /// distance. So its uses stay apart only below all the others.
+    fn meets(&self) -> bool {
+        let meets = |(from, _): (i32, u32)| from.saturating_add(self.ceiling) > self.floor;
+        self.mixed || self.alignment.is_some_and(meets)
+    }
+
+    /// Start again without a second part.
+    fn mix(self, arguments: bool) -> Self {
+        let mut new = Self::new(arguments && !self.whole);
+        new.mixed = true;
+        new.whole = self.whole;
+        if self.keep {
+            (new.saved, new.unsaved, new.keep) = (self.saved, self.unsaved, true);
+        }
+        new
+    }
+
+    /// A frame address and a number.
+    fn add(&mut self, known: Known, by: Option<i32>) -> Known {
+        // The object goes to one of its methods.
+        if by.is_some_and(mark) {
+            self.escape(known);
+            return Other;
+        }
+        let new = match (known, by) {
+            (Exact(at), Some(n)) => at.checked_add(n).map_or(Any, Exact),
+            (From(at), Some(n)) => at.checked_add(n.min(0)).map_or(Any, From),
+            (Exact(at) | From(at), None) => From(at),
+            (k, _) => k,
+        };
+        match (known, new) {
+            (Exact(a) | From(a), Exact(b) | From(b)) if rounded(a) != rounded(b) => Any,
+            _ => new,
+        }
+    }
+
+    /// A frame address and a mask that may clear its low bits.
+    fn round(&mut self, known: Known, mask: Option<i32>) -> Known {
+        let (Exact(at), Some(mask)) = (known, mask) else {
+            return Any;
+        };
+        let to = (mask as u32).wrapping_neg();
+        if !to.is_power_of_two() || !(2..=ALIGNMENT).contains(&to) {
+            return Any;
+        }
+        match self.alignment {
+            // Rounded before, so the distance alone decides.
+            Some((_, old)) if rounded(at) && to <= old => Exact(at & mask),
+            _ if rounded(at) || at > 0 || self.mixed => Any,
+            Some(old) if old != (at, to) => {
+                (self.mixed, self.changed) = (true, true);
+                Any
+            }
+            _ => {
+                self.alignment = Some((at, to));
+                Exact(ROUNDED)
+            }
+        }
+    }
+
+    /// What is known of something a loop carries, beyond its first value.
+    fn carry(&self, at: Carrier, first: Known) -> Known {
+        if self.moving.contains(&at) {
+            return Any;
+        }
+        // The first value can be lower than when this was learned.
+        (self.rising.get(&at)).map_or(first, |&low| From(low).merge(first))
+    }
+
+    /// The next round gets `new` where this one had `held`.
+    fn step(&mut self, at: Carrier, held: Known, new: Known) {
+        if held.covers(new) {
+            return;
+        }
+        let low = match self.rising.get(&at) {
+            // This attempt may not have used it yet.
+            Some(&low) if new == Other || From(low).covers(new) => return,
+            Some(_) => None,
+            None => match held.merge(new) {
+                From(low) => Some(low),
+                _ => None,
+            },
+        };
+        self.changed = true;
+        match low {
+            Some(low) => _ = self.rising.insert(at, low),
+            None => _ = self.moving.insert(at),
+        }
+    }
+
     /// Code we cannot follow may use anything from here up to the end of the
     /// locals, or of the arguments.
     fn expose(&mut self, from: i32) {
         let (low, high) = (self.low, self.high);
+        self.note(from, 0);
         if from < 0 {
             self.low = self.low.min(from);
         } else {
@@ -158,6 +338,36 @@ impl Facts {
         }
     }
 
+    /// An address goes to a function that does no more than `reach` with it.
+    fn lend(&mut self, known: Known, reach: Reach) {
+        let Some((start, end)) = reach.range else {
+            return self.escape(known);
+        };
+        if start >= end || known == Other {
+            return;
+        }
+        let from = match known {
+            Exact(at) => at.checked_add(start),
+            // From an unknown distance, the bytes below are unknown too.
+            From(_) if start >= 0 => return self.escape(known),
+            _ => None,
+        };
+        let to = from.and_then(|from| from.checked_add(end.checked_sub(start)?));
+        let (Some(from), Some(to), Exact(at)) = (from, to, known) else {
+            return self.escape(Any);
+        };
+        // All of it is locals, or arguments, in one part of the frame.
+        let whole = (from < 0 && to <= 0) || from >= 4;
+        let apart = [from, to - 1].map(rounded) != [rounded(at); 2];
+        if !whole || apart || to - from > LONGEST {
+            return self.escape(Any);
+        }
+        let slots = self.saved.range(from.saturating_sub(3)..to);
+        let slots: Vec<_> = slots.map(|s| *s.0).collect();
+        slots.into_iter().for_each(|at| self.unsave(at));
+        self.spill(from, to - from);
+    }
+
     /// Another function uses this frame, saved registers and all.
     fn share(&mut self) {
         self.changed |= !self.whole;
@@ -168,6 +378,7 @@ impl Facts {
     }
 
     fn spill(&mut self, at: i32, bytes: i32) {
+        self.note(at, bytes);
         for at in at..at.saturating_add(bytes) {
             Self::learn(&mut self.changed, &mut self.bytes, at);
         }
@@ -291,8 +502,20 @@ impl Walk<'_> {
         match known {
             Exact(0) => Value::Slot(4),
             Exact(n) => {
-                let by = (n as u32).into();
-                self.emit(ops, Op::Binary(Binary::Add, Value::Slot(4), by))
+                let (base, by) = match self.facts.alignment {
+                    Some((from, to)) if rounded(n) => {
+                        let base = self.place((v, Exact(from)), ops);
+                        let mask = to.wrapping_neg().into();
+                        let base = self.emit(ops, Op::Binary(Binary::And, base, mask));
+                        (base, n - ROUNDED)
+                    }
+                    _ => (Value::Slot(4), n),
+                };
+                if by == 0 {
+                    return base;
+                }
+                let by = (by as u32).into();
+                self.emit(ops, Op::Binary(Binary::Add, base, by))
             }
             _ => v,
         }
@@ -358,6 +581,7 @@ impl Walk<'_> {
     /// Read a slot that is private so far, or say that it has to be in memory.
     fn fetch(&mut self, ops: &mut Vec<Op>, cells: &Cells, at: i32, ty: Type) -> Option<Slot> {
         let bytes = ty.bits() as i32 / 8;
+        self.facts.note(at, bytes);
         if ty == Type::F80 {
             self.facts.spill(at, 10);
         }
@@ -390,6 +614,7 @@ impl Walk<'_> {
         let ty = self.ty(v.0);
         let bytes = ty.bits() as i32 / 8;
 
+        self.facts.note(at, bytes);
         if ty == Type::F80 {
             self.facts.spill(at, 10);
         }
@@ -438,12 +663,6 @@ impl Walk<'_> {
             Value::Slot(i) => env[i].1,
             Value::Literal(..) => Other,
         };
-        let add = |k: Known, by: Option<i32>| match (k, by) {
-            (Exact(at), Some(n)) => at.checked_add(n).map_or(Any, Exact),
-            (From(at), Some(n)) => at.checked_add(n.min(0)).map_or(Any, From),
-            (Exact(at) | From(at), None) => From(at),
-            (k, _) => k,
-        };
         let number = |v: Value| match v {
             Value::Slot(i) => match env[i].0 {
                 Value::Literal(_, n) => Some(n as u32 as i32),
@@ -454,14 +673,14 @@ impl Walk<'_> {
         match op {
             Op::Binary(Binary::Add, a, b) => match (get(a), get(b)) {
                 (Other, Other) => Other,
-                (k, Other) => add(k, number(b)),
-                (Other, k) => add(k, number(a)),
+                (k, Other) => self.facts.add(k, number(b)),
+                (Other, k) => self.facts.add(k, number(a)),
                 _ => Any,
             },
             Op::Binary(Binary::Sub, a, b) => match (get(a), get(b)) {
                 (_, Other) if get(a) == Other => Other,
                 (k, Other) => match number(b).and_then(i32::checked_neg) {
-                    Some(n) => add(k, Some(n)),
+                    Some(n) => self.facts.add(k, Some(n)),
                     None => Any,
                 },
                 (Other, k) => {
@@ -478,7 +697,13 @@ impl Walk<'_> {
             | Op::CheckFrame { .. }
             | Op::CheckTarget { .. }
             | Op::StoreFence => Other,
-            Op::Binary(Binary::And, a, b) if get(a) != Other || get(b) != Other => Any,
+            Op::Binary(Binary::And, a, b) if get(a) != Other || get(b) != Other => {
+                match (get(a), get(b)) {
+                    (k, Other) => self.facts.round(k, number(b)),
+                    (Other, k) => self.facts.round(k, number(a)),
+                    _ => Any,
+                }
+            }
             Op::Select { yes, no, .. } => get(yes).merge(get(no)),
             mut op => {
                 op.map_values(&mut |v| {
@@ -584,7 +809,12 @@ impl Walk<'_> {
         if let Some(&sp) = arguments.get(4) {
             out[4] = self.place(sp, ops);
         }
-        let sp = arguments.get(4).map_or(Any, |a| a.1);
+        // A callee owns all below its stack pointer, so a lower bound of that
+        // says nothing.
+        let sp = match arguments.get(4).map_or(Any, |a| a.1) {
+            From(_) => Any,
+            sp => sp,
+        };
         let callee = match target.0 {
             Value::Literal(_, id) => Some(id as u32),
             Value::Slot(_) => None,
@@ -607,11 +837,15 @@ impl Walk<'_> {
                     // The callee works in this frame.
                     self.facts.share();
                 } else if i != 4 {
-                    self.facts.escape(a.1);
+                    self.facts.lend(a.1, s.reach[i]);
                 }
             }
             for (n, same) in same.iter_mut().enumerate() {
                 let Some(&r) = s.registers.get(n) else { break };
+                // It cannot return what it never reads, or only looks behind.
+                if r != 5 && (!s.used[r] || s.reach[r].range.is_some()) {
+                    continue;
+                }
                 if same.is_none() && arguments[r].1 != Other {
                     // It may still be a frame address, but at what offset?
                     if r == 5 {
@@ -620,7 +854,7 @@ impl Walk<'_> {
                     *same = Some((NEW, Any));
                 }
             }
-            for &word in &s.arguments {
+            for (n, &word) in s.arguments.iter().enumerate() {
                 let found = match sp {
                     Exact(sp) => self.fetch(ops, cells, sp + 4 * word, Type::U32),
                     _ => {
@@ -638,7 +872,7 @@ impl Walk<'_> {
                     self.kept.push(None);
                     (self.emit(ops, Op::Load { address, ty }), Other)
                 });
-                self.facts.escape(known);
+                self.facts.lend(known, s.reach[arguments.len() + n]);
                 out.push(v);
             }
             if let Some((from, to)) = s.memory {
@@ -830,8 +1064,7 @@ impl Walk<'_> {
                     let mut initial: Vec<_> = initial.iter().map(get).collect();
                     let mut parameters = Vec::new();
                     for (i, (v, known)) in initial.iter().enumerate() {
-                        let moving = self.facts.moving.contains(&(id, false, i as i32));
-                        let known = if moving { Any } else { *known };
+                        let known = self.facts.carry((id, false, i as i32), *known);
                         parameters.push(known);
                         env.push((Value::Slot(self.types.len()), known));
                         self.types.push(self.ty(*v));
@@ -845,9 +1078,7 @@ impl Walk<'_> {
                         carried.push(at);
                         initial.push((cell.value, cell.known));
                         cell.value = Value::Slot(self.types.len());
-                        if self.facts.moving.contains(&(id, true, at)) {
-                            cell.known = Any;
-                        }
+                        cell.known = self.facts.carry((id, true, at), cell.known);
                         self.types.push(cell.ty);
                     }
                     self.loops.push(Repeat {
@@ -936,11 +1167,9 @@ impl Walk<'_> {
 
     fn repeat(&mut self, values: &mut Vec<Slot>, cells: &Cells, ops: &mut Vec<Op>) {
         let Some(at) = self.loops.pop() else { return };
-        let changed = &mut self.facts.changed;
         for (i, (_, known)) in values.iter().enumerate() {
-            if *known != at.parameters[i] && at.parameters[i] != Any {
-                Facts::learn(changed, &mut self.facts.moving, (at.id, false, i as i32));
-            }
+            let held = at.parameters[i];
+            self.facts.step((at.id, false, i as i32), held, *known);
         }
         for (&offset, entry) in &at.entry {
             let carried = at.carried.contains(&offset);
@@ -959,10 +1188,7 @@ impl Walk<'_> {
                 let new = (at.id, offset);
                 Facts::learn(&mut self.facts.changed, &mut self.facts.carried, new);
             }
-            if known != entry.known && entry.known != Any {
-                let moving = (at.id, true, offset);
-                Facts::learn(&mut self.facts.changed, &mut self.facts.moving, moving);
-            }
+            self.facts.step((at.id, true, offset), entry.known, known);
             values.push((value, known));
         }
         self.loops.push(at);
@@ -1025,9 +1251,12 @@ const ATTEMPTS: usize = 200;
 
 type Recovered = (Function, Summary, Vec<Option<usize>>);
 
-/// `registers` has the register of each result. Saved slots are kept in a
-/// second round, for the registers that the first one finds only in memory.
+/// `registers` has the register of each result, `extents` what a table says of
+/// its inputs. Saved slots are kept in a second round, for the registers that
+/// the first one finds only in memory.
+#[allow(clippy::too_many_arguments)]
 fn recover(
+    id: u32,
     f: &Function,
     functions: &BTreeMap<u32, Function>,
     done: &BTreeMap<u32, Summary>,
@@ -1035,6 +1264,7 @@ fn recover(
     arguments: bool,
     whole: bool,
     layout: Option<ir::StackLayout>,
+    extents: &Extents,
 ) -> Option<Recovered> {
     let mut facts = Facts::new(arguments && !whole);
     facts.whole = whole;
@@ -1079,6 +1309,10 @@ fn recover(
         let body = walk.block(&f.body, env, cells);
         facts = walk.facts;
 
+        if !(facts.mixed && facts.alignment.is_none()) && facts.meets() {
+            facts = facts.mix(arguments);
+            continue;
+        }
         if facts.changed {
             continue;
         }
@@ -1115,6 +1349,7 @@ fn recover(
                 new.unsaved = facts.saved.keys().copied().collect();
                 new.unsaved.retain(|at| !wanted.contains(at));
                 (new.saved, new.keep) = (facts.saved.clone(), true);
+                new.mixed = facts.mixed;
                 next = Some(new);
             }
         }
@@ -1138,6 +1373,7 @@ fn recover(
             }
         };
         let summary = Summary {
+            reach: extent::reaches(id, &bare, done, extents),
             same,
             used: used.iter().map(|&n| n != 0).collect(),
             registers: Vec::new(),
@@ -1157,13 +1393,15 @@ fn recover(
 }
 
 /// Rewrite every function it can, callees first. `fixed` functions run inside
-/// another frame and keep it. Of those, `unbalanced` ones return ESP. For each access left, `accesses` gets its
-/// original position. Returns how many never settled and kept their frame.
+/// another frame and keep it. Of those, `unbalanced` ones return ESP. For each
+/// access left, `accesses` gets its original position. Returns how many never
+/// settled and kept their frame.
 pub(super) fn run(
     functions: &mut BTreeMap<u32, Function>,
     fixed: &BTreeSet<u32>,
     unbalanced: &BTreeSet<u32>,
     names: &BTreeMap<u32, Vec<&'static str>>,
+    extents: &Extents,
     accesses: &mut BTreeMap<u32, Vec<Option<usize>>>,
 ) -> usize {
     // Called by a body that cannot be rewritten, so the interface stays.
@@ -1176,6 +1414,7 @@ pub(super) fn run(
             fixed,
             unbalanced,
             names,
+            extents,
             &mut attempt,
             &mut closed,
         );
@@ -1192,6 +1431,7 @@ fn pass(
     fixed: &BTreeSet<u32>,
     unbalanced: &BTreeSet<u32>,
     names: &BTreeMap<u32, Vec<&'static str>>,
+    extents: &Extents,
     accesses: &mut BTreeMap<u32, Vec<Option<usize>>>,
     closed: &mut BTreeSet<u32>,
 ) -> (BTreeMap<u32, Function>, usize) {
@@ -1211,7 +1451,11 @@ fn pass(
         let register = |name: &&str| INPUTS.iter().position(|n| n == name);
         let extra = names.get(&id).into_iter().flatten().map_while(register);
         let registers: Vec<_> = std::iter::once(0).chain(extra).collect();
-        let attempt = |whole| recover(f, functions, &done, &registers, open, whole, layout);
+        let attempt = |whole| {
+            recover(
+                id, f, functions, &done, &registers, open, whole, layout, extents,
+            )
+        };
         let found = attempt(whole).or_else(|| {
             stuck += usize::from(!whole);
             attempt(true)
@@ -1829,14 +2073,10 @@ mod tests {
         arguments.extend([0x1000, bytes].map(Value::from));
         // Its results are slots 13 to 19.
         let next = Block {
-            ops: vec![
-                get(9),
-                get(8),
-                Op::Binary(Binary::Add, Value::Slot(4), 4u32.into()),
-            ],
+            ops: vec![get(9), get(8)],
             exit: Exit::ReturnMany {
                 values: vec![Value::Slot(20), ebp.unwrap_or(Value::Slot(21))],
-                pointer: Some(Value::Slot(22)),
+                pointer: Some(Value::Slot(4)),
             },
         };
         let exit = Exit::CallMany {
@@ -1857,7 +2097,9 @@ mod tests {
         let mut functions = BTreeMap::from([(1, f)]);
         let none = BTreeSet::new();
         let names = BTreeMap::from([(1, vec!["ebp"])]);
-        let stuck = super::run(&mut functions, &none, &none, &names, &mut BTreeMap::new());
+        let extents = Extents::new();
+        let mut kept = BTreeMap::new();
+        let stuck = super::run(&mut functions, &none, &none, &names, &extents, &mut kept);
         assert_eq!(stuck, 0);
         let Exit::CallMany { next, .. } = &functions[&1].body.exit else {
             panic!("the call stays");
@@ -1899,6 +2141,202 @@ mod tests {
         assert_eq!(kept(saves(3u32.into(), 0, None, Some(EBP))), (EBP, 4, 2));
         // The host callee pops the slot with its arguments.
         assert_eq!(kept(saves(3u32.into(), 16, None, None)).1, 4);
+    }
+
+    fn from_stack(by: Binary, n: u32) -> Op {
+        Op::Binary(by, Value::Slot(4), n.into())
+    }
+
+    fn put(at: usize, value: u32) -> Op {
+        Op::Store {
+            address: Value::Slot(at),
+            value: value.into(),
+        }
+    }
+
+    fn get(at: usize) -> Op {
+        Op::Load {
+            address: Value::Slot(at),
+            ty: Type::U32,
+        }
+    }
+
+    fn plain(ops: Vec<Op>, exit: Exit) -> Function {
+        Function {
+            inputs: INPUTS.map(|name| (name.into(), Type::U32)).into(),
+            body: Block { ops, exit },
+        }
+    }
+
+    /// Return one slot, with the stack pointer as it was.
+    fn give(value: usize) -> Exit {
+        Exit::ReturnWithStack {
+            value: Value::Slot(value),
+            pointer: Value::Slot(4),
+        }
+    }
+
+    /// What the last function returns on its last path after the pass.
+    fn returned(all: Vec<Function>, extents: &Extents) -> Value {
+        let last = all.len() as u32;
+        let mut functions: BTreeMap<_, _> = (1..).zip(all).collect();
+        let none = BTreeSet::new();
+        let names = BTreeMap::new();
+        let mut kept = BTreeMap::new();
+        let stuck = super::run(&mut functions, &none, &none, &names, extents, &mut kept);
+        assert_eq!(stuck, 0);
+        let mut b = &functions[&last].body;
+        loop {
+            b = match &b.exit {
+                Exit::Call { next, .. } | Exit::Loop { body: next, .. } => next,
+                Exit::Branch { no, .. } => no,
+                Exit::ReturnWithStack { value, .. } => return *value,
+                exit => panic!("no such exit: {exit:?}"),
+            };
+        }
+    }
+
+    const NINE: Value = Value::Literal(Type::U32, 9);
+
+    /// Give a function the address of a local in ECX, then return the word 8
+    /// above it, which is set to nine before.
+    fn beside(callee: Vec<Op>, extents: &Extents) -> Value {
+        let mut arguments: Vec<_> = (0..8).map(Value::Slot).collect();
+        (arguments[1], arguments[4]) = (Value::Slot(8), Value::Slot(10));
+        // Slots 8 to 10: the local, the word, the return address.
+        let mut ops: Vec<_> = [16, 8, 20].map(|n| from_stack(Binary::Sub, n)).into();
+        ops.extend([put(8, 5), put(9, 9), put(10, 0x1000)]);
+        let next = Block {
+            ops: vec![get(9)],
+            exit: give(12),
+        };
+        let exit = Exit::Call {
+            target: 1u32.into(),
+            arguments,
+            next: Box::new(next),
+        };
+        // The callee returns EAX.
+        returned(vec![plain(callee, give(0)), plain(ops, exit)], extents)
+    }
+
+    fn behind(by: Value) -> Op {
+        Op::Binary(Binary::Add, Value::Slot(1), by)
+    }
+
+    #[test]
+    fn a_callee_exposes_only_the_bytes_it_can_touch() {
+        let none = Extents::new();
+        assert_eq!(beside(vec![get(1), put(1, 3)], &none), NINE);
+        assert_eq!(beside(vec![behind(4u32.into()), put(8, 3)], &none), NINE);
+        // The last word is the one beside the local.
+        assert_ne!(beside(vec![behind(8u32.into()), put(8, 3)], &none), NINE);
+        // At a distance that nothing bounds.
+        assert_ne!(beside(vec![behind(Value::Slot(2)), put(8, 3)], &none), NINE);
+        // Someone can use the copy later.
+        let keep = Op::Store {
+            address: 0x50_0000u32.into(),
+            value: Value::Slot(1),
+        };
+        assert_ne!(beside(vec![keep], &none), NINE);
+    }
+
+    #[test]
+    fn a_declared_size_bounds_a_pointer_that_is_kept_but_not_one_that_steps() {
+        let sized = |n| Extents::from([((1, "ecx".to_owned()), n)]);
+        let keep = Op::Store {
+            address: 0x50_0000u32.into(),
+            value: Value::Slot(1),
+        };
+        assert_eq!(beside(vec![keep], &sized(8)), NINE);
+        assert_ne!(beside(vec![keep], &sized(12)), NINE);
+        // The table and the code disagree.
+        assert_ne!(beside(vec![keep, behind(8u32.into()), put(8, 3)], &sized(8)), NINE);
+        // It can be the first of a row.
+        let step = vec![keep, behind(Value::Slot(2)), put(8, 3)];
+        assert_ne!(beside(step, &sized(8)), NINE);
+    }
+
+    /// Set a word to nine, step a pointer from above it through a loop that
+    /// writes, and return the word.
+    fn stepped(by: u32) -> Value {
+        let last = Block {
+            ops: vec![get(9)],
+            exit: give(13),
+        };
+        let again = Block {
+            ops: Vec::new(),
+            exit: Exit::Continue(vec![Value::Slot(11)]),
+        };
+        // Slot 10 is the pointer.
+        let body = Block {
+            ops: vec![
+                put(10, 0),
+                Op::Binary(Binary::Add, Value::Slot(10), by.into()),
+                Op::Binary(Binary::Ult, Value::Slot(11), Value::Slot(4)),
+            ],
+            exit: Exit::Branch {
+                condition: Value::Slot(12),
+                yes: Box::new(again),
+                no: Box::new(last),
+            },
+        };
+        let mut ops: Vec<_> = [16, 20].map(|n| from_stack(Binary::Sub, n)).into();
+        ops.push(put(9, 9));
+        let exit = Exit::Loop {
+            initial: vec![Value::Slot(8)],
+            body: Box::new(body),
+        };
+        returned(vec![plain(ops, exit)], &Extents::new())
+    }
+
+    #[test]
+    fn a_pointer_that_only_goes_up_leaves_the_slots_below_alone() {
+        assert_eq!(stepped(4), NINE);
+        assert_ne!(stepped(4u32.wrapping_neg()), NINE);
+    }
+
+    /// Round the stack pointer down 4 below the entry, set a word 8 below that
+    /// to nine and return it. `also` is another word, from the entry.
+    fn aligned(also: Option<u32>, mask: u32) -> Value {
+        let mut ops = vec![
+            from_stack(Binary::Sub, 4),
+            Op::Binary(Binary::And, Value::Slot(8), mask.into()),
+            Op::Binary(Binary::Sub, Value::Slot(9), 8u32.into()),
+            from_stack(Binary::Sub, also.unwrap_or(4)),
+            put(10, 9),
+            put(11, 1),
+        ];
+        ops.push(get(10));
+        returned(vec![plain(ops, give(12))], &Extents::new())
+    }
+
+    #[test]
+    fn a_rounded_frame_has_slots_of_its_own() {
+        assert_eq!(aligned(None, 0xffff_fff0), NINE);
+        // This word can be the same one.
+        assert_ne!(aligned(Some(12), 0xffff_fff0), NINE);
+        // That does not round.
+        assert_ne!(aligned(None, 0xffff_ff0f), NINE);
+    }
+
+    #[test]
+    fn an_object_in_the_frame_still_goes_to_its_method() {
+        let ops = vec![
+            from_stack(Binary::Sub, 16),
+            Op::Binary(
+                Binary::Add,
+                Value::Slot(8),
+                (super::super::methods::BASE + 16).into(),
+            ),
+            put(9, 1),
+        ];
+        let mut functions = BTreeMap::from([(1, plain(ops, give(0)))]);
+        let none = BTreeSet::new();
+        let (names, extents) = (BTreeMap::new(), Extents::new());
+        let mut kept = BTreeMap::new();
+        super::run(&mut functions, &none, &none, &names, &extents, &mut kept);
+        let ops = functions[&1].body.ops.iter();
+        assert_eq!(ops.filter(|op| matches!(op, Op::Store { .. })).count(), 1);
     }
 
     /// OXIDISE_IMAGE=game.xbe OXIDISE_PROFILE=p.toml cargo test --release

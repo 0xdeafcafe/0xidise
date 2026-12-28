@@ -773,6 +773,7 @@ fn translate_impl(
         lanes,
         failed: _,
         tolerant: _,
+        extents: _,
     } = calls::lower(&discovery, profile, &slots, &image)?;
     let covered = regions::covered(&image, &discovery, &functions, &skipped);
     let regions = regions::measure(

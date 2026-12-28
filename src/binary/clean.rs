@@ -895,6 +895,9 @@ fn run(
     }
     // One function whose results cannot be followed is refused; the rest go on.
     batch.tolerant = binding.is_some();
+    if let Some(binding) = binding {
+        batch.extents = binding.extents();
+    }
     if let Some(survey) = &mut survey {
         batch.tolerant = true;
         let named = image.mentioned(entries.iter().copied());
