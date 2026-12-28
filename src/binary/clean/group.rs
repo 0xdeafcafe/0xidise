@@ -716,7 +716,7 @@ pub(super) fn group(
             .push(("aliases.tsv".into(), placed.aliases(homes)));
         export
             .extra
-            .push(("unnamed.tsv".into(), tree::unnamed(&good, homes)));
+            .push(("unnamed.tsv".into(), tree::unnamed(&good, placed)));
     }
     let layout = emit.layout(&export.refused_types);
     let layout = match tree {

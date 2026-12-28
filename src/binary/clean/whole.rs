@@ -7,7 +7,7 @@
 
 use super::flow::{names, text};
 use super::group::words;
-use super::tree::{Place, Tree, short};
+use super::tree::{Place, Tree, distinct, short};
 use super::{Binding, Export, crates, own};
 use crate::signatures::{Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
@@ -571,13 +571,14 @@ pub(super) fn write(
             files.declare(&owner, &home(&place.owner).unwrap_or_else(|| file.clone()));
             files.need(file, &owner);
         }
-        let taken = match owner.is_empty() {
-            true => files.free.insert((file.clone(), out.name.clone())),
-            false => files.methods.insert((owner.clone(), out.name.clone())),
-        };
-        if !taken {
-            out.name = format!("{}_{id:08x}", place.name);
-        }
+        out.name = distinct(id, &out.name, |name| {
+            let name = name.trim_start_matches("r#").to_owned();
+            if owner.is_empty() {
+                files.free.insert((file.clone(), name))
+            } else {
+                files.methods.insert((owner.clone(), name))
+            }
+        });
 
         // A call of itself has only words to hand on.
         let symbol = f.sig.ident.to_string();
@@ -673,6 +674,27 @@ pub(super) fn write(
         blocks.entry(owner).or_default().push(function);
         out.signature = signature;
         out.file = format!("{file}.rs");
+        let (module, old) = &homes[&id];
+        let path = file.replace('/', "::");
+        let owner = if out.owner.is_empty() {
+            String::new()
+        } else {
+            format!("{}::", out.owner)
+        };
+        report(
+            export,
+            "aliases.tsv",
+            "entry\told\tpath\n",
+            &format!("{id:08x}\t{module}::{old}\t{path}::{owner}{}\n", out.name),
+        );
+        if place.name != out.name {
+            report(
+                export,
+                "unnamed.tsv",
+                "entry\tfunction\tname\n",
+                &format!("{id:08x}\t{0}\t{0}\n", out.name),
+            );
+        }
         export.lifted.push(out);
     }
 
@@ -688,6 +710,14 @@ pub(super) fn write(
         }
     }
     Ok(())
+}
+
+fn report(export: &mut Export, name: &str, header: &str, row: &str) {
+    let reports = &mut export.extra;
+    match reports.iter_mut().find(|(path, _)| path == name) {
+        Some((_, text)) => text.push_str(row),
+        None => reports.push((name.into(), format!("{header}{row}"))),
+    }
 }
 
 /// Columns `entry crate file owner name state`, for every function that was
@@ -997,6 +1027,65 @@ Hen\tage\t0\t4\tu32\t\tt
             table.contains("00000003\tgrounds\tcrates/grounds/src/yard.rs\t\tsweep\tlifted\n"),
             "{table}"
         );
+    }
+
+    #[test]
+    fn duplicate_functions_keep_distinct_names_in_the_workspace() {
+        use super::super::{closed::Closed, group};
+
+        let mut binding = binding();
+        binding.all = true;
+        binding.tree.places.extend([
+            (1, ("yard", "", "check")),
+            (2, ("yard", "", "check")),
+            (3, ("farm/barn", "Barn", "inspect")),
+            (4, ("farm/barn", "Barn", "inspect")),
+            (5, ("yard", "", "check")),
+            (6, ("farm/barn", "Barn", "inspect")),
+        ].map(|(id, (file, owner, name))| (id, Place {
+            file: file.into(), owner: owner.into(), name: name.into(),
+        })));
+        let homes: BTreeMap<_, _> = (1..=6)
+            .map(|id| (id, ("yard".into(), format!("f_{id}"))))
+            .collect();
+        let sources = [
+            (1, ("f_1", "pub fn f_1() -> u32 { 1 }")),
+            (2, ("f_2", "pub fn f_2() -> u32 { 2 }")),
+            (3, ("f_3", "pub fn f_3() -> u32 { 3 }")),
+            (4, ("f_4", "pub fn f_4() -> u32 { 4 }")),
+        ].into();
+        let around = group::Around {
+            signatures: None,
+            homes: &homes,
+            program: &BTreeMap::new(),
+            results: &BTreeMap::new(),
+            edx_eax: &BTreeSet::new(),
+            locals: &BTreeMap::new(),
+            extra: &BTreeSet::new(),
+        };
+        let mut export = Export::default();
+        group::group(&binding, &Closed::default(), &sources, &around, &mut export).unwrap();
+        write(
+            &mut export,
+            &binding,
+            None,
+            &[(5, "a draft".into()), (6, "a draft".into())].into(),
+            &homes,
+            [(5, lifted("pub fn f_5() -> u32 { 5 }")), (6, lifted("pub fn f_6() -> u32 { 6 }"))].into(),
+        ).unwrap();
+        crates::split(&mut export, &binding).unwrap();
+        let report = |name| &export.extra.iter().find(|(path, _)| path == name).unwrap().1;
+        for (id, file, name) in [
+            (2, "yard::check_00000002", "check_00000002"),
+            (4, "farm::barn::Barn::inspect_00000004", "inspect_00000004"),
+            (5, "yard::check_00000005", "check_00000005"),
+            (6, "farm::barn::Barn::inspect_00000006", "inspect_00000006"),
+        ] {
+            assert!(report("aliases.tsv").contains(&format!("{id:08x}\tyard::f_{id}\t{file}\n")));
+            assert!(report("unnamed.tsv").contains(&format!("{id:08x}\t{name}\t{name}\n")));
+        }
+        assert_eq!(export.functions.len(), 4);
+        assert!(export.lifted.iter().all(|f| !f.file.is_empty()));
     }
 
     #[test]

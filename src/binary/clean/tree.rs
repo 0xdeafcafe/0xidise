@@ -487,6 +487,8 @@ pub(super) struct Placement<'a> {
     pub tree: &'a Tree,
     closed: &'a Closed,
     pub placed: BTreeMap<u32, Placed>,
+    /// Entries whose configured or shortened name was already in use.
+    renamed: BTreeSet<u32>,
     /// Owner inputs of the group that something writes.
     changed: BTreeSet<String>,
     feet: BTreeMap<u32, Foot>,
@@ -514,6 +516,21 @@ pub(super) fn short(name: &str, owner: &str, file: &str) -> String {
     } else {
         name.to_owned()
     }
+}
+
+/// Claim a name in its scope, using the entry to distinguish a later one.
+pub(super) fn distinct(entry: u32, name: &str, mut claim: impl FnMut(&str) -> bool) -> String {
+    if claim(name) {
+        return name.to_owned();
+    }
+    let suffix = format!("{}_{entry:08x}", name.trim_start_matches("r#"));
+    if claim(&suffix) {
+        return suffix;
+    }
+    (2..)
+        .map(|n| format!("{suffix}_{n}"))
+        .find(|name| claim(name))
+        .unwrap()
 }
 
 /// Put every function of the group in its place.
@@ -620,13 +637,28 @@ pub(super) fn settle<'a>(
     }
 
     let mut places = BTreeMap::new();
+    let mut taken = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut renamed = BTreeSet::new();
     for &id in group.keys() {
-        let place = tree.places.get(&id).cloned().unwrap_or_else(|| {
+        let mut place = tree.places.get(&id).cloned().unwrap_or_else(|| {
             let (file, name) = homes[&id].clone();
             let owner = narrow[&id].0.clone();
             let name = short(&name, &owner, &file);
             Place { file, owner, name }
         });
+        if syn::parse_str::<syn::Ident>(&place.name).is_err() {
+            place.name.clone_from(&homes[&id].1);
+        }
+        // Free calls are resolved by name across the files. Methods share
+        // their owner's scope, even when their impls go to different files.
+        let names = taken.entry(tree.renamed(&place.owner).to_owned()).or_default();
+        let name = distinct(id, &place.name, |name| {
+            names.insert(name.trim_start_matches("r#").to_owned())
+        });
+        if place.name != name {
+            renamed.insert(id);
+            place.name = name;
+        }
         places.insert(id, place);
     }
 
@@ -837,6 +869,7 @@ pub(super) fn settle<'a>(
         tree,
         closed,
         placed,
+        renamed,
         changed,
         feet,
         direct,
@@ -1348,7 +1381,7 @@ impl Placement<'_> {
 /// `entry function name`.
 pub(super) fn unnamed(
     group: &BTreeMap<u32, Owned>,
-    homes: &BTreeMap<u32, (String, String)>,
+    placement: &Placement<'_>,
 ) -> String {
     struct Empty(BTreeSet<String>);
     impl<'a> Visit<'a> for Empty {
@@ -1376,11 +1409,15 @@ pub(super) fn unnamed(
     }
     let mut out = String::from("entry\tfunction\tname\n");
     for (id, f) in group {
+        let function = &placement.placed[id].place.name;
         let mut empty = Empty(BTreeSet::new());
         f.inputs.iter().for_each(|(name, _)| empty.add(name));
         empty.visit_block(&f.block);
+        if placement.renamed.contains(id) {
+            empty.0.insert(function.clone());
+        }
         for name in empty.0 {
-            _ = writeln!(out, "{id:08x}\t{}\t{name}", homes[id].1);
+            _ = writeln!(out, "{id:08x}\t{function}\t{name}");
         }
     }
     out
