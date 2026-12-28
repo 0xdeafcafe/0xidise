@@ -68,7 +68,7 @@ pub fn from_tsv(text: &str) -> Result<Methods, String> {
 }
 
 /// The definition behind each slot, enough to see through added constants.
-fn root(defs: &BTreeMap<usize, Op>, v: Value) -> (Value, u32) {
+pub(super) fn root(defs: &BTreeMap<usize, Op>, v: Value) -> (Value, u32) {
     let (mut v, mut offset) = (v, 0u32);
     while let Value::Slot(i) = v {
         let (next, by) = match defs.get(&i) {

@@ -543,16 +543,33 @@ fn expression(op: Op, ty: Type, access: &Access, get: impl Fn(Value) -> Expr) ->
 }
 
 fn fresh_name(prefix: &str, scope: &[Option<Expr>]) -> String {
-    let mut name = prefix.to_owned();
-    let mut n = 2;
-    while scope.iter().flatten().any(|e| {
+    // One pass over the scope: a function with thousands of values asks for
+    // thousands of names, and a scan for each candidate made that cubic.
+    let mut plain = false;
+    let mut taken = std::collections::HashSet::new();
+    let mut note = |name: &str| {
+        let Some(rest) = name.strip_prefix(prefix) else { return };
+        if rest.is_empty() {
+            plain = true;
+        } else if let Some(n) = rest.strip_prefix('_').and_then(|n| n.parse::<u64>().ok()) {
+            // `word_02` is not the name `word_2`.
+            if format!("_{n}") == rest {
+                taken.insert(n);
+            }
+        }
+    };
+    for e in scope.iter().flatten() {
         // A shared handle appears in expressions as its address, `name.0`.
-        e.text.strip_suffix(".0").unwrap_or(&e.text) == name || e.view.as_ref() == Some(&name)
-    }) {
-        name = format!("{prefix}_{n}");
-        n += 1;
+        note(e.text.strip_suffix(".0").unwrap_or(&e.text));
+        if let Some(view) = &e.view {
+            note(view);
+        }
     }
-    name
+    if !plain {
+        return prefix.to_owned();
+    }
+    let n = (2..).find(|n| !taken.contains(n)).unwrap();
+    format!("{prefix}_{n}")
 }
 
 fn forwards_result(next: &Block, result: usize) -> bool {

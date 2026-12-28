@@ -227,34 +227,44 @@ fn obstacle(
     refused: &BTreeMap<u32, String>,
     bound: bool,
 ) -> Option<String> {
-    let mut work = vec![&f.body];
-    while let Some(b) = work.pop() {
+    let scan = Obstacles {
+        f,
+        known,
+        refused,
+        bound,
+    };
+    scan.block(&f.body, f.inputs.len(), &mut BTreeMap::new())
+}
+
+struct Obstacles<'a> {
+    f: &'a Function,
+    known: &'a BTreeMap<u32, Function>,
+    refused: &'a BTreeMap<u32, String>,
+    bound: bool,
+}
+
+impl Obstacles<'_> {
+    fn block(&self, b: &Block, first: usize, defs: &mut BTreeMap<usize, Op>) -> Option<String> {
+        let mut next = first;
         for op in &b.ops {
             match op {
-                Op::Load { .. } | Op::Store { .. } if bound => {}
+                Op::Load { .. } | Op::Store { .. } if self.bound => {}
                 Op::Load { .. } | Op::Store { .. } | Op::Wide { .. } => {
                     return Some("reads or writes memory".into());
                 }
                 Op::Intrinsic(kind, _) => return Some(format!("needs the machine: {kind:?}")),
                 _ => {}
             }
+            if op.produces_value() {
+                defs.insert(next, *op);
+                next += 1;
+            }
         }
-        let call = |target: &Value, arguments: &[Value]| match *target {
-            Value::Literal(_, id)
-                if known.contains_key(&(id as u32)) && !ir::reserved_arity(arguments.len()) =>
-            {
-                None
-            }
-            Value::Literal(_, id) if refused.contains_key(&(id as u32)) => {
-                Some(format!("calls {id:08x}, which is refused"))
-            }
-            Value::Literal(_, id) => Some(format!("calls {id:08x} through the host")),
-            Value::Slot(_) => Some("calls through a pointer".into()),
-        };
-        match &b.exit {
-            Exit::Join { yes, no, next, .. } => work.extend([&**yes, &**no, &**next]),
-            Exit::Branch { yes, no, .. } => work.extend([&**yes, &**no]),
-            Exit::Loop { body, .. } => work.push(body),
+        let extra = b.exit.child_slots();
+        let children: Vec<(&Block, usize)> = match &b.exit {
+            Exit::Join { yes, no, next, .. } => vec![(yes, 0), (no, 0), (next, extra)],
+            Exit::Branch { yes, no, .. } => vec![(yes, 0), (no, 0)],
+            Exit::Loop { body, .. } => vec![(body, extra)],
             Exit::Call {
                 target,
                 arguments,
@@ -266,22 +276,88 @@ fn obstacle(
                 next,
                 ..
             } => {
-                if let Some(why) = call(target, arguments) {
+                if let Some(why) = self.call(target, arguments, defs) {
                     return Some(why);
                 }
-                work.push(next);
+                vec![(next, extra)]
             }
             Exit::TailCall {
                 target, arguments, ..
-            } => {
-                if let Some(why) = call(target, arguments) {
-                    return Some(why);
-                }
+            } => return self.call(target, arguments, defs),
+            _ => Vec::new(),
+        };
+        for (child, extra) in children {
+            let why = self.block(child, next + extra, defs);
+            defs.split_off(&next);
+            if why.is_some() {
+                return why;
             }
-            _ => {}
+        }
+        None
+    }
+
+    fn call(
+        &self,
+        target: &Value,
+        arguments: &[Value],
+        defs: &BTreeMap<usize, Op>,
+    ) -> Option<String> {
+        match *target {
+            Value::Literal(_, id)
+                if self.known.contains_key(&(id as u32))
+                    && !ir::reserved_arity(arguments.len()) =>
+            {
+                None
+            }
+            Value::Literal(_, id) if self.refused.contains_key(&(id as u32)) => {
+                Some(format!("calls {id:08x}, which is refused"))
+            }
+            Value::Literal(_, id) => Some(format!("calls {id:08x} through the host")),
+            Value::Slot(slot) => Some(format!(
+                "calls through a pointer: {}",
+                self.pointer(slot, defs)
+            )),
         }
     }
-    None
+
+    /// Where the pointer of a call comes from, as far as one path shows.
+    fn pointer(&self, slot: usize, defs: &BTreeMap<usize, Op>) -> String {
+        let input = |i: usize| self.f.inputs.get(i).map(|(name, _)| name.to_string());
+        let held = match defs.get(&slot) {
+            Some(Op::Load { address, .. }) => methods::root(defs, *address),
+            Some(_) => return "computed".into(),
+            None => {
+                return match input(slot) {
+                    Some(name) => format!("the value of `{name}`"),
+                    None => "from another path".into(),
+                };
+            }
+        };
+        match held {
+            (Value::Literal(_, base), offset) => {
+                format!("the word at {:#x}", (base as u32).wrapping_add(offset))
+            }
+            (Value::Slot(table), offset) => match defs.get(&table) {
+                Some(Op::Load { address, .. }) => match methods::root(defs, *address) {
+                    (Value::Literal(_, base), at) => format!(
+                        "entry {offset:#x} of the table at {:#x}",
+                        (base as u32).wrapping_add(at)
+                    ),
+                    (Value::Slot(object), at) => match input(object) {
+                        Some(name) => {
+                            format!("entry {offset:#x} of the table in `{name}` + {at:#x}")
+                        }
+                        None => format!("entry {offset:#x} of a table in an object"),
+                    },
+                },
+                Some(_) => format!("a word at {offset:#x} from a computed place"),
+                None => match input(table) {
+                    Some(name) => format!("the word at `{name}` + {offset:#x}"),
+                    None => "a word from another path".into(),
+                },
+            },
+        }
+    }
 }
 
 /// The stack is balanced, so no return needs the pointer.
