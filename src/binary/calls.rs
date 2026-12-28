@@ -472,7 +472,7 @@ fn lower_batch(
                     }
                     if let Some(target) = cx.missing.filter(|t| active.contains(t))
                         && !rejected.contains(&(id, target))
-                        && let Some(Exits::Returns(bytes)) = exits(d, target, profile, image)
+                        && let Some(Exits::Returns(bytes)) = exits(d, target, profile, image, slots)
                     {
                         let abi = Abi::recursive(bytes, profile.target.direction);
                         recursive.entry(id).or_default().insert(target, abi);
