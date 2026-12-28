@@ -454,12 +454,11 @@ pub(super) fn group(
             (id, to)
         })
         .collect();
-    let placed = tree.map(|t| tree::settle(t, closed, &mut good, &symbols, homes));
     crate::tick("emit2");
     let emit = emit::Emit {
         tables: &tables,
         known: &known,
-        placed: placed.as_ref(),
+        placed: None,
         options: Some(&options),
         states: Some(&states),
         shared: shared.as_ref(),
@@ -479,6 +478,17 @@ pub(super) fn group(
     owners.extend(states.declare());
     owners.extend(closed.declare());
     owners.extend(groups);
+    let placed = tree.map(|t| {
+        let source = owners.source()
+            + &handles_declared.source()
+            + &find_methods.source()
+            + &kind_methods.source();
+        tree::settle(t, closed, &mut good, &symbols, homes, &declared(&source))
+    });
+    let emit = emit::Emit {
+        placed: placed.as_ref(),
+        ..emit
+    };
     owners.extend(emit.cleared(&good));
     owners.extend(handles_declared);
     owners.extend(find_methods);
@@ -817,5 +827,90 @@ Pocket\tserial\t0\t8\tu64\t\tt
         let source = export.functions[0].source.replace(char::is_whitespace, "");
         assert!(source.contains("->u64{self.serial}"), "{source}");
         assert!(source.contains("{self.serial=serial;}"), "{source}");
+    }
+
+    #[test]
+    fn a_wide_bundle_skips_the_name_of_an_unplaced_owner_type() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource
+Pocket\tpocket\t12\ta\tb\tt
+Filter2\tfilter2\t4\ta\tb\tt
+";
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Pocket\tserial\t0\t8\tu64\t\tt
+Pocket\tother\t8\t4\tFilter2\t\tt
+Filter2\ttag\t0\t4\tu32\t\tt
+";
+        let places = "entry\tfile\towner\tname
+00000001\tpocket\tPocket\tset_serial
+00000002\tpocket\tPocket\tset_tag
+";
+        let bundles = "struct\tinput\tfield\tparameter
+Filter\tselection\titem\tserial_low
+";
+        let binding = Binding {
+            owners: crate::owners::Table::from_tsv(owners, fields).unwrap(),
+            inputs: [(1, "ecx"), (2, "ecx")]
+                .map(|(id, name)| ((id, name.into()), "Pocket".into()))
+                .into(),
+            names: [
+                ((1, "arg_1".into()), "serial_low".into()),
+                ((1, "arg_2".into()), "serial_high".into()),
+                ((2, "arg_1".into()), "serial_low".into()),
+            ]
+            .into(),
+            tree: tree::Tree::from_tsv(places, "", "", bundles).unwrap(),
+            ..Binding::default()
+        };
+        let wide = "pub fn set_serial<E>(ecx: u32, arg_1: u32, arg_2: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(ecx, 4u32, arg_1)?;
+            memory.write(ecx.wrapping_add(4u32), 4u32, arg_2)?;
+            Ok(0u32)
+        }";
+        let narrow = "pub fn set_tag<E>(ecx: u32, arg_1: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> {
+            memory.write(ecx.wrapping_add(8u32), 4u32, arg_1)?;
+            Ok(0u32)
+        }";
+        let homes = [
+            (1, ("pocket".into(), "set_serial".into())),
+            (2, ("pocket".into(), "set_tag".into())),
+        ]
+        .into();
+        let sources = [(1, ("set_serial", wide)), (2, ("set_tag", narrow))].into();
+        let mut export = Export::default();
+        group(
+            &binding,
+            &Closed::default(),
+            &sources,
+            &Around {
+                signatures: None,
+                homes: &homes,
+                program: &BTreeMap::new(),
+                results: &BTreeMap::new(),
+                edx_eax: &BTreeSet::new(),
+                locals: &BTreeMap::new(),
+                extra: &BTreeSet::new(),
+            },
+            &mut export,
+        )
+        .unwrap();
+        assert!(export.refused.is_empty(), "{:?}", export.refused);
+        assert_eq!(
+            export.functions[0].signature,
+            "fn set_serial(&mut self, selection: Filter3)"
+        );
+        assert_eq!(
+            export.functions[1].signature,
+            "fn set_tag(&mut self, selection: Filter)"
+        );
+        let (_, owners) = export
+            .extra
+            .iter()
+            .find(|(path, _)| path == "replay/src/owners.rs")
+            .unwrap();
+        assert_eq!(owners.matches("pub struct Filter2 {").count(), 1);
+        assert!(
+            owners.contains("pub struct Filter3 {\npub item: u64,"),
+            "{owners}"
+        );
     }
 }
