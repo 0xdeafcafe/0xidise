@@ -41,6 +41,8 @@ struct Uses {
     used: BTreeSet<Source>,
     addresses: BTreeSet<Source>,
     words: u32,
+    writes_memory: bool,
+    unknown_call: bool,
 }
 
 /// Track incoming values through constant displacements, spills and calls.
@@ -55,6 +57,22 @@ struct Scan<'a> {
 const STACK: usize = 4;
 
 impl Scan<'_> {
+    fn stack_read(&mut self, at: i32, bytes: u32) {
+        let last = i64::from(at) + i64::from(bytes) - 1;
+        if last >= 4 {
+            let first = at.max(4) as u32 / 4;
+            let last = last as u32 / 4;
+            self.seen.words = self.seen.words.max(last);
+            self.seen.used.extend((first..=last).map(Source::Word));
+        }
+    }
+
+    fn memory_write(&mut self, at: Option<i32>, bytes: u32) {
+        // A store to the return slot, incoming arguments, or an unknown base
+        // can affect the caller. Only stores fully below entry ESP are private.
+        self.seen.writes_memory |= at.is_none_or(|at| i64::from(at) + i64::from(bytes) > 0);
+    }
+
     fn block(
         &mut self,
         body: &Block,
@@ -74,6 +92,12 @@ impl Scan<'_> {
                 Value::Slot(i) => scope[i],
                 _ => None,
             };
+            // The entry stack pointer is implicit for ordinary frame accesses.
+            let address_root = |address| {
+                root(address).filter(|source| {
+                    *source != Source::Register(STACK) || offset(address).is_none()
+                })
+            };
             let mut result = None;
             let mut operands = Vec::new();
             match op {
@@ -82,21 +106,40 @@ impl Scan<'_> {
                         if let Some(&spill) = spills.get(&(at & !3)) {
                             result = spill;
                         } else if at >= 4 {
-                            let n = at as u32 / 4;
-                            self.seen.words = self.seen.words.max(n);
-                            self.seen.used.insert(Source::Word(n));
-                            result = (ty == Type::U32).then_some(Source::Word(n));
+                            self.stack_read(at, ty.bits() / 8);
+                            result = (ty == Type::U32).then_some(Source::Word(at as u32 / 4));
                         }
                     }
-                    self.seen.addresses.extend(root(address));
+                    self.seen.addresses.extend(address_root(address));
                 }
-                Op::Wide { address, store, .. } => {
-                    self.seen.addresses.extend(root(address));
-                    operands.extend(store);
+                Op::Wide {
+                    address,
+                    lane,
+                    store,
+                    ..
+                } => {
+                    let at = offset(address).and_then(|at| at.checked_add(i32::from(lane) * 4));
+                    self.seen.addresses.extend(address_root(address));
+                    if let Some(value) = store {
+                        self.memory_write(at, 4);
+                        operands.push(value);
+                    } else if let Some(at) = at {
+                        if let Some(&spill) = spills.get(&(at & !3)) {
+                            result = spill;
+                        } else {
+                            self.stack_read(at, 4);
+                        }
+                    }
                 }
                 Op::Store { address, value } => {
-                    self.seen.addresses.extend(root(address));
-                    if let Some(at) = offset(address) {
+                    self.seen.addresses.extend(address_root(address));
+                    let at = offset(address);
+                    let ty = match value {
+                        Value::Slot(i) => plan.types[i],
+                        Value::Literal(ty, _) => ty,
+                    };
+                    self.memory_write(at, ty.bits() / 8);
+                    if let Some(at) = at {
                         spills.insert(at & !3, root(value));
                     } else {
                         operands.push(value);
@@ -122,9 +165,11 @@ impl Scan<'_> {
                 } => operands.extend([high, low, divisor]),
                 Op::Intrinsic(kind, values) => {
                     let mut values = &values[..kind.operands()];
-                    if let Intrinsic::Atomic(..) = kind {
-                        self.seen.addresses.extend(root(values[0]));
-                        if let Some(at) = offset(values[0]) {
+                    if let Intrinsic::Atomic(_, ty) = kind {
+                        self.seen.addresses.extend(address_root(values[0]));
+                        let at = offset(values[0]);
+                        self.memory_write(at, ty.bits() / 8);
+                        if let Some(at) = at {
                             spills.insert(at & !3, None);
                         }
                         values = &values[1..];
@@ -156,6 +201,8 @@ impl Scan<'_> {
             let base = arguments.get(STACK).and_then(|&v| offset(v));
             let word = |n: u32| *spills.get(&(base? + 4 * n as i32))?;
             if let Some(callee) = plan.link.as_ref().and_then(|l| self.known.get(&l.target)) {
+                self.seen.writes_memory |= callee.writes_memory;
+                self.seen.unknown_call |= callee.unknown_call;
                 for (from, to) in [
                     (&callee.used, &mut self.seen.used),
                     (&callee.addresses, &mut self.seen.addresses),
@@ -165,11 +212,14 @@ impl Scan<'_> {
                         Source::Word(n) => word(n),
                     }));
                 }
-            } else if let Some(&Value::Literal(_, cleanup)) = arguments.get(9) {
+            } else {
+                self.seen.unknown_call = true;
                 // The host contract states how many words the callee removes.
-                self.seen
-                    .used
-                    .extend((1..=cleanup.min(128) as u32 / 4).filter_map(word));
+                if let Some(&Value::Literal(_, cleanup)) = arguments.get(9) {
+                    self.seen
+                        .used
+                        .extend((1..=cleanup.min(128) as u32 / 4).filter_map(word));
+                }
             }
             // A callee may overwrite its arguments and anything below them.
             if let Some(base) = base {
@@ -182,6 +232,7 @@ impl Scan<'_> {
             let value = match &body.exit {
                 Exit::Return(value) | Exit::ReturnWithStack { value, .. } => Some(value),
                 Exit::ReturnMany { values, .. } => values.first(),
+                Exit::Branch { condition, .. } | Exit::Join { condition, .. } => Some(condition),
                 _ => None,
             };
             if let Some(Value::Slot(slot)) = value {
@@ -227,9 +278,13 @@ fn gather(bodies: &[(u32, Function, Plan)]) -> BTreeMap<u32, Uses> {
 
 fn scan(f: &Function, plan: &Plan, known: &BTreeMap<u32, Uses>, count_return: bool) -> Uses {
     let roots: Vec<_> = (0..f.inputs.len())
-        .map(|i| DATA.contains(&i).then_some(Source::Register(i)))
+        .map(|i| (DATA.contains(&i) || count_return).then_some(Source::Register(i)))
         .collect();
-    let mut scan = Scan { known, seen: Uses::default(), count_return };
+    let mut scan = Scan {
+        known,
+        seen: Uses::default(),
+        count_return,
+    };
     scan.block(&f.body, plan, &roots, BTreeMap::new());
     scan.seen.used.extend(&scan.seen.addresses);
     scan.seen
@@ -238,10 +293,12 @@ fn scan(f: &Function, plan: &Plan, known: &BTreeMap<u32, Uses>, count_return: bo
 impl Uses {
     fn evidence(&self, cleanup: Option<u16>, float_result: bool) -> Evidence {
         let registers = |set: &BTreeSet<Source>| {
-            set.iter().filter_map(|s| match *s {
-                Source::Register(i) => Some(i),
-                Source::Word(_) => None,
-            }).collect()
+            set.iter()
+                .filter_map(|s| match *s {
+                    Source::Register(i) => Some(i),
+                    Source::Word(_) => None,
+                })
+                .collect()
         };
         Evidence {
             cleanup,
@@ -249,19 +306,29 @@ impl Uses {
             stack_words: self.words,
             registers: registers(&self.addresses),
             used_registers: registers(&self.used),
-            addresses: self.addresses.iter().filter_map(|s| match *s {
-                Source::Word(n) => Some(n),
-                Source::Register(_) => None,
-            }).collect(),
+            addresses: self
+                .addresses
+                .iter()
+                .filter_map(|s| match *s {
+                    Source::Word(n) => Some(n),
+                    Source::Register(_) => None,
+                })
+                .collect(),
         }
     }
 }
 
-/// Read stack and register inputs from validated bodies in callee-first order.
+pub(crate) struct ObservedInputs {
+    pub inputs: Evidence,
+    pub writes_memory: bool,
+    pub unknown_call: bool,
+}
+
+/// Read stack, register and memory effects in callee-first order.
 pub(crate) fn observed_inputs<'a>(
     bodies: impl IntoIterator<Item = (u32, &'a Function)>,
     layout: StackLayout,
-) -> BTreeMap<u32, Evidence> {
+) -> BTreeMap<u32, ObservedInputs> {
     let mut linker = Linker::default();
     let mut known = BTreeMap::new();
     let mut out = BTreeMap::new();
@@ -270,7 +337,14 @@ pub(crate) fn observed_inputs<'a>(
             continue;
         };
         let used = scan(body, &plan, &known, true);
-        out.insert(id, used.evidence(None, plan.outputs.contains(&Type::F80)));
+        out.insert(
+            id,
+            ObservedInputs {
+                inputs: used.evidence(None, plan.outputs.contains(&Type::F80)),
+                writes_memory: used.writes_memory,
+                unknown_call: used.unknown_call,
+            },
+        );
         known.insert(id, used);
     }
     out
@@ -304,7 +378,10 @@ pub(super) fn settle(
         let Some(contract) = table.contracts.get(id) else {
             continue;
         };
-        let seen = uses[id].evidence(symbols.cleanups.get(id).copied(), plan.outputs.contains(&Type::F80));
+        let seen = uses[id].evidence(
+            symbols.cleanups.get(id).copied(),
+            plan.outputs.contains(&Type::F80),
+        );
         let mut contract = contract.clone();
         let applies = match contract.check(&seen) {
             Ok(()) => true,

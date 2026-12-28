@@ -56,6 +56,9 @@ pub struct Closed {
     pub loans: BTreeMap<(String, String), Loan>,
     /// The kind of tag that a function finds a field in: entry, offset.
     pub payloads: BTreeMap<(u32, u32), String>,
+    /// Fields that lead from a list to what it lends or from the payload of a
+    /// tag, and on from there. The list or the tag has all of that as its own.
+    pub(super) owned: BTreeSet<(String, String)>,
     /// Types with a borrowed field, their own or further inside.
     pub holders: BTreeSet<String>,
     /// The variant that the image has at the address of each global object.
@@ -76,6 +79,10 @@ impl Closed {
             let field = new(&owner, &field);
             self.loans.insert((owner, field), l);
         }
+        self.owned = std::mem::take(&mut self.owned)
+            .into_iter()
+            .map(|(owner, field)| (owner.clone(), new(&owner, &field)))
+            .collect();
     }
 
     /// Every field that its own tables name, which the written form needs.
@@ -188,8 +195,62 @@ impl Closed {
         slots.any(|(&slot, m)| m.result.is_none() && own(slot))
     }
 
+    /// The fields that a list has what it lends through, and a tag what its
+    /// payload leads to. A type that leads back to itself is not one object
+    /// inside another.
+    fn lent(
+        &self,
+        owners: &crate::owners::Table,
+        globals: &[Global],
+        variants: &BTreeMap<String, Vec<String>>,
+    ) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        let parts = self.loans.values().filter_map(|l| {
+            let mut lists = globals.iter();
+            let list = lists.find(|g| g.owner == l.lender && g.field == l.list)?;
+            Some((list.rust_type.clone(), l.part.clone()))
+        });
+        let mut work: Vec<(String, String)> = parts.collect();
+        let mut seen = BTreeSet::new();
+        for ty in variants.values().flatten() {
+            let fields = owners.types.get(ty).into_iter().flat_map(|o| &o.fields);
+            work.extend(fields.map(|f| (ty.clone(), f.name.clone())));
+        }
+        while let Some(key) = work.pop() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let fields = |ty: &str| owners.types.get(ty).map_or(&[][..], |o| &o.fields);
+            let Some(f) = fields(&key.0).iter().find(|f| f.name == key.1) else {
+                continue;
+            };
+            let own = |ty: &str, f: &crate::owners::Field| {
+                out.contains(&(ty.to_owned(), f.name.clone()))
+            };
+            let to = match (&f.pointee, super::own::inner(&f.kind)) {
+                _ if out.contains(&key) || self.loans.contains_key(&key) => continue,
+                (Some(to), _) if super::own::contains(owners, to, &key.0, &own) => continue,
+                (Some(to), _) => to.clone(),
+                (None, Some(to)) => to.to_owned(),
+                (None, None) => continue,
+            };
+            let more = fields(&to).iter();
+            work.extend(more.map(|f| (to.clone(), f.name.clone())));
+            if f.pointee.is_some() {
+                out.insert(key);
+            }
+        }
+        out
+    }
+
     /// Every type that has a borrowed field somewhere inside.
-    pub fn hold(&mut self, owners: &crate::owners::Table, globals: &[Global]) {
+    pub fn hold(
+        &mut self,
+        owners: &crate::owners::Table,
+        globals: &[Global],
+        variants: &BTreeMap<String, Vec<String>>,
+    ) {
+        self.owned = self.lent(owners, globals, variants);
         self.holders = self.loans.keys().map(|(ty, _)| ty.clone()).collect();
         loop {
             let within = |ty: &str| self.holders.contains(ty);
@@ -766,6 +827,22 @@ mod tests {
         assert!(methods.is_empty());
         out.holders = ["Thing".to_owned()].into();
         out
+    }
+
+    #[test]
+    fn a_tag_has_what_its_payload_leads_to() {
+        let owners = "type\toriginal\tsize\tcrate\tside\tsource\nPear\tpear\t8\ta\tb\tt\nSeed\tseed\t8\ta\tb\tt\nTree\ttree\t4\ta\tb\tt\n";
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource\nPear\tseed\t0\t4\tu32\tSeed\tt\nPear\tnext\t4\t4\tu32\tPear\tt\nSeed\tshell\t0\t4\tu32\tTree\tt\nTree\tpear\t0\t4\tu32\tPear\tt\n";
+        let owners = crate::owners::Table::from_tsv(owners, fields).unwrap();
+        let mut closed = Closed::default();
+        closed.hold(&owners, &[], &BTreeMap::new());
+        assert!(closed.owned.is_empty());
+        closed.hold(&owners, &[], &[("Fruit".into(), vec!["Pear".into()])].into());
+        let has = |ty: &str, field: &str| closed.owned.contains(&(ty.into(), field.into()));
+        assert!(has("Pear", "seed"));
+        // One of these would be inside itself.
+        assert!(!has("Pear", "next"));
+        assert!(!(has("Pear", "seed") && has("Seed", "shell") && has("Tree", "pear")));
     }
 
     #[test]

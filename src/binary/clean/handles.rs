@@ -1,10 +1,15 @@
-//! Words that only find an element of one list, or that are the address of a
-//! function, as a type of their own.
+//! Words that only find an element of one list, that say which object
+//! something means, or that are the address of a function, as a type of their
+//! own.
 //!
 //! A word is such a handle if it reaches a lookup, or is stored in, compared
 //! with or passed to something that does. It is a callback if the address of a
 //! known function reaches it. Everywhere else its number is read
 //! out again, so the change is one of types and never of values.
+//!
+//! A field that leads to an object of another owner gives its type to what it
+//! is stored in, compared with or passed to in the same way. See
+//! [links](super::own) for how a function gets at the object.
 
 use super::context::{Lookups, locals, singular};
 use super::own::Owned;
@@ -73,6 +78,8 @@ pub(super) struct Handles {
     pub lists: BTreeMap<(String, String), String>,
     /// Handle type of the fields that hold one, whatever type has them.
     pub fields: BTreeMap<String, String>,
+    /// Handle types for objects that something else owns, and their types.
+    objects: BTreeMap<String, String>,
     /// Those with a place that tests for no element.
     none: BTreeSet<String>,
     /// Functions of the program that something points at: address and name.
@@ -93,6 +100,7 @@ impl Handles {
         self.lists
             .values()
             .map(String::as_str)
+            .chain(self.objects.keys().map(String::as_str))
             .chain(callback)
             .collect()
     }
@@ -111,6 +119,16 @@ impl Handles {
             }
             out.push_str("}\n\n");
             declarations.push(CALLBACK, out);
+        }
+        for (ty, of) in &self.objects {
+            let none = match self.none.contains(ty) {
+                true => "/// A word that the program never has for an object.\npub const NONE: Self = Self(u32::MAX);\n",
+                false => "",
+            };
+            let source = format!(
+                "/// Says which `{of}` something means. Whoever has them all finds it.\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub struct {ty}(pub u32);\n\nimpl {ty} {{\n/// No object.\npub const NULL: Self = Self(0);\n{none}}}\n\n"
+            );
+            declarations.push(ty, source);
         }
         for (key, ty) in &self.lists {
             let none = match self.none.contains(ty) {
@@ -315,6 +333,8 @@ struct Put<'a> {
     none: &'a mut BTreeSet<String>,
     functions: &'a BTreeMap<u32, String>,
     callbacks: &'a mut BTreeMap<u32, String>,
+    /// Types of handles for objects, which can be null.
+    objects: &'a BTreeMap<String, String>,
 }
 
 impl Put<'_> {
@@ -370,6 +390,10 @@ impl Put<'_> {
             self.callbacks.insert(*at, name.clone());
             let name = quote::format_ident!("{}", name.to_uppercase());
             *e = parse_quote!(#x::#name);
+            return;
+        }
+        if at == Some(0) && self.objects.contains_key(ty) {
+            *e = parse_quote!(#x::NULL);
             return;
         }
         let none = ty != CALLBACK
@@ -445,12 +469,14 @@ impl VisitMut for Put<'_> {
     }
 }
 
-/// Give the words that find elements of the lists in `found` a type.
+/// Give the words that find elements of the lists in `found` a type, and those
+/// that flow into the fields in `objects`, which have a type for each.
 pub(super) fn settle(
     group: &mut BTreeMap<u32, Owned>,
     symbols: &BTreeMap<String, u32>,
     found: &Lookups,
     words: &BTreeSet<String>,
+    objects: &BTreeMap<String, (String, String)>,
     functions: &BTreeMap<u32, String>,
     element: impl Fn(&str, &str) -> String,
 ) -> Handles {
@@ -494,6 +520,12 @@ pub(super) fn settle(
     for (place, ty) in seeds {
         kinds.entry(classes.find(&place)).or_default().insert(ty);
     }
+    // What finds an element of a list says more than what it leads to.
+    let mut leads = BTreeMap::<String, BTreeSet<&String>>::new();
+    for (field, (ty, _)) in objects.iter().filter(|(field, _)| words.contains(*field)) {
+        let place = classes.find(&format!(".{field}"));
+        leads.entry(place).or_default().insert(ty);
+    }
     let fields = words.iter().map(|w| format!(".{w}"));
     let all = group.iter().flat_map(|(&id, f)| {
         let places = Places::new(id, f, words, "u32");
@@ -503,9 +535,18 @@ pub(super) fn settle(
     let types: BTreeMap<String, String> = fields
         .chain(all)
         .filter_map(|place| {
-            let one = kinds.get(&classes.find(&place))?;
+            let class = classes.find(&place);
+            let Some(one) = kinds.get(&class) else {
+                let one = leads.get(&class)?;
+                return (one.len() == 1).then(|| (place, (*one.first().unwrap()).clone()));
+            };
             (one.len() == 1).then(|| (place, one.first().unwrap().clone()))
         })
+        .collect();
+    let used: BTreeSet<&String> = types.values().collect();
+    handles.objects = (objects.values())
+        .filter(|(ty, _)| used.contains(ty))
+        .cloned()
         .collect();
     for (&id, f) in &mut *group {
         let places = Places::new(id, f, words, "u32");
@@ -518,6 +559,7 @@ pub(super) fn settle(
             none: &mut handles.none,
             functions,
             callbacks: &mut handles.callbacks,
+            objects: &handles.objects,
         }
         .visit_block_mut(&mut f.block);
         for ((_, ty), place) in f.inputs.iter_mut().zip(&inputs[&id]) {

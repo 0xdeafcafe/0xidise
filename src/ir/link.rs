@@ -921,20 +921,36 @@ impl Linker {
         body: ResultBody<'_>,
         outputs: &[bool],
         recursive: bool,
+        settled_demands: bool,
         visible: impl Fn(u32) -> bool,
-    ) -> Result<(Signature, validate::Plan), Error> {
-        fn count(b: &Block, p: &mut validate::Plan, outputs: &[bool]) {
-            views::children(b, p, |child, plan| count(child, plan, outputs));
+    ) -> Result<(Signature, Vec<(u32, usize)>), Error> {
+        fn count(
+            b: &Block,
+            p: &mut validate::Plan,
+            outputs: &[bool],
+            after: &mut dyn FnMut(&Block, &validate::Plan),
+        ) {
+            views::children(b, p, |child, plan| count(child, plan, outputs, after));
             p.count_live(b, outputs);
+            after(b, p);
         }
 
         let f = body.function;
         let mut plan = body.analysis.link(&f.body, self, visible)?;
         // The signature keeps the full-output effects.
         let mut signature = Signature::of(id, f, &plan, recursive)?;
-        count(&f.body, &mut plan, outputs);
+        let mut demands = Vec::new();
+        let mut demand = |target, index| demands.push((target, index));
+        if settled_demands {
+            count(&f.body, &mut plan, outputs, &mut |_, _| {});
+            Self::result_demands(&f.body, &mut plan, &mut demand);
+        } else {
+            count(&f.body, &mut plan, outputs, &mut |b, p| {
+                Self::result_demand(b, p, &mut demand)
+            });
+        }
         signature.parameters.retain(|&(i, _)| plan.uses[i] != 0);
-        Ok((signature, plan))
+        Ok((signature, demands))
     }
 
     fn result_demands(
@@ -943,6 +959,14 @@ impl Linker {
         demand: &mut impl FnMut(u32, usize),
     ) {
         views::children(body, plan, |b, p| Self::result_demands(b, p, demand));
+        Self::result_demand(body, plan, demand);
+    }
+
+    fn result_demand(
+        body: &Block,
+        plan: &validate::Plan,
+        demand: &mut impl FnMut(u32, usize),
+    ) {
         if let Some(link) = &plan.link {
             for i in 0..body.exit.call_results().len() {
                 if plan.children[0].uses[plan.slots + i] != 0 {
@@ -958,13 +982,17 @@ impl Linker {
         id: u32,
         body: ResultBody<'_>,
         outputs: &[bool],
+        settled_demands: bool,
         visible: impl Fn(u32) -> bool,
         mut demand: impl FnMut(u32, usize),
     ) -> Result<bool, Error> {
-        let (signature, mut plan) = self.result_plan(id, body, outputs, false, visible)?;
+        let (signature, demands) =
+            self.result_plan(id, body, outputs, false, settled_demands, visible)?;
         let changed = self.definitions.get(&id) != Some(&signature);
         self.definitions.insert(id, signature);
-        Self::result_demands(&body.function.body, &mut plan, &mut demand);
+        for (callee, index) in demands {
+            demand(callee, index);
+        }
         Ok(changed)
     }
 
@@ -1002,12 +1030,20 @@ impl Linker {
         bodies: &mut ResultBodies,
         layout: impl Fn(u32) -> Option<StackLayout>,
         outputs: impl Fn(u32) -> &'a [bool],
-        mut demand: impl FnMut(u32, usize),
+        settled_demands: bool,
+        mut demand: impl FnMut(u32, u32, usize),
     ) -> (bool, Vec<(u32, Error)>) {
         if !group.recursive {
             let id = group.members[0];
             let body = bodies.prepare(id, &functions[&id], layout(id));
-            return match self.track_results(id, body, outputs(id), |_| true, demand) {
+            return match self.track_results(
+                id,
+                body,
+                outputs(id),
+                settled_demands,
+                |_| true,
+                |callee, index| demand(id, callee, index),
+            ) {
                 Ok(changed) => (changed, Vec::new()),
                 Err(error) => (self.definitions.remove(&id).is_some(), vec![(id, error)]),
             };
@@ -1029,14 +1065,15 @@ impl Linker {
         loop {
             let mut changed = false;
             let mut errors = Vec::new();
-            let mut plans = Vec::with_capacity(group.members.len());
+            let mut demands = Vec::new();
             for &id in &group.members {
                 let body = bodies.prepare(id, &functions[&id], layout(id));
-                match self.result_plan(id, body, outputs(id), true, |_| true) {
-                    Ok((signature, plan)) => {
+                match self.result_plan(id, body, outputs(id), true, settled_demands, |_| true) {
+                    Ok((signature, edges)) => {
                         changed |= self.definitions.get(&id) != Some(&signature);
                         self.definitions.insert(id, signature);
-                        plans.push(plan);
+                        demands
+                            .extend(edges.into_iter().map(|(callee, index)| (id, callee, index)));
                     }
                     Err(error) => errors.push((id, error)),
                 }
@@ -1048,8 +1085,8 @@ impl Linker {
                 return (before.iter().any(Option::is_some), errors);
             }
             if !changed {
-                for (&id, mut plan) in group.members.iter().zip(plans) {
-                    Self::result_demands(&functions[&id].body, &mut plan, &mut demand);
+                for (id, callee, index) in demands {
+                    demand(id, callee, index);
                 }
                 let changed = group
                     .members
@@ -1108,6 +1145,79 @@ mod tests {
     use Value::Slot;
 
     #[test]
+    fn a_call_in_a_loop_only_returns_what_the_next_iteration_reads() {
+        let leaf = Function {
+            inputs: vec![],
+            body: Block {
+                ops: vec![],
+                exit: Exit::ReturnMany {
+                    values: vec![1u32.into(), 2u32.into()],
+                    pointer: None,
+                },
+            },
+        };
+        for (result, settled, wanted) in [
+            (0u32.into(), false, &[(2, 1)][..]),
+            (0u32.into(), true, &[][..]),
+            (Slot(1), true, &[(2, 1)][..]),
+        ] {
+            let body = Block {
+                ops: vec![],
+                exit: Exit::CallMany {
+                    target: 2u32.into(),
+                    arguments: vec![],
+                    results: vec![Type::U32; 2],
+                    next: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::Branch {
+                            condition: Slot(0),
+                            yes: Box::new(Block {
+                                ops: vec![],
+                                exit: Exit::Continue(vec![Slot(3)]),
+                            }),
+                            no: Box::new(Block::returning(result)),
+                        },
+                    }),
+                },
+            };
+            let caller = Function {
+                inputs: vec![("again".into(), Type::Bool)],
+                body: Block {
+                    ops: vec![],
+                    exit: Exit::Loop {
+                        initial: vec![0u32.into()],
+                        body: Box::new(body),
+                    },
+                },
+            };
+            let mut bodies = ResultBodies::default();
+            let mut links = Linker::default();
+            links
+                .track_results(
+                    2,
+                    bodies.prepare(2, &leaf, None),
+                    &[true, true],
+                    settled,
+                    |_| true,
+                    |_, _| {},
+                )
+                .unwrap();
+            let mut seen = Vec::new();
+            links
+                .track_results(
+                    1,
+                    bodies.prepare(1, &caller, None),
+                    &[true],
+                    settled,
+                    |_| true,
+                    |callee, index| seen.push((callee, index)),
+                )
+                .unwrap();
+            assert_eq!(seen.as_slice(), wanted);
+        }
+    }
+
+    #[test]
     fn result_tracking_reports_independent_failures_in_one_pass() {
         let good = Function {
             inputs: Vec::new(),
@@ -1126,7 +1236,8 @@ mod tests {
                 &mut bodies,
                 |_| None,
                 |_| &[true],
-                |_, _| unreachable!(),
+                false,
+                |_, _, _| unreachable!(),
             );
             failed.extend(errors.into_iter().map(|(id, _)| id));
         }
@@ -1144,7 +1255,7 @@ mod tests {
         let mut links = Linker::default();
         let mut track = |bodies: &mut ResultBodies, f: &Function, layout| {
             let body = bodies.prepare(1, f, layout);
-            links.track_results(1, body, &[true], |_| true, |_, _| {})
+            links.track_results(1, body, &[true], false, |_| true, |_, _| {})
         };
         assert!(track(&mut bodies, &f, None).unwrap());
 
@@ -1196,7 +1307,8 @@ mod tests {
                 bodies,
                 |_| None,
                 |_| &[true],
-                |_, _| unreachable!(),
+                false,
+                |_, _, _| unreachable!(),
             );
             assert!(errors.is_empty(), "{errors:?}");
             changed
@@ -1257,6 +1369,7 @@ mod tests {
                 2,
                 bodies.prepare(2, &callee, None),
                 &[true; 2],
+                false,
                 |_| true,
                 |_, _| {},
             )
@@ -1264,7 +1377,7 @@ mod tests {
         let caller = bodies.prepare(1, &caller, None);
         let mut error = |visible| {
             links
-                .track_results(1, caller, &[true], |_| visible, |_, _| {})
+                .track_results(1, caller, &[true], false, |_| visible, |_, _| {})
                 .unwrap_err()
                 .message
         };

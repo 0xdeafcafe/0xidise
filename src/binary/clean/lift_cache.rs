@@ -83,7 +83,8 @@ impl State {
             // selection. Only the requested entries get reported as roots.
             survey.roots.retain(|id, _| entries.contains(id));
         }
-        // Keep failure evidence for missing callees and chains of refusals.
+        // Keep full-image register readers and failure evidence. A caller
+        // omitted from this export can still explain why a result is kept.
         self.tree = selected;
     }
 }
@@ -273,6 +274,19 @@ mod tests {
             .batch
             .extra_registers
             .insert(2, vec!["kept_by_another_caller"]);
+        state
+            .batch
+            .result_readers
+            .insert((2, "kept_by_another_caller"), BTreeSet::from([3]));
+        state.batch.external_readers.insert((2, "edx"), 8);
+        state.batch.abi_results.insert(
+            8,
+            crate::binary::calls::ExternalResults {
+                locations: "eax".into(),
+                writes_edx: false,
+                clobbers: vec!["ecx"],
+            },
+        );
         state.batch.skipped.insert(7, "invented refusal");
         state.tree = (1..=5).collect();
         state.order = vec![5, 4, 2, 1, 3];
@@ -293,6 +307,12 @@ mod tests {
         assert_eq!(state.order, [5, 4, 2, 1]);
         assert!(!state.batch.functions.contains_key(&3));
         assert_eq!(state.batch.extra_registers[&2], ["kept_by_another_caller"]);
+        assert_eq!(
+            state.batch.result_readers[&(2, "kept_by_another_caller")],
+            BTreeSet::from([3])
+        );
+        assert_eq!(state.batch.external_readers[&(2, "edx")], 8);
+        assert_eq!(state.batch.abi_results[&8].clobbers, ["ecx"]);
         assert_eq!(state.batch.skipped[&7], "invented refusal");
     }
 }

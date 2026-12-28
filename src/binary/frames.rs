@@ -2306,7 +2306,7 @@ mod tests {
             )
             .unwrap();
         } else {
-            calls::recover_frames(batch, profile, &none, false, &mut result_bodies).unwrap();
+            calls::recover_frames(batch, profile, false, &mut result_bodies).unwrap();
         }
         [before, world(batch)]
     }

@@ -48,7 +48,7 @@ pub(super) struct Recovery {
     /// Lanes asked for only because unknown code may call the function.
     vouched: BTreeMap<u32, u32>,
     /// Lanes of that kind that some return cannot supply.
-    unproven: BTreeMap<u32, u32>,
+    pub unproven: BTreeMap<u32, u32>,
     /// Sites and x87 contracts from before the first such lane.
     before: BTreeMap<u32, Before>,
     /// Contracts of functions before a caller asked for other x87 results.
@@ -249,8 +249,9 @@ impl Recovery {
         if self.give_up(id, gone & vouched) {
             return if pending { Step::Later } else { Step::Retry };
         }
-        if flow == Some(FlowControl::Return) && self.lanes.remove(&id).is_some() {
+        if flow == Some(FlowControl::Return) && let Some(lanes) = self.lanes.remove(&id) {
             // Some exit has no value to return. Keep the original signature.
+            *self.unproven.entry(id).or_default() |= lanes;
             self.refused.insert(id);
             return Step::Retry;
         }

@@ -52,6 +52,7 @@ use super::{Profile, calls, frames, methods, regions, workers};
 use crate::ir::{self, Binary, Block, Cast, Exit, Function, Op, Type, Value};
 use crate::signatures::{Contract, Place, Shape, Table};
 pub use lift_cache::LiftCache;
+pub(super) use lifting::writes_integer_pair;
 use lifting::{Interface, Parameter, Scalar, WORD};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -117,6 +118,8 @@ pub struct Binding {
     pub imports: BTreeMap<u32, u32>,
     /// The method of the imports object for each declared in-image entry.
     pub external_entries: BTreeMap<u32, u32>,
+    /// Opaque pointer positions in each method of the imports object.
+    pub opaque_external_args: BTreeMap<u32, BTreeSet<usize>>,
     /// Fields that hold a function.
     pub callbacks: callbacks::Callbacks,
     /// Where a call can go through one of those, or through a table of
@@ -1003,24 +1006,53 @@ fn run(
             .filter(|_| extra.contains(&"edx"))
             .map(|face| face.result.words())
             .or_else(|| returns_of(id).flatten().map(Scalar::words));
-        let result = |name| match wide {
-            Some(words) => words == 2 && name == "edx",
-            None => name == "edx" && extra.len() == 1,
+        let reader = |name| {
+            let result = (id, name);
+            batch
+                .result_readers
+                .get(&result)
+                .and_then(|callers| callers.first())
+                .or_else(|| batch.external_readers.get(&result))
         };
-        let keep: Vec<_> = std::iter::once(true)
-            .chain(
-                extra
-                    .iter()
-                    .map(|&name| name.starts_with("out_") || result(name)),
-            )
-            .collect();
-        if wide.is_none() && keep.contains(&false) {
-            return Err(format!("also returns {}", extra.join(", ")));
+        let double = match wide {
+            Some(words) => words == 2,
+            None => {
+                (reader("edx").is_some()
+                    || profile.target.result == super::profile::ResultRegisters::EaxEdx)
+                    && extra
+                        .iter()
+                        .copied()
+                        .filter(|n| !n.starts_with("out_"))
+                        .eq(["edx"])
+            }
+        };
+        let fits = |name: &str| name.starts_with("out_") || double && name == "edx";
+        let mut unsupported = BTreeMap::<_, Vec<_>>::new();
+        if wide.is_none() {
+            for &name in extra.iter().filter(|name| !fits(name)) {
+                unsupported.entry(reader(name)).or_default().push(name);
+            }
         }
-        if wide == Some(2) && keep.iter().filter(|f| **f).count() != 2 {
+        if !unsupported.is_empty() {
+            let groups: Vec<_> = unsupported
+                .into_iter()
+                .map(|(reader, names)| {
+                    let names = names.join(", ");
+                    match reader {
+                        Some(reader) => format!("{names}, read by {reader:08x}"),
+                        None => names,
+                    }
+                })
+                .collect();
+            return Err(format!("also returns {}", groups.join(" and ")));
+        }
+        if wide == Some(2) && !extra.contains(&"edx") {
             return Err("never sets the high half of its result".into());
         }
-        Ok(keep)
+        let flags: Vec<_> = std::iter::once(true)
+            .chain(extra.iter().map(|name| fits(name)))
+            .collect();
+        Ok(flags)
     };
     let checks: BTreeMap<_, _> = order.iter().map(|&id| (id, flags(id))).collect();
     let mut keep: BTreeMap<_, _> = checks
@@ -1046,6 +1078,18 @@ fn run(
             if shared.contains(&id) || blocks.contains(&id) {
                 return Err("runs in its caller's frame".to_owned());
             }
+            if declared(&id).is_none()
+                && known.is_none()
+                && (batch.address_taken.contains(&id) || batch.outside.contains(&id))
+            {
+                let lanes: Vec<_> = batch.unproven_lanes(id).collect();
+                if !lanes.is_empty() {
+                    return Err(format!(
+                        "cannot prove it returns {} on every path",
+                        lanes.join(", ")
+                    ));
+                }
+            }
             match returns {
                 Some(None | Some(Scalar::Float)) if binding.is_none() => {
                     return Err("returns a floating-point value or a record".into());
@@ -1064,6 +1108,26 @@ fn run(
             if let Some(why) = obstacle(&f, &available, &export.refused, binding.is_some()) {
                 return Err(why);
             }
+            if batch.unproven_integer_pairs.contains(&id) && extra.contains(&"edx") {
+                return Err("returns edx:eax, and its callers through a pointer are unknown".into());
+            }
+            if returns.is_none()
+                && known.is_none()
+                && batch.address_taken.contains(&id)
+                && let Some(register) = extra
+                    .iter()
+                    .copied()
+                    .filter(|name| !matches!(*name, "ecx" | "edx") && !name.starts_with("out_"))
+                    .min_by_key(|name| match *name {
+                        "st0" => 0,
+                        "xmm0_0" => 1,
+                        _ => 2,
+                    })
+            {
+                return Err(format!(
+                    "returns {register}, and its callers through a pointer are unknown"
+                ));
+            }
             // Results the interface leaves out must not matter to a caller.
             let face = {
                 checks[&id].as_ref().map_err(Clone::clone)?;
@@ -1072,7 +1136,7 @@ fn run(
                 calls_read(&f, &mut |callee, index| {
                     if keep
                         .get(&callee)
-                        .is_some_and(|k: &Vec<bool>| !k.get(index).copied().unwrap_or(false))
+                        .is_some_and(|k| !k.get(index).copied().unwrap_or(false))
                     {
                         lost = Some(callee);
                     }
@@ -1096,7 +1160,8 @@ fn run(
                 let own: Vec<_> = extra
                     .iter()
                     .copied()
-                    .filter(|n| !n.starts_with("out_"))
+                    .zip(&keep[&id][1..])
+                    .filter_map(|(name, &kept)| (kept && !name.starts_with("out_")).then_some(name))
                     .collect();
                 interface(&f, &own, contract, known, returns.flatten()).map_err(|why| match why
                     .as_str()

@@ -104,6 +104,7 @@ pub(super) fn tables<'a>(
         owners: &binding.owners,
         globals: &binding.globals,
         methods: &binding.methods,
+        opaque_external_args: &binding.opaque_external_args,
         inputs: &binding.inputs,
         variants: &binding.variants,
         buffers: &binding.buffers,
@@ -401,6 +402,7 @@ pub(super) fn group(
         &symbols,
         &found,
         &emit.words("u32"),
+        &emit.objects(),
         program,
         |owner, field| emit.element(owner, field),
     );
@@ -489,6 +491,12 @@ pub(super) fn group(
         if !closed.is_empty() {
             written.extend(closed.fields().map(str::to_owned));
         }
+        // Read from the links directly: the tables are being changed here.
+        let ways = known.links.iter().filter(|(id, _)| good.contains_key(*id));
+        written.extend(ways.flat_map(|(_, all)| {
+            let tails = all.values().map(|link| link.tail.clone());
+            tails.filter(|tail| !tail.is_empty())
+        }));
         let written = written.iter().map(String::as_str);
         unnamed::Names::new(&binding.unnamed, &uses, written, |ty| taken(binding, ty))
     };

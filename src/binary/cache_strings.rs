@@ -37,3 +37,20 @@ where
         .map(|(key, values)| (key, values.into_iter().map(intern).collect()))
         .collect())
 }
+
+pub(super) fn list<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<&'static str>, D::Error> {
+    let values = Vec::<String>::deserialize(de)?;
+    Ok(values.into_iter().map(intern).collect())
+}
+
+pub(super) fn register_keys<'de, D, V>(de: D) -> Result<BTreeMap<(u32, &'static str), V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    let values = BTreeMap::<(u32, String), V>::deserialize(de)?;
+    Ok(values
+        .into_iter()
+        .map(|((id, register), value)| ((id, intern(register)), value))
+        .collect())
+}

@@ -5,7 +5,7 @@ use crate::binary::discover::Discovery;
 use crate::binary::image::Image;
 use crate::binary::methods::passed::{self, Passed};
 use crate::binary::{Externals, Profile, STACK, calls, methods, regions, shape};
-use crate::ir::{self, Symbols};
+use crate::ir::{self, Function, Op, Symbols};
 use crate::signatures::{Place, Shape, Table};
 use iced_x86::FlowControl;
 use std::collections::{BTreeMap, BTreeSet};
@@ -164,18 +164,6 @@ fn near(d: &Discovery, id: u32, external: &BTreeSet<u32>) -> BTreeSet<u32> {
     out
 }
 
-/// The wanted entries and every entry their code names, directly or not.
-fn reached(d: &Discovery, wanted: &BTreeSet<u32>, external: &BTreeSet<u32>) -> BTreeSet<u32> {
-    let mut seen = BTreeSet::new();
-    let mut work: Vec<_> = wanted.iter().copied().collect();
-    while let Some(id) = work.pop() {
-        if !external.contains(&id) && d.entries.contains(&id) && seen.insert(id) {
-            work.extend(near(d, id, external));
-        }
-    }
-    seen
-}
-
 /// Direct calls and jumps between the known functions.
 fn direct(d: &Discovery, external: &BTreeSet<u32>) -> BTreeMap<u32, BTreeSet<u32>> {
     let calls = |&id: &u32| {
@@ -184,6 +172,49 @@ fn direct(d: &Discovery, external: &BTreeSet<u32>) -> BTreeMap<u32, BTreeSet<u32
         (id, to)
     };
     d.entries.difference(external).map(calls).collect()
+}
+
+/// Whether the provisional ABI may be carrying an EDX:EAX result.
+pub(in crate::binary) fn writes_integer_pair(f: &Function, blocks: bool) -> bool {
+    use super::walk::{Graph, Root, Source, What};
+
+    let graph = Graph::new(f);
+    [0, 2].into_iter().all(|register| {
+        let mut work: Vec<_> = graph
+            .roots
+            .iter()
+            .filter_map(|&(source, root)| (root == Root::Returned(register)).then_some(source))
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut written = false;
+        while let Some(source) = work.pop() {
+            let replaced = match source {
+                Source::Literal(_, n) => n != u64::from(methods::CLOBBERED),
+                Source::Node(n) if n == register => false,
+                Source::Node(n) => {
+                    if !seen.insert(n) {
+                        continue;
+                    }
+                    let node = &graph.nodes[n];
+                    work.extend(match node.what {
+                        What::Phi => &node.from[..],
+                        What::Op(Op::Select { .. }) => &node.from[1..],
+                        _ => {
+                            written = true;
+                            continue;
+                        }
+                    });
+                    continue;
+                }
+            };
+            // Block dispatch shares loop slots between entry and return paths.
+            if !replaced && !blocks {
+                return false;
+            }
+            written |= replaced;
+        }
+        written
+    })
 }
 
 pub(super) fn declared(
@@ -222,10 +253,8 @@ pub(super) fn run(
         Some(b) => virtuals::settle(b, signatures)?.direct,
         None => Default::default(),
     };
-    let mut entries_and_tables = entries.clone();
-    entries_and_tables.extend(closed.entries());
-    entries_and_tables.extend(single.values());
-    for &id in &entries_and_tables {
+    let table_targets: BTreeSet<_> = closed.entries().chain(single.values().copied()).collect();
+    for &id in entries.union(&table_targets) {
         image.seed(id);
     }
     let externals = match binding {
@@ -233,21 +262,21 @@ pub(super) fn run(
         _ => Externals::default(),
     };
     externals.seed(&mut image)?;
-    let mut discovery = image.discover(&profile.analysis)?;
-    let mut slots = externals.resolve(&image, profile, &discovery)?;
-    *externals_check = crate::binary::externals::check(&slots, &discovery, &image, profile)?;
-    let external: BTreeSet<_> = slots.values().filter_map(|sig| sig.entry).collect();
-    let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
-    let entries = &wanted;
-    for sig in slots.values_mut() {
-        sig.clean = true;
-    }
+    let discovery = image.discover(&profile.analysis)?;
     let original_entries = list_plain.then(|| discovery.entries.clone());
     let mut plain = original_entries
         .as_ref()
         .map_or_else(BTreeMap::new, |known| {
             super::plain::read(&image, &discovery, known, known)
         });
+    let mut slots = externals.resolve(&image, profile, &discovery)?;
+    *externals_check = crate::binary::externals::check(&mut slots, &discovery, &image, profile)?;
+    let external: BTreeSet<_> = slots.values().filter_map(|sig| sig.entry).collect();
+    let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
+    let entries = &wanted;
+    for sig in slots.values_mut() {
+        sig.clean = true;
+    }
     let imports = image.imports().unwrap_or_default();
     if let Some(survey) = &mut survey {
         survey.calls = direct(&discovery, &external);
@@ -255,13 +284,45 @@ pub(super) fn run(
             survey.calls.entry(id).or_default();
         }
     }
-    if binding.is_some() {
-        discovery.entries = reached(&discovery, &entries_and_tables, &external);
-    }
+    // The helpers and declared results hold even when no caller reads them.
+    let declared = |id: &u32| declared(binding, signatures, id);
+    let helpers: BTreeMap<_, _> = names
+        .iter()
+        .filter_map(|(&id, name)| Some((id, helper(name)?)))
+        .collect();
+    let declared_entries: BTreeSet<_> = signatures
+        .iter()
+        .flat_map(|t| t.contracts.keys().copied())
+        .chain(binding.into_iter().flat_map(|b| b.results.keys().copied()))
+        .chain(helpers.keys().copied())
+        .collect();
+    let clean_results = calls::CleanResults {
+        table_targets,
+        wide: declared_entries
+            .iter()
+            .copied()
+            .filter(|id| {
+                helpers.contains_key(id)
+                    || declared(id)
+                        .flatten()
+                        .is_some_and(|result| result.words() == 2)
+            })
+            .collect(),
+        floats: declared_entries
+            .iter()
+            .copied()
+            .filter(|id| declared(id) == Some(Some(Scalar::Float)))
+            .collect(),
+        declared: declared_entries,
+        trim_x87: binding.is_some(),
+    };
     let mut lowering = *profile;
     lowering.analysis.recover_frames = false;
+    lowering.analysis.drop_results = false;
     crate::tick("lower");
-    let mut batch = calls::lower(&discovery, &lowering, &slots, &image)?;
+    // Keep callers outside the requested export in the result analysis.
+    // Declared platform entries are filtered by the lowerer.
+    let mut batch = calls::lower_clean(&discovery, &lowering, &slots, &image, &clean_results)?;
     if let Some(mut known) = original_entries {
         // The lifter can admit more entry points. Read their original bytes too.
         let added: BTreeSet<_> = batch
@@ -289,9 +350,12 @@ pub(super) fn run(
     for f in batch.functions.values_mut() {
         crate::binary::peel::settle(f);
     }
-    // These are written for direct callers in Rust. A register that only a call
-    // by address could read is no result here.
-    batch.outside = calls::outside(&discovery, &batch, None);
+    // One function whose results cannot be followed is refused; the rest go on.
+    batch.tolerant = binding.is_some();
+    if binding.is_some() {
+        // The export tree omits callers elsewhere in the image.
+        calls::clean_results(&mut batch, profile)?;
+    }
     if let Some(binding) = binding {
         let methods: BTreeMap<_, _> = binding
             .imports
@@ -315,18 +379,28 @@ pub(super) fn run(
             batch.extra_registers.insert(id, Vec::new());
         }
     }
-    // One function whose results cannot be followed is refused; the rest go on.
-    batch.tolerant = binding.is_some();
     if let Some(binding) = binding {
         batch.extents = binding.extents();
     }
     if let Some(survey) = &mut survey {
         batch.tolerant = true;
-        let named = image.mentioned(entries.iter().copied());
+        let slots = image.pointer_slots(&discovery, entries.iter().copied());
+        let named = batch.address_taken.intersection(entries).map(|&id| {
+            let table = batch
+                .clean
+                .as_ref()
+                .is_some_and(|c| c.table_targets.contains(&id));
+            let why = if table || slots.contains(&id) {
+                "known pointer slot"
+            } else {
+                "possible pointer value in the image"
+            };
+            (id, why)
+        });
         let unknown = calls::results::called_from_unknown_code(&discovery, &image, &batch);
         survey.roots = (unknown.into_iter())
             .map(|id| (id, "called from code that is not decoded"))
-            .chain(named.into_iter().map(|id| (id, "address in the image")))
+            .chain(named)
             .filter(|(id, _)| entries.contains(id))
             .collect();
     }
@@ -427,31 +501,21 @@ pub(super) fn run(
         };
         contracts = graph.contracts;
     }
-    let declared = |id: &u32| declared(binding, signatures, id);
     let shared: BTreeSet<u32> = batch.stack_results.clone();
     let blocks: BTreeSet<u32> = batch.frame_blocks.keys().copied().collect();
-    // The helpers and the symbols say what these return, whoever reads it.
-    let helpers: BTreeMap<_, _> = tree
-        .iter()
-        .filter_map(|id| Some((*id, helper(names.get(id)?)?)))
-        .collect();
-    let mut pinned: BTreeSet<_> = helpers.keys().copied().collect();
-    pinned.extend(tree.iter().filter(|id| {
-        declared(id)
-            .flatten()
-            .is_some_and(|result| result.words() == 2)
-    }));
-    // The one register that tells what such a function returns, also where only
-    // code that is not converted calls it.
-    if binding.is_some() {
-        let floats = tree.iter().copied();
-        let floats = floats.filter(|id| declared(id) == Some(Some(Scalar::Float)));
-        batch.floats = floats.collect();
-    }
     let mut passed = Passed::new();
     let mut result_bodies = ir::ResultBodies::default();
     if let Some(binding) = binding {
-        // Callers outside the tree would still expect today's interface.
+        // Callers outside the tree still need their registers. Recompute the
+        // needs of callers in the tree as frames and call sites change.
+        batch.external_readers = batch
+            .result_readers
+            .iter()
+            .filter_map(|(&result, callers)| {
+                let caller = callers.iter().find(|id| !tree.contains(*id))?;
+                Some((result, *caller))
+            })
+            .collect();
         batch.functions.retain(|id, _| tree.contains(id));
         let constants = fixed::Fixed::new(&image, &discovery);
         for f in batch.functions.values_mut() {
@@ -465,7 +529,7 @@ pub(super) fn run(
             .filter_map(|(&id, f)| {
                 let extra = batch.extra_registers.get(&id);
                 let mut names = extra.cloned().unwrap_or_default();
-                if pinned.contains(&id) {
+                if batch.clean.as_ref().is_some_and(|c| c.wide.contains(&id)) {
                     names
                         .iter_mut()
                         .filter(|n| **n == "edx")
@@ -505,7 +569,8 @@ pub(super) fn run(
         // again from the original bodies with that knowledge. A function that
         // hands its argument on can follow when its callee takes values.
         let original = (batch.functions.clone(), batch.extra_registers.clone());
-        let mixed: BTreeSet<u32> = (cyclic.iter())
+        let mixed: BTreeSet<u32> = cyclic
+            .iter()
             .filter_map(|id| batch.functions.get(id))
             .flat_map(|f| {
                 let mut all = Vec::new();
@@ -516,13 +581,7 @@ pub(super) fn run(
         for _ in 0..ROUNDS {
             rewrite(&mut batch, &passed);
             // This round's recovered bodies will be replaced by the originals.
-            calls::recover_frames(
-                &mut batch,
-                profile,
-                &pinned,
-                true,
-                &mut ir::ResultBodies::default(),
-            )?;
+            calls::recover_frames(&mut batch, profile, true, &mut ir::ResultBodies::default())?;
             let typed = |id: u32, name: &str| binding.inputs.contains_key(&(id, name.to_owned()));
             let mut found = passed::find(&batch.functions, typed);
             // Calls in a cycle keep the form of the host.
@@ -557,15 +616,9 @@ pub(super) fn run(
         }
         rewrite(&mut batch, &passed);
         // Shows which registers come back unchanged. The one below uses it.
-        calls::recover_frames(&mut batch, profile, &pinned, true, &mut result_bodies)?;
+        calls::recover_frames(&mut batch, profile, true, &mut result_bodies)?;
     }
-    calls::recover_frames(
-        &mut batch,
-        profile,
-        &pinned,
-        binding.is_some(),
-        &mut result_bodies,
-    )?;
+    calls::recover_frames(&mut batch, profile, true, &mut result_bodies)?;
     drop(result_bodies);
     let mut singles = singles::Singles::new();
     if binding.is_some() {
@@ -573,6 +626,8 @@ pub(super) fn run(
             functions,
             extra_registers,
             failed,
+            outside,
+            address_taken,
             ..
         } = &mut batch;
         singles = singles::settle(functions, extra_registers, |id| {
@@ -580,13 +635,11 @@ pub(super) fn run(
             match declared(&id) {
                 _ if fixed => None,
                 Some(Some(Scalar::Float)) => Some(true),
-                None => Some(false),
+                None => (!outside.contains(&id) && !address_taken.contains(&id)).then_some(false),
                 Some(_) => None,
             }
         });
     }
-    // The original returns one through a pointer that its caller passes, and
-    // hands that pointer back. The code shows both.
     let mut order = regions::callee_first(&batch.functions);
     order.retain(|id| tree.contains(id));
     Ok(State {
