@@ -211,18 +211,47 @@ impl super::Binding {
             false => Ok(String::new()),
         };
         let text = ends(read("globals.tsv")?);
-        let arrays = Arrays::new(
+        let mut arrays = Arrays::new(
             &optional("arrays.tsv")?,
             &read("owners.tsv")?,
             &read("fields.tsv")?,
             &text,
         )?;
+        let externals = optional("externals.toml")?;
+        let imports = match externals.is_empty() {
+            true => Vec::new(),
+            false => crate::binary::Externals::from_toml(&externals)?.fixed(),
+        };
+        if !imports.is_empty() {
+            // The imports are the methods of one object that the caller supplies.
+            let (owner, at) = (super::methods::IMPORTS_OWNER, super::methods::IMPORTS);
+            let note = "externals.toml";
+            arrays.owners += &format!(
+                "{owner}\t{owner}\t4\tkernel\tplatform\t{note}\tembedded\t\n\
+                 {owner}Root\t{owner}Root\t4\tkernel\tplatform\t{note}\tglobal\t\n"
+            );
+            arrays.fields += &format!("{owner}Root\tkernel\t0\t4\t{owner}\t\t{note}\t\t\n");
+            arrays.globals +=
+                &format!("{at:08x}\t4\t{owner}Root\tkernel\tscalar\t\t\t{owner}\t{note}\n");
+        }
         let table = crate::owners::Table::load_with(
             dir,
             [&arrays.owners, &arrays.fields, &arrays.globals],
         )?;
         let globals = globals(&(text + &arrays.globals))?;
         let mut methods = super::methods::from_tsv(&read("methods.tsv")?)?;
+        for (n, (_, name, arguments)) in imports.iter().enumerate() {
+            let method = super::methods::Method {
+                owner: super::methods::IMPORTS_OWNER.into(),
+                name: name.clone(),
+                arguments: *arguments,
+                result: Some("u32".into()),
+                parameters: Vec::new(),
+            };
+            if methods.insert(n as u32, method).is_some() {
+                return Err(format!("methods.tsv has slot {n}, which an import needs"));
+            }
+        }
         let mut closed = super::closed::Closed::from_tsv(
             &optional("implementations.tsv")?,
             &optional("loans.tsv")?,
@@ -251,6 +280,10 @@ impl super::Binding {
                 &optional("bundles.tsv")?,
             )?,
             enums: super::states::from_tsv(&optional("enums.tsv")?)?,
+            imports: (imports.iter().enumerate())
+                .map(|(n, (slot, ..))| (*slot, n as u32))
+                .collect(),
+            externals,
             outside: (optional("outside.tsv")?.lines().skip(1))
                 .filter_map(|l| u32::from_str_radix(l.split('\t').next()?, 16).ok())
                 .collect(),

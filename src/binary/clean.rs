@@ -94,6 +94,10 @@ pub struct Binding {
     /// Functions that stay as they are for now. What calls one is written
     /// all the same, and calls it by its name.
     pub outside: BTreeSet<u32>,
+    /// The externals table for imports of the image, as text.
+    pub externals: String,
+    /// The method of the imports object for each import slot.
+    pub imports: BTreeMap<u32, u32>,
 }
 
 #[derive(Default)]
@@ -846,7 +850,11 @@ fn run(
     for &id in &entries_and_tables {
         image.seed(id);
     }
-    let slots = Externals::default().resolve(&image, profile)?;
+    let externals = match binding {
+        Some(b) if !b.externals.is_empty() => Externals::from_toml(&b.externals)?,
+        _ => Externals::default(),
+    };
+    let slots = externals.resolve(&image, profile)?;
     let mut discovery = image.discover(&profile.analysis)?;
     if let Some(survey) = &mut survey {
         survey.calls = direct(&discovery);
@@ -867,6 +875,11 @@ fn run(
     // These are written for direct callers in Rust. A register that only a call
     // by address could read is no result here.
     batch.outside = calls::outside(&discovery, &batch, None);
+    if let Some(binding) = binding.filter(|b| !b.imports.is_empty()) {
+        for f in batch.functions.values_mut() {
+            methods::imports(&mut f.body, &binding.imports);
+        }
+    }
     if let Some(binding) = binding
         && !closed.is_empty()
     {
@@ -1426,6 +1439,15 @@ fn run(
 }
 
 fn missing(export: &mut Export, entries: &BTreeSet<u32>, batch: &calls::Batch) {
+    // Say why the callee has no converted form, when lowering knows.
+    for why in export.refused.values_mut() {
+        let callee = (why.strip_prefix("calls "))
+            .and_then(|rest| rest.strip_suffix(" through the host"))
+            .and_then(|id| u32::from_str_radix(id, 16).ok());
+        if let Some(reason) = callee.and_then(|id| batch.skipped.get(&id)) {
+            *why = format!("{why}: {reason}");
+        }
+    }
     for id in entries {
         if let Some(why) = batch.skipped.get(id) {
             export.refused.insert(*id, why.to_string());

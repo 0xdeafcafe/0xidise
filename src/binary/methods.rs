@@ -666,3 +666,68 @@ pub(super) fn pass_values(f: &mut Function, names: &mut Vec<&'static str>, regio
     return_outs(&mut f.body, count, &cells);
     names.extend(&NAMES[..cells.len()]);
 }
+
+/// Where the object for the imports of the image stands. No image and no
+/// memory of the machine reaches this address.
+pub const IMPORTS: u32 = 0x0800_0000;
+/// The owner whose methods are the imports.
+pub const IMPORTS_OWNER: &str = "Kernel";
+/// A write to this word of a method makes the call with the arguments
+/// written so far. Its result is read at word 15.
+pub const CALL: u32 = 14;
+
+/// Write every call of an import as its method on the imports object: one
+/// write per argument, one that makes the call and a read of the result.
+pub fn imports(b: &mut Block, slots: &BTreeMap<u32, u32>) {
+    loop {
+        let hit = match &b.exit {
+            Exit::Call {
+                target: Value::Literal(_, id),
+                ..
+            } => slots.get(&(*id as u32)).copied(),
+            _ => None,
+        };
+        let Some(method) = hit else { break };
+        let exit = std::mem::replace(&mut b.exit, Exit::Return(0u32.into()));
+        let Exit::Call {
+            arguments, next, ..
+        } = exit
+        else {
+            unreachable!()
+        };
+        let at = |n: u32| Value::from(BASE + IMPORTS + method * 16 + n);
+        for (n, value) in arguments.into_iter().enumerate() {
+            b.ops.push(Op::Store {
+                address: at(n as u32),
+                value,
+            });
+        }
+        b.ops.push(Op::Store {
+            address: at(CALL),
+            value: 0u32.into(),
+        });
+        // The result takes the slot that the call gave it.
+        b.ops.push(Op::Load {
+            address: at(15),
+            ty: Type::U32,
+        });
+        let next = *next;
+        b.ops.extend(next.ops);
+        b.exit = next.exit;
+    }
+    match &mut b.exit {
+        Exit::Join { yes, no, next, .. } => {
+            imports(yes, slots);
+            imports(no, slots);
+            imports(next, slots);
+        }
+        Exit::Branch { yes, no, .. } => {
+            imports(yes, slots);
+            imports(no, slots);
+        }
+        Exit::Loop { body: to, .. }
+        | Exit::Call { next: to, .. }
+        | Exit::CallMany { next: to, .. } => imports(to, slots),
+        _ => {}
+    }
+}

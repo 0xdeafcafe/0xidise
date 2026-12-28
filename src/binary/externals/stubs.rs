@@ -68,6 +68,7 @@ pub(in crate::binary) fn workspace(t: &Translation) -> (String, BTreeMap<String,
                 evidence.insert(match sig.abi {
                     Convention::Cdecl => "declared cdecl",
                     Convention::Stdcall => "declared stdcall",
+                    Convention::Fastcall => "declared fastcall",
                 });
                 ("import", id, sig.cleanup() as u16)
             }

@@ -923,7 +923,11 @@ impl State {
             if self.volatile & bit == 0 {
                 continue;
             }
-            if used.register().is_gpr32() && used.access() == iced_x86::OpAccess::Write {
+            if used.access() == iced_x86::OpAccess::Write {
+                if !used.register().is_gpr32() {
+                    // The part that stays is undefined, and says so.
+                    self.regs[bit as usize >> 1] = super::methods::CLOBBERED.into();
+                }
                 defined |= bit;
             } else {
                 return Err("unavailable volatile register after external call");
@@ -1126,7 +1130,13 @@ impl State {
                     }
                     let (sp, _) = b.push_continuation(i);
                     let mut arguments = Vec::new();
-                    for n in 0..sig.argc() {
+                    for n in 0..sig.registers() {
+                        if b.state.volatile & (2 << n) != 0 {
+                            return Err("unavailable register input after external call");
+                        }
+                        arguments.push(b.state.regs[1 + n]);
+                    }
+                    for n in 0..sig.argc() - sig.registers() {
                         let address = b.bin(B::Add, sp, (4 * n as u32).into());
                         arguments.push(b.emit(Op::Load {
                             address,
@@ -1164,9 +1174,15 @@ impl State {
                 if !indirect && i.code() != Code::Call_rel32_32 {
                     return Err("indirect or unsupported call");
                 }
-                if b.state.volatile != 0 {
-                    return Err("unavailable register input after external call");
+                // A register that the import left undefined goes on as a word
+                // nobody can mistake for a value. A callee that reads it shows
+                // the word in what it computes.
+                for (bit, register) in [(2, 1), (4, 2)] {
+                    if b.state.volatile & bit != 0 {
+                        b.state.regs[register] = super::methods::CLOBBERED.into();
+                    }
                 }
+                b.state.volatile = 0;
                 let target = i.near_branch32();
                 // Loop analysis requires a fixed call delta at every latch.
                 if !indirect

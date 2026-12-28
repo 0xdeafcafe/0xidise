@@ -32,6 +32,9 @@ pub(super) struct Signature {
 enum Convention {
     Cdecl,
     Stdcall,
+    /// The first two words in ECX and EDX, the rest on the stack, which the
+    /// callee cleans.
+    Fastcall,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -67,6 +70,14 @@ impl Signature {
         match self.abi {
             Convention::Cdecl => 0,
             Convention::Stdcall => 4 * self.argc() as u32,
+            Convention::Fastcall => 4 * (self.argc() - self.registers()) as u32,
+        }
+    }
+    /// Leading arguments that arrive in ECX and EDX.
+    pub(super) fn registers(&self) -> usize {
+        match self.abi {
+            Convention::Fastcall => self.argc().min(2),
+            _ => 0,
         }
     }
     fn label(&self) -> String {
@@ -289,4 +300,13 @@ fn reload_method(out: &mut String, slots: &Slots) {
         writeln!(out, "        self.on_{0}.configured = on_{0};", sig.name).unwrap();
     }
     out.push_str("        Ok(())\n    }\n");
+}
+
+impl Externals {
+    /// Slot, name and argument words of every import with a fixed slot.
+    pub(crate) fn fixed(&self) -> Vec<(u32, String, u32)> {
+        let rows = self.external.iter();
+        rows.filter_map(|s| Some((s.slot?, s.name.clone(), s.argc() as u32)))
+            .collect()
+    }
 }

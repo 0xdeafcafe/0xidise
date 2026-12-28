@@ -7,7 +7,7 @@ use super::bind::{Global, Parent};
 use super::closed::{Closed, LENT};
 use super::flow::{leaves, text};
 use super::surface::{bare, ident, number, path_name, place_key};
-use crate::binary::methods::{BASE, Methods};
+use crate::binary::methods::{BASE, CALL, Methods};
 use crate::owners::{Kind, Table};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::visit::Visit;
@@ -286,6 +286,9 @@ pub(super) struct Walk<'a> {
     pub error: Option<String>,
     /// Arguments of a method call seen so far.
     pushed: Vec<Expr>,
+    /// Calls of imports so far, and the name of what the last one returned.
+    calls: usize,
+    returned: Option<syn::Ident>,
     /// Variables compared with zero somewhere.
     tested: BTreeSet<String>,
     /// Variables read beyond their low byte.
@@ -410,6 +413,8 @@ impl<'a> Walk<'a> {
             types: BTreeMap::new(),
             error: None,
             pushed: Vec::new(),
+            calls: 0,
+            returned: None,
             tested: BTreeSet::new(),
             whole: BTreeSet::new(),
             stale: BTreeSet::new(),
@@ -934,7 +939,7 @@ impl<'a> Walk<'a> {
             let (slot, n) = split(at.checked_sub(g.address)?);
             let m = self.tables.methods.get(&slot)?;
             // The next object can be closer than one slot.
-            if m.owner != g.rust_type || n >= m.arguments && n != 15 {
+            if m.owner != g.rust_type || n >= m.arguments && n != 15 && n != CALL {
                 return None;
             }
             let (owner, field) = (ident(&snake(&g.owner)), ident(&g.field));
@@ -1061,6 +1066,14 @@ impl<'a> Walk<'a> {
             let sum = self.linear(address);
             if let Some((p, slot, 15)) = self.method(&sum) {
                 let m = &self.tables.methods[&slot];
+                if m.result.as_deref() == Some("u32") {
+                    // The word that the import just returned.
+                    let Some(result) = self.returned.take() else {
+                        self.fail("reads the result of an import that was not called".into());
+                        return Vec::new();
+                    };
+                    return vec![parse_quote!(let #x = #result;)];
+                }
                 let call = ident(&m.name);
                 self.touch(&p.root, false);
                 let path = &p.path;
@@ -2032,9 +2045,19 @@ impl<'a> Walk<'a> {
         let sum = self.linear(address);
         if let Some((p, slot, n)) = self.method(&sum) {
             let m = &self.tables.methods[&slot];
+            if n == CALL {
+                // An import: every argument is written, and this makes the call.
+                let args = std::mem::take(&mut self.pushed);
+                self.touch(&p.root, true);
+                self.calls += 1;
+                let result = ident(&format!("{}_{}", m.name, self.calls));
+                let (path, call) = (&p.path, ident(&m.name));
+                self.returned = Some(result.clone());
+                return vec![parse_quote!(let #result = #path.#call(#(#args),*);)];
+            }
             let value = self.expr((*value).clone());
             self.pushed.push(value);
-            if n + 1 < m.arguments {
+            if n + 1 < m.arguments || m.result.as_deref() == Some("u32") {
                 return Vec::new();
             }
             let args = std::mem::take(&mut self.pushed);
