@@ -1,5 +1,6 @@
 //! Close the direct call graph before handing it to the IR linker.
 //! A skipped dependency cannot turn into a host stub in standalone Rust.
+pub(super) mod bounds;
 mod depths;
 mod equations;
 mod recover;
@@ -1482,6 +1483,8 @@ fn exits(d: &Discovery, target: u32, profile: &Profile, image: &Image<'_>) -> Op
         } else if i.code() == Code::Jmp_ptr1632 {
             // Code reloads CS this way. The segments of the image are flat.
             work.push(i.far_branch32());
+        } else if let Some(cases) = bounds::proven(image, target, i, &mut budget) {
+            work.extend(cases);
         } else if profile.analysis.partial_cleanup && i.code() == Code::Jmp_rm32 {
             // A tail jump must keep the cleanup of the other returns, so it adds
             // no evidence.

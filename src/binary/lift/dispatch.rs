@@ -152,6 +152,12 @@ impl Builder {
         {
             return None;
         }
+        // A bound on every path from the entry gives the exact set.
+        if let Some(cases) = cx.image.and_then(|image| {
+            super::super::calls::bounds::proven(image, cx.entry, jump, &mut cx.budget)
+        }) {
+            return Some(cases);
+        }
         let input = self.state.regs[index(reg).ok()?];
         let mask = match self.local_definition(input) {
             Some(Op::Binary(B::And, _, Value::Literal(Type::U32, mask))) => Some(mask as u32),

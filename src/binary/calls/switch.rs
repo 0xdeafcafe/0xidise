@@ -33,7 +33,7 @@ pub(in crate::binary) struct Table {
     pub cases: Vec<u32>,
 }
 
-fn plain(i: &Instruction) -> bool {
+pub(super) fn plain(i: &Instruction) -> bool {
     !i.has_segment_prefix() && !i.has_rep_prefix() && !i.has_repne_prefix() && !i.has_lock_prefix()
 }
 

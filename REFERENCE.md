@@ -334,6 +334,18 @@ jmp dword ptr [ecx*4 + table]
 
 `jae` gives an exclusive bound. The index can pass through a byte map. Independent instructions around the guard keep their original order, including supported SSE moves, scalar arithmetic and pops into non-stack registers. An instruction that overwrites the selector invalidates the bound. So does changing flags before the conditional jump. A path that bypasses the comparison gets no bound. Each slot costs one unit of the instruction budget.
 
+When the check and the jump are further apart, [a second pass](src/binary/calls/bounds.rs) follows every path from the function entry and keeps the set of values each register can hold, up to 1,024. It resolves the jump only if all paths leave the full 32-bit index in such a set. The shapes it adds:
+
+| Shape | What bounds the index |
+| --- | --- |
+| `lea`, `add`, `sub`, `inc` or `dec` before or after the compare | The constant is applied to every value. A slot before the table has to be valid too. |
+| A byte map read into another register, with `movzx` or `xor` and an 8-bit `mov` | Every byte the index can reach is read from the image. |
+| `ja`, `jae`, `jb`, `jbe`, `je` or `jne` in an earlier block | Each edge keeps the values that can take it. Where paths meet, the sets are joined. One path without a bound is enough to refuse. |
+| `and reg, 2^n - 1` in an earlier block | The mask gives 0 to 2^n - 1. |
+| A compare of the low byte or word | It bounds registers that hold a zero extension of the same bits. A plain copy still has unknown high bits. |
+
+This pass reads tables and byte maps only from sections that are not writable. Each destination must be in the section of the jump, at or after the function entry, with no other known function start in between. Known starts are the addresses the image names and the targets of direct calls. A function that is only reached through a pointer is not among them. A call discards all bounds. The pass gives up on an indirect jump that it cannot resolve in the same function, except a tail jump through a fixed slot or field. It does not follow values through memory, or use signed compares or a lower bound that comes before the upper one. A proven table counts as evidence for stack cleanup.
+
 A masked index needs an executable destination in every slot up to the mask. For a signed or unsigned byte or word selector, an index rebased by `lea`, `sub` or `dec`, or a jump at function entry, the decoder can instead collect up to 256 slots. Null holes add no destination. The first other non-code pointer stops the scan. A negative signed index can read a slot before the table. If its destination isn't in the collected set, the call returns `TargetError`. These partial tables never establish a callee's stack cleanup.
 
 [Generated Rust](src/binary/lift/dispatch.rs) reads the live target once. It can follow any case found in the image for this table, even if a slot changed. An unknown destination returns `TargetError` before any case runs. A taken default branch skips the table read. Large tables split into balanced groups. Case blocks don't become function candidates just because a table points at them.

@@ -515,3 +515,204 @@ fn main(){
             .contains_key(&0x1000)
     );
 }
+
+const FOURTH: (usize, u32) = (0x1cc, 0x1050);
+
+/// Compile the function at 1000 and compare its result for each input. The
+/// table and the byte map are the only memory it can read.
+fn selects(name: &str, image: &[u8], inputs: &[usize], cases: &[(&str, u32)]) {
+    let t = translate(image).unwrap();
+    assert!(t.skipped.is_empty(), "{name}: {:?}", t.skipped);
+    let entry = &t.graph.functions[&0x1000];
+    assert!(entry.checks_target, "{name}");
+    assert!(!entry.calls_host, "{name}");
+    assert_eq!(entry.used_inputs, inputs, "{name}");
+    let bus = r#"
+struct Bus;
+impl Memory for Bus {
+    type Error=();
+    fn read(&mut self,a:u32,w:u8)->Result<u32,()>{
+        match (a,w) {
+            (0x10c0|0x10c8,4)=>Ok(0x1040),
+            (0x10c4|0x10cc,4)=>Ok(0x1050),
+            (0x10d0..=0x10d3,1)=>Ok([1,0,2,1][(a-0x10d0) as usize]),
+            _=>panic!("{a:x} {w}"),
+        }
+    }
+    fn write(&mut self,_:u32,_:u8,_:u32)->Result<(),()>{unreachable!()}
+}
+"#;
+    let calls: String = cases
+        .iter()
+        .map(|(arguments, want)| {
+            let root = &entry.symbol;
+            format!("    assert_eq!({root}({arguments},&mut Bus),Ok({want}));\n")
+        })
+        .collect();
+    let test = format!("{bus}fn main(){{\n{calls}}}");
+    common::compile_and_run(name, &(t.source() + &test));
+}
+
+fn refused(image: &[u8]) {
+    let t = translate(image).unwrap();
+    assert!(t.skipped.contains_key(&0x1000), "{}", t.report());
+}
+
+/// The table has to be constant for a proof.
+fn refused_when_writable(image: &[u8]) {
+    let mut image = image.to_vec();
+    put(&mut image, 52 + 24, 7);
+    refused(&image);
+}
+
+fn dispatched(code: &[u8], words: &[(usize, u32)]) -> Vec<u8> {
+    let mut image = switch(DIRECT);
+    image[0x100..0x120].fill(0xc3);
+    image[0x100..0x100 + code.len()].copy_from_slice(code);
+    for &(at, word) in words {
+        put(&mut image, at, word);
+    }
+    image
+}
+
+#[test]
+fn a_biased_index_keeps_its_bound_on_either_side_of_the_compare() {
+    let before = dispatched(
+        &[
+            0x8d, 0x41, 0xfd, // lea eax,[ecx-3]
+            0x83, 0xf8, 2, 0x77, 0x18, // cmp eax,2; ja 1020
+            0x8b, 0xd0, // mov edx,eax
+            0xff, 0x24, 0x95, 0xc0, 0x10, 0, 0, // jmp [edx*4+10c0]
+        ],
+        &[],
+    );
+    let around_zero = [("2", 99), ("3", 11), ("4", 22), ("5", 11), ("6", 99)];
+    selects("bias-before", &before, &[1], &around_zero);
+    refused_when_writable(&before);
+
+    let mut after = dispatched(
+        &[
+            0x83, 0xf9, 2, 0x77, 0x1b, // cmp ecx,2; ja 1020
+            0x41, // inc ecx
+            0xff, 0x24, 0x8d, 0xbc, 0x10, 0, 0, // jmp [ecx*4+10bc]
+        ],
+        &[],
+    );
+    let from_zero = [("0", 11), ("1", 22), ("2", 11), ("3", 99), ("u32::MAX", 99)];
+    selects("bias-after", &after, &[1], &from_zero);
+    // dec ecx reaches the word before the table.
+    after[0x105] = 0x49;
+    refused(&after);
+}
+
+#[test]
+fn a_byte_map_can_widen_its_entry_in_a_cleared_register() {
+    let mut image = dispatched(
+        &[
+            0x83, 0xf9, 3, 0x77, 0x1b, // cmp ecx,3; ja 1020
+            0x33, 0xc0, // xor eax,eax
+            0x8a, 0x81, 0xd0, 0x10, 0, 0, // mov al,[ecx+10d0]
+            0xff, 0x24, 0x85, 0xc0, 0x10, 0, 0, // jmp [eax*4+10c0]
+        ],
+        &[(0x1d0, 0x0102_0001)],
+    );
+    let cases = [("0", 22), ("1", 11), ("2", 11), ("3", 22), ("4", 99)];
+    selects("byte-map-cleared", &image, &[1], &cases);
+    refused_when_writable(&image);
+    // One byte selects a slot that holds no code address.
+    image[0x1d2] = 3;
+    refused(&image);
+}
+
+#[test]
+fn a_bound_from_an_earlier_block_has_to_hold_on_every_path() {
+    let image = dispatched(
+        &[
+            0x83, 0xf9, 2, 0x76, 6, // cmp ecx,2; jbe 100b
+            0xb8, 99, 0, 0, 0, 0xc3, // mov eax,99; ret
+            0x85, 0xd2, 0x74, 0x11, // test edx,edx; jz 1020
+            0xff, 0x24, 0x8d, 0xc0, 0x10, 0, 0, // jmp [ecx*4+10c0]
+        ],
+        &[],
+    );
+    let cases = [
+        ("0,1", 11),
+        ("1,1", 22),
+        ("2,7", 11),
+        ("1,0", 99),
+        ("3,1", 99),
+    ];
+    selects("bound-in-earlier-block", &image, &[1, 2], &cases);
+    refused_when_writable(&image);
+
+    refused(&dispatched(
+        &[
+            0x85, 0xd2, 0x74, 0x0b, // test edx,edx; jz 100f skips the bound
+            0x83, 0xf9, 2, 0x76, 6, // cmp ecx,2; jbe 100f
+            0xb8, 99, 0, 0, 0, 0xc3, // mov eax,99; ret
+            0x90, // nop
+            0xff, 0x24, 0x8d, 0xc0, 0x10, 0, 0, // jmp [ecx*4+10c0]
+        ],
+        &[],
+    ));
+}
+
+#[test]
+fn a_mask_from_an_earlier_block_needs_every_slot_and_all_low_bits() {
+    let code = [
+        0x83, 0xe1, 3, // and ecx,3
+        0x85, 0xd2, 0x74, 0x19, // test edx,edx; jz 1020
+        0xff, 0x24, 0x8d, 0xc0, 0x10, 0, 0, // jmp [ecx*4+10c0]
+    ];
+    let mut image = dispatched(&code, &[FOURTH]);
+    let cases = [
+        ("0,1", 11),
+        ("5,1", 22),
+        ("6,1", 11),
+        ("7,1", 22),
+        ("1,0", 99),
+    ];
+    selects("mask-in-earlier-block", &image, &[1, 2], &cases);
+    refused_when_writable(&image);
+    refused(&dispatched(&code, &[]));
+    image[0x102] = 5; // and ecx,5
+    refused(&image);
+}
+
+#[test]
+fn a_byte_compare_bounds_only_a_zero_extended_index() {
+    let mut image = dispatched(
+        &[
+            0x0f, 0xb6, 0xc1, // movzx eax,cl
+            0x80, 0xf9, 2, 0x77, 0x18, // cmp cl,2; ja 1020
+            0xff, 0x24, 0x85, 0xc0, 0x10, 0, 0, // jmp [eax*4+10c0]
+        ],
+        &[],
+    );
+    let cases = [
+        ("0x100", 11),
+        ("0x101", 22),
+        ("2", 11),
+        ("3", 99),
+        ("0x1ff", 99),
+    ];
+    selects("byte-compare", &image, &[1], &cases);
+    refused_when_writable(&image);
+    image[0x100..0x103].copy_from_slice(&[0x8b, 0xc1, 0x90]); // mov eax,ecx; nop
+    refused(&image);
+}
+
+#[test]
+fn a_case_in_another_function_leaves_the_jump_unresolved() {
+    let mut image = dispatched(
+        &[
+            0x83, 0xf9, 2, 0x77, 0x1b, // cmp ecx,2; ja 1020
+            0x41, // inc ecx
+            0xff, 0x24, 0x8d, 0xbc, 0x10, 0, 0, // jmp [ecx*4+10bc]
+        ],
+        &[],
+    );
+    // The default calls 1050, so a function starts there.
+    image[0x120..0x126].copy_from_slice(&[0xe8, 0x2b, 0, 0, 0, 0xc3]);
+    refused(&image);
+}

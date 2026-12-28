@@ -1,6 +1,6 @@
 //! Say for each register what a caller finds in it after the call, and why a
 //! register that the function does not return can be left out.
-use super::{Batch, switch};
+use super::{Batch, bounds, switch};
 use crate::binary::{discover::Discovery, image::Image, lift};
 use iced_x86::{Code, FlowControl, Instruction, InstructionInfoFactory, OpAccess};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,7 +92,9 @@ pub(super) fn body(d: &Discovery, image: &Image<'_>, id: u32) -> (Vec<Instructio
             work.extend(table.cases);
         } else if i.is_jmp_near_indirect() && i.memory_index_scale() == 4 {
             let base = i.memory_displacement32();
-            match switch::private_cases(image, id, base, &mut budget) {
+            match bounds::proven(image, id, &i, &mut budget)
+                .or_else(|| switch::private_cases(image, id, base, &mut budget))
+            {
                 Some(cases) => work.extend(cases),
                 None => unknown = true,
             }

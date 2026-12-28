@@ -126,6 +126,8 @@ pub(super) struct Context<'a> {
     pub pc: u32,
     pub headers: Option<&'a BTreeMap<u32, u32>>,
     pub abi: Abi,
+    /// Entry of the function being lowered.
+    entry: u32,
     pub inlined_leave: bool,
     /// End a path at a call that never returns. The bytes after it belong to
     /// something else.
@@ -254,6 +256,7 @@ impl<'a> Context<'a> {
             pops: 0,
             carried: BTreeMap::new(),
             owed: BTreeMap::new(),
+            entry: 0,
             budget: profile.analysis.max_expanded_instructions,
         }
     }
@@ -625,6 +628,7 @@ fn lower(
     cx: &mut Context<'_>,
     extended: bool,
 ) -> Result<Function> {
+    cx.entry = entry;
     let mut inputs: Vec<_> = INPUTS.map(|name| (name.into(), Type::U32)).into();
     let mut xmm = [[None; 4]; VECTORS];
     let mut segment_bases = [None; 2];

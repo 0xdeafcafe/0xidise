@@ -4,7 +4,7 @@
 //! MMX shares its registers with x87 and leaves the stack marked full until
 //! EMMS. [clean] refuses a function that could return, call or use x87 before
 //! that, so no other code can observe the state.
-use super::super::calls::switch;
+use super::super::calls::{bounds, switch};
 use super::*;
 use crate::ir::Wide;
 use iced_x86::FlowControl;
@@ -117,6 +117,13 @@ pub(super) fn clean(entry: u32, code: &BTreeMap<u32, Instruction>, cx: &Context<
         {
             work.push((table.guard.near_branch32(), after));
             work.extend(table.cases.iter().map(|&case| (case, after)));
+            continue;
+        }
+        if cx.profile.analysis.jump_tables
+            && i.is_jmp_near_indirect()
+            && let Some(cases) = (cx.image).and_then(|im| bounds::proven(im, entry, &i, &mut fuel))
+        {
+            work.extend(cases.into_iter().map(|case| (case, after)));
             continue;
         }
         if direct_branch(&i) {

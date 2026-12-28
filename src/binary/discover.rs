@@ -279,6 +279,13 @@ impl Image<'_> {
                 }
             }
         }
+        // CALL to the next instruction reads EIP and starts nothing.
+        self.record_calls(
+            code.values()
+                .filter(|i| i.is_call_near() && i.near_branch_target() != i.next_ip())
+                .map(|i| i.near_branch_target() as u32)
+                .collect(),
+        );
         boundary::classify(self, &code, &mut evidence);
         if structure {
             for (&id, source) in &evidence {

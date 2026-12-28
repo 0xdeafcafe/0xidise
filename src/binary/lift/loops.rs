@@ -1,6 +1,6 @@
 //! Explicit loop parameters avoid replaying the preheader or unrolling a
 //! guessed trip count. String operations need a known direction.
-use super::super::calls::switch;
+use super::super::calls::{bounds, switch};
 use super::*;
 use iced_x86::{FlowControl, InstructionInfoFactory, OpAccess};
 
@@ -575,9 +575,9 @@ fn loop_order(code: &BTreeMap<u32, Instruction>, start: u32, cx: &Context<'_>) -
             None if in_case => private.entry(pc).or_insert(switch::decode(cx.image?, pc)?),
             None => return None,
         };
-        // Only the existing range-check recognizer can supply edges for
-        // an indirect jump. Lowering still consumes its original budget
-        // and checks the live target before entering any case.
+        // Only the range-check recognizer and the proof over all paths can
+        // supply edges for an indirect jump. Lowering still consumes its
+        // original budget and checks the live target before entering any case.
         if i.mnemonic() == M::Cmp
             && cx.profile.analysis.jump_tables
             && let Some(image) = cx.image
@@ -585,6 +585,14 @@ fn loop_order(code: &BTreeMap<u32, Instruction>, start: u32, cx: &Context<'_>) -
             && cases.insert(table.jump.ip32(), table.cases).is_some()
         {
             return None;
+        }
+        if i.is_jmp_near_indirect()
+            && cx.profile.analysis.jump_tables
+            && !cases.contains_key(&pc)
+            && let Some(image) = cx.image
+            && let Some(targets) = bounds::proven(image, cx.entry, i, &mut table_fuel)
+        {
+            cases.insert(pc, targets);
         }
         work.push((pc, in_case, true));
         let mut edge = |child, private_arm| {

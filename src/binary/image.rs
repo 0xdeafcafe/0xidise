@@ -5,6 +5,8 @@
 //! https://man7.org/linux/man-pages/man5/elf.5.html
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Excluded, Included};
+use std::sync::OnceLock;
 
 struct ImportDirectory {
     base: u32,
@@ -20,6 +22,8 @@ pub(super) struct Image<'a> {
     pub spans: Vec<Span>,
     pub seeds: BTreeSet<u32>,
     import_directory: Option<ImportDirectory>,
+    /// Targets of the direct calls that discovery decoded. Empty before that.
+    called: OnceLock<BTreeSet<u32>>,
 }
 
 pub(super) struct Section<'a> {
@@ -111,6 +115,7 @@ impl<'a> Image<'a> {
             spans,
             seeds: BTreeSet::new(),
             import_directory: None,
+            called: OnceLock::new(),
         })
     }
 
@@ -136,6 +141,30 @@ impl<'a> Image<'a> {
             .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
             .filter(|word| wanted.contains(word))
             .collect()
+    }
+
+    /// Remember call targets as function starts. The first walk of an image
+    /// decides.
+    pub(super) fn record_calls(&self, targets: BTreeSet<u32>) {
+        let _ = self.called.set(targets);
+    }
+
+    /// Whether the image names this address or a direct call reaches it. A
+    /// pointer in data is not enough, since it can be a slot of a jump table.
+    pub(super) fn is_start(&self, addr: u32) -> bool {
+        self.seeds.contains(&addr) || self.called.get().is_some_and(|c| c.contains(&addr))
+    }
+
+    /// Whether another function starts after `entry`, up to and including `addr`.
+    pub(super) fn start_within(&self, entry: u32, addr: u32) -> bool {
+        let found = |set: &BTreeSet<u32>| {
+            addr > entry
+                && set
+                    .range((Excluded(entry), Included(addr)))
+                    .next()
+                    .is_some()
+        };
+        found(&self.seeds) || self.called.get().is_some_and(found)
     }
 
     pub(super) fn seed(&mut self, addr: u32) -> bool {
