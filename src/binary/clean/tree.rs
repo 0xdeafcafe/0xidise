@@ -390,6 +390,7 @@ pub(super) fn settle<'a>(
     group: &mut BTreeMap<u32, Owned>,
     symbols: &BTreeMap<String, u32>,
     homes: &BTreeMap<u32, (String, String)>,
+    declared: &BTreeSet<&str>,
 ) -> Placement<'a> {
     let calls: BTreeMap<u32, BTreeSet<u32>> = (group.iter())
         .map(|(&id, f)| (id, callees(&f.block, symbols)))
@@ -531,7 +532,43 @@ pub(super) fn settle<'a>(
         .chain(tree.views.iter().map(|v| v.name.as_str()))
         .chain(tree.types.values().map(|(name, _)| name.as_str()))
         .chain(places.values().map(|p| p.owner.as_str()))
+        .chain(declared.iter().copied())
         .collect();
+    let mut bundles: BTreeMap<u32, Vec<_>> = group
+        .iter()
+        .map(|(&id, f)| {
+            let bound = tree.bundles.iter().filter_map(|b| bind_bundle(f, b));
+            let bound = bound.map(|(b, fields)| {
+                let wide = b
+                    .fields
+                    .iter()
+                    .any(|(_, input)| f.wide_inputs.contains_key(input));
+                (b, fields, wide)
+            });
+            (id, bound.collect())
+        })
+        .collect();
+    // Keep the names that narrow layouts had before any words were joined.
+    for wide in [false, true] {
+        for bound in bundles.values_mut() {
+            for (b, fields, _) in bound.iter_mut().filter(|(_, _, joined)| *joined == wide) {
+                if declared.contains(b.name.as_str())
+                    || layouts.get(&b.name).is_some_and(|known| known != &*fields)
+                {
+                    b.name = (2..)
+                        .map(|n| format!("{}{n}", b.name))
+                        .find(|name| {
+                            !reserved.contains(name.as_str())
+                                && layouts.get(name).is_none_or(|known| known == &*fields)
+                        })
+                        .unwrap();
+                }
+                layouts
+                    .entry(b.name.clone())
+                    .or_insert_with(|| std::mem::take(fields));
+            }
+        }
+    }
     for (&id, f) in group.iter() {
         let place = places[&id].clone();
         let written = |name: &str| {
@@ -589,24 +626,11 @@ pub(super) fn settle<'a>(
                 }
             }
         }
-        let bundles: Vec<_> = tree
-            .bundles
-            .iter()
-            .filter_map(|b| bind_bundle(f, b))
-            .map(|(mut b, fields)| {
-                if layouts.get(&b.name).is_some_and(|known| *known != fields) {
-                    // A bundle can still take separate words in another function.
-                    b.name = (2..)
-                        .map(|n| format!("{}{n}", b.name))
-                        .find(|name| {
-                            !reserved.contains(name.as_str())
-                                && layouts.get(name).is_none_or(|known| *known == fields)
-                        })
-                        .unwrap();
-                }
-                layouts.entry(b.name.clone()).or_insert(fields);
-                b
-            })
+        let bundles: Vec<_> = bundles
+            .remove(&id)
+            .unwrap()
+            .into_iter()
+            .map(|(b, _, _)| b)
             .collect();
         for b in &bundles {
             for (field, input) in &b.fields {
@@ -679,11 +703,39 @@ fn bind_bundle(f: &Owned, bundle: &Bundle) -> Option<(Bundle, Vec<(String, Strin
                         .is_some_and(|words| words.contains(parameter))
                 })
             })?;
-        if f.wide_inputs.contains_key(name) && bound.fields.iter().any(|(_, input)| input == name) {
-            continue;
+        let mut field = field.clone();
+        if let Some(words) = f.wide_inputs.get(name) {
+            if bound.fields.iter().any(|(_, input)| input == name) {
+                continue;
+            }
+            let configured = |word: &str| {
+                bundle
+                    .fields
+                    .iter()
+                    .find(|(_, input)| input == word)
+                    .map(|(field, _)| field.as_str())
+            };
+            if let (Some(low), Some(high)) = (configured(&words[0]), configured(&words[1])) {
+                let stem = super::wide::stem(low, high)
+                    .filter(|stem| syn::parse_str::<syn::Ident>(stem).is_ok())
+                    .unwrap_or(name);
+                let taken = |field: &str| {
+                    bundle
+                        .fields
+                        .iter()
+                        .any(|(f, input)| f == field && !words.contains(input))
+                        || bound.fields.iter().any(|(f, _)| f == field)
+                };
+                field = stem.to_owned();
+                let mut n = 2;
+                while taken(&field) {
+                    field = format!("{stem}_{n}");
+                    n += 1;
+                }
+            }
         }
         bound.fields.push((field.clone(), name.clone()));
-        fields.push((field.clone(), ty.clone()));
+        fields.push((field, ty.clone()));
     }
     let replaced = f.wide_inputs.contains_key(&bundle.input)
         && bound.fields.iter().any(|(_, input)| *input == bundle.input);
@@ -1195,13 +1247,45 @@ mod tests {
             ]
             .into();
             let closed = Closed::default();
-            let placed = settle(&tree, &closed, &mut group, &symbols, &homes);
+            let placed = settle(
+                &tree,
+                &closed,
+                &mut group,
+                &symbols,
+                &homes,
+                &BTreeSet::new(),
+            );
             let body = |id| text(&group[&id].block).replace(' ', "");
             assert_eq!(body(1), "{use_it(serial.item,serial.tag);}");
-            assert_eq!(body(3), "{select(Filter{item:serial,tag});}");
+            assert_eq!(body(3), "{select(Filter2{item:serial,tag});}");
+            assert_eq!(
+                placed.signature(2, &group[&2], "pub fn mask()"),
+                "pub fn mask(serial: Filter)"
+            );
             let declarations = placed.declare();
-            assert!(declarations.contains("pub struct Filter {\npub item: u64,"));
-            assert!(declarations.contains("pub struct Filter2 {\npub item: u32,"));
+            assert!(declarations.contains("pub struct Filter {\npub item: u32,"));
+            assert!(declarations.contains("pub struct Filter2 {\npub item: u64,"));
+        }
+    }
+
+    #[test]
+    fn a_bundle_field_for_both_words_uses_their_shared_stem() {
+        let mut f = example("fn select(serial: u64) { use_it(serial); }", &[]);
+        f.wide_inputs
+            .insert("serial".into(), ["lo".into(), "hi".into()]);
+        let halves: [(String, String); 2] = [
+            ("ticket_low".into(), "lo".into()),
+            ("ticket_high".into(), "hi".into()),
+        ];
+        for fields in [halves.clone(), [halves[1].clone(), halves[0].clone()]] {
+            let bundle = Bundle {
+                name: "Filter".into(),
+                input: "selection".into(),
+                fields: fields.into(),
+            };
+            let (bound, fields) = bind_bundle(&f, &bundle).unwrap();
+            assert_eq!(bound.fields, [("ticket".to_owned(), "serial".to_owned())]);
+            assert_eq!(fields, [("ticket".to_owned(), "u64".to_owned())]);
         }
     }
 
@@ -1228,7 +1312,14 @@ mod tests {
             .map(|(id, name)| (id, ("draw".to_owned(), name.to_owned())))
             .into();
         let closed = Box::leak(Box::default());
-        let placement = settle(tree, &*closed, &mut group, &symbols, &homes);
+        let placement = settle(
+            tree,
+            &*closed,
+            &mut group,
+            &symbols,
+            &homes,
+            &BTreeSet::new(),
+        );
         (group, placement)
     }
 
@@ -1284,7 +1375,14 @@ mod tests {
             .map(|id| (id, ("m".to_owned(), format!("f{id}"))))
             .into();
         let closed = Closed::default();
-        let placement = settle(&tree, &closed, &mut group, &symbols, &homes);
+        let placement = settle(
+            &tree,
+            &closed,
+            &mut group,
+            &symbols,
+            &homes,
+            &BTreeSet::new(),
+        );
         let body = |id: u32| text(&group[&id].block).replace(' ', "");
         assert_eq!(body(1), "{h(levels.all|levels.more,k);}");
         assert!(body(2).contains("(levels,1,NO_DRAW_FLAGS)"), "{}", body(2));

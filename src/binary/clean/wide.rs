@@ -385,7 +385,7 @@ fn forwards(
         .collect()
 }
 
-fn stem<'a>(low: &'a str, high: &str) -> Option<&'a str> {
+pub(super) fn stem<'a>(low: &'a str, high: &str) -> Option<&'a str> {
     let low = low
         .strip_suffix("_low")
         .or_else(|| low.strip_suffix("_lo"))
