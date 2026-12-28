@@ -299,6 +299,7 @@ pub(super) fn group(
             adapter: None,
             idioms: used.remove(&id).unwrap_or_default(),
             placed: false,
+            owner: String::new(),
         });
     }
     if !binding.enums.is_empty() {
@@ -316,6 +317,7 @@ pub(super) fn group(
             f.source = whole.map(|(_, text)| text.clone()).unwrap_or_default();
             f.name = p.name.clone();
             f.signature = tree.rename(&f.signature);
+            f.owner = tree.rename(&p.owner);
             f.placed = true;
         }
         main = tree.rename(&main);

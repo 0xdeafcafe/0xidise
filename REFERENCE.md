@@ -94,6 +94,7 @@ An error from the rewrite matches only a division fault in the original. A case 
 | `--signatures FILE` | [Symbols](#c-signatures) for names, types and modules. If the optimiser moved the parameters and no single placement explains the code, only the name and result are used. |
 | `--owners DIR` | Experimental. Tables of the program's own objects: `owners.tsv`, `fields.tsv`, `globals.tsv` and `methods.tsv`. Lowers the wanted functions and what they call as one closed group: calls go straight to the function, a virtual call listed in `methods.tsv` needs only its object and arguments, and a value written through a pointer argument is returned instead. The words in memory become fields of the declared objects, so the exported functions take owners as references and hold no address. Optional tables say more: `params.tsv` (`entry`, `input`, `type`) types an input, `names.tsv` (`entry`, `input`, `name`) names one, and `variants.tsv` (`union`, `variant`) lists the payloads of a tag. The types go to `src/owners.rs`. A function that indexes an array or reads a tag payload returns `Result<_, Outside>`: the error means that the index or the kind of tag leads outside the objects, where the original would read other memory. Owners that several functions share go in one context struct. A word that several kinds of payload have in one place is read by kind, padding included. A word that finds an element of a list gets a type of its own, such as `TagIndex`, and so does the address of a function, as `Callback` with a constant for each name in `--names`. A byte that is only tested becomes a `bool`. Float arithmetic whose result is stored, returned or read as bits is done in `SseFloat`, which gives the NaN that SSE does; a result that is only compared stays an `f32`. An access that no table explains refuses the function. `replay/` is a crate that runs each typed function against its lifted form on made-up objects. It compares the result, every byte and the virtual calls, and prints the cases compared, the blocks reached, the cases for each kind of payload, and the cases left out: where the original left the objects, and where the typed function returned an error. An error over a tag counts as a difference if the original used only proper fields. It does not run the original machine code. |
 | `--names FILE` | Tab-separated address and name for the rest. |
+| `--crates yes` | With `--owners`, write a [workspace of small crates](#one-crate-for-each-part-of-the-program) instead of one crate. |
 
 Without a symbol, a parameter is a register or stack word that the code reads, and the result is what some caller reads back. `binds` holds an adapter for each of those, for `oxidise replay --bind`. Known 64-bit helpers such as `_allmul` get their documented types. `refused.tsv` gives the reason for everything left out.
 
@@ -105,6 +106,33 @@ Check each function against the original. `--root` compiles the whole crate, so 
 oxidise clean default.xbe --entries wanted.txt --signatures symbols.tsv --out clean
 oxidise replay default.xbe 0013e3a0 clean/src/integer_math/floor_log2.rs --root clean/src --signatures symbols.tsv
 ```
+
+#### One crate for each part of the program
+
+With `--crates yes`, the `crate` column of `owners.tsv` [decides the crate of each type](src/binary/clean/crates.rs). Without the switch the column has no effect here.
+
+```text
+clean/
+├── Cargo.toml               the workspace
+├── crates/
+│   ├── farm-tools/          Cargo.toml and src, with a module for each source module
+│   ├── shared/              what uses no type of the table
+│   └── unplaced/            types without a crate, and what fits no single crate
+├── merged.tsv               crates that became part of another
+├── index.tsv                function → crates/<crate>/src/<module>.rs
+└── replay/                  depends on every crate
+```
+
+| Item | Crate |
+| --- | --- |
+| Type with a row in `owners.tsv`, and all its methods | The one in its row. An empty cell means `unplaced`. |
+| Anything else that leads to no type of the table, such as `Outside` | `shared` |
+| Anything else that leads to types of one crate | That crate |
+| Anything else that leads to several, such as a view or a free function | The one of them that depends on all the others already, or `unplaced` |
+
+A crate depends on those whose items it names. Every item, field and method is `pub`, since another crate may need it. Crates that need each other, directly or around a longer cycle, become one: the crate with the most types, functions and methods. `merged.tsv` has a row for each of the others, with the columns `crate`, `into`, `items`, `uses` and `used_by`. The last two name one use in each direction, which is where to start if the two should be apart.
+
+The name of a crate is in lower case with hyphens. One that Rust or this layout uses already, such as `core` or `shared`, gets `-crate` at the end. The replay still runs its own copies of the functions, with counters in them. Its dependencies, named `clean-<crate>`, only make sure that the crates compile. Modules in `aliases.tsv` have no crate in front.
 
 ### Running a static Linux executable
 

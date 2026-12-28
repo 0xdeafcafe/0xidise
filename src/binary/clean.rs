@@ -5,6 +5,7 @@ mod absent;
 pub mod bind;
 pub mod closed;
 mod context;
+pub mod crates;
 mod declared;
 mod emit;
 mod fixed;
@@ -61,6 +62,8 @@ pub struct Clean {
     pub idioms: Vec<&'static str>,
     /// It is a method in a file that [Export::extra] has whole.
     pub placed: bool,
+    /// The type it is a method of, if any.
+    pub owner: String,
 }
 
 /// What the guest's own objects are, so accesses to them become fields.
@@ -1415,6 +1418,7 @@ fn run(
                     adapter: (!symbol).then(|| surface::adapter(name, &faces[&id])),
                     idioms,
                     placed: false,
+                    owner: String::new(),
                 });
             }
             Err(why) => {

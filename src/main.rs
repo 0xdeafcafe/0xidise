@@ -987,7 +987,7 @@ fn format(source: &str) -> Result<String, String> {
 
 fn clean() -> Result<(), String> {
     use std::collections::{BTreeMap, BTreeSet};
-    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR] [--profile FILE] [--survey yes [--library FILE] [--domains FILE]] | oxidise clean IMAGE --passes EXPORT --out DIR [--profile FILE]";
+    let usage = "Usage: oxidise clean IMAGE --out DIR [--entries FILE] [--signatures FILE] [--names FILE] [--owners DIR [--crates yes]] [--profile FILE] [--survey yes [--library FILE] [--domains FILE]] | oxidise clean IMAGE --passes EXPORT --out DIR [--profile FILE]";
     let mut args = std::env::args().skip(2);
     let image = args.next().filter(|a| !a.starts_with("--")).ok_or(usage)?;
     let mut flags = BTreeMap::new();
@@ -999,6 +999,7 @@ fn clean() -> Result<(), String> {
             "--names",
             "--owners",
             "--profile",
+            "--crates",
             "--survey",
             "--library",
             "--domains",
@@ -1050,6 +1051,10 @@ fn clean() -> Result<(), String> {
         .get("--owners")
         .map(|dir| oxidise::binary::clean::Binding::load(Path::new(dir)))
         .transpose()?;
+    let crates = flags.contains_key("--crates");
+    if crates && binding.is_none() {
+        return Err("--crates needs --owners".into());
+    }
     if flags.contains_key("--survey") {
         let binding = binding.ok_or("--survey needs --owners")?;
         let library: BTreeSet<u32> = (text("--library")?.iter())
@@ -1081,7 +1086,7 @@ fn clean() -> Result<(), String> {
         }
         return Ok(());
     }
-    let export = oxidise::binary::clean::clean(
+    let mut export = oxidise::binary::clean::clean(
         &bytes,
         &entries,
         &profile,
@@ -1089,6 +1094,11 @@ fn clean() -> Result<(), String> {
         &names,
         binding.as_ref(),
     )?;
+    if let Some(binding) = binding.as_ref().filter(|_| crates) {
+        oxidise::binary::clean::crates::split(&mut export, binding)?;
+    }
+    // The path of a function in a workspace has its crate already.
+    let base = if crates { "" } else { "src/" };
     let out = Path::new(flags.get("--out").ok_or(usage)?);
     let write = |path: &Path, text: &str| {
         let dir = path.parent().unwrap();
@@ -1100,7 +1110,7 @@ fn clean() -> Result<(), String> {
     let mut index = String::from("entry\tname\tsignature\tfile\n");
     for f in &export.functions {
         index.push_str(&format!(
-            "{:08x}\t{}\t{}\tsrc/{}\n",
+            "{:08x}\t{}\t{}\t{base}{}\n",
             f.entry, f.name, f.signature, f.file
         ));
         if f.placed {
@@ -1138,7 +1148,9 @@ fn clean() -> Result<(), String> {
         write(&out.join(format!("src/{module}/mod.rs")), &list)?;
         lib.push_str(&format!("pub mod {module};\n"));
     }
-    write(&out.join("src/lib.rs"), &lib)?;
+    if !crates {
+        write(&out.join("src/lib.rs"), &lib)?;
+    }
     for (module, mut names) in modules {
         names.sort_unstable();
         let uses: String = names
@@ -1154,10 +1166,12 @@ fn clean() -> Result<(), String> {
             &format!("{text}\n{uses}"),
         )?;
     }
-    write(
-        &out.join("Cargo.toml"),
-        "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
-    )?;
+    if !crates {
+        write(
+            &out.join("Cargo.toml"),
+            "[package]\nname = \"clean\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+        )?;
+    }
     write(&out.join("index.tsv"), &index)?;
     let refused = export.refused.iter();
     let refused = refused.map(|(id, why)| format!("{id:08x}\t{why}\n"));
@@ -1184,7 +1198,7 @@ fn clean() -> Result<(), String> {
     let sources = export
         .functions
         .iter()
-        .map(|f| out.join("src").join(&f.file))
+        .map(|f| out.join(base).join(&f.file))
         .chain(extra.map(|p| out.join(p)))
         .collect::<BTreeSet<_>>();
     if sources.is_empty() {
