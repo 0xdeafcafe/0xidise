@@ -249,7 +249,7 @@ impl<K: Ord + Clone, V> Changes<K, V> {
     /// Whether it read what changed before it: before walk `shown` for what
     /// it was shown, and before walk `learnt` for what it learnt.
     fn stale(&self, since: &Since<K>, shown: usize, learnt: usize) -> bool {
-        if since.first.is_none_or(|n| n >= shown.min(learnt)) {
+        if since.first.is_none_or(|n| n >= shown.max(learnt)) {
             return false;
         }
         self.read.iter().any(|k| since.before(k, learnt))
