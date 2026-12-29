@@ -9,8 +9,9 @@
 //! is walked again on top of the others. The result is the same as walking
 //! every function after the one before.
 use super::{Answer, Known, Link, links};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Bound, RangeBounds};
 
 /// A map that reads through to a base and keeps its own changes.
 pub(in crate::binary::clean) struct Map<'a, K, V> {
@@ -132,27 +133,140 @@ impl<'a, K: Ord + Clone> Set<'a, K> {
     }
 }
 
-/// The changes of one map or set, and the keys it read.
+/// What a walk read of what it was shown, from one map or set.
+struct Looks<K> {
+    keys: RefCell<BTreeSet<K>>,
+    ranges: RefCell<Vec<(Bound<K>, Bound<K>)>>,
+    whole: Cell<bool>,
+}
+
+impl<K> Default for Looks<K> {
+    fn default() -> Self {
+        Self {
+            keys: RefCell::default(),
+            ranges: RefCell::default(),
+            whole: Cell::new(false),
+        }
+    }
+}
+
+/// A map of what a walk was shown, which notes what it reads.
+pub(in crate::binary::clean) struct ShownMap<'a, K, V> {
+    base: &'a BTreeMap<K, V>,
+    looks: Looks<K>,
+}
+
+impl<'a, K: Ord + Clone, V> ShownMap<'a, K, V> {
+    pub fn get(&self, key: &K) -> Option<&'a V> {
+        self.looks.keys.borrow_mut().insert(key.clone());
+        self.base.get(key)
+    }
+
+    pub fn range(&self, range: impl RangeBounds<K>) -> std::collections::btree_map::Range<'a, K, V> {
+        let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
+        self.looks.ranges.borrow_mut().push(bounds.clone());
+        self.base.range(bounds)
+    }
+}
+
+/// A set of what a walk was shown, which notes what it reads.
+pub(in crate::binary::clean) struct ShownSet<'a, K> {
+    base: &'a BTreeSet<K>,
+    looks: Looks<K>,
+}
+
+impl<'a, K: Ord + Clone> ShownSet<'a, K> {
+    pub fn contains(&self, key: &K) -> bool {
+        self.looks.keys.borrow_mut().insert(key.clone());
+        self.base.contains(key)
+    }
+
+    /// All of it.
+    pub fn all(&self) -> &'a BTreeSet<K> {
+        self.looks.whole.set(true);
+        self.base
+    }
+
+    pub fn iter(&self) -> std::collections::btree_set::Iter<'a, K> {
+        self.all().iter()
+    }
+}
+
+/// When each key of one map or set first changed among the walks that ran
+/// beside each other, by their place in the round.
+struct Since<K> {
+    at: BTreeMap<K, usize>,
+    first: Option<usize>,
+}
+
+impl<K> Default for Since<K> {
+    fn default() -> Self {
+        Self {
+            at: BTreeMap::new(),
+            first: None,
+        }
+    }
+}
+
+impl<K: Ord + Clone> Since<K> {
+    fn note(&mut self, key: &K, n: usize) {
+        if !self.at.contains_key(key) {
+            self.at.insert(key.clone(), n);
+        }
+        self.first.get_or_insert(n);
+    }
+
+    /// Whether a key changed before walk `limit`.
+    fn before(&self, key: &K, limit: usize) -> bool {
+        self.at.get(key).is_some_and(|&n| n < limit)
+    }
+}
+
+/// The changes of one map or set, the keys it read of what it learnt, and
+/// what it read of what it was shown.
 struct Changes<K, V> {
     local: BTreeMap<K, V>,
     read: BTreeSet<K>,
+    keys: BTreeSet<K>,
+    ranges: Vec<(Bound<K>, Bound<K>)>,
+    whole: bool,
 }
 
-impl<K: Ord, V> Changes<K, V> {
-    /// Whether it read a key that has changed since its base.
-    fn stale(&self, changed: &BTreeSet<K>) -> bool {
-        let (small, big) = match self.read.len() < changed.len() {
-            true => (&self.read, changed),
-            false => (changed, &self.read),
-        };
-        small.iter().any(|k| big.contains(k))
+impl<K: Ord + Clone, V> Changes<K, V> {
+    fn new(local: BTreeMap<K, V>, read: RefCell<BTreeSet<K>>, looks: &Looks<K>) -> Self {
+        Self {
+            local,
+            read: read.into_inner(),
+            keys: looks.keys.take(),
+            ranges: looks.ranges.take(),
+            whole: looks.whole.get(),
+        }
+    }
+
+    /// Whether it read what changed before it: before walk `shown` for what
+    /// it was shown, and before walk `learnt` for what it learnt.
+    fn stale(&self, since: &Since<K>, shown: usize, learnt: usize) -> bool {
+        if since.first.is_none_or(|n| n >= shown.min(learnt)) {
+            return false;
+        }
+        self.read.iter().any(|k| since.before(k, learnt))
+            || self.keys.iter().any(|k| since.before(k, shown))
+            || (self.ranges.iter())
+                .any(|r| since.at.range(r.clone()).any(|(_, &n)| n < shown))
+            || self.whole && since.first.is_some_and(|n| n < shown)
+    }
+
+    fn mark(&self, since: &mut Since<K>, n: usize) {
+        for k in self.local.keys() {
+            since.note(k, n);
+        }
     }
 }
 
 impl<K: Ord + Clone, V> Changes<K, Option<V>> {
-    fn apply_map(self, to: &mut BTreeMap<K, V>, changed: &mut BTreeSet<K>) {
+    fn apply_map(self, to: &mut BTreeMap<K, V>, since: &mut Since<K>, n: usize) {
         for (k, v) in self.local {
-            changed.insert(k.clone());
+            since.note(&k, n);
             match v {
                 Some(v) => _ = to.insert(k, v),
                 None => _ = to.remove(&k),
@@ -162,9 +276,9 @@ impl<K: Ord + Clone, V> Changes<K, Option<V>> {
 }
 
 impl<K: Ord + Clone> Changes<K, bool> {
-    fn apply_set(self, to: &mut BTreeSet<K>, changed: &mut BTreeSet<K>) {
+    fn apply_set(self, to: &mut BTreeSet<K>, since: &mut Since<K>, n: usize) {
         for (k, there) in self.local {
-            changed.insert(k.clone());
+            since.note(&k, n);
             match there {
                 true => _ = to.insert(k),
                 false => _ = to.remove(&k),
@@ -185,17 +299,25 @@ macro_rules! fields {
             $(pub $s: Set<'a, $sk>,)*
         }
 
+        /// What a walk was shown of [Known], noting what it reads.
+        pub(in crate::binary::clean) struct View<'a> {
+            $(pub $m: ShownMap<'a, $mk, $mv>,)*
+            $(pub $s: ShownSet<'a, $sk>,)*
+            pub sure: &'a std::sync::Arc<BTreeSet<Key>>,
+        }
+
         /// What a walk changed in [Known], and what it read there.
         pub(in crate::binary::clean) struct Delta {
             $($m: Changes<$mk, Option<$mv>>,)*
             $($s: Changes<$sk, bool>,)*
         }
 
-        /// The keys of [Known] that applied walks have changed.
+        /// When the keys of [Known] changed among walks that ran beside each
+        /// other.
         #[derive(Default)]
         pub(in crate::binary::clean) struct Changed {
-            $($m: BTreeSet<$mk>,)*
-            $($s: BTreeSet<$sk>,)*
+            $($m: Since<$mk>,)*
+            $($s: Since<$sk>,)*
         }
 
         impl<'a> Next<'a> {
@@ -205,30 +327,44 @@ macro_rules! fields {
                     $($s: Set::over(&base.$s),)*
                 }
             }
+        }
 
-            pub fn finish(self) -> Delta {
-                Delta {
-                    $($m: Changes { local: self.$m.local, read: self.$m.read.into_inner() },)*
-                    $($s: Changes { local: self.$s.local, read: self.$s.read.into_inner() },)*
+        impl<'a> View<'a> {
+            pub fn of(base: &'a Known) -> Self {
+                Self {
+                    $($m: ShownMap { base: &base.$m, looks: Looks::default() },)*
+                    $($s: ShownSet { base: &base.$s, looks: Looks::default() },)*
+                    sure: &base.sure,
                 }
             }
         }
 
         impl Delta {
-            /// Whether it read something that has changed since its base.
-            pub fn stale(&self, changed: &Changed) -> bool {
-                false $(|| self.$m.stale(&changed.$m))* $(|| self.$s.stale(&changed.$s))*
+            pub fn new(next: Next<'_>, view: &View<'_>) -> Self {
+                Delta {
+                    $($m: Changes::new(next.$m.local, next.$m.read, &view.$m.looks),)*
+                    $($s: Changes::new(next.$s.local, next.$s.read, &view.$s.looks),)*
+                }
             }
 
-            /// Note what it changes, without changing anything.
-            pub fn mark(&self, changed: &mut Changed) {
-                $(changed.$m.extend(self.$m.local.keys().cloned());)*
-                $(changed.$s.extend(self.$s.local.keys().cloned());)*
+            /// Whether it read what changed before it: before walk `shown`
+            /// for what it was shown, and before walk `learnt` for what it
+            /// learnt.
+            pub fn stale(&self, changed: &Changed, shown: usize, learnt: usize) -> bool {
+                false
+                    $(|| self.$m.stale(&changed.$m, shown, learnt))*
+                    $(|| self.$s.stale(&changed.$s, shown, learnt))*
             }
 
-            pub fn apply(self, to: &mut Known, changed: &mut Changed) {
-                $(self.$m.apply_map(&mut to.$m, &mut changed.$m);)*
-                $(self.$s.apply_set(&mut to.$s, &mut changed.$s);)*
+            /// Note what it changes as walk `n`, without changing anything.
+            pub fn mark(&self, changed: &mut Changed, n: usize) {
+                $(self.$m.mark(&mut changed.$m, n);)*
+                $(self.$s.mark(&mut changed.$s, n);)*
+            }
+
+            pub fn apply(self, to: &mut Known, changed: &mut Changed, n: usize) {
+                $(self.$m.apply_map(&mut to.$m, &mut changed.$m, n);)*
+                $(self.$s.apply_set(&mut to.$s, &mut changed.$s, n);)*
             }
         }
     };
@@ -260,5 +396,14 @@ fields! {
         guessed: Key,
         based: Key,
         addressed: Key,
+    }
+}
+
+impl View<'_> {
+    /// What an input leads to that is a handle: one that no caller gives an
+    /// object.
+    pub fn hands(&self, key: &Key) -> Option<&String> {
+        let object = self.addressed.contains(key) || self.raised.contains(key);
+        self.handed.get(key).filter(|_| !object)
     }
 }

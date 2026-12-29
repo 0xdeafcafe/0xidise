@@ -30,7 +30,7 @@ pub(super) use links::{Link, contains, given, inner, parameter};
 
 pub(super) struct Tables<'a> {
     pub owners: &'a Table,
-    pub globals: &'a [Global],
+    pub globals: Globals<'a>,
     pub methods: &'a Declared,
     pub opaque_external_args: &'a BTreeMap<u32, BTreeSet<usize>>,
     /// Pointer inputs that no caller in the group gives a type.
@@ -86,6 +86,74 @@ pub(super) struct Tables<'a> {
 }
 
 pub(super) use super::virtuals::{INTERFACE, METHODS, interface};
+
+/// The globals, with what finds one fast.
+pub(super) struct Globals<'a> {
+    all: &'a [Global],
+    index: std::sync::OnceLock<GlobalIndex>,
+}
+
+struct GlobalIndex {
+    /// The first global of each owner, by its name in snake case.
+    roots: BTreeMap<String, usize>,
+    /// Start, end and place of each global with bytes, by start, unless two
+    /// overlap.
+    spans: Option<Vec<(u64, u64, usize)>>,
+}
+
+impl std::ops::Deref for Globals<'_> {
+    type Target = [Global];
+    fn deref(&self) -> &[Global] {
+        self.all
+    }
+}
+
+impl<'a> Globals<'a> {
+    pub fn new(all: &'a [Global]) -> Self {
+        Self {
+            all,
+            index: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn index(&self) -> &GlobalIndex {
+        self.index.get_or_init(|| {
+            let mut roots = BTreeMap::new();
+            for (n, g) in self.all.iter().enumerate() {
+                roots.entry(snake(&g.owner)).or_insert(n);
+            }
+            let spans = self.all.iter().enumerate().filter(|(_, g)| g.bytes > 0);
+            let span = |(n, g): (usize, &Global)| {
+                let start = u64::from(g.address);
+                (start, start + u64::from(g.bytes), n)
+            };
+            let mut spans: Vec<_> = spans.map(span).collect();
+            spans.sort();
+            let apart = spans.windows(2).all(|w| w[0].1 <= w[1].0);
+            GlobalIndex {
+                roots,
+                spans: apart.then_some(spans),
+            }
+        })
+    }
+
+    /// The first global of the owner called `root` in snake case.
+    pub fn of_root(&self, root: &str) -> Option<&'a Global> {
+        self.index().roots.get(root).map(|&n| &self.all[n])
+    }
+
+    /// The first global that holds an address.
+    pub fn at(&self, address: u32) -> Option<&'a Global> {
+        let holds = |g: &&Global| address.checked_sub(g.address).is_some_and(|n| n < g.bytes);
+        let Some(spans) = &self.index().spans else {
+            return self.all.iter().find(holds);
+        };
+        let at = u64::from(address);
+        let n = spans.partition_point(|s| s.0 <= at).checked_sub(1)?;
+        let (_, end, n) = spans[n];
+        (at < end).then(|| &self.all[n])
+    }
+}
 
 /// `constant + Σ factor * term`, modulo 2^32.
 #[derive(Clone, Default)]
@@ -281,14 +349,6 @@ pub(super) struct Known {
     pub stubbed: BTreeMap<u32, String>,
 }
 
-impl Known {
-    /// What an input leads to that is a handle.
-    fn hands(&self, key: &(u32, String)) -> Option<&String> {
-        let object = self.addressed.contains(key) || self.raised.contains(key);
-        self.handed.get(key).filter(|_| !object)
-    }
-}
-
 pub(super) struct Bound {
     pub block: Block,
     /// The variables for its locals, which go in front of that.
@@ -411,7 +471,7 @@ pub(super) struct Walk<'a> {
     pub symbols: &'a BTreeMap<String, u32>,
     /// Names of each function's inputs as emitted, in order.
     pub signatures: &'a BTreeMap<u32, Vec<String>>,
-    pub known: &'a Known,
+    pub known: &'a next::View<'a>,
     pub next: next::Next<'a>,
     pub id: u32,
     vars: BTreeMap<String, Var>,
@@ -558,7 +618,7 @@ impl<'a> Walk<'a> {
         tables: &'a Tables<'a>,
         symbols: &'a BTreeMap<String, u32>,
         signatures: &'a BTreeMap<u32, Vec<String>>,
-        known: &'a Known,
+        known: &'a next::View<'a>,
         next: next::Next<'a>,
         pairs: &'a BTreeSet<u32>,
         id: u32,
@@ -1037,7 +1097,7 @@ impl<'a> Walk<'a> {
             return;
         }
         self.take(root);
-        let owned = self.tables.globals.iter().any(|g| snake(&g.owner) == root);
+        let owned = self.tables.globals.of_root(root).is_some();
         if owned {
             let roots = self.next.roots.get_mut(&self.id).unwrap();
             *roots.entry(root.to_owned()).or_default() |= write;
@@ -1184,12 +1244,7 @@ impl<'a> Walk<'a> {
                     let pointer = Self::local_pointer(kept);
                     return Ok(Some((pointer, inside, rest(None))));
                 }
-                let at = |g: &&Global| {
-                    sum.constant
-                        .checked_sub(g.address)
-                        .is_some_and(|n| n < g.bytes)
-                };
-                let Some(g) = self.tables.globals.iter().find(at) else {
+                let Some(g) = self.tables.globals.at(sum.constant) else {
                     // Every other base is an address for certain.
                     let handle = self.handle_in(sum);
                     return Ok(handle.map(|(i, p)| (p, sum.constant, rest(Some(i)))));
@@ -1492,11 +1547,7 @@ impl<'a> Walk<'a> {
         sum.terms.iter().any(base)
             || sum.terms.iter().any(|(scale, _, e)| *scale == 1 && self.frame_base(e).is_some())
             || self.local(sum.constant).is_some()
-            || self.tables.globals.iter().any(|g| {
-                sum.constant
-                    .checked_sub(g.address)
-                    .is_some_and(|n| n < g.bytes)
-            })
+            || self.tables.globals.at(sum.constant).is_some()
     }
 
     /// The object that is a struct with virtual methods at exactly this
@@ -2664,10 +2715,9 @@ impl<'a> Walk<'a> {
         if void {
             self.leftover = true;
         } else if self.address(&sum) {
-            let globals = self.tables.globals;
+            let globals = &self.tables.globals;
             match self.pointer(sum) {
-                Ok(p)
-                    if p.root == LENT || globals.iter().any(|g| snake(&g.owner) == p.root) =>
+                Ok(p) if p.root == LENT || globals.of_root(&p.root).is_some() =>
                 {
                     pointer = Some(p);
                 }
@@ -2695,11 +2745,7 @@ impl<'a> Walk<'a> {
                         syn::Member::Named(n) => n.to_string(),
                         syn::Member::Unnamed(_) => String::new(),
                     };
-                    let owner = self
-                        .tables
-                        .globals
-                        .iter()
-                        .find(|g| snake(&g.owner) == p.root);
+                    let owner = self.tables.globals.of_root(&p.root);
                     let owner = owner.map(|g| g.owner.clone()).unwrap_or_default();
                     Seen::Index(owner, field, ty.clone())
                 }
@@ -3375,38 +3421,68 @@ pub(super) fn bind(
     let walk = |seen: &Known, base: &Known, &Shared((id, f)): &Shared<(u32, &syn::ItemFn)>| {
         walk_one(tables, symbols, &signatures, &pairs, seen, base, id, f)
     };
+    // How many are walked beside each other before what they learnt is
+    // applied, in whole steps. It grows while few have to be walked again,
+    // and shrinks when many do.
+    let mut wide = threads * 4;
     loop {
         round += 1;
         let mut out = BTreeMap::new();
         let mut learnt = known.clone();
-        for chunk in list.chunks(step) {
-            // Those in one step all see what was learnt before it, so they can
-            // be walked beside each other and then applied in order.
-            let walked = match chunk {
+        let mut at = 0;
+        while at < list.len() {
+            let end = list.len().min(at + wide.div_ceil(step) * step);
+            let window = &list[at..end];
+            let walked = match window {
                 [one] => vec![Shared(walk(&learnt, &learnt, one))],
-                _ => parallel(chunk, threads, |item| Shared(walk(&learnt, &learnt, item))),
+                _ => parallel(window, threads, |item| Shared(walk(&learnt, &learnt, item))),
             };
-            let mut probe = next::Changed::default();
-            let stale = walked.iter().any(|w| {
-                let stale = w.0.delta.stale(&probe);
-                w.0.delta.mark(&mut probe);
-                stale
-            });
-            // What they saw, for any that must be walked again.
-            let seen = stale.then(|| learnt.clone());
+            let mut walked = walked.into_iter();
+            // When each key changed, by the place of the walk in the round.
             let mut changed = next::Changed::default();
-            for (item, Shared(w)) in chunk.iter().zip(walked) {
-                let w = match w.delta.stale(&changed) {
-                    true => walk(seen.as_ref().expect("seen kept"), &learnt, item),
-                    false => w,
-                };
-                let id = item.0.0;
-                if let Some((errors, memory)) = &w.blockers {
-                    record_blockers(id, errors, *memory);
+            let mut again = 0;
+            for (c, chunk) in window.chunks(step).enumerate() {
+                let start = at + c * step;
+                // A walk saw what was learnt before its step, and learnt on
+                // from what was learnt before itself.
+                let mine: Vec<_> = walked.by_ref().take(chunk.len()).map(|w| w.0).collect();
+                let mut probe = next::Changed::default();
+                let stale = mine.iter().enumerate().any(|(k, w)| {
+                    let n = start + k;
+                    let stale =
+                        w.delta.stale(&changed, start, n) || w.delta.stale(&probe, start, n);
+                    w.delta.mark(&mut probe, n);
+                    stale
+                });
+                // What the step saw, for any that has to be walked again.
+                let seen = (stale && chunk.len() > 1).then(|| learnt.clone());
+                for (k, (item, w)) in chunk.iter().zip(mine).enumerate() {
+                    let n = start + k;
+                    let w = match w.delta.stale(&changed, start, n) {
+                        true => {
+                            again += 1;
+                            let shown = match k {
+                                0 => &learnt,
+                                _ => seen.as_ref().expect("what the step saw"),
+                            };
+                            walk(shown, &learnt, item)
+                        }
+                        false => w,
+                    };
+                    let id = item.0.0;
+                    if let Some((errors, memory)) = &w.blockers {
+                        record_blockers(id, errors, *memory);
+                    }
+                    w.delta.apply(&mut learnt, &mut changed, n);
+                    out.insert(id, w.result);
                 }
-                w.delta.apply(&mut learnt, &mut changed);
-                out.insert(id, w.result);
             }
+            if again * 20 < window.len() {
+                wide = (wide * 2).min(4096);
+            } else if again * 5 > window.len() {
+                wide = (wide / 2).max(threads);
+            }
+            at = end;
         }
         if learnt == known || round == 32 {
             return (known, out);
@@ -3470,11 +3546,12 @@ fn walk_one(
     f: &syn::ItemFn,
 ) -> Walked {
     let forced = tables.forced.contains(&id);
+    let view = next::View::of(seen);
     let mut walk = Walk::new(
         tables,
         symbols,
         signatures,
-        seen,
+        &view,
         next::Next::over(base),
         pairs,
         id,
@@ -3496,7 +3573,7 @@ fn walk_one(
             let mut next = std::mem::replace(&mut walk.next, next::Next::over(base));
             next.roots.insert(id, BTreeMap::new());
             next.stubbed.insert(id, why);
-            walk = Walk::new(tables, symbols, signatures, seen, next, pairs, id);
+            walk = Walk::new(tables, symbols, signatures, &view, next, pairs, id);
             walk.several = pairs.contains(&id);
             walk.stub = true;
             Ok(walk.run(&f.block))
@@ -3509,9 +3586,11 @@ fn walk_one(
         b.block.stmts.splice(0..0, std::mem::take(&mut b.locals));
         b
     });
+    let next = std::mem::replace(&mut walk.next, next::Next::over(base));
+    drop(walk);
     Walked {
         result,
-        delta: walk.next.finish(),
+        delta: next::Delta::new(next, &view),
         blockers,
     }
 }
@@ -3604,7 +3683,7 @@ pub(super) fn group(
         };
         let mut inputs = Vec::new();
         for (root, mutable) in &known.roots[&id] {
-            let owner = tables.globals.iter().find(|g| snake(&g.owner) == *root);
+            let owner = tables.globals.of_root(root);
             let owner = &owner.unwrap().owner;
             let by = if *mutable { "&mut " } else { "&" };
             inputs.push((root.clone(), format!("{by}{owner}")));

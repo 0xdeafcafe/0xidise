@@ -152,7 +152,7 @@ pub(super) fn tables<'a>(
         argument_names: known.argument_names,
         closed,
         owners: &binding.owners,
-        globals: &binding.globals,
+        globals: own::Globals::new(&binding.globals),
         methods: &binding.methods,
         opaque_external_args: &binding.opaque_external_args,
         inputs: &binding.inputs,
