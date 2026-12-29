@@ -17,6 +17,12 @@ const SHORT: usize = 6;
 
 /// Format the written sources, given their paths relative to the export.
 pub fn format_sources(root: &Path, sources: BTreeSet<PathBuf>) -> Result<(), String> {
+    // Formatting is only for reading, so runs do not format. The output is
+    // formatted once, when it is fully moved over or lifting has made big
+    // progress (owner, 29 Dec): OXIDISE_FORMAT=yes for that final run.
+    if !std::env::var("OXIDISE_FORMAT").is_ok_and(|v| v == "yes") {
+        return Ok(());
+    }
     let mut crates = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
     for path in sources {
         let krate = if let Ok(path) = path.strip_prefix("crates")
