@@ -1059,6 +1059,7 @@ fn bound(name: &str, image: &[u8], entries: &[u32], files: &[(&str, &str)]) -> E
             "table\trows\tcolumns\tname\targuments\tconvention\tresult\n",
         ),
         ("variants.tsv", "union\tvariant\n"),
+        ("door-returns.tsv", "entry\tresult\tsource\n"),
     ];
     let dir = std::env::temp_dir().join(format!("oxidise-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1442,23 +1443,35 @@ fn overwritten_registers_are_left_out_of_clean_and_replay() {
 }
 
 #[test]
-fn a_reader_elsewhere_in_the_image_is_named() {
-    for (name, read, why) in [
+fn a_register_that_a_caller_reads_comes_back_beside_the_result() {
+    for (name, read, result) in [
         (
-            "ecx",
-            &[0x01, 0xc8][..], // add eax,ecx
-            "also returns ecx, read by 00001000",
+            "edx",
+            &[0x01, 0xd0][..], // add eax,edx
+            "-> (u32, u32)",
         ),
         (
-            "ecx-edx",
-            &[0x01, 0xc8, 0x01, 0xd0], // add eax,ecx; add eax,edx
-            "also returns ecx, edx, read by 00001000",
+            "edx-ebp",
+            &[0x01, 0xd0, 0x01, 0xe8], // add eax,edx; add eax,ebp
+            "-> (u32, u32, u32)",
         ),
     ] {
         let caller = [CALL_SCRATCH, read, CLEAR_SCRATCH, &[0xc3]].concat();
         let image = image(&[(0, &caller), (0x20, SCRATCH)]);
-        let export = bound(name, &image, &[0x1020], &[]);
-        assert_eq!(export.refused[&0x1020], why);
+        // The caller is an entry: its own registers are left to its word.
+        let declared = [("door-returns.tsv", "00001000\teax\tt\n")];
+        let export = bound(name, &image, &[0x1000, 0x1020], &declared);
+        let callee = export.functions.iter().find(|f| f.entry == 0x1020);
+        let Some(callee) = callee else {
+            panic!("{name}: {:?}", export.refused);
+        };
+        assert!(callee.signature.ends_with(result), "{name}: {}", callee.signature);
+        assert!(
+            export.functions.iter().any(|f| f.entry == 0x1000),
+            "{name}: {:?}",
+            export.refused
+        );
+        all_equal(&export, &format!("{name}-beside"));
     }
 }
 

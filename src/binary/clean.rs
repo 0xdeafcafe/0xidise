@@ -231,8 +231,10 @@ fn lifted_names(contract: &crate::signatures::Contract) -> Vec<Vec<String>> {
 }
 
 /// A body for a function that is called through its declared signature. It
-/// reads exactly the declared parameters, so its callers hand over those.
-fn by_signature(f: &Function, contract: &crate::signatures::Contract) -> Function {
+/// reads exactly the declared parameters, so its callers hand over those, and
+/// returns a word for each result that `kept` keeps: its declared result and
+/// the registers it writes for its callers.
+fn by_signature(f: &Function, contract: &crate::signatures::Contract, kept: &[bool]) -> Function {
     let declared: BTreeSet<String> = lifted_names(contract).into_iter().flatten().collect();
     let count = f.inputs.len();
     let mut ops = Vec::new();
@@ -249,12 +251,18 @@ fn by_signature(f: &Function, contract: &crate::signatures::Contract) -> Functio
             }
         });
     }
+    let value = all.unwrap_or(Value::Literal(Type::U32, 0));
+    let count = kept.iter().filter(|&&k| k).count().max(1);
+    let exit = match count {
+        1 => Exit::Return(value),
+        _ => Exit::ReturnMany {
+            values: vec![value; count],
+            pointer: None,
+        },
+    };
     Function {
         inputs: f.inputs.clone(),
-        body: Block {
-            ops,
-            exit: Exit::Return(all.unwrap_or(Value::Literal(Type::U32, 0))),
-        },
+        body: Block { ops, exit },
     }
 }
 
@@ -450,7 +458,7 @@ fn narrow(ops: &mut Vec<Op>, slots: &mut usize, v: Value, kind: Scalar) -> Value
 
 /// The bits that callers may read of each result of a function. Without a
 /// declared result nothing says that some are left over.
-fn read_of(result: Option<Scalar>, extra: &[&str]) -> Vec<u64> {
+fn read_of(result: Option<Scalar>, kept: &[bool]) -> Vec<u64> {
     let Some(result) = result else {
         return Vec::new();
     };
@@ -461,8 +469,7 @@ fn read_of(result: Option<Scalar>, extra: &[&str]) -> Vec<u64> {
         Scalar::Float => u64::MAX,
     };
     // The rest go with the interface, or refuse the caller that reads one.
-    let kept = |name: &str| name.starts_with("out_") || name == "edx" && result.words() == 2;
-    let extra = extra.iter().map(|n| if kept(n) { u64::MAX } else { 0 });
+    let extra = kept.iter().skip(1).map(|&k| if k { u64::MAX } else { 0 });
     std::iter::once(first).chain(extra).collect()
 }
 
@@ -1244,7 +1251,18 @@ fn run(
                         .eq(["edx"])
             }
         };
-        let fits = |name: &str| name.starts_with("out_") || double && name == "edx";
+        // With tables, a register the function writes and a caller here reads
+        // comes back as one more word beside its result. The x87 stack and
+        // the stack pointer do not fit a word, and what only an unknown caller
+        // might read says nothing about what to return.
+        let word = |name: &'static str| {
+            binding.is_some()
+                && !matches!(name, "st0" | "st1" | "esp")
+                && batch.result_readers.contains_key(&(id, name))
+        };
+        let fits = |name: &'static str| {
+            name.starts_with("out_") || double && name == "edx" || word(name)
+        };
         let mut unsupported = BTreeMap::<_, Vec<_>>::new();
         if wide.is_none() {
             for &name in extra.iter().filter(|name| !fits(name)) {
@@ -1270,9 +1288,18 @@ fn run(
         let flags: Vec<_> = std::iter::once(true)
             .chain(extra.iter().map(|name| fits(name)))
             .collect();
-        Ok(flags)
+        Ok((flags, double))
     };
     let checks: BTreeMap<_, _> = order.iter().map(|&id| (id, flags(id))).collect();
+    // Those whose EDX is the high half of their result, not a word beside it.
+    let doubles: BTreeSet<u32> = (checks.iter())
+        .filter(|(_, c)| c.as_ref().is_ok_and(|c| c.1))
+        .map(|(&id, _)| id)
+        .collect();
+    let checks: BTreeMap<_, _> = checks
+        .into_iter()
+        .map(|(id, c)| (id, c.map(|c| c.0)))
+        .collect();
     let by_signature_on = binding.is_some() && survey.is_none() && callees_by_signature();
     let mut bridge = match (&signatures, by_signature_on) {
         (Some(table), true) => Bridge::new(table),
@@ -1327,7 +1354,8 @@ fn run(
             }
             forget_pointer(&mut f.body);
             if binding.is_some() {
-                machine::settle(&mut f, &read_of(returns.flatten(), extra), &reads);
+                let kept = keep.get(&id).map_or(&[][..], Vec::as_slice);
+                machine::settle(&mut f, &read_of(returns.flatten(), kept), &reads);
             }
             if let Some(why) = obstacle(&f, &available, &export.refused, binding.is_some()) {
                 return Err(why);
@@ -1381,11 +1409,17 @@ fn run(
                 let contract = contracts.get(&id).map(|c| &**c);
                 let contract = contract.filter(|_| !record(&id));
                 // What it writes through a pointer comes back beside these.
+                // With tables so does every other register a caller reads,
+                // except EDX as the high half of the result.
+                let beside = |name: &str| {
+                    name.starts_with("out_")
+                        || binding.is_some() && !(name == "edx" && doubles.contains(&id))
+                };
                 let own: Vec<_> = extra
                     .iter()
                     .copied()
                     .zip(&keep[&id][1..])
-                    .filter_map(|(name, &kept)| (kept && !name.starts_with("out_")).then_some(name))
+                    .filter_map(|(name, &kept)| (kept && !beside(name)).then_some(name))
                     .collect();
                 interface(&f, &own, contract, known, returns.flatten()).map_err(|why| match why
                     .as_str()
@@ -1440,10 +1474,17 @@ fn run(
                     && !shared.contains(&id)
                     && !blocks.contains(&id)
                 {
-                    let mut flags = vec![false; 1 + extra.len()];
-                    flags[0] = true;
+                    // The registers it writes for its callers come back beside
+                    // its declared result.
+                    let flags = match &checks[&id] {
+                        Ok(flags) => flags.clone(),
+                        Err(_) => std::iter::once(true)
+                            .chain(extra.iter().map(|_| false))
+                            .collect(),
+                    };
+                    let f = by_signature(&batch.functions[&id], contract_of(id), &flags);
                     keep.insert(id, flags);
-                    done.insert(id, by_signature(&batch.functions[&id], contract_of(id)));
+                    done.insert(id, f);
                     bridge.forced.insert(id);
                     export.refused.insert(id, why);
                     continue;
@@ -1523,7 +1564,9 @@ fn run(
                 break (graph, refused);
             }
             for id in again {
-                done.insert(id, by_signature(&batch.functions[&id], contract_of(id)));
+                let flags = keep.get(&id).map_or(&[true][..], Vec::as_slice);
+                let f = by_signature(&batch.functions[&id], contract_of(id), flags);
+                done.insert(id, f);
                 bridge.forced.insert(id);
                 export.refused.insert(id, refused[&id].clone());
             }
@@ -1670,7 +1713,8 @@ fn run(
             .extra_registers
             .iter()
             .filter(|(id, extra)| {
-                extra.as_slice() == ["edx"]
+                doubles.contains(id)
+                    && extra.as_slice() == ["edx"]
                     && matches!(
                         declared(id),
                         None | Some(Some(Scalar::Integer {
