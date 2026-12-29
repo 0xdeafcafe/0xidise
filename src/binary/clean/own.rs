@@ -22,7 +22,9 @@ use syn::{Block, Expr, Pat, Stmt, UnOp, parse_quote};
 
 mod held;
 mod links;
+mod pointees;
 mod steps;
+pub(super) use pointees::{Pointee, from_signatures as pointees};
 pub(super) use links::{Link, contains, given, inner, parameter};
 
 pub(super) struct Tables<'a> {
@@ -69,6 +71,9 @@ pub(super) struct Tables<'a> {
     /// Name and type of every argument of the other methods.
     pub arguments: BTreeMap<(u32, String), Vec<(String, String)>>,
     pub argument_names: BTreeMap<(u32, String), Vec<Option<String>>>,
+    /// What each pointer input points at by its C signature, for the inputs
+    /// that no table gives an object.
+    pub pointees: BTreeMap<(u32, String), Pointee>,
 }
 
 pub(super) use super::virtuals::{INTERFACE, METHODS, interface};
@@ -259,6 +264,9 @@ pub(super) struct Known {
     addressed: BTreeSet<(u32, String)>,
     /// Inputs that a function follows on every way. Known from the start.
     sure: std::sync::Arc<BTreeSet<(u32, String)>>,
+    /// The width of each access through an input that its signature calls
+    /// `void *`, and 0 for any other use of it.
+    untyped: BTreeMap<(u32, String), BTreeSet<u32>>,
 }
 
 impl Known {
@@ -401,6 +409,9 @@ pub(super) struct Walk<'a> {
     pub error: Option<String>,
     /// Every reason this function cannot be clean, in order, not only the first.
     pub errors: Vec<String>,
+    /// Inputs that point at numbers only by their signature, and the type of
+    /// those numbers.
+    declared: BTreeMap<String, String>,
     /// Arguments of a method call seen so far.
     pushed: Vec<Expr>,
     /// The same for a call that leads to one known function, as they came.
@@ -549,6 +560,7 @@ impl<'a> Walk<'a> {
             types: BTreeMap::new(),
             error: None,
             errors: Vec::new(),
+            declared: BTreeMap::new(),
             pushed: Vec::new(),
             given: Vec::new(),
             pairs,
@@ -580,7 +592,12 @@ impl<'a> Walk<'a> {
             }
             let key = (self.id, name.clone());
             let given = self.tables.inputs.get(&key);
-            if let Some(ty) = given.or_else(|| self.known.inputs.get(&key)).cloned() {
+            let signed = self.signed(&key);
+            let found = given.or_else(|| self.known.inputs.get(&key)).cloned();
+            if let Some(ty) = found.or_else(|| signed.clone()) {
+                if signed.as_deref() == Some(element(&ty).unwrap_or(&ty)) {
+                    self.declared.insert(name.clone(), signed.clone().unwrap());
+                }
                 let ty = match self.known.rows.contains(&key) && !ty.starts_with('[') {
                     true => format!("[{ty}]"),
                     false => ty,
@@ -860,6 +877,49 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// The number that an input points at by its signature alone. A `void *`
+    /// does so only when every use of it reads or writes single bytes.
+    fn signed(&self, key: &(u32, String)) -> Option<String> {
+        match self.tables.pointees.get(key)? {
+            Pointee::Scalar(ty) => Some(ty.clone()),
+            Pointee::Void => {
+                let widths = self.known.untyped.get(key)?;
+                widths.iter().eq([&1]).then(|| "u8".to_owned())
+            }
+            Pointee::Value | Pointee::Untyped(_) => None,
+        }
+    }
+
+    /// Why an input that a sum starts from has no type, if one of its terms
+    /// is an input. Notes the width of an access through a `void *`.
+    fn untyped_input(&mut self, sum: &Sum, width: Option<u32>) -> Option<String> {
+        let inputs = &self.signatures[&self.id];
+        let names = sum.terms.iter().filter(|t| t.0 == 1);
+        let mut names = names.filter_map(|t| path_name(&t.2));
+        let name = names.find(|n| inputs.contains(n))?;
+        let key = (self.id, name.clone());
+        let why = match self.tables.pointees.get(&key) {
+            None => format!("input `{name}` has no type from a table, a caller or a signature"),
+            Some(Pointee::Value) => {
+                format!("input `{name}` is followed, but its signature passes it by value")
+            }
+            Some(Pointee::Untyped(why)) => format!("input `{name}` {why}"),
+            Some(Pointee::Void) => {
+                let uses = self.next.untyped.entry(key).or_default();
+                uses.insert(width.unwrap_or(0));
+                match width {
+                    Some(1) => format!("input `{name}` is a void * used as bytes and otherwise"),
+                    Some(n) => format!("input `{name}` is a void * used as {n} bytes, which no one type is"),
+                    None => format!("input `{name}` is a void * passed on whole"),
+                }
+            }
+            Some(Pointee::Scalar(ty)) => {
+                format!("input `{name}` points at {ty} by its signature, but is not followed as one")
+            }
+        };
+        Some(why)
+    }
+
     fn lead(&self, ty: String) -> To {
         if let Some(element) = element(&ty) {
             return To::Many(element.into());
@@ -1117,7 +1177,14 @@ impl<'a> Walk<'a> {
     fn place(&mut self, sum: Sum, width: Option<u32>) -> Outcome<Place> {
         let key: Vec<_> = sum.terms.iter().map(|t| t.1.clone()).collect();
         let address = sum.terms.is_empty().then_some(sum.constant);
-        let (base, mut at, mut terms) = self.base(sum)?;
+        let inputs = sum.clone();
+        let (base, mut at, mut terms) = match self.base(sum) {
+            Ok(start) => start,
+            Err(why) if why.starts_with("no typed base") => {
+                return Err(self.untyped_input(&inputs, width).unwrap_or(why));
+            }
+            Err(why) => return Err(why),
+        };
         let Pointer {
             to,
             mut path,
@@ -1187,6 +1254,12 @@ impl<'a> Walk<'a> {
                 Kind::Array(element, _) => {
                     let size = size_of(self.tables.owners, &element)
                         .ok_or_else(|| format!("no size for the elements of {}", text(&path)))?;
+                    if let Some(ty) = self.declared.get(&root)
+                        && terms.is_empty()
+                        && (at as i32) < 0
+                    {
+                        return Err(format!("input `{root}` is used before the first {ty} it points at"));
+                    }
                     path = element_at(&path, size, &mut at, &mut terms);
                     kind = *element;
                 }
@@ -1239,6 +1312,20 @@ impl<'a> Walk<'a> {
                 }
                 Kind::Scalar(rust) => {
                     let size = size_of(self.tables.owners, &Kind::Scalar(rust.clone()));
+                    if let Some(ty) = self.declared.get(&root)
+                        && let Some(width) = width
+                    {
+                        let by = format!("input `{root}` points at {ty} by its signature, but");
+                        if !terms.is_empty() {
+                            return Err(format!("{by} is indexed in steps of part of one"));
+                        }
+                        if size != Some(width) {
+                            return Err(format!("{by} is used {width} bytes at a time"));
+                        }
+                        if at != 0 {
+                            return Err(format!("{by} is used inside one"));
+                        }
+                    }
                     if width.is_none() && at == 0 && terms.is_empty() {
                         let rust = match path {
                             Expr::Index(_) => format!("[{rust}]"),
@@ -3979,6 +4066,122 @@ Hall\tlong\t8\t8\ti64\t\tt
         assert!(out.contains(".plus(") && !out.contains("Float32"), "{out}");
         let out = ok("Float32::trunc_i32(n)");
         assert!(out.contains("Float32::trunc_i32(n)"), "{out}");
+    }
+
+    /// The bound text of a function whose `x` points at what its signature
+    /// says, and what the group learnt about `x`.
+    fn signed(pointee: Pointee, body: &str) -> (Result<String, String>, Option<String>, bool) {
+        let b = binding(FIELDS, METHODS, &[]);
+        let source = format!(
+            "fn f<M: Memory>(memory: &mut M, x: u32, n: u32) -> Result<u32, M::Error> {{ {body} }}"
+        );
+        let functions: BTreeMap<u32, syn::ItemFn> = [(1, syn::parse_str(&source).unwrap())].into();
+        let closed = Closed::default();
+        let tables = Tables {
+            pointees: [((1, "x".into()), pointee)].into(),
+            ..group::tables(&b, &closed, None).unwrap()
+        };
+        let (known, mut all) = bind(&tables, &BTreeMap::new(), &functions);
+        let key = (1, "x".to_owned());
+        let out = all.remove(&1).unwrap();
+        let out = out.map(|b| text(&b.block).replace(char::is_whitespace, ""));
+        (out, known.inputs.get(&key).cloned(), known.written.contains(&key))
+    }
+
+    fn number(ty: &str) -> Pointee {
+        Pointee::Scalar(ty.into())
+    }
+
+    #[test]
+    fn a_pointer_to_one_number_is_a_reference_to_it() {
+        let read = "let v = memory.read(x, 4u32)?; Ok(v)";
+        let (out, ty, written) = signed(number("f32"), read);
+        assert_eq!(out.unwrap(), "{(*x).to_bits()}");
+        assert_eq!((ty.as_deref(), written), (Some("f32"), false));
+        let write = "memory.write(x, 4u32, n)?; Ok(0u32)";
+        let (out, ty, written) = signed(number("i32"), write);
+        assert_eq!(out.unwrap(), "{(*x)=(n)asi32;()}");
+        assert_eq!((ty.as_deref(), written), (Some("i32"), true));
+    }
+
+    #[test]
+    fn a_pointer_read_beyond_one_number_is_a_slice() {
+        let cases = [
+            ("let v = memory.read(x.wrapping_add(8u32), 4u32)?; Ok(v)", "x[2]"),
+            (
+                "let v = memory.read(x.wrapping_add(n.wrapping_mul(4u32)), 4u32)?; Ok(v)",
+                "x[nasusize]",
+            ),
+        ];
+        for (body, place) in cases {
+            let (out, ty, _) = signed(number("f32"), body);
+            let out = out.unwrap();
+            assert!(out.contains(place), "{out}");
+            assert_eq!(ty.as_deref(), Some("[f32]"));
+        }
+        let bytes = "let v = memory.read(x.wrapping_add(n), 1u32)?; Ok(v)";
+        let (out, ty, _) = signed(number("u8"), bytes);
+        assert!(out.unwrap().contains("x[nasusize]"));
+        assert_eq!(ty.as_deref(), Some("[u8]"));
+    }
+
+    #[test]
+    fn a_use_that_disagrees_with_the_signature_says_how() {
+        let cases = [
+            ("let v = memory.read(x, 1u32)?; Ok(v)", "i32 by its signature, but is used 1 bytes at a time"),
+            ("let v = memory.read(x.wrapping_add(2u32), 4u32)?; Ok(v)", "i32 by its signature, but is used inside one"),
+            ("let v = memory.read(x.wrapping_add(n), 4u32)?; Ok(v)", "i32 by its signature, but is indexed in steps of part of one"),
+            ("let v = memory.read(x.wrapping_sub(4u32), 4u32)?; Ok(v)", "is used before the first i32 it points at"),
+        ];
+        for (body, why) in cases {
+            let said = signed(number("i32"), body).0.unwrap_err();
+            assert!(said.starts_with("input `x`") && said.contains(why), "{body}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_void_pointer_is_bytes_only_when_each_use_is_one() {
+        let bytes = "let v = memory.read(x.wrapping_add(n), 1u32)?; memory.write(x, 1u32, v)?; Ok(0u32)";
+        let (out, ty, written) = signed(Pointee::Void, bytes);
+        assert!(out.unwrap().contains("x[nasusize]"));
+        assert_eq!((ty.as_deref(), written), (Some("[u8]"), true));
+        let mixed = "let v = memory.read(x, 1u32)?; let w = memory.read(x, 4u32)?; Ok(v.wrapping_add(w))";
+        let (out, ty, _) = signed(Pointee::Void, mixed);
+        let said = out.unwrap_err();
+        assert!(said.contains("input `x` is a void * used as"), "{said}");
+        assert_eq!(ty, None);
+    }
+
+    #[test]
+    fn an_input_without_a_type_says_why() {
+        let body = "let v = memory.read(x.wrapping_add(4u32), 4u32)?; Ok(v)";
+        let cases = [
+            (Pointee::Value, "input `x` is followed, but its signature passes it by value"),
+            (Pointee::Untyped("points at a pointer, by its signature".into()), "input `x` points at a pointer"),
+        ];
+        for (pointee, why) in cases {
+            let said = signed(pointee, body).0.unwrap_err();
+            assert!(said.contains(why), "{said}");
+        }
+        let b = binding(FIELDS, METHODS, &[]);
+        let said = bound(&b, body).unwrap_err();
+        assert!(said.contains("input `x` has no type from a table, a caller or a signature"), "{said}");
+    }
+
+    #[test]
+    fn a_table_type_comes_before_the_signature() {
+        let b = binding(FIELDS, METHODS, &[("x", "Door")]);
+        let closed = Closed::default();
+        let source = "fn f<M: Memory>(memory: &mut M, x: u32, n: u32) -> Result<u32, M::Error> { memory.write(x.wrapping_add(4u32), 4u32, n)?; Ok(0u32) }";
+        let functions: BTreeMap<u32, syn::ItemFn> = [(1, syn::parse_str(source).unwrap())].into();
+        let tables = Tables {
+            pointees: [((1, "x".into()), number("f32"))].into(),
+            ..group::tables(&b, &closed, None).unwrap()
+        };
+        let (known, mut all) = bind(&tables, &BTreeMap::new(), &functions);
+        let out = text(&all.remove(&1).unwrap().unwrap().block).replace(char::is_whitespace, "");
+        assert!(out.contains("x.state=n"), "{out}");
+        assert_eq!(known.inputs[&(1, "x".to_owned())], "Door");
     }
 }
 

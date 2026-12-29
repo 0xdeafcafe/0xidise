@@ -167,6 +167,7 @@ pub(super) fn tables<'a>(
         locals: BTreeMap::new(),
         floats: BTreeSet::new(),
         stubs: BTreeSet::new(),
+        pointees: signatures.map(own::pointees).unwrap_or_default(),
     })
 }
 
