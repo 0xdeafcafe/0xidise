@@ -1180,12 +1180,18 @@ fn clean() -> Result<(), String> {
     write_clean_reports(&export, base, all, result, |name, text| {
         write_clean_file(&out.join(name), text)
     })?;
+    let todo = (export.functions.iter())
+        .filter(|f| export.todo.contains_key(&f.entry))
+        .count();
     println!(
         "{} functions, {} refused functions, {} refused types",
-        export.functions.len(),
+        export.functions.len() - todo,
         export.refused.len(),
         export.refused_types.len()
     );
+    if todo != 0 {
+        println!("{todo} refused functions called through their declared signature (todo.tsv)");
+    }
     if all {
         let missing = export.lifted.iter().filter(|f| f.file.is_empty()).count();
         let lifted = export.lifted.len() - missing;
@@ -1258,6 +1264,10 @@ fn write_clean_reports(
             ));
         }
         for f in &export.functions {
+            let state = match export.todo.contains_key(&f.entry) && all {
+                true => "\ttodo",
+                false => state,
+            };
             index.push_str(&format!(
                 "{:08x}\t{}\t{}\t{base}{}{state}\n",
                 f.entry, f.name, f.signature, f.file

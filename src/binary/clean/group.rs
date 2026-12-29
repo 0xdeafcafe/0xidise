@@ -167,6 +167,9 @@ pub(super) fn tables<'a>(
         locals: BTreeMap::new(),
         floats: BTreeSet::new(),
         stubs: BTreeSet::new(),
+        bridge: BTreeMap::new(),
+        forced: BTreeSet::new(),
+        changed: BTreeSet::new(),
         pointees: signatures.map(own::pointees).unwrap_or_default(),
     })
 }
@@ -378,21 +381,50 @@ pub(super) fn group(
     let mut functions = raw.clone();
     functions.values_mut().for_each(flow::simplify);
     let floats = results.iter().filter(|(_, ty)| *ty == "f32");
+    let bridge = std::mem::take(&mut export.bridge);
     let mut tables = own::Tables {
         locals: locals.clone(),
         floats: floats.map(|(&id, _)| id).collect(),
+        bridge: bridge.answers,
+        forced: bridge.forced,
+        changed: bridge.changed,
         ..tables(binding, closed, around.signatures)?
     };
     crate::tick("own-group");
     let mut spelling = spelling(binding, closed, around);
     let (mut known, bound) = own::group(&tables, &symbols, &mut functions, results, &spelling);
     let mut good = BTreeMap::new();
+    // Functions that clean callers call through their declared signature.
+    // Each stays refused and is written with its body left to do.
+    let mut stubs: BTreeSet<u32> = BTreeSet::new();
     for (id, result) in bound {
         match result {
-            Ok(f) => _ = good.insert(id, f),
+            Ok(f) => {
+                if tables.forced.contains(&id) {
+                    stubs.insert(id);
+                } else if let Some(why) = known.stubbed.get(&id) {
+                    stubs.insert(id);
+                    export.refused.insert(id, why.clone());
+                }
+                good.insert(id, f);
+            }
             Err(why) => _ = export.refused.insert(id, why),
         }
     }
+    // A function refused from here on keeps its bound signature, if it may.
+    let bridged = |id: u32,
+                   why: String,
+                   good: &mut BTreeMap<u32, own::Owned>,
+                   stubs: &mut BTreeSet<u32>,
+                   refused: &mut BTreeMap<u32, String>| {
+        if tables.bridge.contains_key(&id) && good.contains_key(&id) {
+            good.get_mut(&id).unwrap().block = own::stand_in_block();
+            stubs.insert(id);
+        } else {
+            good.remove(&id);
+        }
+        refused.insert(id, why);
+    };
     let peek = |at: &str, good: &BTreeMap<u32, own::Owned>| {
         if let Some(id) = std::env::var("OXIDISE_PEEK").ok().and_then(|s| u32::from_str_radix(&s, 16).ok())
             && let Some(f) = good.get(&id)
@@ -402,15 +434,17 @@ pub(super) fn group(
     };
     peek("bound", &good);
     for id in absent::settle(&mut good, &symbols) {
-        good.remove(&id);
         let why = "uses an object that a call may not have found";
-        export.refused.insert(id, why.into());
+        bridged(id, why.into(), &mut good, &mut stubs, &mut export.refused);
     }
     // A caller goes with a callee that cannot be written, and so does what
     // keeps such a function in a field.
     crate::tick("lost-loop");
     loop {
         let lost = good.iter().find_map(|(&id, f)| {
+            if stubs.contains(&id) {
+                return None;
+            }
             let to = emit::callees(&f.block, &symbols);
             let gone = to.into_iter().find(|to| !good.contains_key(to));
             let why = match gone {
@@ -420,15 +454,14 @@ pub(super) fn group(
             Some((id, why?))
         });
         let Some((id, why)) = lost else { break };
-        good.remove(&id);
-        export.refused.insert(id, why);
+        bridged(id, why, &mut good, &mut stubs, &mut export.refused);
     }
     // Of what came along, only what something calls or keeps after all is
     // written.
     crate::tick("called");
     let mut called = BTreeSet::new();
     let mut work: Vec<u32> = (good.keys().copied())
-        .filter(|id| !around.extra.contains(id))
+        .filter(|id| !around.extra.contains(id) && !stubs.contains(id))
         .collect();
     while let Some(id) = work.pop() {
         if let Some(f) = good.get(&id)
@@ -574,7 +607,7 @@ pub(super) fn group(
         unnamed::Names::new(&binding.unnamed, &uses, written, |ty| taken(binding, ty))
     };
     // Placement can turn a named call into a method call.
-    let links: BTreeMap<_, BTreeSet<_>> = good
+    let mut links: BTreeMap<_, BTreeSet<_>> = good
         .iter()
         .map(|(&id, f)| {
             let mut to = emit::callees(&f.block, &symbols);
@@ -666,11 +699,19 @@ pub(super) fn group(
             callbacks::closure(c, &raw[&id], &good[&id], given, call, &spelling.reserved)
         });
         if let Err(why) = filled {
+            if !tables.bridge.contains_key(&id) {
+                export.refused.insert(id, why);
+                continue;
+            }
             export.refused.insert(id, why);
-            continue;
+            stubs.insert(id);
+            plain = own::stand_in_block();
+            block = own::stand_in_block();
+            to.clear();
         }
         // It names the functions that it keeps as well.
         let kept = callbacks::kept(&f.block).into_iter().map(|(_, to)| to);
+        let kept = kept.filter(|_| !stubs.contains(&id));
         let named: BTreeSet<u32> = (to.iter().copied())
             .chain(kept.filter(|to| *to != id))
             .collect();
@@ -725,7 +766,11 @@ pub(super) fn group(
             };
             format!("use crate::owners::*;\n{uses}\n{function}\n")
         });
-        export.refused.remove(&id);
+        if stubs.contains(&id) {
+            export.todo.insert(id, 0);
+        } else {
+            export.refused.remove(&id);
+        }
         export.functions.push(Clean {
             entry: id,
             name: name.clone(),
@@ -746,6 +791,9 @@ pub(super) fn group(
         export.extra.push(("states.tsv".into(), report));
     }
     let layout_at = export.extra.len();
+    for id in &stubs {
+        links.insert(*id, BTreeSet::new());
+    }
     refuse_callers(&mut functions, &links, &mut export.refused);
     export.functions.retain(|f| functions.contains_key(&f.entry));
     let mut declarations = owners.clone();
@@ -798,6 +846,16 @@ pub(super) fn group(
         .functions
         .retain(|f| functions.contains_key(&f.entry));
     good.retain(|id, _| functions.contains_key(id));
+    export.todo.retain(|id, _| functions.contains_key(id));
+    for (caller, to) in &links {
+        if functions.contains_key(caller) && !export.todo.contains_key(caller) {
+            for callee in to {
+                if let Some(callers) = export.todo.get_mut(callee) {
+                    *callers += 1;
+                }
+            }
+        }
+    }
     let mut list = String::new();
     let mut names = BTreeMap::new();
     let replay = replay
@@ -995,6 +1053,64 @@ mod tests {
             .collect();
         assert!(replay["lifted/src/lib.rs"].contains("memory . store_fence () ?"));
         super::super::crates::check_workspace("replay-store-fence", &replay);
+    }
+
+    /// A callee that cannot be bound, with and without leave to call it
+    /// through its declared signature.
+    fn bridged_group(bridge: bool) -> Export {
+        let homes = ["peek", "ask"]
+            .into_iter()
+            .enumerate()
+            .map(|(n, name)| (n as u32 + 1, ("oven".into(), name.into())))
+            .collect();
+        let around = Around {
+            signatures: None,
+            image: None,
+            homes: &homes,
+            program: &BTreeMap::new(),
+            results: &BTreeMap::new(),
+            edx_eax: &BTreeSet::new(),
+            locals: &BTreeMap::new(),
+            extra: &BTreeSet::new(),
+        };
+        let peek = "fn peek<M: Memory>(memory: &mut M, ecx: u32) -> Result<u32, M::Error> { let v = memory.read(ecx.wrapping_add(4u32), 4u32)?; Ok(v) }";
+        let ask = "fn ask<M: Memory>(memory: &mut M, ecx: u32) -> Result<u32, M::Error> { let v = peek(memory, ecx)?; Ok(v.wrapping_add(1u32)) }";
+        let sources = [(1, ("peek", peek)), (2, ("ask", ask))].into();
+        let mut export = Export::default();
+        if bridge {
+            export.bridge.answers.insert(1, own::Answer::Word);
+        }
+        group(
+            &Binding::default(),
+            &Closed::default(),
+            &sources,
+            &around,
+            &mut export,
+        )
+        .unwrap();
+        export
+    }
+
+    #[test]
+    fn a_callee_that_cannot_be_bound_takes_its_caller_unless_called_by_signature() {
+        let alone = bridged_group(false);
+        assert!(
+            alone.refused[&2].contains("00000001, which is refused"),
+            "{:?}",
+            alone.refused
+        );
+        assert!(alone.functions.is_empty() && alone.todo.is_empty());
+
+        let bridged = bridged_group(true);
+        assert!(!bridged.refused.contains_key(&2), "{:?}", bridged.refused);
+        assert!(bridged.refused.contains_key(&1), "{:?}", bridged.refused);
+        assert_eq!(bridged.todo, [(1, 1)].into());
+        let names: Vec<_> = bridged.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["peek", "ask"]);
+        let ask = bridged.functions[1].source.replace(' ', "");
+        assert!(ask.contains("peek(a)") && !ask.contains("memory"), "{ask}");
+        let peek = bridged.functions[0].source.replace(' ', "");
+        assert!(peek.contains("todo!") && !peek.contains("memory"), "{peek}");
     }
 
     #[test]

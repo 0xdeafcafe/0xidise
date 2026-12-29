@@ -58,6 +58,14 @@ pub(super) struct Tables<'a> {
     pub floats: BTreeSet<u32>,
     /// Functions that were refused before. Their bodies say nothing.
     pub stubs: BTreeSet<u32>,
+    /// Functions that a clean caller may call through their declared
+    /// signature when they cannot be bound themselves, with what they return.
+    /// Empty unless asked for.
+    pub bridge: BTreeMap<u32, Answer>,
+    /// Of those, the ones refused before binding. Their bodies say nothing.
+    pub forced: BTreeSet<u32>,
+    /// Their inputs that the signature declares as pointers to change.
+    pub changed: BTreeSet<(u32, String)>,
     /// Owners with virtual methods that have fields or functions too. Each is
     /// a struct.
     pub split: BTreeSet<String>,
@@ -267,6 +275,9 @@ pub(super) struct Known {
     /// The width of each access through an input that its signature calls
     /// `void *`, and 0 for any other use of it.
     untyped: BTreeMap<(u32, String), BTreeSet<u32>>,
+    /// Functions of [Tables::bridge] that could not be bound, and why. They
+    /// are bound by their inputs and declared result alone.
+    pub stubbed: BTreeMap<u32, String>,
 }
 
 impl Known {
@@ -445,6 +456,8 @@ pub(super) struct Walk<'a> {
     /// How many loops this is in, and what those follow and change.
     loops: u32,
     turn: (BTreeSet<links::Changed>, BTreeSet<links::Changed>),
+    /// Bind only the inputs and the declared result, not the body.
+    pub stub: bool,
 }
 
 /// An argument of a call.
@@ -579,6 +592,7 @@ impl<'a> Walk<'a> {
             relinked: BTreeSet::new(),
             loops: 0,
             turn: Default::default(),
+            stub: false,
         }
     }
 
@@ -631,6 +645,9 @@ impl<'a> Walk<'a> {
                 self.vars.insert(name.clone(), var);
             }
         }
+        if self.stub {
+            return self.stand_in();
+        }
         let locals = self.locals();
         struct Tested<'b>(&'b mut BTreeSet<String>);
         impl<'b> Visit<'b> for Tested<'_> {
@@ -666,6 +683,29 @@ impl<'a> Walk<'a> {
         Bound {
             block,
             locals,
+            types: std::mem::take(&mut self.types),
+        }
+    }
+
+    /// A function that is called through its declared signature: what its
+    /// inputs lead to, and its declared result. The body is left to do.
+    fn stand_in(&mut self) -> Bound {
+        let answer = self
+            .tables
+            .bridge
+            .get(&self.id)
+            .cloned()
+            .unwrap_or_default();
+        self.next.answers.insert(self.id, answer);
+        for name in &self.signatures[&self.id] {
+            let key = (self.id, name.clone());
+            if self.next.inputs.contains_key(&key) && self.tables.changed.contains(&key) {
+                self.next.written.insert(key);
+            }
+        }
+        Bound {
+            block: stand_in_block(),
+            locals: Vec::new(),
             types: std::mem::take(&mut self.types),
         }
     }
@@ -3337,17 +3377,36 @@ pub(super) fn bind(
             if n % step == 0 {
                 seen.clone_from(&learnt);
             }
+            let forced = tables.forced.contains(&id);
             let mut walk = Walk::new(tables, symbols, &signatures, &seen, &pairs, id);
             walk.next = std::mem::take(&mut learnt);
             walk.several = pairs.contains(&id);
+            walk.stub = forced;
             let bound = walk.run(&f.block);
-            record_blockers(id, &walk.errors, super::flow::names(&bound.block, "memory"));
+            if !forced {
+                record_blockers(id, &walk.errors, super::flow::names(&bound.block, "memory"));
+            }
             let result = match walk.error.take() {
                 Some(why) => Err(why),
                 None if super::flow::names(&bound.block, "memory") => {
                     Err("still uses memory".into())
                 }
                 None => Ok(bound),
+            };
+            walk.next.stubbed.remove(&id);
+            // What cannot be bound is called through its declared signature.
+            let result = match result {
+                Err(why) if !forced && tables.bridge.contains_key(&id) => {
+                    let mut next = std::mem::take(&mut walk.next);
+                    next.roots.insert(id, BTreeMap::new());
+                    next.stubbed.insert(id, why);
+                    walk = Walk::new(tables, symbols, &signatures, &seen, &pairs, id);
+                    walk.next = next;
+                    walk.several = pairs.contains(&id);
+                    walk.stub = true;
+                    Ok(walk.run(&f.block))
+                }
+                result => result,
             };
             let result = result.map(|mut b| {
                 super::flow::merge(&signatures[&id], &mut b.block);
@@ -3364,6 +3423,11 @@ pub(super) fn bind(
         }
         known = learnt;
     }
+}
+
+/// The body of a function that is only called through its signature.
+pub(super) fn stand_in_block() -> Block {
+    parse_quote!({ todo!("not converted yet: called through its declared signature") })
 }
 
 /// What stands for a register that a call left undefined.

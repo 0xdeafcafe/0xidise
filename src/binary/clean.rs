@@ -151,6 +151,111 @@ pub struct Export {
     /// The typed inputs once the code has corrected params.tsv. The binding
     /// should take them before anything else reads it.
     pub inputs: Option<BTreeMap<(u32, String), String>>,
+    /// Functions among [Export::functions] that are not clean: clean callers
+    /// call each through its declared signature, and its body is left to
+    /// do. The number is how many clean functions call it.
+    pub todo: BTreeMap<u32, usize>,
+    /// What a group may call through its declared signature.
+    pub bridge: Bridge,
+}
+
+/// Whether a clean caller may call a function that is not clean through its
+/// declared signature, instead of being refused with it. Asked for with
+/// `OXIDISE_CALLEES_BY_SIGNATURE=yes`, for a run with tables.
+pub fn callees_by_signature() -> bool {
+    std::env::var("OXIDISE_CALLEES_BY_SIGNATURE").is_ok_and(|v| v == "yes")
+}
+
+/// The functions with a declared signature that clean callers may call
+/// through it.
+#[derive(Default)]
+pub struct Bridge {
+    /// What each returns.
+    answers: BTreeMap<u32, own::Answer>,
+    /// Those refused before binding.
+    forced: BTreeSet<u32>,
+    /// Their inputs that the signature declares as pointers to change.
+    changed: BTreeSet<(u32, String)>,
+}
+
+impl Bridge {
+    /// Every function whose declared result a caller can take as a word.
+    fn new(table: &Table) -> Self {
+        let mut out = Self::default();
+        for (&id, contract) in &table.contracts {
+            let answer = match Scalar::new(&contract.result) {
+                Some(Scalar::Unit) => own::Answer::Unit,
+                Some(Scalar::Bool) => own::Answer::Bool,
+                Some(Scalar::Integer { bits, .. }) if bits <= 32 => own::Answer::Word,
+                _ => continue,
+            };
+            if contract.variadic {
+                continue;
+            }
+            out.answers.insert(id, answer);
+            for (p, name) in contract.parameters.iter().zip(lifted_names(contract)) {
+                if p.access == crate::signatures::Access::Mutable
+                    && let Some(name) = name.into_iter().next()
+                {
+                    out.changed.insert((id, name));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The lifted names of the words of each declared parameter: its register,
+/// or the stack words it takes, counted from one in order.
+fn lifted_names(contract: &crate::signatures::Contract) -> Vec<Vec<String>> {
+    let mut next = Some(1);
+    let mut out = Vec::new();
+    for p in &contract.parameters {
+        let names = match p.place {
+            Place::Register(n) => INPUTS.get(n).map(|r| r.to_string()).into_iter().collect(),
+            Place::Stack(_) => {
+                let at = next;
+                let words = p.shape.words();
+                next = next.zip(words).map(|(at, words)| at + words);
+                match at.zip(words) {
+                    Some((at, words)) => (at..at + words.max(1))
+                        .map(|n| format!("arg_{n}"))
+                        .collect(),
+                    None => Vec::new(),
+                }
+            }
+        };
+        out.push(names);
+    }
+    out
+}
+
+/// A body for a function that is called through its declared signature. It
+/// reads exactly the declared parameters, so its callers hand over those.
+fn by_signature(f: &Function, contract: &crate::signatures::Contract) -> Function {
+    let declared: BTreeSet<String> = lifted_names(contract).into_iter().flatten().collect();
+    let count = f.inputs.len();
+    let mut ops = Vec::new();
+    let mut all: Option<Value> = None;
+    for (i, (name, ty)) in f.inputs.iter().enumerate() {
+        if *ty != Type::U32 || !declared.contains(name) {
+            continue;
+        }
+        all = Some(match all {
+            None => Value::Slot(i),
+            Some(before) => {
+                ops.push(Op::Binary(Binary::Or, before, Value::Slot(i)));
+                Value::Slot(count + ops.len() - 1)
+            }
+        });
+    }
+    Function {
+        inputs: f.inputs.clone(),
+        body: Block {
+            ops,
+            exit: Exit::Return(all.unwrap_or(Value::Literal(Type::U32, 0))),
+        },
+    }
 }
 
 /// How many wanted functions have a lifted form in the replay.
@@ -1168,6 +1273,12 @@ fn run(
         Ok(flags)
     };
     let checks: BTreeMap<_, _> = order.iter().map(|&id| (id, flags(id))).collect();
+    let by_signature_on = binding.is_some() && survey.is_none() && callees_by_signature();
+    let mut bridge = match (&signatures, by_signature_on) {
+        (Some(table), true) => Bridge::new(table),
+        _ => Bridge::default(),
+    };
+    let contract_of = |id: u32| &signatures.as_ref().unwrap().contracts[&id];
     let mut keep: BTreeMap<_, _> = checks
         .iter()
         .filter_map(|(&id, result)| Some((id, result.as_ref().ok()?.clone())))
@@ -1323,6 +1434,20 @@ fn run(
             }
             Err(why) => {
                 let outside = binding.is_some_and(|b| b.outside.contains(&id));
+                // Its callers call it through its declared signature.
+                if bridge.answers.contains_key(&id)
+                    && !outside
+                    && !shared.contains(&id)
+                    && !blocks.contains(&id)
+                {
+                    let mut flags = vec![false; 1 + extra.len()];
+                    flags[0] = true;
+                    keep.insert(id, flags);
+                    done.insert(id, by_signature(&batch.functions[&id], contract_of(id)));
+                    bridge.forced.insert(id);
+                    export.refused.insert(id, why);
+                    continue;
+                }
                 if survey.is_some() || outside {
                     // Its callers can still show reasons of their own.
                     let mut flags = vec![false; 1 + extra.len()];
@@ -1376,13 +1501,33 @@ fn run(
             }
         }
     } else {
-        let mut linker = ir::Linker::default();
-        if binding.is_some() {
-            linker.keep_nesting();
-        }
-        let (graph, refused) = linker
-            .link_clean(&done, binding.is_none())
-            .map_err(|(id, error)| format!("link at {id:#x}: {error}"))?;
+        let (graph, refused) = loop {
+            let mut linker = ir::Linker::default();
+            if binding.is_some() {
+                linker.keep_nesting();
+            }
+            let (graph, refused) = linker
+                .link_clean(&done, binding.is_none())
+                .map_err(|(id, error)| format!("link at {id:#x}: {error}"))?;
+            // What does not link is called through its declared signature,
+            // and the rest links again.
+            let again: Vec<u32> = (refused.iter())
+                .filter(|(id, why)| {
+                    why.starts_with("link at ")
+                        && bridge.answers.contains_key(id)
+                        && !bridge.forced.contains(id)
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            if again.is_empty() {
+                break (graph, refused);
+            }
+            for id in again {
+                done.insert(id, by_signature(&batch.functions[&id], contract_of(id)));
+                bridge.forced.insert(id);
+                export.refused.insert(id, refused[&id].clone());
+            }
+        };
         for (id, why) in refused {
             done.remove(&id);
             faces.remove(&id);
@@ -1395,6 +1540,9 @@ fn run(
         if f.source.contains(&format!("{:#x}", methods::CLOBBERED)) {
             let why = "reads a register that a call left undefined";
             export.refused.insert(id, why.into());
+            if bridge.answers.contains_key(&id) {
+                bridge.forced.insert(id);
+            }
         }
     }
     if let (Some(survey), Some(binding)) = (survey, binding) {
@@ -1507,7 +1655,8 @@ fn run(
     }
     if let Some(binding) = binding {
         let image = Image::parse(bytes)?;
-        let sources = graph.functions.iter().filter(|(id, _)| linked.contains(id));
+        let sources = (graph.functions.iter())
+            .filter(|(id, _)| linked.contains(id) || bridge.forced.contains(id));
         let sources = sources
             .map(|(&id, f)| (id, (f.symbol.as_str(), f.source.as_str())))
             .collect();
@@ -1543,12 +1692,18 @@ fn run(
             extra: &extra,
         };
         crate::tick("group");
-        let mut written = Export::default();
+        let mut written = Export {
+            bridge: std::mem::take(&mut bridge),
+            ..Export::default()
+        };
         let grouped = group::group(binding, &closed, &sources, &around, &mut written);
         crate::tick("after-group");
         for f in &written.functions {
-            export.refused.remove(&f.entry);
+            if !written.todo.contains_key(&f.entry) {
+                export.refused.remove(&f.entry);
+            }
         }
+        export.todo = std::mem::take(&mut written.todo);
         export.functions.extend(written.functions);
         export.extra.extend(written.extra);
         export.replay_image = written.replay_image;
@@ -1566,11 +1721,22 @@ fn run(
             .flat_map(|why| group::words(why))
             .filter_map(|word| u32::from_str_radix(word, 16).ok())
             .collect();
+        let todo = &export.todo;
         export.refused.retain(|id, _| {
-            !extra.contains(id) || entries.contains(id) || mentioned.contains(id)
+            !extra.contains(id)
+                || entries.contains(id)
+                || mentioned.contains(id)
+                || todo.contains_key(id)
         });
+        if by_signature_on {
+            let list = todo_list(export, signatures.as_ref());
+            export.extra.push(("todo.tsv".into(), list));
+        }
         if binding.all {
-            let clean: BTreeSet<u32> = export.functions.iter().map(|f| f.entry).collect();
+            let clean: BTreeSet<u32> = (export.functions.iter())
+                .map(|f| f.entry)
+                .filter(|id| !export.todo.contains_key(id))
+                .collect();
             let mut wanted = BTreeMap::new();
             for &id in entries.iter().chain(export.refused.keys()) {
                 if clean.contains(&id) {
@@ -1722,6 +1888,31 @@ fn run(
     export.functions.retain(|f| wanted.contains(&f.entry));
     missing(&mut export.refused, entries, &batch);
     Ok(())
+}
+
+/// Every function that a clean one calls through its declared signature:
+/// its typed signature, the declared one, how many clean functions call it
+/// and why it is not clean.
+fn todo_list(export: &Export, signatures: Option<&Table>) -> String {
+    let mut list = String::from("entry\tname\tsignature\tdeclared\tcallers\treason\n");
+    let plain = |s: &str| s.replace(['\n', '\r', '\t'], " ");
+    for f in &export.functions {
+        let Some(callers) = export.todo.get(&f.entry) else {
+            continue;
+        };
+        let declared = signatures
+            .and_then(|t| t.contracts.get(&f.entry))
+            .map_or(String::new(), |c| plain(&c.text));
+        let why = export.refused.get(&f.entry).map_or("", String::as_str);
+        list.push_str(&format!(
+            "{:08x}\t{}\t{}\t{declared}\t{callers}\t{}\n",
+            f.entry,
+            f.name,
+            plain(&f.signature),
+            plain(why)
+        ));
+    }
+    list
 }
 
 /// A refused definition takes its callers with it, including within a cycle.
