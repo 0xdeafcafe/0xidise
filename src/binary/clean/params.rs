@@ -20,6 +20,9 @@ pub(super) struct Derived {
     pub assigned: usize,
     pub refused: usize,
     pub ignored: usize,
+    /// Lifted functions whose inputs were read, and those whose were not.
+    pub read: usize,
+    pub unread: usize,
 }
 
 /// Header of the report.
@@ -41,15 +44,30 @@ pub(super) fn derive(
         assigned: 0,
         refused: 0,
         ignored: 0,
+        read: 0,
+        unread: 0,
     };
     for (&id, f) in functions.iter().filter(|(id, _)| !skip.contains(id)) {
-        let Ok(uses) = ir::checked_inputs(f, None) else {
+        // A lifted body still returns with its stack pointer.
+        let uses =
+            ir::checked_inputs(f, super::super::STACK).or_else(|_| ir::checked_inputs(f, None));
+        let Ok(uses) = uses else {
+            out.unread += 1;
             continue;
         };
+        out.read += 1;
         let live: Vec<usize> = (0..f.inputs.len())
             .filter(|&i| uses[i] != 0 && f.inputs[i].0 != INPUTS[4])
             .collect();
         let taken = |name: &str| live.iter().any(|&i| f.inputs[i].0 == name);
+        // A parameter comes in a general register or a stack word, never in
+        // the stack pointer or such as the thread block.
+        let carriers: Vec<usize> = (live.iter().copied())
+            .filter(|&i| {
+                let name = f.inputs[i].0.as_str();
+                word(name).is_some() || INPUTS.contains(&name)
+            })
+            .collect();
         let rows: Vec<_> = given
             .range((id, String::new())..)
             .take_while(|((at, _), _)| *at == id)
@@ -70,7 +88,7 @@ pub(super) fn derive(
         };
         let accesses = accesses(f);
         let fit = |ty: &str, i: usize| fits(owners, ty, &accesses[i]);
-        let chosen = choose(&params, &live, |name| name_of(f, name), &fit);
+        let chosen = choose(&params, &carriers, |name| name_of(f, name), &fit);
         for (k, choice) in chosen.into_iter().enumerate() {
             let Some(ty) = &params[k] else { continue };
             let parameter = format!("{}", k + 1);
@@ -456,6 +474,14 @@ mod tests {
         assert_eq!(typed(&d), pairs(&[("arg_1", "Hall")]));
         assert_eq!(d.ignored, 1);
         assert!(d.report.contains("00000001\tesi\tHall\t\tignored\t"));
+    }
+
+    #[test]
+    fn only_registers_and_stack_words_carry_parameters() {
+        let f = reads(&["fs_base", "arg_1"], &[("fs_base", 0), ("arg_1", 4)]);
+        let d = run(f, "void __cdecl f(struct lamp *)", &[]);
+        assert!(d.inputs.is_empty());
+        assert!(d.report.contains("refused\tno input fits its fields"));
     }
 
     #[test]
