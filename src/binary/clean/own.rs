@@ -22,6 +22,7 @@ use syn::{Block, Expr, Pat, Stmt, UnOp, parse_quote};
 
 mod held;
 mod links;
+mod next;
 mod pointees;
 mod steps;
 pub(super) use pointees::{Pointee, from_signatures as pointees};
@@ -411,7 +412,7 @@ pub(super) struct Walk<'a> {
     /// Names of each function's inputs as emitted, in order.
     pub signatures: &'a BTreeMap<u32, Vec<String>>,
     pub known: &'a Known,
-    pub next: Known,
+    pub next: next::Next<'a>,
     pub id: u32,
     vars: BTreeMap<String, Var>,
     /// Its locals that calls can reach.
@@ -558,6 +559,7 @@ impl<'a> Walk<'a> {
         symbols: &'a BTreeMap<String, u32>,
         signatures: &'a BTreeMap<u32, Vec<String>>,
         known: &'a Known,
+        next: next::Next<'a>,
         pairs: &'a BTreeSet<u32>,
         id: u32,
     ) -> Self {
@@ -566,7 +568,7 @@ impl<'a> Walk<'a> {
             symbols,
             signatures,
             known,
-            next: known.clone(),
+            next,
             id,
             vars: BTreeMap::new(),
             locals: BTreeMap::new(),
@@ -626,8 +628,7 @@ impl<'a> Walk<'a> {
                     continue;
                 }
                 // Another caller may have replaced a guess since.
-                let guess = |all: &Known| all.guessed.contains(&key);
-                if !guess(self.known) || guess(&self.next) {
+                if !self.known.guessed.contains(&key) || self.next.guessed.contains(&key) {
                     self.next.inputs.insert(key, ty.clone());
                 }
                 let x = ident(name);
@@ -3368,60 +3369,150 @@ pub(super) fn bind(
     // Each function sees what those before it showed. For a whole program that
     // is too much to hand over every time.
     let step = functions.len() / 500 + 1;
+    let list: Vec<Shared<(u32, &syn::ItemFn)>> =
+        functions.iter().map(|(&id, f)| Shared((id, f))).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let walk = |seen: &Known, base: &Known, &Shared((id, f)): &Shared<(u32, &syn::ItemFn)>| {
+        walk_one(tables, symbols, &signatures, &pairs, seen, base, id, f)
+    };
     loop {
         round += 1;
         let mut out = BTreeMap::new();
         let mut learnt = known.clone();
-        let mut seen = learnt.clone();
-        for (n, (&id, f)) in functions.iter().enumerate() {
-            if n % step == 0 {
-                seen.clone_from(&learnt);
-            }
-            let forced = tables.forced.contains(&id);
-            let mut walk = Walk::new(tables, symbols, &signatures, &seen, &pairs, id);
-            walk.next = std::mem::take(&mut learnt);
-            walk.several = pairs.contains(&id);
-            walk.stub = forced;
-            let bound = walk.run(&f.block);
-            if !forced {
-                record_blockers(id, &walk.errors, super::flow::names(&bound.block, "memory"));
-            }
-            let result = match walk.error.take() {
-                Some(why) => Err(why),
-                None if super::flow::names(&bound.block, "memory") => {
-                    Err("still uses memory".into())
-                }
-                None => Ok(bound),
+        for chunk in list.chunks(step) {
+            // Those in one step all see what was learnt before it, so they can
+            // be walked beside each other and then applied in order.
+            let walked = match chunk {
+                [one] => vec![Shared(walk(&learnt, &learnt, one))],
+                _ => parallel(chunk, threads, |item| Shared(walk(&learnt, &learnt, item))),
             };
-            walk.next.stubbed.remove(&id);
-            // What cannot be bound is called through its declared signature.
-            let result = match result {
-                Err(why) if !forced && tables.bridge.contains_key(&id) => {
-                    let mut next = std::mem::take(&mut walk.next);
-                    next.roots.insert(id, BTreeMap::new());
-                    next.stubbed.insert(id, why);
-                    walk = Walk::new(tables, symbols, &signatures, &seen, &pairs, id);
-                    walk.next = next;
-                    walk.several = pairs.contains(&id);
-                    walk.stub = true;
-                    Ok(walk.run(&f.block))
-                }
-                result => result,
-            };
-            let result = result.map(|mut b| {
-                super::flow::merge(&signatures[&id], &mut b.block);
-                // After that, as it can take two alike for one.
-                b.block.stmts.splice(0..0, std::mem::take(&mut b.locals));
-                b
+            let mut probe = next::Changed::default();
+            let stale = walked.iter().any(|w| {
+                let stale = w.0.delta.stale(&probe);
+                w.0.delta.mark(&mut probe);
+                stale
             });
-            let next = std::mem::take(&mut walk.next);
-            learnt = next;
-            out.insert(id, result);
+            // What they saw, for any that must be walked again.
+            let seen = stale.then(|| learnt.clone());
+            let mut changed = next::Changed::default();
+            for (item, Shared(w)) in chunk.iter().zip(walked) {
+                let w = match w.delta.stale(&changed) {
+                    true => walk(seen.as_ref().expect("seen kept"), &learnt, item),
+                    false => w,
+                };
+                let id = item.0.0;
+                if let Some((errors, memory)) = &w.blockers {
+                    record_blockers(id, errors, *memory);
+                }
+                w.delta.apply(&mut learnt, &mut changed);
+                out.insert(id, w.result);
+            }
         }
         if learnt == known || round == 32 {
             return (known, out);
         }
         known = learnt;
+    }
+}
+
+/// Lets syntax trees cross threads. Their tokens share counts that are not
+/// atomic, which is safe as long as no two threads touch one tree at once:
+/// each function is walked by one thread, and what a walk returns is only
+/// used once its thread has finished.
+struct Shared<T>(T);
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+/// `f` of each item, on up to `threads` threads, in order.
+fn parallel<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let at = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let n = at.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(n) else { break };
+                        done.push((n, f(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (n, r) in worker.join().unwrap() {
+                out[n] = Some(r);
+            }
+        }
+    });
+    out.into_iter().map(|r| r.unwrap()).collect()
+}
+
+/// One walk over a function: its result, what it learnt, and its blockers
+/// unless it is forced.
+struct Walked {
+    result: Result<Bound, String>,
+    delta: next::Delta,
+    blockers: Option<(Vec<String>, bool)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_one(
+    tables: &Tables<'_>,
+    symbols: &BTreeMap<String, u32>,
+    signatures: &BTreeMap<u32, Vec<String>>,
+    pairs: &BTreeSet<u32>,
+    seen: &Known,
+    base: &Known,
+    id: u32,
+    f: &syn::ItemFn,
+) -> Walked {
+    let forced = tables.forced.contains(&id);
+    let mut walk = Walk::new(
+        tables,
+        symbols,
+        signatures,
+        seen,
+        next::Next::over(base),
+        pairs,
+        id,
+    );
+    walk.several = pairs.contains(&id);
+    walk.stub = forced;
+    let bound = walk.run(&f.block);
+    let memory = super::flow::names(&bound.block, "memory");
+    let blockers = (!forced).then(|| (walk.errors.clone(), memory));
+    let result = match walk.error.take() {
+        Some(why) => Err(why),
+        None if memory => Err("still uses memory".into()),
+        None => Ok(bound),
+    };
+    walk.next.stubbed.remove(&id);
+    // What cannot be bound is called through its declared signature.
+    let result = match result {
+        Err(why) if !forced && tables.bridge.contains_key(&id) => {
+            let mut next = std::mem::replace(&mut walk.next, next::Next::over(base));
+            next.roots.insert(id, BTreeMap::new());
+            next.stubbed.insert(id, why);
+            walk = Walk::new(tables, symbols, signatures, seen, next, pairs, id);
+            walk.several = pairs.contains(&id);
+            walk.stub = true;
+            Ok(walk.run(&f.block))
+        }
+        result => result,
+    };
+    let result = result.map(|mut b| {
+        super::flow::merge(&signatures[&id], &mut b.block);
+        // After that, as it can take two alike for one.
+        b.block.stmts.splice(0..0, std::mem::take(&mut b.locals));
+        b
+    });
+    Walked {
+        result,
+        delta: walk.next.finish(),
+        blockers,
     }
 }
 
