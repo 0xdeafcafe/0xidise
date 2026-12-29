@@ -2918,6 +2918,59 @@ impl<'a> Walk<'a> {
         Seen::Word
     }
 
+    /// `p == 0` or `p != 0` for the object a global root holds through a
+    /// pointer. The port builds those objects before any game code runs, so
+    /// such a test never finds null (owner, 1b). Whether the test asks for null.
+    fn guaranteed(&self, e: &Expr) -> Option<bool> {
+        let Expr::Binary(b) = bare(e) else {
+            return None;
+        };
+        let null = match b.op {
+            syn::BinOp::Eq(_) => true,
+            syn::BinOp::Ne(_) => false,
+            _ => return None,
+        };
+        if number(&b.right) != Some(0) {
+            return None;
+        }
+        let name = path_name(bare(&b.left))?;
+        let p = self.vars.get(&name)?.pointer.as_ref()?;
+        let (owner, field) = p.held.as_ref()?;
+        let rooted = |g: &Global| g.owner == *owner && g.field == *field && g.kind == "pointer";
+        self.tables.globals.iter().any(rooted).then_some(null)
+    }
+
+    /// `a == b` or `a != b` for two pointers to objects of one type, outside
+    /// one row (a row compares by index): whether they are the same object.
+    fn same_object(&mut self, e: &Expr) -> Option<Expr> {
+        let Expr::Binary(b) = bare(e) else {
+            return None;
+        };
+        let equal = match b.op {
+            syn::BinOp::Eq(_) => true,
+            syn::BinOp::Ne(_) => false,
+            _ => return None,
+        };
+        let pointer = |side: &Expr| {
+            let name = path_name(bare(side))?;
+            self.vars.get(&name)?.pointer.clone()
+        };
+        let (left, right) = (pointer(&b.left)?, pointer(&b.right)?);
+        let (To::One(a), To::One(c)) = (&left.to, &right.to) else {
+            return None;
+        };
+        if a != c {
+            return None;
+        }
+        self.touch(&left.root, false);
+        self.touch(&right.root, false);
+        let (x, y) = (left.borrow(false), right.borrow(false));
+        Some(match equal {
+            true => parse_quote!(std::ptr::eq(#x, #y)),
+            false => parse_quote!(!std::ptr::eq(#x, #y)),
+        })
+    }
+
     /// `if x == 0 { .. }` where a callee may have found nothing.
     fn missing(&self, i: &syn::ExprIf) -> Option<(String, bool)> {
         let Expr::Binary(b) = bare(&i.cond) else {
@@ -3018,6 +3071,19 @@ impl<'a> Walk<'a> {
                     }
                 }
                 Stmt::Expr(Expr::If(i), semi) => {
+                    if let Some(null) = self.guaranteed(&i.cond) {
+                        // Only the way where the object is there is left.
+                        let taken = match null {
+                            false => Some(i.then_branch.clone()),
+                            true => i.else_branch.as_ref().map(|(_, e)| match &**e {
+                                Expr::Block(b) => b.block.clone(),
+                                e => parse_quote!({ #e }),
+                            }),
+                        };
+                        let taken = taken.unwrap_or_else(|| parse_quote!({}));
+                        out.extend(self.block(&taken, last));
+                        continue;
+                    }
                     if let Some((name, none)) = self.missing(i) {
                         let x = ident(&name);
                         let no = i.else_branch.as_ref().map(|(_, e)| match &**e {
@@ -3440,7 +3506,19 @@ impl VisitMut for Words<'_, '_> {
             };
             return;
         }
+        if let Some(null) = self.0.guaranteed(e) {
+            *e = if null {
+                parse_quote!(false)
+            } else {
+                parse_quote!(true)
+            };
+            return;
+        }
         if let Some(new) = self.0.compared(e) {
+            *e = new;
+            return;
+        }
+        if let Some(new) = self.0.same_object(e) {
             *e = new;
             return;
         }
@@ -4290,6 +4368,39 @@ Door\t12\tclose\t0\t
         let body = format!("let _ = memory.read({at}u32, 4u32)?; Ok(0u32)");
         let out = bound(&b, &body).unwrap();
         assert!(out.contains("house.door.methods.close();"), "{out}");
+    }
+
+    #[test]
+    fn the_object_a_global_root_holds_is_never_null() {
+        // Table-driven: the test, and whether the way after it is the one kept.
+        let cases = [
+            ("if p == 0u32 { return Ok(1u32); }", "state"),
+            ("if p != 0u32 { } else { return Ok(1u32); }", "state"),
+        ];
+        let mut b = binding(FIELDS, METHODS, &[]);
+        let row = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t4\tDoorRoot\tvalue\tpointer\t\t\tDoor\tt\n";
+        b.globals = globals(row).unwrap();
+        for (test, field) in cases {
+            let body = format!(
+                "let p = memory.read(0x460000u32, 4u32)?; {test} let s = memory.read(p.wrapping_add(4u32), 4u32)?; Ok(s)"
+            );
+            let out = bound(&b, &body).unwrap();
+            assert!(out.contains(field), "{out}");
+            assert!(
+                !out.contains("Ok(1u32)") && !out.contains("1u32"),
+                "{test}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_pointers_to_one_type_compare_as_the_same_object() {
+        let mut b = binding(FIELDS, METHODS, &[]);
+        let row = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t4\tDoorRoot\tvalue\tpointer\t\t\tDoor\tt\n00460004\t4\tOtherDoorRoot\tvalue\tpointer\t\t\tDoor\tt\n";
+        b.globals = globals(row).unwrap();
+        let body = "let p = memory.read(0x460000u32, 4u32)?; let q = memory.read(0x460004u32, 4u32)?; let s = memory.read(p.wrapping_add(4u32), 4u32)?; let t = memory.read(q.wrapping_add(4u32), 4u32)?; if p == q { return Ok(s); } Ok(t)";
+        let out = bound(&b, body).unwrap();
+        assert!(out.contains("std::ptr::eq("), "{out}");
     }
 
     #[test]
