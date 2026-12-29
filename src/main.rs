@@ -1164,6 +1164,9 @@ fn clean() -> Result<(), String> {
         cache.as_ref(),
     );
     // end before-save
+    if let (Some(binding), Some(inputs)) = (binding.as_mut(), export.inputs.take()) {
+        binding.inputs = inputs;
+    }
     let result = result.and_then(|()| {
         if let Some(binding) = binding.as_ref().filter(|_| crates) {
             oxidise::binary::clean::crates::split(&mut export, binding)?;

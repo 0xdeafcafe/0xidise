@@ -26,6 +26,7 @@ mod loops;
 mod machine; // before-save module
 mod names;
 mod options;
+mod params;
 mod own;
 pub mod pass;
 mod plain; // before-save module
@@ -79,7 +80,7 @@ pub struct Clean {
 
 // before-save
 /// What the guest's own objects are, so accesses to them become fields.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Binding {
     pub owners: crate::owners::Table,
     pub globals: Vec<bind::Global>,
@@ -147,6 +148,9 @@ pub struct Export {
     pub lifted: Vec<whole::Lifted>,
     /// What the replay of a bound group can compare the wanted functions with.
     pub references: Option<References>,
+    /// The typed inputs once the code has corrected params.tsv. The binding
+    /// should take them before anything else reads it.
+    pub inputs: Option<BTreeMap<(u32, String), String>>,
 }
 
 /// How many wanted functions have a lifted form in the replay.
@@ -1047,6 +1051,31 @@ fn run(
         ..
     } = state?;
     drop((plain, dependencies));
+    // The code says which input each typed parameter is.
+    let corrected;
+    let binding = match binding {
+        Some(b) => {
+            let derived = params::derive(
+                &batch.functions,
+                &batch.failed.keys().copied().collect(),
+                signatures.as_ref(),
+                &b.owners,
+                &b.inputs,
+            );
+            eprintln!(
+                "params: {} assigned, {} refused, {} params.tsv rows ignored",
+                derived.assigned, derived.refused, derived.ignored
+            );
+            export.extra.push(("params-derived.tsv".into(), derived.report));
+            export.inputs = Some(derived.inputs.clone());
+            corrected = Binding {
+                inputs: derived.inputs,
+                ..b.clone()
+            };
+            Some(&corrected)
+        }
+        None => None,
+    };
     let asked = entries;
     let wanted: BTreeSet<_> = entries.difference(&external).copied().collect();
     let entries = &wanted;
