@@ -25,6 +25,7 @@ const PRIMITIVES: [&str; 8] = ["bool", "u8", "i8", "u16", "i16", "u32", "i32", "
 const DECLARED: &str = concat!(
     include_str!("guest.rs.txt"),
     include_str!("guest_calls.rs.txt"),
+    include_str!("unfinished.rs.txt"),
     include_str!("../../ir/memory_errors.rs"),
     include_str!("../../ir/float32.rs"),
     "\n",
@@ -787,7 +788,8 @@ pub(super) fn write(
         export.lifted.push(out);
     }
 
-    if files.added.is_empty() {
+    // A placeholder needs the hook beside the memory even with nothing added.
+    if files.added.is_empty() && export.todo.is_empty() {
         return Ok(());
     }
     report(export, "aliases.tsv", "entry\told\tpath\n", &aliases);
@@ -1201,6 +1203,73 @@ Hen\tage\t0\t4\tu32\t\tt
         }
         assert_eq!(export.functions.len(), 4);
         assert!(export.lifted.iter().all(|f| !f.file.is_empty()));
+    }
+
+    /// A placed caller of a placeholder, the placeholder and its lifted body
+    /// all compile in the crates, and only the placeholder uses the hook.
+    #[test]
+    fn a_placeholder_takes_the_hook_from_beside_the_memory_in_the_crates() {
+        use super::super::{closed::Closed, group, unfinished};
+
+        let mut binding = binding();
+        binding.all = true;
+        binding.tree.places.extend([(1, "peek"), (2, "ask")].map(|(id, name)| {
+            let place = Place {
+                file: "yard".into(),
+                owner: String::new(),
+                name: name.into(),
+            };
+            (id, place)
+        }));
+        let homes: BTreeMap<_, _> = [(1, "peek"), (2, "ask")]
+            .map(|(id, name)| (id, ("yard".to_owned(), name.to_owned())))
+            .into();
+        let peek = "pub fn peek<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> { let v = memory.read(ecx.wrapping_add(4u32), 4u32)?; Ok(v) }";
+        let ask = "pub fn ask<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> { let v = peek(ecx, memory)?; Ok(v.wrapping_add(1u32)) }";
+        let sources = [(1, ("peek", peek)), (2, ("ask", ask))].into();
+        let around = group::Around {
+            signatures: None,
+            image: None,
+            homes: &homes,
+            program: &BTreeMap::new(),
+            results: &BTreeMap::new(),
+            edx_eax: &BTreeSet::new(),
+            locals: &BTreeMap::new(),
+            extra: &BTreeSet::new(),
+        };
+        let mut export = Export::default();
+        export.bridge.answers.insert(1, own::Answer::Word);
+        let frame = unfinished::Frame {
+            inputs: vec!["ecx".into()],
+            kept: vec![true],
+            ..unfinished::Frame::default()
+        };
+        export.bridge.frames.insert(1, frame);
+        group::group(&binding, &Closed::default(), &sources, &around, &mut export).unwrap();
+        assert_eq!(export.todo, [(1, 1)].into());
+        let body = "pub fn peek_lifted(ecx: u32, memory: &mut dyn Memory) -> Result<u32, ()> { let v = memory.read(ecx.wrapping_add(4u32), 4u8)?; Ok(v) }";
+        write(
+            &mut export,
+            &binding,
+            None,
+            &[(1, "it reads memory".into())].into(),
+            &homes,
+            [(1, lifted(body))].into(),
+        )
+        .unwrap();
+        crates::split(&mut export, &binding).unwrap();
+        assert!(export.refused.keys().all(|&id| id == 1), "{:?}", export.refused);
+        let (_, yard) = (export.extra.iter())
+            .find(|(path, source)| path.ends_with("/yard.rs") && source.contains("fn ask"))
+            .unwrap();
+        let yard = close(yard);
+        assert!(yard.contains("guest_memory::{") || yard.contains("guest_memory::Unfinished"), "{yard}");
+        assert!(yard.contains("Unfinished::call::<1>(0x00000001,&[a])"), "{yard}");
+        assert!(!yard.contains("todo!"), "{yard}");
+        crates::check_workspace(
+            "placeholder",
+            export.extra.iter().map(|(path, source)| (path, source)),
+        );
     }
 
     #[test]

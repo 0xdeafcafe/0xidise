@@ -7,7 +7,7 @@ use super::locals::Local;
 use super::{
     Binding, Clean, Export, absent, callbacks, context, declared, emit, flags, floats, flow,
     handles, hoist, idioms, kinds, loops, names, options, own, polish, states, surface, tidy,
-    total, tree, unnamed, virtuals, wide,
+    total, tree, unfinished, unnamed, virtuals, wide,
 };
 use crate::signatures::{Place, Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
@@ -353,6 +353,9 @@ pub(super) fn group(
     let mut raw = BTreeMap::new();
     let mut symbols = BTreeMap::new();
     let mut lifted = emit::lifted();
+    // The lifted form of each function, kept apart until the placeholders are
+    // known: the lifted callers of one call the recorder instead.
+    let mut lifted_parts = BTreeMap::new();
     let mut original_blocks = BTreeMap::new();
     crate::tick("parse");
     for (&id, &(symbol, source)) in sources {
@@ -373,8 +376,7 @@ pub(super) fn group(
         original_blocks.insert(id, emit::instrument_original(id, &mut start.block));
         let mut start = started(start, locals.get(&id).map_or(&[][..], Vec::as_slice));
         enter(&mut start);
-        lifted.push_str(&flow::text(&emit::concrete(start)));
-        lifted.push('\n');
+        lifted_parts.insert(id, flow::text(&emit::concrete(start)));
         raw.insert(id, f);
     }
     crate::tick("simplify");
@@ -382,6 +384,7 @@ pub(super) fn group(
     functions.values_mut().for_each(flow::simplify);
     let floats = results.iter().filter(|(_, ty)| *ty == "f32");
     let bridge = std::mem::take(&mut export.bridge);
+    let frames = bridge.frames;
     let mut tables = own::Tables {
         locals: locals.clone(),
         floats: floats.map(|(&id, _)| id).collect(),
@@ -639,6 +642,20 @@ pub(super) fn group(
     owners.extend(states.declare());
     owners.extend(closed.declare());
     owners.extend(groups);
+    // A placeholder runs the lifted code of its function where it can.
+    let mut bridged = BTreeSet::new();
+    for &id in &stubs {
+        let Some(f) = good.get_mut(&id) else { continue };
+        let made = unfinished::placeholder(id, f, &raw[&id], frames.get(&id), &|ty| handles.is(ty));
+        match made {
+            Ok(placeholder) => {
+                f.block = placeholder.block;
+                lifted_parts.insert(id, flow::text(&placeholder.lifted));
+                bridged.insert(id);
+            }
+            Err(why) => _ = export.unfinished.insert(id, why),
+        }
+    }
     let placed = tree
         .map(|t| {
             let source = owners.source()
@@ -705,6 +722,9 @@ pub(super) fn group(
             }
             export.refused.insert(id, why);
             stubs.insert(id);
+            bridged.remove(&id);
+            let late = "it became a placeholder after its callers were placed";
+            export.unfinished.insert(id, late.into());
             plain = own::stand_in_block();
             block = own::stand_in_block();
             to.clear();
@@ -731,7 +751,8 @@ pub(super) fn group(
         let function = format!("{head} {body}");
         let owned = words(&function).iter().any(|word| declared.contains(word));
         let owned = if owned { "use crate::owners::*;\n" } else { "" };
-        let source = format!("{owned}{uses}\n{head} {body}\n");
+        let hook = if bridged.contains(&id) { unfinished::USE } else { "" };
+        let source = format!("{owned}{uses}{hook}\n{head} {body}\n");
         functions.insert(id, function);
         // The replay has to know which function a field holds.
         binding.callbacks.fill(&mut block, &mut |c, id| {
@@ -764,7 +785,8 @@ pub(super) fn group(
                 Some(placed) => placed.wrap(id, &function),
                 None => function,
             };
-            format!("use crate::owners::*;\n{uses}\n{function}\n")
+            let hook = if bridged.contains(&id) { unfinished::USE } else { "" };
+            format!("use crate::owners::*;\n{uses}{hook}\n{function}\n")
         });
         if stubs.contains(&id) {
             export.todo.insert(id, 0);
@@ -807,13 +829,19 @@ pub(super) fn group(
             f.owner = tree.rename(&p.owner);
             f.placed = true;
         }
-        let files = placed.files(
+        let mut files = placed.files(
             &mut functions,
             &mut declarations,
             &mut export.refused_types,
             &mut export.refused,
             &links,
         )?;
+        // A placeholder takes the hook from beside the memory.
+        for (_, text) in &mut files {
+            if words(text).contains(&"Unfinished") && !text.contains(unfinished::USE) {
+                text.insert_str(0, unfinished::USE);
+            }
+        }
         for f in export
             .functions
             .iter_mut()
@@ -895,7 +923,7 @@ pub(super) fn group(
         // The replay names it also when no function here can stop.
         noted.push_str(total::OUTSIDE);
     }
-    let mut main = emit.replay(&names, &raw, &good, &export.refused_types);
+    let mut main = emit.replay(&names, &raw, &good, &export.refused_types, &stubs);
     let original_blocks: Vec<_> = good.keys().map(|&id| (id, original_blocks[&id])).collect();
     _ = writeln!(
         main,
@@ -937,6 +965,21 @@ pub(super) fn group(
         export
             .extra
             .push(("src/owners.rs".into(), declarations.source()));
+    }
+    // Only what is still written: a function refused since is no loss.
+    bridged.retain(|id| functions.contains_key(id));
+    export.unfinished.retain(|id, _| functions.contains_key(id));
+    lifted.push_str(unfinished::LIFTED);
+    for part in lifted_parts.values() {
+        lifted.push_str(part);
+        lifted.push('\n');
+    }
+    // Without the lifted bodies nothing else declares the hook.
+    if !bridged.is_empty() && !binding.all {
+        let path = "src/guest_memory.rs";
+        if !export.extra.iter().any(|(p, _)| p == path) {
+            export.extra.push((path.into(), unfinished::DECLARED.into()));
+        }
     }
     for (path, text) in [
         ("replay/src/owners.rs", noted),
@@ -1057,7 +1100,20 @@ mod tests {
 
     /// A callee that cannot be bound, with and without leave to call it
     /// through its declared signature.
-    fn bridged_group(bridge: bool) -> Export {
+    /// How the group knows the callee that cannot be bound.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Callee {
+        /// Not to be called through its declared signature.
+        Refused,
+        /// Called through it, with nothing known of its lifted code.
+        Unknown,
+        /// Called through it, and its placeholder runs its lifted code.
+        Lifted,
+        /// The same, but refused before binding: its body is only its inputs.
+        Forced,
+    }
+
+    fn bridged_group(callee: Callee) -> Export {
         let homes = ["peek", "ask"]
             .into_iter()
             .enumerate()
@@ -1073,12 +1129,32 @@ mod tests {
             locals: &BTreeMap::new(),
             extra: &BTreeSet::new(),
         };
-        let peek = "fn peek<M: Memory>(memory: &mut M, ecx: u32) -> Result<u32, M::Error> { let v = memory.read(ecx.wrapping_add(4u32), 4u32)?; Ok(v) }";
-        let ask = "fn ask<M: Memory>(memory: &mut M, ecx: u32) -> Result<u32, M::Error> { let v = peek(memory, ecx)?; Ok(v.wrapping_add(1u32)) }";
+        let (peek, ask) = match callee {
+            Callee::Forced => (
+                "pub fn peek(ecx: u32) -> u32 { ecx }",
+                "pub fn ask(ecx: u32) -> u32 { let v = peek(ecx); v.wrapping_add(1u32) }",
+            ),
+            _ => (
+                "pub fn peek<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> { let v = memory.read(ecx.wrapping_add(4u32), 4u32)?; Ok(v) }",
+                "pub fn ask<E>(ecx: u32, memory: &mut impl Memory<Error = E>) -> Result<u32, E> { let v = peek(ecx, memory)?; Ok(v.wrapping_add(1u32)) }",
+            ),
+        };
         let sources = [(1, ("peek", peek)), (2, ("ask", ask))].into();
         let mut export = Export::default();
-        if bridge {
+        if callee != Callee::Refused {
             export.bridge.answers.insert(1, own::Answer::Word);
+        }
+        if matches!(callee, Callee::Lifted | Callee::Forced) {
+            let frame = unfinished::Frame {
+                inputs: vec!["ecx".into()],
+                other: None,
+                passed: BTreeSet::new(),
+                kept: vec![true],
+            };
+            export.bridge.frames.insert(1, frame);
+        }
+        if callee == Callee::Forced {
+            export.bridge.forced.insert(1);
         }
         group(
             &Binding::default(),
@@ -1093,7 +1169,7 @@ mod tests {
 
     #[test]
     fn a_callee_that_cannot_be_bound_takes_its_caller_unless_called_by_signature() {
-        let alone = bridged_group(false);
+        let alone = bridged_group(Callee::Refused);
         assert!(
             alone.refused[&2].contains("00000001, which is refused"),
             "{:?}",
@@ -1101,7 +1177,7 @@ mod tests {
         );
         assert!(alone.functions.is_empty() && alone.todo.is_empty());
 
-        let bridged = bridged_group(true);
+        let bridged = bridged_group(Callee::Unknown);
         assert!(!bridged.refused.contains_key(&2), "{:?}", bridged.refused);
         assert!(bridged.refused.contains_key(&1), "{:?}", bridged.refused);
         assert_eq!(bridged.todo, [(1, 1)].into());
@@ -1111,6 +1187,82 @@ mod tests {
         assert!(ask.contains("peek(a)") && !ask.contains("memory"), "{ask}");
         let peek = bridged.functions[0].source.replace(' ', "");
         assert!(peek.contains("todo!") && !peek.contains("memory"), "{peek}");
+        assert_eq!(bridged.unfinished[&1], "its lifted code is not known");
+    }
+
+    /// Build the replay of a group and run it.
+    fn replayed(export: &Export, name: &str) -> String {
+        let root = std::env::temp_dir().join(format!("oxidise-{name}-{}", std::process::id()));
+        for (path, text) in &export.extra {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let program = root.join("replay.exe");
+        let library = root.join("liblifted.rlib");
+        let rustc = |from: &str, to: &std::path::Path, more: &[&str]| {
+            let built = std::process::Command::new("rustc")
+                .args(["--edition", "2024"])
+                .args(more)
+                .args([std::path::Path::new("-o"), to, &root.join(from)])
+                .output()
+                .unwrap();
+            let why = String::from_utf8_lossy(&built.stderr);
+            assert!(built.status.success(), "{why}");
+        };
+        let lifted = ["--crate-type", "rlib", "--crate-name", "lifted"];
+        rustc("replay/lifted/src/lib.rs", &library, &lifted);
+        let library_at = format!("lifted={}", library.display());
+        rustc("replay/src/main.rs", &program, &["--extern", &library_at]);
+        let output = std::process::Command::new(program).output().unwrap();
+        let why = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{why}");
+        std::fs::remove_dir_all(root).unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn a_placeholder_runs_the_lifted_code_and_its_caller_replays_equal() {
+        for (callee, name) in [(Callee::Lifted, "lifted"), (Callee::Forced, "forced")] {
+            let export = bridged_group(callee);
+            assert_eq!(export.todo, [(1, 1)].into(), "{name}");
+            assert!(export.unfinished.is_empty(), "{name}: {:?}", export.unfinished);
+            let peek = export.functions[0].source.replace(char::is_whitespace, "");
+            assert!(
+                peek.contains("Unfinished::call::<1>(0x00000001,&[a])")
+                    && peek.contains("usecrate::guest_memory::Unfinished;")
+                    && !peek.contains("todo!")
+                    && !peek.replace("guest_memory", "").contains("memory"),
+                "{name}: {peek}"
+            );
+            let ask = export.functions[1].source.replace(' ', "");
+            assert!(ask.contains("peek(a)") && !ask.contains("Unfinished"), "{name}: {ask}");
+            // Without the lifted bodies the hook is declared on its own.
+            let guest = export.extra.iter().find(|(p, _)| p == "src/guest_memory.rs");
+            assert!(guest.is_some_and(|(_, text)| text.contains("pub struct Unfinished;")));
+
+            let text = replayed(&export, &format!("placeholder-{name}"));
+            assert!(!text.lines().any(|l| l.starts_with("00000001\t")), "{name}: {text}");
+            let ask = text.lines().find(|l| l.starts_with("00000002\t")).unwrap_or_else(|| panic!("{text}"));
+            let (same, total) = ask.split('\t').nth(1).unwrap().split_once('/').unwrap();
+            assert!(same == total && total != "0", "{name}: {text}");
+        }
+    }
+
+    /// A placeholder that hands its caller's word over wrongly is told apart.
+    #[test]
+    fn replay_tells_a_placeholder_that_hands_over_the_wrong_word() {
+        let mut export = bridged_group(Callee::Lifted);
+        for (path, text) in &mut export.extra {
+            if path == "replay/src/peek.rs" {
+                *text = text.replace("& [a]", "& [a ^ 1]");
+                assert!(text.contains("a ^ 1"), "{text}");
+            }
+        }
+        let text = replayed(&export, "placeholder-wrong");
+        let ask = text.lines().find(|l| l.starts_with("00000002\t")).unwrap_or_else(|| panic!("{text}"));
+        let (same, _) = ask.split('\t').nth(1).unwrap().split_once('/').unwrap();
+        assert_eq!(same, "0", "{text}");
     }
 
     #[test]

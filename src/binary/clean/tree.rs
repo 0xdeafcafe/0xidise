@@ -879,7 +879,7 @@ pub(super) fn settle<'a>(
     })
 }
 
-fn lifted_inputs<'a>(f: &'a Owned, name: &'a String) -> impl Iterator<Item = &'a str> {
+pub(super) fn lifted_inputs<'a>(f: &'a Owned, name: &'a String) -> impl Iterator<Item = &'a str> {
     let words = f
         .wide_inputs
         .get(name)

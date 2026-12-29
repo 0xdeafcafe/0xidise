@@ -42,6 +42,7 @@ mod tidy;
 mod total;
 pub mod tree; // before-save module
 pub mod unnamed; // before-save module
+mod unfinished;
 mod virtuals; // before-save module
 mod walk; // before-save module
 pub mod whole;
@@ -155,6 +156,9 @@ pub struct Export {
     /// call each through its declared signature, and its body is left to
     /// do. The number is how many clean functions call it.
     pub todo: BTreeMap<u32, usize>,
+    /// Why the placeholder of a function of [Export::todo] cannot run its
+    /// lifted code, for each that cannot. The others call it.
+    pub unfinished: BTreeMap<u32, String>,
     /// What a group may call through its declared signature.
     pub bridge: Bridge,
 }
@@ -176,6 +180,8 @@ pub struct Bridge {
     forced: BTreeSet<u32>,
     /// Their inputs that the signature declares as pointers to change.
     changed: BTreeSet<(u32, String)>,
+    /// How the placeholder of each reaches its lifted code.
+    frames: BTreeMap<u32, unfinished::Frame>,
 }
 
 impl Bridge {
@@ -1736,6 +1742,16 @@ fn run(
             extra: &extra,
         };
         crate::tick("group");
+        // A placeholder runs the lifted code of its function with the words
+        // that code takes, and keeps the results its signature keeps.
+        let frames = (done.keys())
+            .filter(|id| bridge.answers.contains_key(id))
+            .filter_map(|&id| {
+                let kept = keep.get(&id).cloned().unwrap_or_else(|| vec![true]);
+                Some((id, unfinished::Frame::new(batch.functions.get(&id)?, kept)))
+            })
+            .collect();
+        bridge.frames = frames;
         let mut written = Export {
             bridge: std::mem::take(&mut bridge),
             ..Export::default()
@@ -1748,6 +1764,7 @@ fn run(
             }
         }
         export.todo = std::mem::take(&mut written.todo);
+        export.unfinished = std::mem::take(&mut written.unfinished);
         export.functions.extend(written.functions);
         export.extra.extend(written.extra);
         export.replay_image = written.replay_image;
@@ -1938,7 +1955,8 @@ fn run(
 /// its typed signature, the declared one, how many clean functions call it
 /// and why it is not clean.
 fn todo_list(export: &Export, signatures: Option<&Table>) -> String {
-    let mut list = String::from("entry\tname\tsignature\tdeclared\tcallers\treason\n");
+    let mut list =
+        String::from("entry\tname\tsignature\tdeclared\tcallers\treason\tplaceholder\n");
     let plain = |s: &str| s.replace(['\n', '\r', '\t'], " ");
     for f in &export.functions {
         let Some(callers) = export.todo.get(&f.entry) else {
@@ -1948,8 +1966,13 @@ fn todo_list(export: &Export, signatures: Option<&Table>) -> String {
             .and_then(|t| t.contracts.get(&f.entry))
             .map_or(String::new(), |c| plain(&c.text));
         let why = export.refused.get(&f.entry).map_or("", String::as_str);
+        // What its placeholder does: run the lifted code, or nothing yet.
+        let placeholder = match export.unfinished.get(&f.entry) {
+            Some(why) => format!("todo: {}", plain(why)),
+            None => "calls the lifted code".to_owned(),
+        };
         list.push_str(&format!(
-            "{:08x}\t{}\t{}\t{declared}\t{callers}\t{}\n",
+            "{:08x}\t{}\t{}\t{declared}\t{callers}\t{}\t{placeholder}\n",
             f.entry,
             f.name,
             plain(&f.signature),

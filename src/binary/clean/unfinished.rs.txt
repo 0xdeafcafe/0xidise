@@ -1,0 +1,51 @@
+/// What runs the lifted code of an unfinished function for its placeholder.
+/// The host installs one at start-up. It goes when no function is left to do.
+pub trait UnfinishedHost: Sync {
+    /// Run the lifted code of the function at `entry` on the memory of the
+    /// original program: push its frame, call it by its address and fill
+    /// `results`. The arguments are the words that its lifted code takes, in
+    /// its order: registers and stack words. So are the results: its result,
+    /// then the registers that its callers read.
+    fn call(&self, entry: u32, arguments: &[u32], results: &mut [u32]) -> Result<(), ()>;
+
+    /// The address that an object has in that memory. What the lifted code
+    /// writes there has to reach the object.
+    fn place(&self, object: *const u8, type_name: &'static str) -> u32;
+}
+
+static UNFINISHED_HOST: std::sync::OnceLock<&'static dyn UnfinishedHost> = std::sync::OnceLock::new();
+
+/// The way from the placeholder of an unfinished function to its lifted code.
+/// Only placeholders use it.
+pub struct Unfinished;
+
+impl Unfinished {
+    /// Called once, by the host, before any placeholder runs.
+    pub fn install(host: &'static dyn UnfinishedHost) {
+        if UNFINISHED_HOST.set(host).is_err() {
+            panic!("the host of unfinished functions is installed twice");
+        }
+    }
+
+    fn host() -> &'static dyn UnfinishedHost {
+        match UNFINISHED_HOST.get() {
+            Some(host) => *host,
+            None => panic!("no host runs unfinished functions"),
+        }
+    }
+
+    /// Run the lifted code at `entry` with these words. It returns `N` words.
+    pub fn call<const N: usize>(entry: u32, arguments: &[u32]) -> [u32; N] {
+        let mut results = [0; N];
+        if Self::host().call(entry, arguments, &mut results).is_err() {
+            panic!("the lifted code of {entry:#010x} stopped");
+        }
+        results
+    }
+
+    /// The address of an object for the lifted code.
+    pub fn place<T: ?Sized>(object: &T) -> u32 {
+        let at = (object as *const T).cast::<u8>();
+        Self::host().place(at, std::any::type_name::<T>())
+    }
+}

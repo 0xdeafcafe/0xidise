@@ -900,9 +900,11 @@ impl Emit<'_> {
         raw: &BTreeMap<u32, syn::ItemFn>,
         group: &BTreeMap<u32, Owned>,
         refused: &BTreeMap<String, String>,
+        stubs: &BTreeSet<u32>,
     ) -> String {
         let kept = |ty: &str| !refused.contains_key(ty);
         let mut out = String::from(HARNESS);
+        out.push_str(&super::unfinished::replay());
         for ty in ["u8", "i8", "u16", "i16", "u32", "i32"] {
             _ = writeln!(
                 out,
@@ -995,7 +997,16 @@ impl Emit<'_> {
             kept,
         ));
         let types = self.types();
-        let references = self.references_in(&types);
+        let mut references = self.references_in(&types);
+        // A placeholder hands the address of each object to the lifted code.
+        let objects = stubs.iter().filter_map(|id| group.get(id));
+        let objects = objects.flat_map(|f| &f.inputs[f.owners..]).filter_map(|(_, ty)| {
+            let ty = ty.strip_prefix("Option<").and_then(|t| t.strip_suffix('>')).unwrap_or(ty);
+            let ty = ty.strip_prefix('&')?;
+            let ty = ty.strip_prefix("mut ").unwrap_or(ty);
+            ty.starts_with(|c: char| c.is_ascii_uppercase()).then_some(ty)
+        });
+        references.extend(objects);
         for c in self.held(&types).into_iter().filter(|c| kept(&c.interface)) {
             out.push_str(&c.harness());
         }
@@ -1348,7 +1359,9 @@ impl Emit<'_> {
             _ = writeln!(out, "self.{}.store(m, 0);", snake(&o));
         }
         _ = writeln!(out, "}} }}");
-        for (id, f) in group {
+        // A placeholder is no clean function: only its callers are compared.
+        let cases = || group.iter().filter(|(id, _)| !stubs.contains(id));
+        for (id, f) in cases() {
             self.case(
                 out,
                 &names[id],
@@ -1356,14 +1369,15 @@ impl Emit<'_> {
                 &raw[id],
                 f,
                 !references.is_empty(),
+                !stubs.is_empty(),
                 available,
             );
         }
         _ = writeln!(
             out,
-            "fn main() {{ on_replay_stack(replay_main); }}\nfn replay_main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
+            "fn main() {{ guest_memory::Unfinished::install(&ReplayUnfinished); on_replay_stack(replay_main); }}\nfn replay_main() {{ let only: Vec<String> = std::env::args().skip(1).collect();"
         );
-        for (id, f) in group {
+        for (id, f) in cases() {
             let blocks = blocks(&f.block);
             _ = writeln!(
                 out,
@@ -1451,6 +1465,7 @@ impl Emit<'_> {
         raw: &syn::ItemFn,
         f: &Owned,
         reference_arguments: bool,
+        unfinished: bool,
         available: impl Fn(&str) -> bool,
     ) {
         // The objects behind handles are the last inputs, in this order. All
@@ -1642,6 +1657,10 @@ impl Emit<'_> {
             raw_args.push("a".into());
         }
         _ = writeln!(out, "r.value(); a.local_seed = u64::from(r.next()); LOCAL_SEED.with(|seed| seed.set(a.local_seed)); a.arm(strict);");
+        // Each side has its own list of the calls of unfinished functions.
+        if unfinished {
+            _ = writeln!(out, "lifted::unfinished_start(a.local_seed);");
+        }
         _ = writeln!(
             out,
             "let raw = match lifted::replay_limit::run(|| {open}lifted::{}({}){close}) {{
@@ -1655,6 +1674,9 @@ impl Emit<'_> {
             raw.sig.ident,
             raw_args.join(", ")
         );
+        if unfinished {
+            _ = writeln!(out, "let unfinished = lifted::unfinished_start(a.local_seed);");
+        }
         if let Answer::Object { root, .. } = &f.answer {
             let held = self
                 .tables
@@ -1813,9 +1835,13 @@ impl Emit<'_> {
             };
             _ = writeln!(out, "same &= raw.{} == {own} as u32;", n + 1);
         }
+        let calls = match unfinished {
+            true => "if lifted::unfinished_start(0) != unfinished { return Verdict::Calls }\n",
+            false => "",
+        };
         _ = writeln!(
             out,
-            "{stores}\nif !same {{ return Verdict::Result }}\na.compare(b) }}"
+            "{stores}\nif !same {{ return Verdict::Result }}\n{calls}a.compare(b) }}"
         );
     }
 
@@ -2368,7 +2394,7 @@ Door\t16\tlamp\t0\tLamp
         )]
         .into();
 
-        let complete = emit.replay(&names, &raw, &functions, &BTreeMap::new());
+        let complete = emit.replay(&names, &raw, &functions, &BTreeMap::new(), &BTreeSet::new());
         assert!(complete.contains("rack: Rack"));
         assert!(complete.contains("w.latch.lend(r, &w.rack)"));
         assert!(complete.contains("object_0.lend(r, &w.rack)"));
@@ -2378,7 +2404,7 @@ Door\t16\tlamp\t0\tLamp
         let mut refused = BTreeMap::new();
         owners.items(&Default::default(), &mut refused).unwrap();
         assert!(refused.contains_key("Rack"));
-        let replay = emit.replay(&names, &raw, &functions, &refused);
+        let replay = emit.replay(&names, &raw, &functions, &refused, &BTreeSet::new());
 
         syn::parse_file(&replay).unwrap();
         assert!(!replay.contains("rack: Rack"));
@@ -2406,6 +2432,7 @@ Door\t16\tlamp\t0\tLamp
             assert_eq!(group::words(&out).into_iter().find(offset), None);
             // The offsets are in the replay and in the table.
             let out = names.settle(&emit.replay(
+                &Default::default(),
                 &Default::default(),
                 &Default::default(),
                 &Default::default(),
@@ -2447,6 +2474,7 @@ Door\t16\tlamp\t0\tLamp
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &BTreeSet::new(),
             );
             syn::parse_file(&out).unwrap();
             assert!(out.contains("m.object(at);"), "{out}");
@@ -2473,7 +2501,7 @@ Door\t16\tlamp\t0\tLamp
                 "pub fn exchange(serial: u64, tag: u32) -> u64"
             );
             let mut out = String::new();
-            emit.case(&mut out, "exchange", 1, &raw, &f, false, |_| false);
+            emit.case(&mut out, "exchange", 1, &raw, &f, false, false, |_| false);
             syn::parse_file(&out).unwrap();
             for want in [
                 "lifted::lifted_exchange(raw_arg_1, raw_arg_2, raw_arg_3)",
@@ -2513,6 +2541,7 @@ Door\t16\tlamp\t0\tLamp
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &BTreeSet::new(),
             );
             syn::parse_file(&out).unwrap();
             assert!(out.contains("impl DoorMethods for MockDoorMethods"), "{out}");

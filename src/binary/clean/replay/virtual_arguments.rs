@@ -55,6 +55,14 @@ pub(super) fn word<T>(x: &T) -> u32 {
     std::panic::resume_unwind(Box::new(UnrecordedArgument))
 }
 
+/// The guest address of an object that a placeholder hands to lifted code.
+pub(super) fn word_at(place: Place) -> u32 {
+    match ADDRESSES.with(|p| p.borrow().get(&place).copied()) {
+        Some(at) => at,
+        None => std::panic::resume_unwind(Box::new(UnrecordedArgument)),
+    }
+}
+
 /// A stack slot ceases to identify the guest object when the local goes out
 /// of scope. The next local can reuse its native address.
 pub(super) struct LocalAddress(Place);

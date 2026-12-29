@@ -1191,6 +1191,13 @@ fn clean() -> Result<(), String> {
     );
     if todo != 0 {
         println!("{todo} refused functions called through their declared signature (todo.tsv)");
+        let waiting = (export.functions.iter())
+            .filter(|f| export.unfinished.contains_key(&f.entry))
+            .count();
+        println!(
+            "{} of their placeholders call the lifted code, {waiting} are left to do",
+            todo - waiting
+        );
     }
     if all {
         let missing = export.lifted.iter().filter(|f| f.file.is_empty()).count();
