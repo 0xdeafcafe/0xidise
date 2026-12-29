@@ -1517,10 +1517,13 @@ impl Emit<'_> {
             _ = writeln!(out, "let link_at_{name} = a.take({}::SIZE);", link.ty);
         }
         let mut raw_args = Vec::new();
+        let mut takes_memory = false;
         for i in &raw.sig.inputs {
             let syn::FnArg::Typed(t) = i else { continue };
             let name = text(&t.pat);
-            if name != "memory" {
+            if name == "memory" {
+                takes_memory = true;
+            } else {
                 raw_args.push(format!("raw_{name}"));
             }
         }
@@ -1653,7 +1656,8 @@ impl Emit<'_> {
             true => ("", ".ok()"),
             false => ("Some(", ")"),
         };
-        if fallible {
+        // A function may fail without memory, as a division does.
+        if fallible && takes_memory {
             raw_args.push("a".into());
         }
         _ = writeln!(out, "r.value(); a.local_seed = u64::from(r.next()); LOCAL_SEED.with(|seed| seed.set(a.local_seed)); a.arm(strict);");
