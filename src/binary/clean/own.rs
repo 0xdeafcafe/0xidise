@@ -519,6 +519,8 @@ pub(super) struct Walk<'a> {
     turn: (BTreeSet<links::Changed>, BTreeSet<links::Changed>),
     /// Bind only the inputs and the declared result, not the body.
     pub stub: bool,
+    /// Where the expression being rewritten as a number is used.
+    site: &'static str,
 }
 
 /// An argument of a call.
@@ -655,6 +657,7 @@ impl<'a> Walk<'a> {
             loops: 0,
             turn: Default::default(),
             stub: false,
+            site: "",
         }
     }
 
@@ -1178,7 +1181,7 @@ impl<'a> Walk<'a> {
             }
             _ => {}
         }
-        Sum::term(self.expr(e.clone()))
+        Sum::term(self.expr_at(e.clone(), "term"))
     }
 
     /// Where a sum starts, and what is left of it. Notes what an address
@@ -1792,7 +1795,15 @@ impl<'a> Walk<'a> {
     /// Rewrite an expression that yields no pointer.
     fn expr(&mut self, e: Expr) -> Expr {
         let mut e = e;
-        Words(self).visit_expr_mut(&mut e);
+        Words(self, Vec::new()).visit_expr_mut(&mut e);
+        e
+    }
+
+    /// The same, saying where the number is used.
+    fn expr_at(&mut self, e: Expr, site: &'static str) -> Expr {
+        let before = std::mem::replace(&mut self.site, site);
+        let e = self.expr(e);
+        self.site = before;
         e
     }
 
@@ -1927,7 +1938,7 @@ impl<'a> Walk<'a> {
                     continue;
                 }
             };
-            args.push(self.expr(word));
+            args.push(self.expr_at(word, "argument"));
         }
         args.extend(self.linked(id, &objects, &handed, used));
         parse_quote!(#f(#(#args),*))
@@ -2140,7 +2151,7 @@ impl<'a> Walk<'a> {
             var.sum = Some(sum);
             return Vec::new();
         }
-        let value = self.expr(init.clone());
+        let value = self.expr_at(init.clone(), "let");
         self.copied(name, mutable, &sum);
         if mutable {
             return vec![parse_quote!(let mut #x = #value;)];
@@ -2321,7 +2332,7 @@ impl<'a> Walk<'a> {
 
     fn virtual_argument(&mut self, value: &Expr, ty: Option<&str>) -> Expr {
         let Some((owner, mutable)) = ty.and_then(super::virtuals::reference) else {
-            let value = self.expr(value.clone());
+            let value = self.expr_at(value.clone(), "virtual argument");
             return match ty {
                 Some("i32") => typed(value, "i32"),
                 _ => value,
@@ -2588,7 +2599,7 @@ impl<'a> Walk<'a> {
     }
 
     fn arms(&mut self, i: &syn::ExprIf, count: usize, leaves: &mut Vec<Vec<Value>>) -> Expr {
-        let cond = self.expr((*i.cond).clone());
+        let cond = self.expr_at((*i.cond).clone(), "arm condition");
         let yes = self.arm(&i.then_branch, count, leaves);
         let no: Expr = match i.else_branch.as_ref().map(|(_, e)| &**e) {
             Some(Expr::If(i)) => self.arms(i, count, leaves),
@@ -2644,7 +2655,7 @@ impl<'a> Walk<'a> {
             let expr = if pointer.is_some() || origin.is_some() {
                 e
             } else {
-                self.expr(e)
+                self.expr_at(e, "value")
             };
             values.push(Value {
                 expr,
@@ -2708,7 +2719,7 @@ impl<'a> Walk<'a> {
         let Some(first) = parts.next() else {
             return parse_quote!(());
         };
-        let outs: Vec<_> = parts.map(|e| self.expr(e)).collect();
+        let outs: Vec<_> = parts.map(|e| self.expr_at(e, "extra result")).collect();
         let sum = self.linear(&first);
         let mut pointer = None;
         let void = self.tables.closed.is_void(self.id);
@@ -2784,11 +2795,11 @@ impl<'a> Walk<'a> {
                 None => Some(parse_quote!(None)),
             },
             Some(Answer::Bool) => {
-                let e = self.expr(first.clone());
+                let e = self.expr_at(first.clone(), "bool result");
                 Some(super::words::convert(&e, "bool"))
             }
             Some(Answer::Unit) => None,
-            _ => Some(self.expr(first.clone())),
+            _ => Some(self.expr_at(first.clone(), "result")),
         };
         self.answers.push(class);
         let all: Vec<_> = value.into_iter().chain(outs).collect();
@@ -2969,7 +2980,7 @@ impl<'a> Walk<'a> {
                         }
                         continue;
                     }
-                    let cond = self.expr((*i.cond).clone());
+                    let cond = self.expr_at((*i.cond).clone(), "if");
                     // What one arm changes is lost after it, unless it leaves.
                     let before = self.stale.clone();
                     let linked = self.relinked.clone();
@@ -3006,7 +3017,7 @@ impl<'a> Walk<'a> {
                 Stmt::Expr(Expr::While(w), semi) => {
                     let mut w = w.clone();
                     self.changed(&steps::assigned(&w.body));
-                    *w.cond = self.expr((*w.cond).clone());
+                    *w.cond = self.expr_at((*w.cond).clone(), "while");
                     w.body.stmts = self.round(&w.body);
                     out.push(Stmt::Expr(Expr::While(w), *semi));
                 }
@@ -3093,7 +3104,7 @@ impl<'a> Walk<'a> {
                 continue;
             }
             left.push(l);
-            right.push(self.expr(r));
+            right.push(self.expr_at(r, "assign"));
         }
         self.changed(&changed);
         match (&left[..], &right[..]) {
@@ -3213,7 +3224,7 @@ impl<'a> Walk<'a> {
                 {
                     // One half of a number of 64 bits; the other half stays.
                     self.touch(&place.root, true);
-                    let value = typed(self.expr((*value).clone()), "u32");
+                    let value = typed(self.expr_at((*value).clone(), "store"), "u32");
                     let path = &place.path;
                     let old: Expr = match place.rust.as_str() {
                         "f64" => parse_quote!(f64::to_bits(#path)),
@@ -3262,7 +3273,7 @@ impl<'a> Walk<'a> {
                     let path = &place.path;
                     return vec![parse_quote!(#path = #value;)];
                 }
-                let value = typed(self.expr((*value).clone()), &place.rust);
+                let value = typed(self.expr_at((*value).clone(), "store"), &place.rust);
                 let path = &place.path;
                 vec![parse_quote!(#path = #value;)]
             }
@@ -3298,7 +3309,7 @@ fn moved(e: &Expr) -> Option<&Expr> {
 }
 
 /// Reads and arithmetic inside an expression.
-struct Words<'w, 'a>(&'w mut Walk<'a>);
+struct Words<'w, 'a>(&'w mut Walk<'a>, Vec<String>);
 
 impl VisitMut for Words<'_, '_> {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
@@ -3345,13 +3356,14 @@ impl VisitMut for Words<'_, '_> {
                 self.0
                     .fail(format!("uses the function in `{name}` as a number"));
             } else if var.pointer.is_some() || var.maybe.is_some() {
-                self.0
-                    .fail(format!("uses the address in `{name}` as a number"));
+                let kind = if var.pointer.is_some() { "pointer" } else { "maybe" };
+                let why = format!("uses the address in `{name}` as a number [{kind} | {} | {}]", self.0.site, self.1.last().map_or("", |s| s.as_str()));
+                self.0.fail(why);
             } else if let Some(sum) = &var.sum
                 && self.0.address(sum)
             {
-                self.0
-                    .fail(format!("uses the address in `{name}` as a number"));
+                let why = format!("uses the address in `{name}` as a number [sum | {} | {}]", self.0.site, self.1.last().map_or("", |s| s.as_str()));
+                self.0.fail(why);
             } else if self.0.types.get(&name).is_some_and(|t| t == "bool") {
                 let x = ident(&name);
                 *e = parse_quote!(u32::from(#x));
@@ -3386,14 +3398,37 @@ impl VisitMut for Words<'_, '_> {
             self.0.fail(format!("cannot follow `{}`", text(e)));
             return;
         }
+        self.1.push(role(e));
         if let Expr::Unary(u) = e
             && matches!(u.op, UnOp::Not(_))
         {
             self.visit_expr_mut(&mut u.expr);
+            self.1.pop();
             return;
         }
         visit_mut::visit_expr_mut(self, e);
+        self.1.pop();
     }
+}
+
+/// What an expression does with what it holds, in a few words.
+fn role(e: &Expr) -> String {
+    let all = text(e).replace('\n', " ");
+    let all: String = all.chars().take(90).collect();
+    let kind = match e {
+        Expr::Binary(b) => format!("binary {}", text(&b.op)),
+        Expr::MethodCall(m) => format!("method {}", m.method),
+        Expr::Call(c) => format!("call {}", text(&c.func).replace(' ', "")),
+        Expr::Unary(u) => format!("unary {}", text(&u.op)),
+        Expr::Cast(_) => "cast".into(),
+        Expr::Paren(_) => "paren".into(),
+        Expr::If(_) => "if".into(),
+        Expr::Index(_) => "index".into(),
+        Expr::Tuple(_) => "tuple".into(),
+        Expr::Block(_) => "block".into(),
+        _ => "other".into(),
+    };
+    format!("{kind} | {all}")
 }
 
 /// Whether a function returns more than one word.
