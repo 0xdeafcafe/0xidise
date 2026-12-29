@@ -20,6 +20,9 @@ pub(super) struct Derived {
     pub assigned: usize,
     pub refused: usize,
     pub ignored: usize,
+    /// Lifted functions whose inputs were read, and those whose were not.
+    pub read: usize,
+    pub unread: usize,
 }
 
 /// Header of the report.
@@ -41,11 +44,18 @@ pub(super) fn derive(
         assigned: 0,
         refused: 0,
         ignored: 0,
+        read: 0,
+        unread: 0,
     };
     for (&id, f) in functions.iter().filter(|(id, _)| !skip.contains(id)) {
-        let Ok(uses) = ir::checked_inputs(f, None) else {
+        // A lifted body still returns with its stack pointer.
+        let uses =
+            ir::checked_inputs(f, super::super::STACK).or_else(|_| ir::checked_inputs(f, None));
+        let Ok(uses) = uses else {
+            out.unread += 1;
             continue;
         };
+        out.read += 1;
         let live: Vec<usize> = (0..f.inputs.len())
             .filter(|&i| uses[i] != 0 && f.inputs[i].0 != INPUTS[4])
             .collect();

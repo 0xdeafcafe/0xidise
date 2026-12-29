@@ -1063,8 +1063,8 @@ fn run(
                 &b.inputs,
             );
             eprintln!(
-                "params: {} assigned, {} refused, {} params.tsv rows ignored",
-                derived.assigned, derived.refused, derived.ignored
+                "params: {} assigned, {} refused, {} params.tsv rows ignored, from {} functions ({} unread)",
+                derived.assigned, derived.refused, derived.ignored, derived.read, derived.unread
             );
             export.extra.push(("params-derived.tsv".into(), derived.report));
             export.inputs = Some(derived.inputs.clone());
