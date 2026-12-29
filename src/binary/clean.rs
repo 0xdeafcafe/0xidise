@@ -1262,7 +1262,10 @@ fn run(
         // the stack pointer do not fit a word, and what only an unknown caller
         // might read says nothing about what to return.
         let word = |name: &'static str| {
-            binding.is_some()
+            // Off unless OXIDISE_EXTRA_REGISTERS=yes: with it the whole game
+            // fell from 618 clean functions to 124 (halo10, 29 Dec).
+            extra_registers()
+                && binding.is_some()
                 && !matches!(name, "st0" | "st1" | "esp")
                 && batch.result_readers.contains_key(&(id, name))
         };
@@ -1419,7 +1422,9 @@ fn run(
                 // except EDX as the high half of the result.
                 let beside = |name: &str| {
                     name.starts_with("out_")
-                        || binding.is_some() && !(name == "edx" && doubles.contains(&id))
+                        || extra_registers()
+                            && binding.is_some()
+                            && !(name == "edx" && doubles.contains(&id))
                 };
                 let own: Vec<_> = extra
                     .iter()
@@ -2133,4 +2138,10 @@ fn calls_read(f: &Function, seen: &mut dyn FnMut(u32, usize)) {
     for (id, index) in reads {
         seen(id, index);
     }
+}
+
+/// Whether a function returns the registers its callers read beside its result
+/// (OXIDISE_EXTRA_REGISTERS=yes). Off by default: see where it is used.
+fn extra_registers() -> bool {
+    std::env::var("OXIDISE_EXTRA_REGISTERS").is_ok_and(|v| v == "yes")
 }
