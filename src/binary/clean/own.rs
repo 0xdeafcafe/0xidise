@@ -269,6 +269,8 @@ struct Var {
     /// It is a handle: the object that it leads to, or why none can be used.
     /// The variable itself stays a plain word.
     link: Option<Result<Pointer, String>>,
+    /// What a callee whose answer is no word left in EAX: the callee.
+    nothing: Option<u32>,
 }
 
 /// What a function returns in place of EAX.
@@ -1416,6 +1418,19 @@ impl<'a> Walk<'a> {
                             "input `{root}` is used before the first {ty} it points at"
                         ));
                     }
+                    // An index is a number; an address cannot count elements.
+                    let pointer = |e: &Expr| {
+                        let name = path_name(bare(e));
+                        let var = name.and_then(|n| self.vars.get(&n));
+                        var.is_some_and(|v| v.pointer.is_some() || v.maybe.is_some())
+                    };
+                    if let Some((_, e)) = terms.iter().find(|(_, e)| pointer(e)) {
+                        return Err(format!(
+                            "uses the address in `{}` as an index into {}",
+                            text(e),
+                            text(&path)
+                        ));
+                    }
                     path = element_at(&path, size, &mut at, &mut terms);
                     kind = *element;
                 }
@@ -2300,9 +2315,12 @@ impl<'a> Walk<'a> {
                 (pointer, nullable)
             }
             Answer::Unit => {
-                // The same number whatever happens.
+                // The same number whatever happens, or nothing: the callee
+                // does not say which, so nothing may read it.
                 let zero = Sum::default();
-                self.vars.entry(name.into()).or_default().sum = Some(zero);
+                let var = self.vars.entry(name.into()).or_default();
+                var.sum = Some(zero);
+                var.nothing = Some(id);
                 return vec![parse_quote!(#call;)];
             }
             Answer::Bool => {
@@ -3525,7 +3543,11 @@ impl VisitMut for Words<'_, '_> {
         if let Some(name) = path_name(e)
             && let Some(var) = self.0.vars.get(&name)
         {
-            if var.function.is_some() {
+            if let Some(id) = var.nothing {
+                self.0.fail(format!(
+                    "reads `{name}`, which {id:08x} gives back nothing in"
+                ));
+            } else if var.function.is_some() {
                 self.0
                     .fail(format!("uses the function in `{name}` as a number"));
             } else if var.pointer.is_some() || var.maybe.is_some() {
