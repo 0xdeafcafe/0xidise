@@ -3242,6 +3242,21 @@ impl<'a> Walk<'a> {
                 if !self.keeps(&place, value) {
                     return Vec::new();
                 }
+                // A typed pointer stored into a field the tables call a
+                // number: say which field and which type, so a table pass can
+                // make that field a pointer (evidence, not a guess).
+                if place.pointee.is_none()
+                    && place.function.is_none()
+                    && let Some(name) = path_name(value)
+                    && let Some(to) = self.vars.get(&name).and_then(|v| v.pointer.as_ref()).map(|p| p.to.owner().to_owned())
+                {
+                    self.fail(format!(
+                        "stores a pointer to {to} into {} (root {}), a number field",
+                        text(&place.path).replace(' ', ""),
+                        place.root
+                    ));
+                    return Vec::new();
+                }
                 self.touch(&place.root, true);
                 if let Some(value) = self.new_position(&place, value) {
                     let path = &place.path;

@@ -32,26 +32,59 @@ pub fn format_sources(root: &Path, sources: BTreeSet<PathBuf>) -> Result<(), Str
         crates.entry(krate).or_default().push(file);
     }
 
-    for (krate, files) in crates {
-        let dir = root.join(krate);
-        let status = std::process::Command::new("rustfmt")
-            .args(["--edition", "2024", "--config", "skip_children=true"])
-            .args(&files)
-            .current_dir(&dir)
-            .status()
-            .map_err(|e| format!("rustfmt: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "rustfmt could not read the generated files in {}",
-                dir.display()
-            ));
+    // One rustfmt per chunk of files, as many at once as there are cores:
+    // each file is formatted on its own (skip_children), so the order does
+    // not matter and the result is the same as one run per crate.
+    const CHUNK: usize = 64;
+    let jobs: Vec<(PathBuf, Vec<PathBuf>)> = crates
+        .into_iter()
+        .flat_map(|(krate, files)| {
+            let dir = root.join(krate);
+            files
+                .chunks(CHUNK)
+                .map(|c| (dir.clone(), c.to_vec()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let errors = std::sync::Mutex::new(Vec::<String>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((dir, files)) = jobs.get(i) else { break };
+                let run = || -> Result<(), String> {
+                    let status = std::process::Command::new("rustfmt")
+                        .args(["--edition", "2024", "--config", "skip_children=true"])
+                        .args(files)
+                        .current_dir(dir)
+                        .status()
+                        .map_err(|e| format!("rustfmt: {e}"))?;
+                    if !status.success() {
+                        return Err(format!(
+                            "rustfmt could not read the generated files in {}",
+                            dir.display()
+                        ));
+                    }
+                    for file in files {
+                        let path = dir.join(file);
+                        let error = |e| format!("{}: {e}", path.display());
+                        let text = std::fs::read_to_string(&path).map_err(error)?;
+                        std::fs::write(&path, space(&text)).map_err(error)?;
+                    }
+                    Ok(())
+                };
+                if let Err(why) = run() {
+                    errors.lock().unwrap().push(why);
+                }
+            });
         }
-        for file in files {
-            let path = dir.join(file);
-            let error = |e| format!("{}: {e}", path.display());
-            let text = std::fs::read_to_string(&path).map_err(error)?;
-            std::fs::write(&path, space(&text)).map_err(error)?;
-        }
+    });
+    let mut errors = errors.into_inner().unwrap();
+    errors.sort();
+    if let Some(first) = errors.into_iter().next() {
+        return Err(first);
     }
     Ok(())
 }
