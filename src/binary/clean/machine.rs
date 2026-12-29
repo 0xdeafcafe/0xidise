@@ -10,6 +10,9 @@
 //! the comparison before it set. The rest is left in EAX until something else
 //! goes there. So a status word becomes those known bits where nothing reads
 //! the others, and a read of the processor that nothing reads at all goes.
+//! The same goes for a mask that keeps only bits nothing reads: writing AL or
+//! AX keeps the rest of EAX, which may be an address, but what reads the
+//! result reads the low part. So `(eax & 0xffffff00) | flag` is `flag` there.
 
 use super::walk::{Graph, Out, Root, Rule, Source, What, rewrite};
 use crate::ir::{
@@ -180,8 +183,29 @@ struct Settle {
     needs: Vec<u64>,
 }
 
+/// The mask in an `and` with a literal, and its type.
+fn masked(op: Op) -> Option<(Type, u64)> {
+    match op {
+        Op::Binary(Binary::And, _, Value::Literal(ty, m))
+        | Op::Binary(Binary::And, Value::Literal(ty, m), _) => Some((ty, m)),
+        _ => None,
+    }
+}
+
 impl Rule for Settle {
     fn op(&mut self, site: usize, op: Op, out: &mut Out) -> Value {
+        if let Some((ty, m)) = masked(op)
+            && self.needs[site] & m & mask(ty) == 0
+        {
+            // What it keeps, nothing reads.
+            return Value::Literal(ty, 0);
+        }
+        if let Op::Binary(Binary::Or | Binary::Xor, a, b) = op {
+            match (a, b) {
+                (Value::Literal(_, 0), v) | (v, Value::Literal(_, 0)) => return v,
+                _ => {}
+            }
+        }
         let Op::Intrinsic(kind, operands) = op else {
             return out.emit(op);
         };
@@ -208,7 +232,12 @@ impl Rule for Settle {
 /// [needs].
 pub(super) fn settle(f: &mut Function, returned: &[u64], known: &BTreeMap<u32, Vec<u64>>) {
     let graph = Graph::new(f);
-    let reads = |what: &What| matches!(what, What::Op(Op::Intrinsic(kind, _)) if reads_only(*kind));
+    let reads = |what: &What| match what {
+        What::Op(op) => {
+            matches!(op, Op::Intrinsic(kind, _) if reads_only(*kind)) || masked(*op).is_some()
+        }
+        _ => false,
+    };
     if !graph.nodes.iter().any(|n| reads(&n.what)) {
         return;
     }
@@ -352,6 +381,33 @@ mod tests {
         // Whoever returns nothing may leave anything in EAX.
         assert!(settled(u32::MAX, &[0]));
         assert!(!settled(u32::MAX, &[0xff]));
+    }
+
+    /// `eax = (eax & keep) | byte` of an input, returned whole or as a bool.
+    #[test]
+    fn a_mask_that_keeps_only_unread_bits_is_zero() {
+        let run = |keep: u32, returned: &[u64]| {
+            let ops = vec![
+                Op::Load {
+                    address: Slot(1),
+                    ty: Type::U8,
+                },
+                Op::Cast(Cast::ZeroExtend, Slot(2), Type::U32),
+                Op::Binary(Binary::And, Slot(0), keep.into()),
+                Op::Binary(Binary::Or, Slot(4), Slot(3)),
+            ];
+            let mut f = function(2, ops, Exit::Return(Slot(5)));
+            valid(&f);
+            settle(&mut f, returned, &BTreeMap::new());
+            valid(&f);
+            let and = |op: &Op| matches!(op, Op::Binary(Binary::And | Binary::Or, ..));
+            !f.body.ops.iter().any(and)
+        };
+        // A bool reads AL alone; AH is read by a word of 16 bits.
+        assert!(run(0xffff_ff00, &[0xff]));
+        assert!(run(0xffff_0000, &[0xffff]));
+        assert!(!run(0xffff_00ff, &[0xffff]));
+        assert!(!run(0xffff_ff00, &[u64::MAX]));
     }
 
     #[test]

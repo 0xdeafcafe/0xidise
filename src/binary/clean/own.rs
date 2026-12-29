@@ -25,8 +25,8 @@ mod links;
 mod next;
 mod pointees;
 mod steps;
-pub(super) use pointees::{Pointee, from_signatures as pointees};
 pub(super) use links::{Link, contains, given, inner, parameter};
+pub(super) use pointees::{Pointee, from_signatures as pointees};
 
 pub(super) struct Tables<'a> {
     pub owners: &'a Table,
@@ -521,6 +521,8 @@ pub(super) struct Walk<'a> {
     pub stub: bool,
     /// Where the expression being rewritten as a number is used.
     site: &'static str,
+    /// Variables whose pointer some address starts from.
+    based: std::cell::RefCell<BTreeSet<String>>,
 }
 
 /// An argument of a call.
@@ -658,6 +660,7 @@ impl<'a> Walk<'a> {
             turn: Default::default(),
             stub: false,
             site: "",
+            based: Default::default(),
         }
     }
 
@@ -1013,12 +1016,16 @@ impl<'a> Walk<'a> {
                 uses.insert(width.unwrap_or(0));
                 match width {
                     Some(1) => format!("input `{name}` is a void * used as bytes and otherwise"),
-                    Some(n) => format!("input `{name}` is a void * used as {n} bytes, which no one type is"),
+                    Some(n) => format!(
+                        "input `{name}` is a void * used as {n} bytes, which no one type is"
+                    ),
                     None => format!("input `{name}` is a void * passed on whole"),
                 }
             }
             Some(Pointee::Scalar(ty)) => {
-                format!("input `{name}` points at {ty} by its signature, but is not followed as one")
+                format!(
+                    "input `{name}` points at {ty} by its signature, but is not followed as one"
+                )
             }
         };
         Some(why)
@@ -1086,6 +1093,43 @@ impl<'a> Walk<'a> {
             return Answer::Bool;
         }
         Answer::Word
+    }
+
+    /// Where the pointer in a variable came from, in a few words.
+    fn whence(&self, name: &str) -> String {
+        let key = (self.id, name.to_owned());
+        let Some(var) = self.vars.get(name) else {
+            return "unknown".into();
+        };
+        if self.signatures[&self.id].iter().any(|n| n == name) {
+            let from = if let Some(t) = self.tables.inputs.get(&key) {
+                format!("params {t}")
+            } else if let Some(t) = self.known.inputs.get(&key) {
+                format!("callers {t}")
+            } else if let Some(t) = self.signed(&key) {
+                format!("signature {t}")
+            } else {
+                "input".into()
+            };
+            return format!("input {from}");
+        }
+        let p = var.pointer.as_ref().or(var.maybe.as_ref());
+        if let Some(p) = p {
+            if let Some((o, f)) = &p.held {
+                return format!("field {o}.{f} of {}", p.root);
+            }
+            if p.root == name {
+                return format!("result {}", p.to.owner());
+            }
+            return format!("from {} {}", p.root, p.to.owner());
+        }
+        match &var.sum {
+            Some(sum) => {
+                let terms: Vec<_> = sum.terms.iter().map(|t| t.1.as_str()).collect();
+                format!("sum {:#x} + {}", sum.constant, terms.join(" + "))
+            }
+            None => "other".into(),
+        }
     }
 
     fn fail(&mut self, why: String) {
@@ -1225,7 +1269,12 @@ impl<'a> Walk<'a> {
             .terms
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| Some((i, self.vars.get(&var(t)?)?.pointer.clone()?)))
+            .filter_map(|(i, t)| {
+                let name = var(t)?;
+                let p = self.vars.get(&name)?.pointer.clone()?;
+                self.based.borrow_mut().insert(name);
+                Some((i, p))
+            })
             .collect();
         let rest = |skip: Option<usize>| {
             sum.terms
@@ -1236,9 +1285,15 @@ impl<'a> Walk<'a> {
                 .collect::<Vec<_>>()
         };
         if let Some((i, kept)) = sum.terms.iter().enumerate().find_map(|(i, (scale, _, e))| {
-            (*scale == 1).then(|| self.frame_base(e).map(|k| (i, k))).flatten()
+            (*scale == 1)
+                .then(|| self.frame_base(e).map(|k| (i, k)))
+                .flatten()
         }) {
-            return Ok(Some((Self::local_pointer(kept), sum.constant, rest(Some(i)))));
+            return Ok(Some((
+                Self::local_pointer(kept),
+                sum.constant,
+                rest(Some(i)),
+            )));
         }
         match &found[..] {
             [(i, p)] => Ok(Some((p.clone(), sum.constant, rest(Some(*i))))),
@@ -1357,7 +1412,9 @@ impl<'a> Walk<'a> {
                         && terms.is_empty()
                         && (at as i32) < 0
                     {
-                        return Err(format!("input `{root}` is used before the first {ty} it points at"));
+                        return Err(format!(
+                            "input `{root}` is used before the first {ty} it points at"
+                        ));
                     }
                     path = element_at(&path, size, &mut at, &mut terms);
                     kind = *element;
@@ -1521,13 +1578,18 @@ impl<'a> Walk<'a> {
         {
             return Ok(p);
         }
-        if self.led(&sum) && let Some((_, p)) = self.handle_in(&sum) {
+        if self.led(&sum)
+            && let Some((_, p)) = self.handle_in(&sum)
+        {
             return Ok(p);
         }
         let place = self.place(sum, None)?;
         // Whoever has it could change the handle, and nothing would tell here.
         if place.link.is_some() {
-            return Err(format!("uses the address of the handle {}", text(&place.path)));
+            return Err(format!(
+                "uses the address of the handle {}",
+                text(&place.path)
+            ));
         }
         let path = match element(&place.rust) {
             Some(_) => from_here(&place.path),
@@ -1548,7 +1610,10 @@ impl<'a> Walk<'a> {
             t.0 == 1 && self.vars.get(&t.1).is_some_and(|v| v.pointer.is_some())
         };
         sum.terms.iter().any(base)
-            || sum.terms.iter().any(|(scale, _, e)| *scale == 1 && self.frame_base(e).is_some())
+            || sum
+                .terms
+                .iter()
+                .any(|(scale, _, e)| *scale == 1 && self.frame_base(e).is_some())
             || self.local(sum.constant).is_some()
             || self.tables.globals.at(sum.constant).is_some()
     }
@@ -1696,7 +1761,9 @@ impl<'a> Walk<'a> {
             return None;
         };
         if self.pairs.contains(&id) {
-            self.fail(format!("calls {id:08x} as a method, which returns several words"));
+            self.fail(format!(
+                "calls {id:08x} as a method, which returns several words"
+            ));
             return None;
         }
         let tables = self.tables;
@@ -1708,7 +1775,12 @@ impl<'a> Walk<'a> {
         }
         let mut given = Vec::new();
         for name in names {
-            let word = || name.strip_prefix("arg_")?.parse::<usize>().ok()?.checked_sub(1);
+            let word = || {
+                name.strip_prefix("arg_")?
+                    .parse::<usize>()
+                    .ok()?
+                    .checked_sub(1)
+            };
             given.push(match word().and_then(|n| words.get(n)) {
                 _ if name == "ecx" => Given::Object(p.clone()),
                 Some(e) => Given::Word(e.clone()),
@@ -1716,7 +1788,9 @@ impl<'a> Walk<'a> {
                 // one only hands it back as a result that nobody uses.
                 _ if ["eax", "edx"].contains(&name.as_str()) => Given::Word(parse_quote!(0u32)),
                 None => {
-                    self.fail(format!("calls {id:08x} as a method, which also reads {name}"));
+                    self.fail(format!(
+                        "calls {id:08x} as a method, which also reads {name}"
+                    ));
                     return None;
                 }
             });
@@ -2045,7 +2119,10 @@ impl<'a> Walk<'a> {
                     self.touch(&place.root, false);
                     let path = &place.path;
                     if mutable || Self::read(init).is_none() {
-                        self.fail(format!("changes the function in {} as a number", text(path)));
+                        self.fail(format!(
+                            "changes the function in {} as a number",
+                            text(path)
+                        ));
                         return Vec::new();
                     }
                     self.vars.entry(name.into()).or_default().function = Some(true);
@@ -2197,7 +2274,9 @@ impl<'a> Walk<'a> {
                 (pointer, nullable)
             }
             Answer::Object { ty, nullable, root } => {
-                if root != LENT && let Expr::Call(call) = call {
+                if root != LENT
+                    && let Expr::Call(call) = call
+                {
                     // Hidden owners come first in the bound call, followed
                     // by the original inputs in their signature order.
                     let owners = self.known.roots.get(&id);
@@ -2728,8 +2807,7 @@ impl<'a> Walk<'a> {
         } else if self.address(&sum) {
             let globals = &self.tables.globals;
             match self.pointer(sum) {
-                Ok(p) if p.root == LENT || globals.of_root(&p.root).is_some() =>
-                {
+                Ok(p) if p.root == LENT || globals.of_root(&p.root).is_some() => {
                     pointer = Some(p);
                 }
                 // It leads into what the caller passed.
@@ -2963,7 +3041,8 @@ impl<'a> Walk<'a> {
                         if leaving {
                             let mut stmt: Stmt = parse_quote!(let Some(#x) = #x else {};);
                             if let Stmt::Local(l) = &mut stmt
-                                && let Some((_, e)) = l.init.as_mut().and_then(|i| i.diverge.as_mut())
+                                && let Some((_, e)) =
+                                    l.init.as_mut().and_then(|i| i.diverge.as_mut())
                                 && let Expr::Block(b) = &mut **e
                             {
                                 b.block.stmts = gone;
@@ -3161,12 +3240,19 @@ impl<'a> Walk<'a> {
                 self.given.push((*value).clone());
             } else {
                 if m.owner == IMPORTS_OWNER
-                    && self.tables.opaque_external_args.get(&slot)
+                    && self
+                        .tables
+                        .opaque_external_args
+                        .get(&slot)
                         .is_some_and(|args| args.contains(&(n as usize)))
                 {
                     let argument = self.linear(value);
                     if self.address(&argument) {
-                        self.fail(format!("passes an owned address to opaque argument {} of {}", n + 1, m.name));
+                        self.fail(format!(
+                            "passes an owned address to opaque argument {} of {}",
+                            n + 1,
+                            m.name
+                        ));
                         return Vec::new();
                     }
                 }
@@ -3259,12 +3345,19 @@ impl<'a> Walk<'a> {
                 if place.pointee.is_none()
                     && place.function.is_none()
                     && let Some(name) = path_name(value)
-                    && let Some(to) = self.vars.get(&name).and_then(|v| v.pointer.as_ref()).map(|p| p.to.owner().to_owned())
+                    && let Some(to) = self
+                        .vars
+                        .get(&name)
+                        .and_then(|v| v.pointer.as_ref())
+                        .map(|p| p.to.owner().to_owned())
                 {
+                    let field = place
+                        .held
+                        .as_ref()
+                        .map_or_else(String::new, |(o, f)| format!("{o}.{f}"));
                     self.fail(format!(
-                        "stores a pointer to {to} into {} (root {}), a number field",
+                        "stores a pointer to {to} into {} (field {field}), a number field",
                         text(&place.path).replace(' ', ""),
-                        place.root
                     ));
                     return Vec::new();
                 }
@@ -3321,8 +3414,10 @@ impl VisitMut for Words<'_, '_> {
             let sum = self.0.linear(address);
             *e = match self.0.place(sum, Some(width)) {
                 Ok(p) if p.function.is_some() => {
-                    self.0
-                        .fail(format!("uses the function in {} as a number", text(&p.path)));
+                    self.0.fail(format!(
+                        "uses the function in {} as a number",
+                        text(&p.path)
+                    ));
                     parse_quote!(0u32)
                 }
                 Ok(p) if self.0.position(&p).is_some() => {
@@ -3356,13 +3451,27 @@ impl VisitMut for Words<'_, '_> {
                 self.0
                     .fail(format!("uses the function in `{name}` as a number"));
             } else if var.pointer.is_some() || var.maybe.is_some() {
-                let kind = if var.pointer.is_some() { "pointer" } else { "maybe" };
-                let why = format!("uses the address in `{name}` as a number [{kind} | {} | {}]", self.0.site, self.1.last().map_or("", |s| s.as_str()));
+                let kind = if var.pointer.is_some() {
+                    "pointer"
+                } else {
+                    "maybe"
+                };
+                let whence = self.0.whence(&name);
+                let why = format!(
+                    "uses the address in `{name}` as a number [{kind} | {} | {} | {whence}]",
+                    self.0.site,
+                    self.1.last().map_or("", |s| s.as_str())
+                );
                 self.0.fail(why);
             } else if let Some(sum) = &var.sum
                 && self.0.address(sum)
             {
-                let why = format!("uses the address in `{name}` as a number [sum | {} | {}]", self.0.site, self.1.last().map_or("", |s| s.as_str()));
+                let whence = self.0.whence(&name);
+                let why = format!(
+                    "uses the address in `{name}` as a number [sum | {} | {} | {whence}]",
+                    self.0.site,
+                    self.1.last().map_or("", |s| s.as_str())
+                );
                 self.0.fail(why);
             } else if self.0.types.get(&name).is_some_and(|t| t == "bool") {
                 let x = ident(&name);
@@ -3607,6 +3716,23 @@ fn walk_one(
     walk.several = pairs.contains(&id);
     walk.stub = forced;
     let bound = walk.run(&f.block);
+    {
+        let based = walk.based.borrow();
+        for e in walk.errors.iter_mut() {
+            if e.starts_with("uses the address in `")
+                && let Some(name) = e.split('`').nth(1)
+            {
+                let used = if based.contains(name) {
+                    "followed"
+                } else {
+                    "never followed"
+                };
+                if let Some(i) = e.rfind(']') {
+                    e.insert_str(i, &format!(" | {used}"));
+                }
+            }
+        }
+    }
     let memory = super::flow::names(&bound.block, "memory");
     let blockers = (!forced).then(|| (walk.errors.clone(), memory));
     let result = match walk.error.take() {
@@ -3807,7 +3933,9 @@ pub(super) fn group(
         );
     }
     let peek = |at: &str, typed: &BTreeMap<u32, super::words::Typed>| {
-        if let Some(id) = std::env::var("OXIDISE_PEEK").ok().and_then(|s| u32::from_str_radix(&s, 16).ok())
+        if let Some(id) = std::env::var("OXIDISE_PEEK")
+            .ok()
+            .and_then(|s| u32::from_str_radix(&s, 16).ok())
             && let Some(f) = typed.get(&id)
         {
             eprintln!("PEEK {at}: {:?} {}", f.inputs, text(&f.block));
@@ -4029,7 +4157,10 @@ Door\t12\tclose\t0\t
         let wide = FIELDS.replace("Door\ttable\t0\t4\tu32", "Door\tsides\t0\t2\tu16");
         let mut b = binding(&wide, METHODS, &[("x", "Door")]);
         assert!(settle(&b, None).unwrap().traits.contains("Door"));
-        let why = bound(&b, "let v = memory.read(x.wrapping_add(4u32), 4u32)?; Ok(v)");
+        let why = bound(
+            &b,
+            "let v = memory.read(x.wrapping_add(4u32), 4u32)?; Ok(v)",
+        );
         assert!(why.unwrap_err().contains("only by its virtual methods"));
         let places = "entry\tfile\towner\tname\n00000001\thall\tDoor\topen\n";
         b.tree = Tree::from_tsv(places, "", "", "").unwrap();
@@ -4062,7 +4193,8 @@ Door\t12\tclose\t0\t
     #[test]
     fn a_method_with_one_function_is_a_plain_call() {
         let mut b = binding(FIELDS, METHODS, &[("x", "Door")]);
-        let places = "entry\tfile\towner\tname\n00000002\thall\tDoor\tcheck\n00000003\thall\tDoor\tclose\n";
+        let places =
+            "entry\tfile\towner\tname\n00000002\thall\tDoor\tcheck\n00000003\thall\tDoor\tclose\n";
         b.tree = Tree::from_tsv(places, "", "", "").unwrap();
         let body = format!(
             "memory.write({}, 4u32, n)?;
@@ -4086,7 +4218,11 @@ Door\t12\tclose\t0\t
         assert!(why.contains("which returns a float"), "{why}");
         assert!(beside(&b, &body, &[CHECK, CLOSE], &[3]).is_ok());
         // Without the function there is nothing to call.
-        assert!(bound(&b, &body).unwrap_err().contains("00000002, which is refused"));
+        assert!(
+            bound(&b, &body)
+                .unwrap_err()
+                .contains("00000002, which is refused")
+        );
     }
 
     #[test]
@@ -4122,11 +4258,9 @@ Door\t12\tclose\t0\t
         let out = run("memory.write(x.wrapping_add(4u32), 4u32, p)?; Ok(0u32)").unwrap();
         assert!(out.contains("letp=x.next;x.state=p;"), "{out}");
         // Afterwards it is another object than the caller passed.
-        let why = run(
-            "memory.write(x.wrapping_add(8u32), 4u32, n)?;
+        let why = run("memory.write(x.wrapping_add(8u32), 4u32, n)?;
             let q = memory.read(x.wrapping_add(8u32), 4u32)?;
-            let v = memory.read(q.wrapping_add(4u32), 4u32)?; Ok(v)",
-        );
+            let v = memory.read(q.wrapping_add(4u32), 4u32)?; Ok(v)");
         let why = why.unwrap_err();
         assert!(why.contains("Door.next after it changed that"), "{why}");
     }
@@ -4264,7 +4398,10 @@ Door\t12\tclose\t0\t
         };
         let (_, all) = bind(&tables, &BTreeMap::new(), &functions);
         let body = text(&all[&1].as_ref().unwrap().block).replace(char::is_whitespace, "");
-        assert!(body.contains("local_2[") && !body.contains("local_1["), "{body}");
+        assert!(
+            body.contains("local_2[") && !body.contains("local_1["),
+            "{body}"
+        );
     }
 
     #[test]
@@ -4387,7 +4524,11 @@ Hall\tlong\t8\t8\ti64\t\tt
         let key = (1, "x".to_owned());
         let out = all.remove(&1).unwrap();
         let out = out.map(|b| text(&b.block).replace(char::is_whitespace, ""));
-        (out, known.inputs.get(&key).cloned(), known.written.contains(&key))
+        (
+            out,
+            known.inputs.get(&key).cloned(),
+            known.written.contains(&key),
+        )
     }
 
     fn number(ty: &str) -> Pointee {
@@ -4409,7 +4550,10 @@ Hall\tlong\t8\t8\ti64\t\tt
     #[test]
     fn a_pointer_read_beyond_one_number_is_a_slice() {
         let cases = [
-            ("let v = memory.read(x.wrapping_add(8u32), 4u32)?; Ok(v)", "x[2]"),
+            (
+                "let v = memory.read(x.wrapping_add(8u32), 4u32)?; Ok(v)",
+                "x[2]",
+            ),
             (
                 "let v = memory.read(x.wrapping_add(n.wrapping_mul(4u32)), 4u32)?; Ok(v)",
                 "x[nasusize]",
@@ -4430,24 +4574,41 @@ Hall\tlong\t8\t8\ti64\t\tt
     #[test]
     fn a_use_that_disagrees_with_the_signature_says_how() {
         let cases = [
-            ("let v = memory.read(x, 1u32)?; Ok(v)", "i32 by its signature, but is used 1 bytes at a time"),
-            ("let v = memory.read(x.wrapping_add(2u32), 4u32)?; Ok(v)", "i32 by its signature, but is used inside one"),
-            ("let v = memory.read(x.wrapping_add(n), 4u32)?; Ok(v)", "i32 by its signature, but is indexed in steps of part of one"),
-            ("let v = memory.read(x.wrapping_sub(4u32), 4u32)?; Ok(v)", "is used before the first i32 it points at"),
+            (
+                "let v = memory.read(x, 1u32)?; Ok(v)",
+                "i32 by its signature, but is used 1 bytes at a time",
+            ),
+            (
+                "let v = memory.read(x.wrapping_add(2u32), 4u32)?; Ok(v)",
+                "i32 by its signature, but is used inside one",
+            ),
+            (
+                "let v = memory.read(x.wrapping_add(n), 4u32)?; Ok(v)",
+                "i32 by its signature, but is indexed in steps of part of one",
+            ),
+            (
+                "let v = memory.read(x.wrapping_sub(4u32), 4u32)?; Ok(v)",
+                "is used before the first i32 it points at",
+            ),
         ];
         for (body, why) in cases {
             let said = signed(number("i32"), body).0.unwrap_err();
-            assert!(said.starts_with("input `x`") && said.contains(why), "{body}: {said}");
+            assert!(
+                said.starts_with("input `x`") && said.contains(why),
+                "{body}: {said}"
+            );
         }
     }
 
     #[test]
     fn a_void_pointer_is_bytes_only_when_each_use_is_one() {
-        let bytes = "let v = memory.read(x.wrapping_add(n), 1u32)?; memory.write(x, 1u32, v)?; Ok(0u32)";
+        let bytes =
+            "let v = memory.read(x.wrapping_add(n), 1u32)?; memory.write(x, 1u32, v)?; Ok(0u32)";
         let (out, ty, written) = signed(Pointee::Void, bytes);
         assert!(out.unwrap().contains("x[nasusize]"));
         assert_eq!((ty.as_deref(), written), (Some("[u8]"), true));
-        let mixed = "let v = memory.read(x, 1u32)?; let w = memory.read(x, 4u32)?; Ok(v.wrapping_add(w))";
+        let mixed =
+            "let v = memory.read(x, 1u32)?; let w = memory.read(x, 4u32)?; Ok(v.wrapping_add(w))";
         let (out, ty, _) = signed(Pointee::Void, mixed);
         let said = out.unwrap_err();
         assert!(said.contains("input `x` is a void * used as"), "{said}");
@@ -4458,8 +4619,14 @@ Hall\tlong\t8\t8\ti64\t\tt
     fn an_input_without_a_type_says_why() {
         let body = "let v = memory.read(x.wrapping_add(4u32), 4u32)?; Ok(v)";
         let cases = [
-            (Pointee::Value, "input `x` is followed, but its signature passes it by value"),
-            (Pointee::Untyped("points at a pointer, by its signature".into()), "input `x` points at a pointer"),
+            (
+                Pointee::Value,
+                "input `x` is followed, but its signature passes it by value",
+            ),
+            (
+                Pointee::Untyped("points at a pointer, by its signature".into()),
+                "input `x` points at a pointer",
+            ),
         ];
         for (pointee, why) in cases {
             let said = signed(pointee, body).0.unwrap_err();
@@ -4467,7 +4634,10 @@ Hall\tlong\t8\t8\ti64\t\tt
         }
         let b = binding(FIELDS, METHODS, &[]);
         let said = bound(&b, body).unwrap_err();
-        assert!(said.contains("input `x` has no type from a table, a caller or a signature"), "{said}");
+        assert!(
+            said.contains("input `x` has no type from a table, a caller or a signature"),
+            "{said}"
+        );
     }
 
     #[test]

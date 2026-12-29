@@ -72,21 +72,36 @@ pub(super) fn derive(
             .range((id, String::new())..)
             .take_while(|((at, _), _)| *at == id)
             .collect();
+        let text = signatures
+            .and_then(|t| t.contracts.get(&id))
+            .map(|c| c.text.as_str());
+        let carriers_of = text.and_then(|text| pointers(text, owners));
+        let accesses = accesses(f);
         for ((_, input), ty) in rows {
             if !taken(input) {
                 out.inputs.remove(&(id, input.clone()));
                 out.ignored += 1;
                 let why = "params.tsv names an input the function does not take";
                 out.row(id, input, ty, "", "ignored", why);
+                continue;
+            }
+            // The C signature is the evidence for what is a pointer. An input
+            // that nothing reads or writes through, where no parameter of the
+            // signature could hold a pointer to that type, is a number.
+            let through = !accesses[at(f, input)].is_empty();
+            if !through
+                && let Some(carriers) = &carriers_of
+                && !carriers.iter().any(|c| c.as_ref().is_none_or(|c| c == ty))
+            {
+                out.inputs.remove(&(id, input.clone()));
+                out.ignored += 1;
+                let why = "no parameter of the signature points at it, and nothing goes through the input";
+                out.row(id, input, ty, "", "ignored", why);
             }
         }
-        let Some(params) = signatures
-            .and_then(|t| t.contracts.get(&id))
-            .and_then(|c| struct_params(&c.text, owners))
-        else {
+        let Some(params) = text.and_then(|text| struct_params(text, owners)) else {
             continue;
         };
-        let accesses = accesses(f);
         let fit = |ty: &str, i: usize| fits(owners, ty, &accesses[i]);
         let chosen = choose(&params, &carriers, |name| name_of(f, name), &fit);
         for (k, choice) in chosen.into_iter().enumerate() {
@@ -190,6 +205,49 @@ fn struct_params(text: &str, owners: &Owners) -> Option<Vec<Option<String>>> {
             },
             _ => None,
         });
+    }
+    Some(out)
+}
+
+/// What each parameter of a signature that can hold a pointer points at, `this`
+/// and the place for a result by value included: the table type, or None where
+/// it could be any. Numbers and pointers to numbers hold none. None if the
+/// signature cannot be read.
+fn pointers(text: &str, owners: &Owners) -> Option<Vec<Option<String>>> {
+    let signature = parse(text).ok()?;
+    if signature.variadic {
+        return None;
+    }
+    let owner = |path: &str| {
+        let ty = owners.originals.get(path).map_or(path, String::as_str);
+        owners.types.contains_key(ty).then(|| ty.to_owned())
+    };
+    let named = |ty: &CType| match ty {
+        CType::Named(_, path) => Some(owner(path)),
+        CType::Void | CType::Function | CType::Pointer { .. } => Some(None),
+        CType::Array(..) => Some(None),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let receiver = !signature.is_static
+        && matches!(
+            signature.convention,
+            crate::signatures::Convention::Thiscall
+        );
+    if receiver {
+        out.push(signature.class.as_deref().and_then(owner));
+    }
+    if let Some(result @ CType::Named(..)) = &signature.result {
+        out.extend(named(result));
+    }
+    for p in &signature.parameters {
+        match p {
+            CType::Pointer { to, .. } => out.extend(named(to)),
+            // A struct by value is copied in place; it is no address.
+            CType::Named(crate::signatures::Kind::Enum, _) => {}
+            CType::Named(..) | CType::Array(..) => out.push(None),
+            _ => {}
+        }
     }
     Some(out)
 }
