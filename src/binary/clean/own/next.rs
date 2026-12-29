@@ -1,13 +1,15 @@
 //! What one walk learns, kept apart from what it was handed.
 //!
-//! A walk reads what the group knows so far and adds to it. Here it reads
-//! through to a base it shares with the walks beside it and keeps only its own
-//! changes, with every key it read from the base. Walks that ran beside each
-//! other are then applied one by one in the order of their functions: a walk
-//! that read nothing an earlier one of them changed found exactly what it
-//! would have found after it, so its changes stand as they are. One that did
-//! is walked again on top of the others. The result is the same as walking
-//! every function after the one before.
+//! A walk reads what the group knew before its step (what it was shown) and
+//! what was learnt before it, and adds to that. Here many walks start from the
+//! same [Known] at once: each reads through to it, notes every key it read,
+//! and keeps its own changes. They are then applied one by one in the order of
+//! their functions. A walk that read nothing changed by those before it, back
+//! to its step for what it was shown and back to itself for what was learnt,
+//! found exactly what it would have found walking after them, so its changes
+//! stand as they are. One that did is walked again on what it should have
+//! seen. The result is the same as walking every function after the one
+//! before.
 use super::{Answer, Known, Link, links};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -345,13 +347,8 @@ macro_rules! fields {
         }
 
         impl Undo {
-            pub fn clear(&mut self) {
-                $(self.$m.clear();)*
-                $(self.$s.clear();)*
-            }
-
             /// Put back in `known` what it was before the walks applied since
-            /// the last [Undo::clear].
+            /// this was made.
             pub fn revert(&self, known: &mut Known) {
                 $(for (k, old) in self.$m.iter().rev() {
                     match old {
