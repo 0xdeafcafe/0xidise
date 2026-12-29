@@ -1640,9 +1640,17 @@ impl Emit<'_> {
                 false => format!("(link_to_{name} != 0).then_some(link_{name})"),
             });
         }
-        let shared = self.lead(out, &links, &objects);
+        // The roots that the world has, by the name that a handle gives.
+        let world: BTreeSet<String> = match links.is_empty() {
+            true => BTreeSet::new(),
+            false => (self.roots().into_iter())
+                .filter(|ty| available(ty))
+                .map(|ty| snake(&ty))
+                .collect(),
+        };
+        let shared = self.lead(out, &links, &objects, &world);
         out.push_str(&stores);
-        out.push_str(&self.check(&links, &objects));
+        out.push_str(&self.check(&links, &objects, &world));
         // An index with the top bit of its half set is before the list.
         let high = high.iter().map(|raw| {
             format!(
@@ -1852,7 +1860,13 @@ impl Emit<'_> {
     /// Set every handle that a function follows. Now and then one leads to an
     /// object that the function has already, if it writes neither. Returns the
     /// statement that notes such a case.
-    fn lead(&self, out: &mut String, links: &[Behind], objects: &[Object]) -> String {
+    fn lead(
+        &self,
+        out: &mut String,
+        links: &[Behind],
+        objects: &[Object],
+        world: &BTreeSet<String>,
+    ) -> String {
         if links.is_empty() {
             return String::new();
         }
@@ -1888,7 +1902,7 @@ impl Emit<'_> {
                 let root = links[..i].iter().position(|to| *to.key == l.link.root);
                 let root = match root {
                     Some(to) => Some(paths[to].clone()),
-                    None => objects_path(objects, &l.link.root),
+                    None => objects_path(objects, &l.link.root, world),
                 };
                 let place = match l.link.tail.is_empty() {
                     true => None,
@@ -1937,7 +1951,7 @@ impl Emit<'_> {
 
     /// Check that each handle comes with the object that it leads to, by where
     /// the objects are stored.
-    fn check(&self, links: &[Behind], objects: &[Object]) -> String {
+    fn check(&self, links: &[Behind], objects: &[Object], world: &BTreeSet<String>) -> String {
         if links.is_empty() {
             return String::new();
         }
@@ -1966,7 +1980,7 @@ impl Emit<'_> {
             let root = match root {
                 Some(to) if to.written => Some(to.name.clone()),
                 Some(to) => Some(format!("link_{}", to.name)),
-                None => objects_path(objects, &l.link.root),
+                None => objects_path(objects, &l.link.root, world),
             };
             let word = match root.filter(|_| !l.link.tail.is_empty()) {
                 Some(root) => format!("led_to(&{root}{})", l.link.tail),
@@ -2004,10 +2018,14 @@ struct Object {
     written: bool,
 }
 
-/// Where an input or owner is in a replay.
-fn objects_path(objects: &[Object], root: &str) -> Option<String> {
+/// Where an input or owner is in a replay: an input, or a root that the
+/// world keeps. A handle under any other root is set by its number alone.
+fn objects_path(objects: &[Object], root: &str, world: &BTreeSet<String>) -> Option<String> {
     let input = objects.iter().find(|o| o.root.as_deref() == Some(root));
-    Some(input.map_or_else(|| format!("w.{root}"), |o| o.path.clone()))
+    match input {
+        Some(o) => Some(o.path.clone()),
+        None => world.contains(root).then(|| format!("w.{root}")),
+    }
 }
 
 pub(super) fn camel_or_empty(name: &str) -> String {
