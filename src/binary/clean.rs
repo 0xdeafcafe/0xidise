@@ -1480,14 +1480,14 @@ fn run(
                     && !shared.contains(&id)
                     && !blocks.contains(&id)
                 {
-                    // The registers it writes for its callers come back beside
-                    // its declared result.
-                    let flags = match &checks[&id] {
-                        Ok(flags) => flags.clone(),
-                        Err(_) => std::iter::once(true)
-                            .chain(extra.iter().map(|_| false))
-                            .collect(),
-                    };
+                    // A function called through its signature gives back only
+                    // its declared result, as before the extra registers: its
+                    // callers that read another register stay refused, but
+                    // the bridge keeps every function it had (606 -> 124 when
+                    // stand-ins kept the extra words, halo10).
+                    let flags: Vec<bool> = std::iter::once(true)
+                        .chain(extra.iter().map(|_| false))
+                        .collect();
                     let f = by_signature(&batch.functions[&id], contract_of(id), &flags);
                     keep.insert(id, flags);
                     done.insert(id, f);
