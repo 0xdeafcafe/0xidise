@@ -2950,18 +2950,22 @@ impl<'a> Walk<'a> {
                         let var = self.vars.get_mut(&name).unwrap();
                         var.pointer = var.maybe.take();
                         if leaving {
-                            out.push(parse_quote!(let Some(#x) = #x else { #(#gone)* };));
+                            let mut stmt: Stmt = parse_quote!(let Some(#x) = #x else {};);
+                            if let Stmt::Local(l) = &mut stmt
+                                && let Some((_, e)) = l.init.as_mut().and_then(|i| i.diverge.as_mut())
+                                && let Expr::Block(b) = &mut **e
+                            {
+                                b.block.stmts = gone;
+                            }
+                            out.push(stmt);
                             if let Some(found) = found {
                                 out.extend(self.block(&found, last));
                             }
                         } else {
                             let found = found.unwrap_or_else(|| parse_quote!({}));
                             let found = self.block(&found, last);
-                            out.push(if gone.is_empty() {
-                                parse_quote!(if let Some(#x) = #x { #(#found)* })
-                            } else {
-                                parse_quote!(if let Some(#x) = #x { #(#found)* } else { #(#gone)* })
-                            });
+                            let test: syn::ExprIf = parse_quote!(if let Some(#x) = #x {});
+                            out.push(Stmt::Expr(with_arms(test, found, gone), None));
                         }
                         continue;
                     }
@@ -2990,11 +2994,8 @@ impl<'a> Walk<'a> {
                     });
                     self.stale.extend(lost);
                     self.relinked.extend(relinked);
-                    let e: Expr = match no {
-                        None => parse_quote!(if #cond { #(#yes)* }),
-                        Some(no) if no.is_empty() => parse_quote!(if #cond { #(#yes)* }),
-                        Some(no) => parse_quote!(if #cond { #(#yes)* } else { #(#no)* }),
-                    };
+                    let test: syn::ExprIf = parse_quote!(if #cond {});
+                    let e = with_arms(test, yes, no.unwrap_or_default());
                     out.push(Stmt::Expr(e, *semi));
                 }
                 Stmt::Expr(Expr::Loop(l), semi) => {
@@ -3593,6 +3594,26 @@ fn walk_one(
         delta: next::Delta::new(next, &view),
         blockers,
     }
+}
+
+/// `test` with these arms, as `if test { yes } else { no }` without an empty
+/// `else`. The arms are bound already, so they are put in place as they are:
+/// the body that holds them is read again from its text in the end.
+fn with_arms(mut test: syn::ExprIf, yes: Vec<Stmt>, no: Vec<Stmt>) -> Expr {
+    test.then_branch.stmts = yes;
+    if !no.is_empty() {
+        let block = Block {
+            brace_token: Default::default(),
+            stmts: no,
+        };
+        let no = Expr::Block(syn::ExprBlock {
+            attrs: Vec::new(),
+            label: None,
+            block,
+        });
+        test.else_branch = Some((Default::default(), Box::new(no)));
+    }
+    Expr::If(test)
 }
 
 /// The body of a function that is only called through its signature.
