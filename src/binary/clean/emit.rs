@@ -920,7 +920,7 @@ impl Emit<'_> {
         out.push_str("}\n");
         // The program's memory has to hold every global of the group.
         let (mut low, mut end) = (LOW, LOW + LOW_SIZE);
-        for g in self.tables.globals {
+        for g in self.tables.globals.iter() {
             // The imports object and that of the tables of functions are no
             // memory: they stand above the mark.
             if [crate::binary::methods::IMPORTS, TABLES].contains(&g.address) {

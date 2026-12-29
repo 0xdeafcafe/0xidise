@@ -70,7 +70,7 @@
 //!   object, as the input can only be one of both.
 
 use super::{
-    BTreeMap, BTreeSet, Expr, Known, Outcome, Place, Pointer, Sum, Tables, To, Walk, bare,
+    BTreeMap, BTreeSet, Expr, Outcome, Place, Pointer, Sum, Tables, To, Walk, bare,
     ident_expr, number, parse_quote, path_name, snake, text,
 };
 use crate::owners::{Field, Kind, Table};
@@ -737,7 +737,7 @@ impl Walk<'_> {
     /// the other, if a handle or the payload of a tag leads to one of them.
     /// What callees reach is among the inputs and owners here.
     pub(super) fn apart(&mut self) {
-        let known: &Known = self.known;
+        let known = self.known;
         let id = self.id;
         let none = BTreeMap::new();
         let links = known.links.get(&id).unwrap_or(&none);
@@ -747,8 +747,7 @@ impl Walk<'_> {
         }
         let mut all: Vec<(&str, &str, bool)> = Vec::new();
         for (root, written) in known.roots.get(&id).into_iter().flatten() {
-            let mut globals = self.tables.globals.iter();
-            if let Some(g) = globals.find(|g| snake(&g.owner) == *root) {
+            if let Some(g) = self.tables.globals.of_root(root) {
                 all.push((root, &g.owner, *written));
             }
         }
@@ -758,7 +757,7 @@ impl Walk<'_> {
             all.push((&key.1, ty, known.written.contains(key)));
         }
         let inside: Vec<_> = (all.iter())
-            .map(|(_, ty, _)| self.tables.inside(&known.many, ty, true))
+            .map(|(_, ty, _)| self.tables.inside(known.many.all(), ty, true))
             .collect();
         let mut why = None;
         for (n, (a, ty, first)) in all.iter().enumerate() {
@@ -774,7 +773,7 @@ impl Walk<'_> {
             }
         }
         // Without what payloads lead to, which is compared by itself.
-        let within = |ty: &str| self.tables.inside(&known.many, ty, false);
+        let within = |ty: &str| self.tables.inside(known.many.all(), ty, false);
         let own: Vec<_> = match behind.is_empty() {
             true => Vec::new(),
             false => all.iter().map(|(_, ty, _)| within(ty)).collect(),
@@ -920,7 +919,7 @@ impl Walk<'_> {
             true => format!("`{}`", held.1),
             false => format!("{}.{}", held.0, held.1),
         };
-        let owner = |name: &str| self.tables.globals.iter().any(|g| snake(&g.owner) == name);
+        let owner = |name: &str| self.tables.globals.of_root(name).is_some();
         let input = |name: &str| self.signatures[&self.id].iter().any(|n| n == name);
         let known = |t: &Trail| {
             let root = owner(&t.root) || input(&t.root) || self.links.contains_key(&t.root);
@@ -1006,7 +1005,7 @@ impl Walk<'_> {
             self.links.contains_key(name)
                 || self.signatures[&self.id].contains(name)
                 || self.symbols.contains_key(name)
-                || self.tables.globals.iter().any(|g| snake(&g.owner) == *name)
+                || self.tables.globals.of_root(name).is_some()
         };
         let more = (2..).map(|n| format!("{stem}_{n}"));
         let mut all = std::iter::once(stem.clone()).chain(more);
@@ -1078,7 +1077,7 @@ impl Walk<'_> {
         handed: &BTreeMap<String, Option<Pointer>>,
         mut used: Vec<(String, bool)>,
     ) -> Vec<Expr> {
-        let known: &Known = self.known;
+        let known = self.known;
         // None for what a handle leads to that is always null.
         let mut own = BTreeMap::<String, Option<Pointer>>::new();
         let mut args = Vec::new();
@@ -1155,6 +1154,6 @@ impl Walk<'_> {
     }
 
     fn is_owner(&self, name: &str) -> bool {
-        self.tables.globals.iter().any(|g| snake(&g.owner) == name)
+        self.tables.globals.of_root(name).is_some()
     }
 }

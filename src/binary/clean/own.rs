@@ -22,6 +22,7 @@ use syn::{Block, Expr, Pat, Stmt, UnOp, parse_quote};
 
 mod held;
 mod links;
+mod next;
 mod pointees;
 mod steps;
 pub(super) use pointees::{Pointee, from_signatures as pointees};
@@ -29,7 +30,7 @@ pub(super) use links::{Link, contains, given, inner, parameter};
 
 pub(super) struct Tables<'a> {
     pub owners: &'a Table,
-    pub globals: &'a [Global],
+    pub globals: Globals<'a>,
     pub methods: &'a Declared,
     pub opaque_external_args: &'a BTreeMap<u32, BTreeSet<usize>>,
     /// Pointer inputs that no caller in the group gives a type.
@@ -85,6 +86,74 @@ pub(super) struct Tables<'a> {
 }
 
 pub(super) use super::virtuals::{INTERFACE, METHODS, interface};
+
+/// The globals, with what finds one fast.
+pub(super) struct Globals<'a> {
+    all: &'a [Global],
+    index: std::sync::OnceLock<GlobalIndex>,
+}
+
+struct GlobalIndex {
+    /// The first global of each owner, by its name in snake case.
+    roots: BTreeMap<String, usize>,
+    /// Start, end and place of each global with bytes, by start, unless two
+    /// overlap.
+    spans: Option<Vec<(u64, u64, usize)>>,
+}
+
+impl std::ops::Deref for Globals<'_> {
+    type Target = [Global];
+    fn deref(&self) -> &[Global] {
+        self.all
+    }
+}
+
+impl<'a> Globals<'a> {
+    pub fn new(all: &'a [Global]) -> Self {
+        Self {
+            all,
+            index: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn index(&self) -> &GlobalIndex {
+        self.index.get_or_init(|| {
+            let mut roots = BTreeMap::new();
+            for (n, g) in self.all.iter().enumerate() {
+                roots.entry(snake(&g.owner)).or_insert(n);
+            }
+            let spans = self.all.iter().enumerate().filter(|(_, g)| g.bytes > 0);
+            let span = |(n, g): (usize, &Global)| {
+                let start = u64::from(g.address);
+                (start, start + u64::from(g.bytes), n)
+            };
+            let mut spans: Vec<_> = spans.map(span).collect();
+            spans.sort();
+            let apart = spans.windows(2).all(|w| w[0].1 <= w[1].0);
+            GlobalIndex {
+                roots,
+                spans: apart.then_some(spans),
+            }
+        })
+    }
+
+    /// The first global of the owner called `root` in snake case.
+    pub fn of_root(&self, root: &str) -> Option<&'a Global> {
+        self.index().roots.get(root).map(|&n| &self.all[n])
+    }
+
+    /// The first global that holds an address.
+    pub fn at(&self, address: u32) -> Option<&'a Global> {
+        let holds = |g: &&Global| address.checked_sub(g.address).is_some_and(|n| n < g.bytes);
+        let Some(spans) = &self.index().spans else {
+            return self.all.iter().find(holds);
+        };
+        let at = u64::from(address);
+        let n = spans.partition_point(|s| s.0 <= at).checked_sub(1)?;
+        let (_, end, n) = spans[n];
+        (at < end).then(|| &self.all[n])
+    }
+}
 
 /// `constant + Σ factor * term`, modulo 2^32.
 #[derive(Clone, Default)]
@@ -280,14 +349,6 @@ pub(super) struct Known {
     pub stubbed: BTreeMap<u32, String>,
 }
 
-impl Known {
-    /// What an input leads to that is a handle.
-    fn hands(&self, key: &(u32, String)) -> Option<&String> {
-        let object = self.addressed.contains(key) || self.raised.contains(key);
-        self.handed.get(key).filter(|_| !object)
-    }
-}
-
 pub(super) struct Bound {
     pub block: Block,
     /// The variables for its locals, which go in front of that.
@@ -410,8 +471,8 @@ pub(super) struct Walk<'a> {
     pub symbols: &'a BTreeMap<String, u32>,
     /// Names of each function's inputs as emitted, in order.
     pub signatures: &'a BTreeMap<u32, Vec<String>>,
-    pub known: &'a Known,
-    pub next: Known,
+    pub known: &'a next::View<'a>,
+    pub next: next::Next<'a>,
     pub id: u32,
     vars: BTreeMap<String, Var>,
     /// Its locals that calls can reach.
@@ -557,7 +618,8 @@ impl<'a> Walk<'a> {
         tables: &'a Tables<'a>,
         symbols: &'a BTreeMap<String, u32>,
         signatures: &'a BTreeMap<u32, Vec<String>>,
-        known: &'a Known,
+        known: &'a next::View<'a>,
+        next: next::Next<'a>,
         pairs: &'a BTreeSet<u32>,
         id: u32,
     ) -> Self {
@@ -566,7 +628,7 @@ impl<'a> Walk<'a> {
             symbols,
             signatures,
             known,
-            next: known.clone(),
+            next,
             id,
             vars: BTreeMap::new(),
             locals: BTreeMap::new(),
@@ -626,8 +688,7 @@ impl<'a> Walk<'a> {
                     continue;
                 }
                 // Another caller may have replaced a guess since.
-                let guess = |all: &Known| all.guessed.contains(&key);
-                if !guess(self.known) || guess(&self.next) {
+                if !self.known.guessed.contains(&key) || self.next.guessed.contains(&key) {
                     self.next.inputs.insert(key, ty.clone());
                 }
                 let x = ident(name);
@@ -1036,7 +1097,7 @@ impl<'a> Walk<'a> {
             return;
         }
         self.take(root);
-        let owned = self.tables.globals.iter().any(|g| snake(&g.owner) == root);
+        let owned = self.tables.globals.of_root(root).is_some();
         if owned {
             let roots = self.next.roots.get_mut(&self.id).unwrap();
             *roots.entry(root.to_owned()).or_default() |= write;
@@ -1183,12 +1244,7 @@ impl<'a> Walk<'a> {
                     let pointer = Self::local_pointer(kept);
                     return Ok(Some((pointer, inside, rest(None))));
                 }
-                let at = |g: &&Global| {
-                    sum.constant
-                        .checked_sub(g.address)
-                        .is_some_and(|n| n < g.bytes)
-                };
-                let Some(g) = self.tables.globals.iter().find(at) else {
+                let Some(g) = self.tables.globals.at(sum.constant) else {
                     // Every other base is an address for certain.
                     let handle = self.handle_in(sum);
                     return Ok(handle.map(|(i, p)| (p, sum.constant, rest(Some(i)))));
@@ -1491,11 +1547,7 @@ impl<'a> Walk<'a> {
         sum.terms.iter().any(base)
             || sum.terms.iter().any(|(scale, _, e)| *scale == 1 && self.frame_base(e).is_some())
             || self.local(sum.constant).is_some()
-            || self.tables.globals.iter().any(|g| {
-                sum.constant
-                    .checked_sub(g.address)
-                    .is_some_and(|n| n < g.bytes)
-            })
+            || self.tables.globals.at(sum.constant).is_some()
     }
 
     /// The object that is a struct with virtual methods at exactly this
@@ -2663,10 +2715,9 @@ impl<'a> Walk<'a> {
         if void {
             self.leftover = true;
         } else if self.address(&sum) {
-            let globals = self.tables.globals;
+            let globals = &self.tables.globals;
             match self.pointer(sum) {
-                Ok(p)
-                    if p.root == LENT || globals.iter().any(|g| snake(&g.owner) == p.root) =>
+                Ok(p) if p.root == LENT || globals.of_root(&p.root).is_some() =>
                 {
                     pointer = Some(p);
                 }
@@ -2694,11 +2745,7 @@ impl<'a> Walk<'a> {
                         syn::Member::Named(n) => n.to_string(),
                         syn::Member::Unnamed(_) => String::new(),
                     };
-                    let owner = self
-                        .tables
-                        .globals
-                        .iter()
-                        .find(|g| snake(&g.owner) == p.root);
+                    let owner = self.tables.globals.of_root(&p.root);
                     let owner = owner.map(|g| g.owner.clone()).unwrap_or_default();
                     Seen::Index(owner, field, ty.clone())
                 }
@@ -2903,18 +2950,22 @@ impl<'a> Walk<'a> {
                         let var = self.vars.get_mut(&name).unwrap();
                         var.pointer = var.maybe.take();
                         if leaving {
-                            out.push(parse_quote!(let Some(#x) = #x else { #(#gone)* };));
+                            let mut stmt: Stmt = parse_quote!(let Some(#x) = #x else {};);
+                            if let Stmt::Local(l) = &mut stmt
+                                && let Some((_, e)) = l.init.as_mut().and_then(|i| i.diverge.as_mut())
+                                && let Expr::Block(b) = &mut **e
+                            {
+                                b.block.stmts = gone;
+                            }
+                            out.push(stmt);
                             if let Some(found) = found {
                                 out.extend(self.block(&found, last));
                             }
                         } else {
                             let found = found.unwrap_or_else(|| parse_quote!({}));
                             let found = self.block(&found, last);
-                            out.push(if gone.is_empty() {
-                                parse_quote!(if let Some(#x) = #x { #(#found)* })
-                            } else {
-                                parse_quote!(if let Some(#x) = #x { #(#found)* } else { #(#gone)* })
-                            });
+                            let test: syn::ExprIf = parse_quote!(if let Some(#x) = #x {});
+                            out.push(Stmt::Expr(with_arms(test, found, gone), None));
                         }
                         continue;
                     }
@@ -2943,11 +2994,8 @@ impl<'a> Walk<'a> {
                     });
                     self.stale.extend(lost);
                     self.relinked.extend(relinked);
-                    let e: Expr = match no {
-                        None => parse_quote!(if #cond { #(#yes)* }),
-                        Some(no) if no.is_empty() => parse_quote!(if #cond { #(#yes)* }),
-                        Some(no) => parse_quote!(if #cond { #(#yes)* } else { #(#no)* }),
-                    };
+                    let test: syn::ExprIf = parse_quote!(if #cond {});
+                    let e = with_arms(test, yes, no.unwrap_or_default());
                     out.push(Stmt::Expr(e, *semi));
                 }
                 Stmt::Expr(Expr::Loop(l), semi) => {
@@ -3368,61 +3416,201 @@ pub(super) fn bind(
     // Each function sees what those before it showed. For a whole program that
     // is too much to hand over every time.
     let step = functions.len() / 500 + 1;
+    let list: Vec<Shared<(u32, &syn::ItemFn)>> =
+        functions.iter().map(|(&id, f)| Shared((id, f))).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let walk = |seen: &Known, base: &Known, &Shared((id, f)): &Shared<(u32, &syn::ItemFn)>| {
+        walk_one(tables, symbols, &signatures, &pairs, seen, base, id, f)
+    };
+    // How many are walked beside each other before what they learnt is
+    // applied, in whole steps. It grows while few have to be walked again,
+    // and shrinks when many do.
+    let mut wide = threads * 4;
     loop {
         round += 1;
         let mut out = BTreeMap::new();
         let mut learnt = known.clone();
-        let mut seen = learnt.clone();
-        for (n, (&id, f)) in functions.iter().enumerate() {
-            if n % step == 0 {
-                seen.clone_from(&learnt);
-            }
-            let forced = tables.forced.contains(&id);
-            let mut walk = Walk::new(tables, symbols, &signatures, &seen, &pairs, id);
-            walk.next = std::mem::take(&mut learnt);
-            walk.several = pairs.contains(&id);
-            walk.stub = forced;
-            let bound = walk.run(&f.block);
-            if !forced {
-                record_blockers(id, &walk.errors, super::flow::names(&bound.block, "memory"));
-            }
-            let result = match walk.error.take() {
-                Some(why) => Err(why),
-                None if super::flow::names(&bound.block, "memory") => {
-                    Err("still uses memory".into())
-                }
-                None => Ok(bound),
+        let mut at = 0;
+        while at < list.len() {
+            let end = list.len().min(at + wide.div_ceil(step) * step);
+            let window = &list[at..end];
+            let walked = match window {
+                [one] => vec![Shared(walk(&learnt, &learnt, one))],
+                _ => parallel(window, threads, |item| Shared(walk(&learnt, &learnt, item))),
             };
-            walk.next.stubbed.remove(&id);
-            // What cannot be bound is called through its declared signature.
-            let result = match result {
-                Err(why) if !forced && tables.bridge.contains_key(&id) => {
-                    let mut next = std::mem::take(&mut walk.next);
-                    next.roots.insert(id, BTreeMap::new());
-                    next.stubbed.insert(id, why);
-                    walk = Walk::new(tables, symbols, &signatures, &seen, &pairs, id);
-                    walk.next = next;
-                    walk.several = pairs.contains(&id);
-                    walk.stub = true;
-                    Ok(walk.run(&f.block))
+            let mut walked = walked.into_iter();
+            // When each key changed, by the place of the walk in the round.
+            let mut changed = next::Changed::default();
+            let mut again = 0;
+            for (c, chunk) in window.chunks(step).enumerate() {
+                let start = at + c * step;
+                // A walk saw what was learnt before its step, and learnt on
+                // from what was learnt before itself.
+                let mine = walked.by_ref().take(chunk.len());
+                // What was changed in this step, to see what it saw.
+                let mut undo = next::Undo::default();
+                let mut seen = None;
+                for (k, (item, Shared(w))) in chunk.iter().zip(mine).enumerate() {
+                    let n = start + k;
+                    let w = match w.delta.stale(&changed, start, n) {
+                        true => {
+                            again += 1;
+                            let shown = match k {
+                                0 => &learnt,
+                                _ => seen.get_or_insert_with(|| {
+                                    let mut seen = learnt.clone();
+                                    undo.revert(&mut seen);
+                                    seen
+                                }),
+                            };
+                            walk(shown, &learnt, item)
+                        }
+                        false => w,
+                    };
+                    let id = item.0.0;
+                    if let Some((errors, memory)) = &w.blockers {
+                        record_blockers(id, errors, *memory);
+                    }
+                    w.delta.apply(&mut learnt, &mut changed, n, &mut undo);
+                    out.insert(id, w.result);
                 }
-                result => result,
-            };
-            let result = result.map(|mut b| {
-                super::flow::merge(&signatures[&id], &mut b.block);
-                // After that, as it can take two alike for one.
-                b.block.stmts.splice(0..0, std::mem::take(&mut b.locals));
-                b
-            });
-            let next = std::mem::take(&mut walk.next);
-            learnt = next;
-            out.insert(id, result);
+            }
+            if again * 20 < window.len() {
+                wide = (wide * 2).min(4096);
+            } else if again * 5 > window.len() {
+                wide = (wide / 2).max(threads);
+            }
+            at = end;
         }
         if learnt == known || round == 32 {
             return (known, out);
         }
         known = learnt;
     }
+}
+
+/// Lets syntax trees cross threads. Their tokens share counts that are not
+/// atomic, which is safe as long as no two threads touch one tree at once:
+/// each function is walked by one thread, and what a walk returns is only
+/// used once its thread has finished.
+struct Shared<T>(T);
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+/// `f` of each item, on up to `threads` threads, in order.
+fn parallel<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let at = std::sync::atomic::AtomicUsize::new(0);
+    let mut out: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(items.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let n = at.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(item) = items.get(n) else { break };
+                        done.push((n, f(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (n, r) in worker.join().unwrap() {
+                out[n] = Some(r);
+            }
+        }
+    });
+    out.into_iter().map(|r| r.unwrap()).collect()
+}
+
+/// One walk over a function: its result, what it learnt, and its blockers
+/// unless it is forced.
+struct Walked {
+    result: Result<Bound, String>,
+    delta: next::Delta,
+    blockers: Option<(Vec<String>, bool)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_one(
+    tables: &Tables<'_>,
+    symbols: &BTreeMap<String, u32>,
+    signatures: &BTreeMap<u32, Vec<String>>,
+    pairs: &BTreeSet<u32>,
+    seen: &Known,
+    base: &Known,
+    id: u32,
+    f: &syn::ItemFn,
+) -> Walked {
+    let forced = tables.forced.contains(&id);
+    let view = next::View::of(seen);
+    let mut walk = Walk::new(
+        tables,
+        symbols,
+        signatures,
+        &view,
+        next::Next::over(base),
+        pairs,
+        id,
+    );
+    walk.several = pairs.contains(&id);
+    walk.stub = forced;
+    let bound = walk.run(&f.block);
+    let memory = super::flow::names(&bound.block, "memory");
+    let blockers = (!forced).then(|| (walk.errors.clone(), memory));
+    let result = match walk.error.take() {
+        Some(why) => Err(why),
+        None if memory => Err("still uses memory".into()),
+        None => Ok(bound),
+    };
+    walk.next.stubbed.remove(&id);
+    // What cannot be bound is called through its declared signature.
+    let result = match result {
+        Err(why) if !forced && tables.bridge.contains_key(&id) => {
+            let mut next = std::mem::replace(&mut walk.next, next::Next::over(base));
+            next.roots.insert(id, BTreeMap::new());
+            next.stubbed.insert(id, why);
+            walk = Walk::new(tables, symbols, signatures, &view, next, pairs, id);
+            walk.several = pairs.contains(&id);
+            walk.stub = true;
+            Ok(walk.run(&f.block))
+        }
+        result => result,
+    };
+    let result = result.map(|mut b| {
+        super::flow::merge(&signatures[&id], &mut b.block);
+        // After that, as it can take two alike for one.
+        b.block.stmts.splice(0..0, std::mem::take(&mut b.locals));
+        b
+    });
+    let next = std::mem::replace(&mut walk.next, next::Next::over(base));
+    drop(walk);
+    Walked {
+        result,
+        delta: next::Delta::new(next, &view),
+        blockers,
+    }
+}
+
+/// `test` with these arms, as `if test { yes } else { no }` without an empty
+/// `else`. The arms are bound already, so they are put in place as they are:
+/// the body that holds them is read again from its text in the end.
+fn with_arms(mut test: syn::ExprIf, yes: Vec<Stmt>, no: Vec<Stmt>) -> Expr {
+    test.then_branch.stmts = yes;
+    if !no.is_empty() {
+        let block = Block {
+            brace_token: Default::default(),
+            stmts: no,
+        };
+        let no = Expr::Block(syn::ExprBlock {
+            attrs: Vec::new(),
+            label: None,
+            block,
+        });
+        test.else_branch = Some((Default::default(), Box::new(no)));
+    }
+    Expr::If(test)
 }
 
 /// The body of a function that is only called through its signature.
@@ -3513,7 +3701,7 @@ pub(super) fn group(
         };
         let mut inputs = Vec::new();
         for (root, mutable) in &known.roots[&id] {
-            let owner = tables.globals.iter().find(|g| snake(&g.owner) == *root);
+            let owner = tables.globals.of_root(root);
             let owner = &owner.unwrap().owner;
             let by = if *mutable { "&mut " } else { "&" };
             inputs.push((root.clone(), format!("{by}{owner}")));
