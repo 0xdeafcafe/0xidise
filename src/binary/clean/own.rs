@@ -3446,25 +3446,22 @@ pub(super) fn bind(
                 let start = at + c * step;
                 // A walk saw what was learnt before its step, and learnt on
                 // from what was learnt before itself.
-                let mine: Vec<_> = walked.by_ref().take(chunk.len()).map(|w| w.0).collect();
-                let mut probe = next::Changed::default();
-                let stale = mine.iter().enumerate().any(|(k, w)| {
-                    let n = start + k;
-                    let stale =
-                        w.delta.stale(&changed, start, n) || w.delta.stale(&probe, start, n);
-                    w.delta.mark(&mut probe, n);
-                    stale
-                });
-                // What the step saw, for any that has to be walked again.
-                let seen = (stale && chunk.len() > 1).then(|| learnt.clone());
-                for (k, (item, w)) in chunk.iter().zip(mine).enumerate() {
+                let mine = walked.by_ref().take(chunk.len());
+                // What was changed in this step, to see what it saw.
+                let mut undo = next::Undo::default();
+                let mut seen = None;
+                for (k, (item, Shared(w))) in chunk.iter().zip(mine).enumerate() {
                     let n = start + k;
                     let w = match w.delta.stale(&changed, start, n) {
                         true => {
                             again += 1;
                             let shown = match k {
                                 0 => &learnt,
-                                _ => seen.as_ref().expect("what the step saw"),
+                                _ => seen.get_or_insert_with(|| {
+                                    let mut seen = learnt.clone();
+                                    undo.revert(&mut seen);
+                                    seen
+                                }),
                             };
                             walk(shown, &learnt, item)
                         }
@@ -3474,7 +3471,7 @@ pub(super) fn bind(
                     if let Some((errors, memory)) = &w.blockers {
                         record_blockers(id, errors, *memory);
                     }
-                    w.delta.apply(&mut learnt, &mut changed, n);
+                    w.delta.apply(&mut learnt, &mut changed, n, &mut undo);
                     out.insert(id, w.result);
                 }
             }

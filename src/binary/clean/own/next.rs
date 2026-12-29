@@ -257,34 +257,49 @@ impl<K: Ord + Clone, V> Changes<K, V> {
             || (self.ranges.iter()).any(|r| since.at.range(r.clone()).any(|(_, &n)| n < shown))
             || self.whole && since.first.is_some_and(|n| n < shown)
     }
-
-    fn mark(&self, since: &mut Since<K>, n: usize) {
-        for k in self.local.keys() {
-            since.note(k, n);
-        }
-    }
 }
 
-impl<K: Ord + Clone, V> Changes<K, Option<V>> {
-    fn apply_map(self, to: &mut BTreeMap<K, V>, since: &mut Since<K>, n: usize) {
+impl<K: Ord + Clone, V: PartialEq> Changes<K, Option<V>> {
+    /// Only what differs counts as changed. What it was goes in `undo`.
+    fn apply_map(
+        self,
+        to: &mut BTreeMap<K, V>,
+        since: &mut Since<K>,
+        n: usize,
+        undo: &mut Vec<(K, Option<V>)>,
+    ) {
         for (k, v) in self.local {
-            since.note(&k, n);
-            match v {
-                Some(v) => _ = to.insert(k, v),
-                None => _ = to.remove(&k),
+            if to.get(&k) == v.as_ref() {
+                continue;
             }
+            since.note(&k, n);
+            let old = match v {
+                Some(v) => to.insert(k.clone(), v),
+                None => to.remove(&k),
+            };
+            undo.push((k, old));
         }
     }
 }
 
 impl<K: Ord + Clone> Changes<K, bool> {
-    fn apply_set(self, to: &mut BTreeSet<K>, since: &mut Since<K>, n: usize) {
+    fn apply_set(
+        self,
+        to: &mut BTreeSet<K>,
+        since: &mut Since<K>,
+        n: usize,
+        undo: &mut Vec<(K, bool)>,
+    ) {
         for (k, there) in self.local {
+            if to.contains(&k) == there {
+                continue;
+            }
             since.note(&k, n);
             match there {
-                true => _ = to.insert(k),
+                true => _ = to.insert(k.clone()),
                 false => _ = to.remove(&k),
             }
+            undo.push((k, !there));
         }
     }
 }
@@ -320,6 +335,37 @@ macro_rules! fields {
         pub(in crate::binary::clean) struct Changed {
             $($m: Since<$mk>,)*
             $($s: Since<$sk>,)*
+        }
+
+        /// What applied walks changed, as it was before them.
+        #[derive(Default)]
+        pub(in crate::binary::clean) struct Undo {
+            $($m: Vec<($mk, Option<$mv>)>,)*
+            $($s: Vec<($sk, bool)>,)*
+        }
+
+        impl Undo {
+            pub fn clear(&mut self) {
+                $(self.$m.clear();)*
+                $(self.$s.clear();)*
+            }
+
+            /// Put back in `known` what it was before the walks applied since
+            /// the last [Undo::clear].
+            pub fn revert(&self, known: &mut Known) {
+                $(for (k, old) in self.$m.iter().rev() {
+                    match old {
+                        Some(v) => _ = known.$m.insert(k.clone(), v.clone()),
+                        None => _ = known.$m.remove(k),
+                    }
+                })*
+                $(for (k, old) in self.$s.iter().rev() {
+                    match old {
+                        true => _ = known.$s.insert(k.clone()),
+                        false => _ = known.$s.remove(k),
+                    }
+                })*
+            }
         }
 
         impl<'a> Next<'a> {
@@ -358,15 +404,11 @@ macro_rules! fields {
                     $(|| self.$s.stale(&changed.$s, shown, learnt))*
             }
 
-            /// Note what it changes as walk `n`, without changing anything.
-            pub fn mark(&self, changed: &mut Changed, n: usize) {
-                $(self.$m.mark(&mut changed.$m, n);)*
-                $(self.$s.mark(&mut changed.$s, n);)*
-            }
-
-            pub fn apply(self, to: &mut Known, changed: &mut Changed, n: usize) {
-                $(self.$m.apply_map(&mut to.$m, &mut changed.$m, n);)*
-                $(self.$s.apply_set(&mut to.$s, &mut changed.$s, n);)*
+            /// Apply it as walk `n`, noting in `changed` what differs, and in
+            /// `undo` what that was.
+            pub fn apply(self, to: &mut Known, changed: &mut Changed, n: usize, undo: &mut Undo) {
+                $(self.$m.apply_map(&mut to.$m, &mut changed.$m, n, &mut undo.$m);)*
+                $(self.$s.apply_set(&mut to.$s, &mut changed.$s, n, &mut undo.$s);)*
             }
         }
     };
