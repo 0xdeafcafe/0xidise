@@ -162,7 +162,10 @@ impl<'a, K: Ord + Clone, V> ShownMap<'a, K, V> {
         self.base.get(key)
     }
 
-    pub fn range(&self, range: impl RangeBounds<K>) -> std::collections::btree_map::Range<'a, K, V> {
+    pub fn range(
+        &self,
+        range: impl RangeBounds<K>,
+    ) -> std::collections::btree_map::Range<'a, K, V> {
         let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
         self.looks.ranges.borrow_mut().push(bounds.clone());
         self.base.range(bounds)
@@ -251,8 +254,7 @@ impl<K: Ord + Clone, V> Changes<K, V> {
         }
         self.read.iter().any(|k| since.before(k, learnt))
             || self.keys.iter().any(|k| since.before(k, shown))
-            || (self.ranges.iter())
-                .any(|r| since.at.range(r.clone()).any(|(_, &n)| n < shown))
+            || (self.ranges.iter()).any(|r| since.at.range(r.clone()).any(|(_, &n)| n < shown))
             || self.whole && since.first.is_some_and(|n| n < shown)
     }
 
