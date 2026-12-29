@@ -399,6 +399,8 @@ pub(super) struct Walk<'a> {
     locals: BTreeMap<String, Kept<'a>>,
     types: BTreeMap<String, String>,
     pub error: Option<String>,
+    /// Every reason this function cannot be clean, in order, not only the first.
+    pub errors: Vec<String>,
     /// Arguments of a method call seen so far.
     pushed: Vec<Expr>,
     /// The same for a call that leads to one known function, as they came.
@@ -546,6 +548,7 @@ impl<'a> Walk<'a> {
             locals: BTreeMap::new(),
             types: BTreeMap::new(),
             error: None,
+            errors: Vec::new(),
             pushed: Vec::new(),
             given: Vec::new(),
             pairs,
@@ -922,6 +925,9 @@ impl<'a> Walk<'a> {
     }
 
     fn fail(&mut self, why: String) {
+        if !self.errors.contains(&why) {
+            self.errors.push(why.clone());
+        }
         self.error.get_or_insert(why);
     }
 
@@ -3248,6 +3254,7 @@ pub(super) fn bind(
             walk.next = std::mem::take(&mut learnt);
             walk.several = pairs.contains(&id);
             let bound = walk.run(&f.block);
+            record_blockers(id, &walk.errors, super::flow::names(&bound.block, "memory"));
             let result = match walk.error.take() {
                 Some(why) => Err(why),
                 None if super::flow::names(&bound.block, "memory") => {
@@ -3973,4 +3980,27 @@ Hall\tlong\t8\t8\ti64\t\tt
         let out = ok("Float32::trunc_i32(n)");
         assert!(out.contains("Float32::trunc_i32(n)"), "{out}");
     }
+}
+
+/// Every blocker of every function, from the last round that walked it.
+pub(crate) static BLOCKERS: std::sync::Mutex<BTreeMap<u32, Vec<String>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn record_blockers(id: u32, errors: &[String], memory: bool) {
+    let mut all = errors.to_vec();
+    if memory {
+        all.push("still uses memory".into());
+    }
+    BLOCKERS.lock().unwrap().insert(id, all);
+}
+
+/// Rows `entry blocker`, one per blocker, for every walked function.
+pub(crate) fn blocker_rows() -> String {
+    let mut rows = String::new();
+    for (id, all) in BLOCKERS.lock().unwrap().iter() {
+        for why in all {
+            rows.push_str(&format!("{id:08x}\t{}\n", why.replace(['\t', '\n'], " ")));
+        }
+    }
+    rows
 }

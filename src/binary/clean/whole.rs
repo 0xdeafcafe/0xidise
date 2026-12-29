@@ -791,6 +791,7 @@ pub(super) fn write(
         return Ok(());
     }
     report(export, "aliases.tsv", "entry\told\tpath\n", &aliases);
+    report(export, "blockers-all.tsv", "entry\tblocker\n", &super::own::blocker_rows());
     if !unnamed.is_empty() {
         report(export, "unnamed.tsv", "entry\tfunction\tname\n", &unnamed);
     }
