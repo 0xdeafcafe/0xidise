@@ -2167,7 +2167,17 @@ pub trait Memory {
 
 /// [LIFTED] with what a body that stands alone asks its memory for.
 pub(super) fn lifted() -> String {
-    let calls = include_str!("guest_calls.rs.txt")
+    // The trait here has a store fence of its own: a second one on `dyn
+    // Memory` makes each call ambiguous.
+    const FENCE: &str = "    pub fn store_fence(&mut self) -> Result<(), ()> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+";
+    let calls = include_str!("guest_calls.rs.txt");
+    assert!(calls.contains(FENCE), "guest_calls.rs.txt has no store fence to drop");
+    let calls = calls
+        .replace(FENCE, "")
         .replace("dyn Memory + '_", "dyn Memory<Error = ()> + '_")
         .replace("width: u8", "width: u32");
     format!("{LIFTED}{calls}\n")
