@@ -771,10 +771,10 @@ pub(super) fn negated(e: &Expr) -> Option<Expr> {
                 BinOp::Eq(_) => parse_quote!(#l != #r),
                 BinOp::Ne(_) => parse_quote!(#l == #r),
                 // Not for floats, where neither may hold.
-                BinOp::Lt(_) if whole => parse_quote!(#l >= #r),
-                BinOp::Ge(_) if whole => parse_quote!(#l < #r),
-                BinOp::Gt(_) if whole => parse_quote!(#l <= #r),
-                BinOp::Le(_) if whole => parse_quote!(#l > #r),
+                BinOp::Lt(_) if whole => parse_quote!((#l) >= (#r)),
+                BinOp::Ge(_) if whole => parse_quote!((#l) < (#r)),
+                BinOp::Gt(_) if whole => parse_quote!((#l) <= (#r)),
+                BinOp::Le(_) if whole => parse_quote!((#l) > (#r)),
                 BinOp::Or(_) | BinOp::And(_) => {
                     let side = |e: &Expr| negated(e).unwrap_or_else(|| parse_quote!(!(#e)));
                     let (l, r) = (side(l), side(r));
