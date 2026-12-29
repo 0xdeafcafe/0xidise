@@ -25,6 +25,10 @@ pub(super) struct Derived {
     pub unread: usize,
 }
 
+/// An input passed unchanged to a direct call: (input, callee, argument,
+/// arguments).
+type Passed = (usize, u32, usize, usize);
+
 /// Header of the report.
 const HEADER: &str = "entry\tinput\ttype\tparameter\toutcome\twhy\n";
 
@@ -47,6 +51,10 @@ pub(super) fn derive(
         read: 0,
         unread: 0,
     };
+    // Inputs nothing goes through and no parameter points at, and the inputs
+    // each function passes on: (input, callee, callee's input).
+    let mut unread: Vec<(u32, String, String)> = Vec::new();
+    let mut forwards: BTreeMap<u32, Vec<Passed>> = BTreeMap::new();
     for (&id, f) in functions.iter().filter(|(id, _)| !skip.contains(id)) {
         // A lifted body still returns with its stack pointer.
         let uses =
@@ -76,7 +84,8 @@ pub(super) fn derive(
             .and_then(|t| t.contracts.get(&id))
             .map(|c| c.text.as_str());
         let carriers_of = text.and_then(|text| pointers(text, owners));
-        let accesses = accesses(f);
+        let (accesses, calls) = accesses(f);
+        forwards.insert(id, calls);
         for ((_, input), ty) in rows {
             if !taken(input) {
                 out.inputs.remove(&(id, input.clone()));
@@ -93,10 +102,10 @@ pub(super) fn derive(
                 && let Some(carriers) = &carriers_of
                 && !carriers.iter().any(|c| c.as_ref().is_none_or(|c| c == ty))
             {
+                // Settled below: an input passed on to a callee whose own
+                // input is that type stays.
                 out.inputs.remove(&(id, input.clone()));
-                out.ignored += 1;
-                let why = "no parameter of the signature points at it, and nothing goes through the input";
-                out.row(id, input, ty, "", "ignored", why);
+                unread.push((id, input.clone(), ty.clone()));
             }
         }
         let Some(params) = text.and_then(|text| struct_params(text, owners)) else {
@@ -152,7 +161,67 @@ pub(super) fn derive(
             }
         }
     }
+    keep_passed_on(functions, &forwards, unread, &mut out);
     out
+}
+
+/// Give back the rows of inputs that are only passed on, where the callee's
+/// input they become is typed the same (in the end, after the same rule ran
+/// on the callee), and drop the rest.
+fn keep_passed_on(
+    functions: &BTreeMap<u32, Function>,
+    forwards: &BTreeMap<u32, Vec<Passed>>,
+    mut unread: Vec<(u32, String, String)>,
+    out: &mut Derived,
+) {
+    // A linked call passes one argument per input of the callee.
+    let callee_input = |callee: u32, k: usize, arity: usize| {
+        let g = functions.get(&callee).filter(|g| g.inputs.len() == arity)?;
+        g.inputs.get(k).map(|(name, _)| name.clone())
+    };
+    loop {
+        let mut changed = false;
+        unread.retain(|(id, input, ty)| {
+            let key = (*id, input.clone());
+            if out.inputs.contains_key(&key) {
+                // The signature gave this input a type of its own.
+                return false;
+            }
+            let Some(f) = functions.get(id) else {
+                return true;
+            };
+            let i = at(f, input);
+            let to = forwards
+                .get(id)
+                .into_iter()
+                .flatten()
+                .find(|&&(from, callee, k, arity)| {
+                    from == i
+                        && callee_input(callee, k, arity)
+                            .is_some_and(|name| out.inputs.get(&(callee, name)) == Some(ty))
+                });
+            let Some(&(_, callee, k, arity)) = to else {
+                return true;
+            };
+            let name = callee_input(callee, k, arity).unwrap_or_default();
+            let why = format!("passed on to {callee:08x}'s {name}, which is a {ty}");
+            out.row(*id, input, ty, "", "kept", &why);
+            out.inputs.insert(key, ty.clone());
+            changed = true;
+            false
+        });
+        if !changed {
+            break;
+        }
+    }
+    for (id, input, ty) in unread {
+        if out.inputs.contains_key(&(id, input.clone())) {
+            continue;
+        }
+        out.ignored += 1;
+        let why = "no parameter of the signature points at it, nothing goes through the input, and no callee takes it as one";
+        out.row(id, &input, &ty, "", "ignored", why);
+    }
 }
 
 impl Derived {
@@ -341,12 +410,20 @@ fn fits(owners: &Owners, ty: &str, accesses: &[(u32, u32)]) -> bool {
         })
 }
 
-/// Offset and width of each read or write through each input.
-fn accesses(f: &Function) -> Vec<Vec<(u32, u32)>> {
+/// Offset and width of each read or write through each input, and each input
+/// passed unchanged to a direct callee as (input, callee, callee's input).
+fn accesses(f: &Function) -> (Vec<Vec<(u32, u32)>>, Vec<Passed>) {
     let mut out = vec![Vec::new(); f.inputs.len()];
+    let mut calls = Vec::new();
     let mut types: Vec<Type> = f.inputs.iter().map(|(_, ty)| *ty).collect();
-    walk(&f.body, &mut types, &mut BTreeMap::new(), &mut out);
-    out
+    walk(
+        &f.body,
+        &mut types,
+        &mut BTreeMap::new(),
+        &mut out,
+        &mut calls,
+    );
+    (out, calls)
 }
 
 fn walk(
@@ -354,6 +431,7 @@ fn walk(
     types: &mut Vec<Type>,
     defs: &mut BTreeMap<usize, Op>,
     out: &mut [Vec<(u32, u32)>],
+    calls: &mut Vec<Passed>,
 ) {
     let width = |types: &[Type], v: Value| match v {
         Value::Slot(i) => types.get(i).map_or(4, |t| t.bits() / 8),
@@ -377,11 +455,36 @@ fn walk(
             types.push(ty.unwrap_or(Type::U32));
         }
     }
+    if let Exit::Call {
+        target: Value::Literal(_, callee),
+        arguments,
+        ..
+    }
+    | Exit::CallMany {
+        target: Value::Literal(_, callee),
+        arguments,
+        ..
+    }
+    | Exit::TailCall {
+        target: Value::Literal(_, callee),
+        arguments,
+        ..
+    } = &b.exit
+        && !ir::reserved_arity(arguments.len())
+    {
+        for (k, &argument) in arguments.iter().enumerate() {
+            if let (Value::Slot(i), 0) = root(defs, argument)
+                && i < out.len()
+            {
+                calls.push((i, *callee as u32, k, arguments.len()));
+            }
+        }
+    }
     let inner = types.len();
     let mut go = |b: &Block, extra: Vec<Type>, types: &mut Vec<Type>| {
         types.truncate(inner);
         types.extend(extra);
-        walk(b, types, defs, out);
+        walk(b, types, defs, out, calls);
         types.truncate(inner);
         defs.split_off(&inner);
     };
@@ -540,6 +643,94 @@ mod tests {
         let d = run(f, "void __cdecl f(struct lamp *)", &[]);
         assert!(d.inputs.is_empty());
         assert!(d.report.contains("refused\tno input fits its fields"));
+    }
+
+    /// A function whose one input `input` goes straight to `callee`.
+    fn passes(input: &str, callee: u32) -> Function {
+        Function {
+            inputs: vec![(input.into(), Type::U32)],
+            body: Block {
+                ops: Vec::new(),
+                exit: Exit::Call {
+                    target: Value::Literal(Type::U32, callee.into()),
+                    arguments: vec![Value::Slot(0)],
+                    next: Box::new(Block {
+                        ops: Vec::new(),
+                        exit: Exit::Return(Value::Slot(1)),
+                    }),
+                },
+            },
+        }
+    }
+
+    /// Run the rule over functions 1, 2, … with these signatures and rows.
+    fn run_all(fs: Vec<Function>, sigs: &[&str], given: &[(u32, &str, &str)]) -> Derived {
+        let functions: BTreeMap<u32, Function> = (1..).zip(fs).collect();
+        let table: String = (1..)
+            .zip(sigs)
+            .map(|(id, text)| format!("{id:08x}\tunit\t?f{id}@@\t{text}\n"))
+            .collect();
+        let given = given
+            .iter()
+            .map(|(id, i, t)| ((*id, i.to_string()), t.to_string()))
+            .collect();
+        derive(
+            &functions,
+            &BTreeSet::new(),
+            Some(&Table::from_tsv(&table).unwrap()),
+            &owners(),
+            &given,
+        )
+    }
+
+    #[test]
+    fn an_input_only_passed_on_keeps_the_type_its_callee_gives_it() {
+        // Table-driven: (what the callee does with ecx, its row, caller's row kept).
+        let cases: [(&[(&str, u32)], Option<&str>, bool); 4] = [
+            // The callee reads a door's height through it: the caller's row stays.
+            (&[("ecx", 4)], Some("Door"), true),
+            // The callee's input has no row: nothing says it is a door.
+            (&[("ecx", 4)], None, false),
+            // The callee's row is another type.
+            (&[("ecx", 0)], Some("Lamp"), false),
+            // The callee does nothing with it either: both rows go.
+            (&[], Some("Door"), false),
+        ];
+        for (loads, callee_row, kept) in cases {
+            let caller = passes("eax", 2);
+            let callee = reads(&["ecx"], loads);
+            let mut given = vec![(1, "eax", "Door")];
+            if let Some(ty) = callee_row {
+                given.push((2, "ecx", ty));
+            }
+            let sigs = ["void __cdecl f(int)", "void __cdecl g(int)"];
+            let d = run_all(vec![caller, callee], &sigs, &given);
+            let has = d.inputs.get(&(1, "eax".into())).map(String::as_str);
+            assert_eq!(has, kept.then_some("Door"), "{loads:?} {callee_row:?}");
+            if kept {
+                assert!(
+                    d.report
+                        .contains("00000001\teax\tDoor\t\tkept\tpassed on to 00000002's ecx")
+                );
+            } else {
+                assert!(d.report.contains("00000001\teax\tDoor\t\tignored\t"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_chain_of_inputs_passed_on_keeps_every_link() {
+        // 1 passes to 2, 2 passes to 3, 3 reads a door through it.
+        let fs = vec![
+            passes("eax", 2),
+            passes("edx", 3),
+            reads(&["ecx"], &[("ecx", 4)]),
+        ];
+        let sigs = ["void __cdecl f(int)"; 3];
+        let given = [(1, "eax", "Door"), (2, "edx", "Door"), (3, "ecx", "Door")];
+        let d = run_all(fs, &sigs, &given);
+        assert_eq!(d.inputs.len(), 3);
+        assert_eq!(d.ignored, 0);
     }
 
     #[test]
