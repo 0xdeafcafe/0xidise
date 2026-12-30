@@ -204,12 +204,16 @@ impl Recovery {
             let Loss { pc, reg: from } = cx.lost.xmm[reg];
             // Ask for the register that held the value at the call.
             let wanted = missing & 0xf << (4 * reg);
+            // A low scalar and speculative high lanes may come from the
+            // same register. Resolve the real demand first. The relift
+            // asks for any remaining optional lanes separately.
+            let required = wanted & !vouched;
+            let wanted = if required != 0 { required } else { wanted };
             let lanes = (wanted >> (4 * reg)) << (4 * from);
             if lanes == 0 {
                 continue;
             }
-            // No direct caller needs any of these.
-            let optional = wanted & !vouched == 0;
+            let optional = required == 0;
             if pc == 0 || cx.is_external(code, pc) {
                 failed = true;
                 gone |= wanted;
@@ -225,9 +229,14 @@ impl Recovery {
                     let known = self.lanes.get(&target).copied().unwrap_or(0);
                     if lanes & !known != 0 {
                         failed = true;
-                        gone |= wanted;
+                        // Only the refused lanes are lost. Map them back
+                        // to their positions at this return.
+                        gone |= ((lanes & !known) >> (4 * from)) << (4 * reg);
                     }
-                } else if self.refused.get(&target).is_some_and(|mask| mask & lanes != 0)
+                } else if self
+                    .refused
+                    .get(&target)
+                    .is_some_and(|mask| mask & lanes != 0)
                     || (self.frozen && lanes & !known != 0)
                 {
                     host = Some((pc, target));
@@ -418,6 +427,41 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forwarded_scalar_does_not_depend_on_the_upper_lanes() {
+        use crate::binary::{Profile, lift::Abi};
+        use iced_x86::{Decoder, DecoderOptions};
+
+        let mut decoder = Decoder::with_ip(
+            32,
+            &[0xe8, 0x1b, 0, 0, 0, 0xc3],
+            0x1000,
+            DecoderOptions::NONE,
+        );
+        let code = Code::from([(0x1000, decoder.decode()), (0x1005, decoder.decode())]);
+        let abis = BTreeMap::from([(0x1020, Abi::default())]);
+        let profile = Profile::default();
+        for required in [0, 1] {
+            let mut cx = Context::new(&abis, [true; 7], &profile);
+            cx.pc = 0x1005;
+            cx.lost.xmm[2] = Loss { pc: 0x1000, reg: 0 };
+            cx.xmm_outputs = 0xf00;
+            cx.lost.lanes = 0xf00;
+
+            let mut recovery = Recovery::default();
+            recovery.lanes.insert(0x1000, required << 8);
+            recovery.vouch(0x1000, 0xf00);
+            recovery.unproven.insert(0x1020, 0xe);
+            recovery.refused.insert(0x1020, 0xe);
+            assert!(matches!(recovery.vectors(0x1000, &cx, &code), Step::Later));
+            assert_eq!(recovery.lanes[&0x1020], 1);
+            assert_eq!(recovery.lanes[&0x1000] & 0x100, 0x100);
+            if required == 0 {
+                assert_eq!(recovery.unproven[&0x1000], 0xe00);
+            }
+        }
+    }
 
     #[test]
     fn one_missing_lane_does_not_cancel_the_rest_of_a_result() {
