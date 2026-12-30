@@ -1167,16 +1167,32 @@ fn clean() -> Result<(), String> {
     if let (Some(binding), Some(inputs)) = (binding.as_mut(), export.inputs.take()) {
         binding.inputs = inputs;
     }
+    // A count-only run (OXIDISE_COUNT_ONLY=yes) writes the reports (index,
+    // refused, blockers, todo) but not the crates, replay or lifted sources:
+    // measuring a change needs the counts, not the code (owner, 30 Dec).
+    let count_only = std::env::var("OXIDISE_COUNT_ONLY").is_ok_and(|v| v == "yes");
+    let timed = std::env::var_os("OXIDISE_TIMES").is_some();
+    let started = std::time::Instant::now();
     let result = result.and_then(|()| {
-        if let Some(binding) = binding.as_ref().filter(|_| crates) {
+        if let Some(binding) = binding.as_ref().filter(|_| crates && !count_only) {
             oxidise::binary::clean::crates::split(&mut export, binding)?;
         }
         Ok(())
     });
+    if timed {
+        eprintln!("{:>10.2?}  crate split", started.elapsed());
+    }
     // The path of a function in a workspace has its crate already.
     let base = if crates { "" } else { "src/" };
-    let result = result
-        .and_then(|()| write_clean_sources(out, &export, binding.as_ref(), crates, all, base));
+    let started = std::time::Instant::now();
+    let result = match count_only {
+        true => result,
+        false => result
+            .and_then(|()| write_clean_sources(out, &export, binding.as_ref(), crates, all, base)),
+    };
+    if timed {
+        eprintln!("{:>10.2?}  write sources", started.elapsed());
+    }
     write_clean_reports(&export, base, all, result, |name, text| {
         write_clean_file(&out.join(name), text)
     })?;
