@@ -1849,6 +1849,46 @@ fn a_decorated_word_call_keeps_only_the_xmm_lanes_a_caller_reads() {
 }
 
 #[test]
+fn a_call_already_using_the_host_does_not_widen_the_linked_result() {
+    // The first caller needs xmm2_0 after an import that invalidates it.
+    let first = &[0xe8, 0x1b, 0, 0, 0, 0xf3, 0x0f, 0x2c, 0xc2, 0xc3];
+    // The second needs the same lane and all of xmm0 at its next call.
+    let second = &[0xe8, 0x0b, 0, 0, 0, 0xe8, 0x26, 0, 0, 0, 0xc3];
+    let callee = &[0xff, 0x15, 0x04, 0x30, 0, 0, 0xc3];
+    let consumer = &[
+        0x0f, 0x11, 0x01, // movups [ecx],xmm0
+        0xf3, 0x0f, 0x11, 0x11, // movss [ecx],xmm2
+        0xc3,
+    ];
+    let image = with_data(
+        image(&[(0, first), (0x10, second), (0x20, callee), (0x40, consumer)]),
+        &[0x1020, 0],
+    );
+    let binding = Binding {
+        externals: "[[external]]\nname='read_word'\nslot=0x3004\nabi='cdecl'\nargs=[]\nresult='u32'".into(),
+        imports: [(0x3004, 0)].into(),
+        ..Binding::default()
+    };
+    let mut settings = profile();
+    settings.analysis.max_leaf_instructions = 0;
+    let export = clean(
+        &image,
+        &[0x1000, 0x1010, 0x1020].into(),
+        &settings,
+        None,
+        &[(0x1020, "_step@0".into())].into(),
+        Some(&binding),
+    )
+    .unwrap();
+    assert_eq!(
+        export.refused[&0x1020],
+        "cannot prove it returns xmm2_0 on every path"
+    );
+    assert!(export.refused.contains_key(&0x1010));
+}
+
+
+#[test]
 fn an_import_can_leave_a_potential_xmm_result_unproven() {
     let callback = &[
         0x85, 0xc9, // test ecx,ecx
