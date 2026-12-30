@@ -411,6 +411,47 @@ pub(super) struct Typed {
     pub stems: BTreeMap<String, String>,
 }
 
+/// Apply the provider's scalar types to the parameters and every matching
+/// call site in one traversal. A pointer proof takes precedence over a word.
+pub(super) fn declared(
+    group: &mut BTreeMap<u32, Typed>,
+    symbols: &BTreeMap<String, u32>,
+    scalars: &BTreeMap<(u32, String), String>,
+) {
+    if scalars.is_empty() { return; }
+    struct Calls<'a> {
+        symbols: &'a BTreeMap<String, u32>,
+        changes: BTreeMap<u32, Vec<(usize, &'a str)>>,
+    }
+    impl VisitMut for Calls<'_> {
+        fn visit_expr_mut(&mut self, e: &mut Expr) {
+            visit_mut::visit_expr_mut(self, e);
+            if let Some(id) = callee(e, self.symbols)
+                && let Some(changes) = self.changes.get(&id)
+                && let Expr::Call(c) = e
+            {
+                for &(i, ty) in changes {
+                    if let Some(arg) = c.args.iter_mut().nth(i) {
+                        *arg = convert(arg, ty);
+                    }
+                }
+            }
+        }
+    }
+    let mut calls = Calls { symbols, changes: BTreeMap::new() };
+    for ((id, name), ty) in scalars {
+        if let Some(f) = group.get_mut(id)
+            && let Some(at) = f.inputs.iter().position(|(n, t)| n == name && t == "u32")
+        {
+            f.inputs[at].1 = ty.clone();
+            calls.changes.entry(*id).or_default().push((at, ty));
+        }
+    }
+    for f in group.values_mut() {
+        calls.visit_block_mut(&mut f.block);
+    }
+}
+
 /// Settle the types of a whole group.
 pub(super) fn settle(
     group: &mut BTreeMap<u32, Typed>,

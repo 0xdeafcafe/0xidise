@@ -65,6 +65,7 @@ pub(super) struct Tables<'a> {
     pub bridge: BTreeMap<u32, Answer>,
     /// Of those, the ones refused before binding. Their bodies say nothing.
     pub forced: BTreeSet<u32>,
+    pub scalars: BTreeMap<(u32,String), String>,
     /// Their inputs that the signature declares as pointers to change.
     pub changed: BTreeSet<(u32, String)>,
     /// Owners with virtual methods that have fields or functions too. Each is
@@ -4115,6 +4116,7 @@ pub(super) fn group(
             eprintln!("PEEK {at}: {:?} {}", f.inputs, text(&f.block));
         }
     };
+    super::words::declared(&mut typed, symbols, &tables.scalars);
     peek("typed", &typed);
     let floats = results.iter().filter(|(_, ty)| *ty == "f32");
     let floats = floats.filter(|(id, _)| known.answers.get(id) == Some(&Answer::Word));

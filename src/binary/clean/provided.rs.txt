@@ -1,0 +1,28 @@
+
+/// A provider registers the adapter for an imported entry as a function
+/// pointer matching the generated signature. No guest addresses or casts
+/// pass between the caller and the implementation.
+pub struct Provided;
+impl Provided {
+    fn entries() -> &'static std::sync::RwLock<std::collections::BTreeMap<u32, Box<dyn std::any::Any + Send + Sync>>> {
+        static ENTRIES: std::sync::RwLock<std::collections::BTreeMap<u32, Box<dyn std::any::Any + Send + Sync>>> =
+            std::sync::RwLock::new(std::collections::BTreeMap::new());
+        &ENTRIES
+    }
+
+    pub fn install<F: Copy + Send + Sync + 'static>(entry: u32, adapter: F) {
+        let mut entries = Self::entries().write().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(entry) {
+            slot.insert(Box::new(adapter));
+            return;
+        }
+        drop(entries);
+        panic!("duplicate implementation for {entry:08x}");
+    }
+
+    pub fn adapter<F: Copy + 'static>(entry: u32) -> F {
+        Self::entries().read().unwrap().get(&entry)
+            .and_then(|f| f.downcast_ref::<F>()).copied()
+            .unwrap_or_else(|| panic!("expected {} for {entry:08x}", std::any::type_name::<F>()))
+    }
+}

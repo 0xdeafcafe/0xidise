@@ -1208,7 +1208,7 @@ fn clean() -> Result<(), String> {
         .count();
     println!(
         "{} functions, {} refused functions, {} refused types",
-        export.functions.len() - todo,
+        export.functions.iter().filter(|f| !export.supplied.contains_key(&f.entry)).count() - todo,
         export.refused.len(),
         export.refused_types.len()
     );
@@ -1293,7 +1293,13 @@ fn write_clean_reports(
                 f.entry, f.name, f.signature, f.file
             ));
         }
+        if all {
+            for (&id, (kind, signature)) in &export.supplied {
+                index.push_str(&format!("{id:08x}\t\t{signature}\t\t{kind}\n"));
+            }
+        }
         for f in &export.functions {
+            if export.supplied.contains_key(&f.entry) { continue; }
             let state = match export.todo.contains_key(&f.entry) && all {
                 true => "\ttodo",
                 false => state,

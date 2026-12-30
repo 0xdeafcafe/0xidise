@@ -145,7 +145,7 @@ impl CollisionDispatcher<'_> {
     const CAPACITY_MASK: u32 = 0x7fff_ffff;
 
     /// Replaces every registration of this pair of shape types.
-    // original 002e5d50: ecx=self, arg_1=functions, arg_2=type_a, arg_3=type_b -> own
+    // original 002e5d50: ecx=self, arg_1=functions, arg_2=type_a, arg_3=type_b -> nothing
     pub fn register_collision_agent(
         &mut self,
         functions: &AgentFunctions,
@@ -242,7 +242,7 @@ pub struct OnlineTaskPool<'a> {
 impl OnlineTaskPool<'_> {
     const DEBUG_FILL: u8 = 1 << 3;
 
-    // original 0006b640: edi=handle -> own
+    // original 0006b640: edi=handle -> nothing
     pub fn dispose(&mut self, handle: DatumIndex, services: &mut impl OnlineTaskServices) {
         if handle == DatumIndex::NONE {
             return;

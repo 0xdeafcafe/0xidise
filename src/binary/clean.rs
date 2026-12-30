@@ -138,6 +138,8 @@ pub struct Binding {
 // end before-save
 #[derive(Default)]
 pub struct Export {
+    /// Implementations provided by the caller, counted separately from generated Rust.
+    pub supplied: BTreeMap<u32, (String, String)>,
     pub functions: Vec<Clean>,
     /// Types of a bound group and a program that replays it: path, text.
     pub extra: Vec<(String, String)>,
@@ -200,6 +202,8 @@ pub struct Bridge {
     late: BTreeMap<u32, String>,
     /// Those entering binding as placeholders.
     forced: BTreeSet<u32>,
+    supplied: BTreeSet<u32>,
+    scalars: BTreeMap<(u32, String), String>,
     /// Their inputs that the signature declares as pointers to change.
     changed: BTreeSet<(u32, String)>,
     /// How the placeholder of each reaches its lifted code.
@@ -289,13 +293,23 @@ fn by_inputs(f: &Function, declared: &BTreeSet<String>, kept: &[bool]) -> Functi
     let mut ops = Vec::new();
     let mut all: Option<Value> = None;
     for (i, (name, ty)) in f.inputs.iter().enumerate() {
-        if *ty != Type::U32 || !declared.contains(name) {
+        if !declared.contains(name) {
             continue;
         }
+        // This graph records liveness only. Keep the dependency on an
+        // extended input without pretending it occupies an integer slot.
+        let input = match ty {
+            Type::U32 => Value::Slot(i),
+            Type::F80 => {
+                ops.push(Op::Unary(ir::Unary::F80ToF32, Value::Slot(i)));
+                Value::Slot(count + ops.len() - 1)
+            }
+            _ => continue,
+        };
         all = Some(match all {
-            None => Value::Slot(i),
+            None => input,
             Some(before) => {
-                ops.push(Op::Binary(Binary::Or, before, Value::Slot(i)));
+                ops.push(Op::Binary(Binary::Or, before, input));
                 Value::Slot(count + ops.len() - 1)
             }
         });
@@ -1199,7 +1213,17 @@ fn lift_state(
     list_plain: bool,
     externals_check: &mut Option<String>,
 ) -> Result<lift_cache::State, String> {
-    let key = cache.map(|input| input.key(bytes, binding, survey));
+    let supplied = if binding.is_some() && !survey {
+        finished::read()?
+    } else {
+        BTreeMap::new()
+    };
+    let key = cache.map(|input| {
+        let key = input.key(bytes, binding, survey);
+        if supplied.is_empty() { return key; }
+        input.with_declarations(&key, &supplied)
+    });
+
     let state = match cache
         .zip(key.as_deref())
         .and_then(|(cache, key)| cache.load(key, entries))
@@ -1220,6 +1244,7 @@ fn lift_state(
                 names,
                 binding,
                 survey,
+                &supplied,
                 list_plain || cache.is_some(),
                 externals_check,
             );
@@ -1307,14 +1332,15 @@ fn run(
     if !generated.is_empty() {
         export.extra.push(("variadic.rs".into(), generated));
     }
+    verified.retain(|id, _| batch.functions.contains_key(id));
     let mut report = String::from("entry\tkind\tsignature\tinputs\n");
     for (&id, spec) in &verified {
+        export.supplied.insert(id, (spec.kind.into(), spec.signature.clone()));
         report.push_str(&format!("{id:08x}\t{}\t{}\t{}\n", spec.kind, spec.signature, spec.names.join(",")));
     }
     if !verified.is_empty() {
         export.extra.push(("finished.tsv".into(), report));
     }
-    verified.retain(|id, _| batch.functions.contains_key(id));
     // The code says which input each typed parameter is.
     let corrected;
     let binding = match binding {
@@ -1395,6 +1421,10 @@ fn run(
         _ => Bridge::default(),
     };
     for (&id, spec) in &verified {
+        bridge.supplied.insert(id);
+        for (word, ty) in &spec.scalars {
+            bridge.scalars.insert((id,word.clone()),ty.clone());
+        }
         bridge.answers.insert(id, spec.answer.clone());
         bridge.changed.retain(|(entry, _)| *entry != id);
         bridge.changed.extend(spec.changed.iter().map(|name| (id, name.clone())));
@@ -1427,7 +1457,8 @@ fn run(
         std::iter::once(true)
             .chain(extra_of(id).iter().map(|&name| {
                 bridge_words()
-                    && STAND_IN_WORDS.contains(&name)
+                    && (STAND_IN_WORDS.contains(&name)
+                        || verified.contains_key(&id) && (name.starts_with("xmm") || name.starts_with("out_")))
                     && !preserved.contains(id, name)
                     && batch.result_readers.contains_key(&(id, name))
             }))
@@ -1943,7 +1974,10 @@ fn run(
             let mut references = Vec::new();
             for &(&id, f) in chunk {
                 let source = match finished.get(&id) {
-                    Some(f) if !refused.contains_key(&id) => Ok(f.source.clone()),
+                    // Linkage bodies only express dependencies. Never give one
+                    // to the replay harness as an independent reference.
+                    _ if batch.skipped.get(&id) == Some(&lifting::DECLARATION) => continue,
+                    Some(f) if !refused.contains_key(&id) && !verified.contains_key(&id) => Ok(f.source.clone()),
                     _ => alone(id, f, |message| diagnostics.push(message)),
                 };
                 let body = source.and_then(|s| {
@@ -1990,8 +2024,10 @@ fn run(
             .collect();
         results.extend(singles.keys().map(|&id| (id, Scalar::Float.rust())));
         for (&id, spec) in &verified {
+            if singles.contains_key(&id) { continue; }
             results.remove(&id);
-            if let Some(ty) = &spec.result {
+            if let Some(ty) = &spec.result
+                && matches!(ty.as_str(), "u8" | "i8" | "u16" | "i16" | "i32" | "u32" | "f32") {
                 results.insert(id, ty.clone());
             }
         }
@@ -2028,7 +2064,12 @@ fn run(
             .filter(|id| bridge.answers.contains_key(id))
             .filter_map(|&id| {
                 let kept = keep.get(&id).cloned().unwrap_or_else(|| vec![true]);
-                Some((id, unfinished::Frame::new(batch.functions.get(&id)?, kept)))
+                let mut frame = unfinished::Frame::new(batch.functions.get(&id)?, kept);
+                if let Some(spec) = verified.get(&id) {
+                    frame.inputs.retain(|name| spec.names.contains(name));
+                    frame.passed.clear();
+                }
+                Some((id, frame))
             })
             .collect();
         bridge.frames = frames;
@@ -2054,6 +2095,15 @@ fn run(
         export.refused_types.extend(written.refused_types);
         missing(&mut export.refused, entries, &batch);
         grouped?;
+        // Imported definitions are neither generated bodies nor unfinished
+        // work. Keep their adapter in the group for callers and replay.
+        export.supplied.retain(|id, _| !export.refused.contains_key(id) || export.todo.contains_key(id));
+        for id in export.supplied.keys() {
+            export.todo.remove(id);
+            export.unfinished.remove(id);
+            export.refused.remove(id);
+            export.outside.remove(id);
+        }
         // The body of an entry that is left outside says nothing.
         let unlinked = (asked.iter().copied())
             .filter(|id| !linked.contains(id) || export.outside.contains_key(id))
@@ -2085,7 +2135,7 @@ fn run(
                 .collect();
             let mut wanted = BTreeMap::new();
             for &id in entries.iter().chain(export.refused.keys()) {
-                if clean.contains(&id) {
+                if clean.contains(&id) || export.supplied.contains_key(&id) {
                     continue;
                 }
                 let why = export.outside.get(&id).or_else(|| export.refused.get(&id));
@@ -2296,7 +2346,7 @@ fn refuse_callers(
 
 fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: &calls::Batch) {
     let skipped = |id: &u32| {
-        batch.skipped.get(id).map(|why| {
+        batch.skipped.get(id).filter(|why| **why != lifting::DECLARATION).map(|why| {
             batch.failed.get(id).map_or(*why, String::as_str)
         })
     };

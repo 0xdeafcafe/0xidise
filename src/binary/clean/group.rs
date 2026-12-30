@@ -13,6 +13,55 @@ use crate::signatures::{Place, Table, snake};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+/// A generated import calls its registered typed adapter. The comparison
+/// crate separately records the call, just like other cross-crate edges.
+fn provided_body(id: u32, head: &str) -> Result<String, String> {
+    use quote::quote;
+    use syn::{FnArg, Pat};
+    let sig = syn::parse_str::<syn::Signature>(head.trim_start_matches("pub "))
+        .map_err(|e| format!("provider {id:08x}: {e}: {head}"))?;
+    let mut args = Vec::new();
+    let mut types = Vec::new();
+    let mut lives: Vec<_> = sig.generics.lifetimes().map(|l| l.lifetime.clone()).collect();
+    let mut result = sig.output;
+    for arg in sig.inputs {
+        match arg {
+            FnArg::Typed(a) => {
+                let Pat::Ident(p) = *a.pat else { return Err(format!("provider {id:08x}: expected a named input")) };
+                args.push(p.ident);
+                types.push(*a.ty);
+            }
+            FnArg::Receiver(r) => {
+                args.push(syn::Ident::new("self", r.self_token.span));
+                let mut ty = *r.ty;
+                // The lifetime elision rule for a method does not apply
+                // to the free function pointer used by its adapter.
+                if let syn::Type::Reference(reference) = &mut ty
+                    && reference.lifetime.is_none()
+                {
+                    let life: syn::Lifetime = syn::parse_quote!('__receiver);
+                    lives.push(life.clone());
+                    reference.lifetime = Some(life);
+                    struct Returned;
+                    impl syn::visit_mut::VisitMut for Returned {
+                        fn visit_type_reference_mut(&mut self, r: &mut syn::TypeReference) {
+                            if r.lifetime.is_none() {
+                                r.lifetime = Some(syn::parse_quote!('__receiver));
+                            }
+                        }
+                    }
+                    syn::visit_mut::VisitMut::visit_return_type_mut(&mut Returned, &mut result);
+                }
+                types.push(ty);
+            }
+        }
+    }
+    let bind = (!lives.is_empty()).then(|| quote!(for<#(#lives),*>));
+    Ok(quote!({
+        Provided::adapter::<#bind fn(#(#types),*) #result>(#id)(#(#args),*)
+    }).to_string())
+}
+
 /// The words of a source text.
 pub(super) fn words(source: &str) -> Vec<&str> {
     source
@@ -169,6 +218,7 @@ pub(super) fn tables<'a>(
         stubs: BTreeSet::new(),
         bridge: BTreeMap::new(),
         forced: BTreeSet::new(),
+        scalars: BTreeMap::new(),
         changed: BTreeSet::new(),
         pointees: signatures.map(own::pointees).unwrap_or_default(),
     })
@@ -408,6 +458,11 @@ pub(super) fn group(
         super::prepare::memory(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
         let mut start = f.clone();
+        if export.bridge.supplied.contains(&id) {
+            // The import dependency expression is not an executable reference.
+            // A recorder replaces this body when its ABI is representable.
+            start.block = syn::parse_quote!({ panic!("external implementation required") });
+        }
         original_blocks.insert(id, emit::instrument_original(id, &mut start.block));
         let mut start = started(start, locals.get(&id).map_or(&[][..], Vec::as_slice));
         enter(&mut start);
@@ -425,6 +480,7 @@ pub(super) fn group(
         floats: floats.map(|(&id, _)| id).collect(),
         bridge: bridge.answers,
         forced: bridge.forced,
+        scalars: bridge.scalars,
         changed: bridge.changed,
         ..tables(binding, closed, around.signatures)?
     };
@@ -792,11 +848,13 @@ pub(super) fn group(
             Some(placed) => placed.signature(id, f, &head),
             None => closed.signature(&head, false),
         };
-        let body = flow::text(&plain);
+        let supplied = bridge.supplied.contains(&id);
+        let body = if supplied { provided_body(id, &head)? } else { flow::text(&plain) };
         let function = format!("{head} {body}");
         let owned = words(&function).iter().any(|word| declared.contains(word));
         let owned = if owned { "use crate::owners::*;\n" } else { "" };
-        let hook = if bridged.contains(&id) { unfinished::USE } else { "" };
+        let hook = if supplied { "use crate::guest_memory::Provided;\n" }
+            else if bridged.contains(&id) { unfinished::USE } else { "" };
         let source = format!("{owned}{uses}{hook}\n{head} {body}\n");
         functions.insert(id, function);
         // The replay has to know which function a field holds.
@@ -886,6 +944,9 @@ pub(super) fn group(
         )?;
         // A placeholder takes the hook from beside the memory.
         for (_, text) in &mut files {
+            if words(text).contains(&"Provided") && !text.contains("use crate::guest_memory::Provided;") {
+                text.insert_str(0, "use crate::guest_memory::Provided;\n");
+            }
             if words(text).contains(&"Unfinished") && !text.contains(unfinished::USE) {
                 text.insert_str(0, unfinished::USE);
             }
@@ -1023,10 +1084,12 @@ pub(super) fn group(
         lifted.push('\n');
     }
     // Without the lifted bodies nothing else declares the hook.
-    if !bridged.is_empty() && !binding.all {
+    if (!bridged.is_empty() || !bridge.supplied.is_empty()) && !binding.all {
         let path = "src/guest_memory.rs";
         if !export.extra.iter().any(|(p, _)| p == path) {
-            export.extra.push((path.into(), unfinished::DECLARED.into()));
+            let mut source = unfinished::DECLARED.to_owned();
+            if !bridge.supplied.is_empty() { source.push_str(include_str!("provided.rs.txt")); }
+            export.extra.push((path.into(), source));
         }
     }
     for (path, text) in [

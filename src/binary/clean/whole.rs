@@ -563,7 +563,10 @@ pub(super) fn write(
                 .map(str::to_owned),
         );
     }
-    let guest = guest(&used)?;
+    let mut guest = guest(&used)?;
+    if !export.supplied.is_empty() {
+        guest.extend(syn::parse_file(include_str!("provided.rs.txt")).map_err(|e| e.to_string())?.items);
+    }
     // A type of the program keeps its name.
     let mut renames = Tree::default();
     let mut provided = BTreeSet::new();
@@ -789,7 +792,7 @@ pub(super) fn write(
     }
 
     // A placeholder needs the hook beside the memory even with nothing added.
-    if files.added.is_empty() && export.todo.is_empty() {
+    if files.added.is_empty() && export.todo.is_empty() && export.supplied.is_empty() {
         return Ok(());
     }
     report(export, "aliases.tsv", "entry\told\tpath\n", &aliases);

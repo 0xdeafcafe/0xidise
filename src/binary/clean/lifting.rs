@@ -229,6 +229,7 @@ pub(super) fn run(
     names: &BTreeMap<u32, String>,
     binding: Option<&Binding>,
     surveyed: bool,
+    supplied: &super::finished::Boundaries,
     list_plain: bool,
     externals_check: &mut Option<String>,
 ) -> Result<State, String> {
@@ -440,7 +441,7 @@ pub(super) fn run(
     };
     // Everything the wanted functions call.
     let plain = gather(&virtuals::Direct::new());
-    let tree = match single.is_empty() {
+    let mut tree = match single.is_empty() {
         true => plain.clone(),
         false => gather(&single),
     };
@@ -497,7 +498,24 @@ pub(super) fn run(
         };
         contracts = graph.contracts;
     }
+    // Some host calls have no lift at all. Give Direct::new and the
+    // ordinary frame pass the declared registers and stack loads before
+    // rewriting the call. Do this after checking actual guest bodies.
+    for (&id, spec) in supplied {
+        if batch.functions.contains_key(&id) || external.contains(&id)
+            || !(entries.contains(&id) || batch.bridges.contains_key(&id)
+                || dependencies.direct.values().any(|targets| targets.contains(&id))) {
+            continue;
+        }
+        if let Some(f) = declaration(&spec.names) {
+            batch.functions.insert(id, f);
+            batch.extra_registers.insert(id, vec![]);
+            batch.skipped.insert(id, DECLARATION);
+            tree.insert(id);
+        }
+    }
     let shared: BTreeSet<u32> = batch.stack_results.clone();
+
     let blocks: BTreeSet<u32> = batch.frame_blocks.keys().copied().collect();
     let mut passed = Passed::new();
     let mut result_bodies = ir::ResultBodies::default();
@@ -632,8 +650,19 @@ pub(super) fn run(
                 && !address_taken.contains(&id)
                 && !external_readers.contains_key(&(id, "st0"))
         };
+        let extended: BTreeSet<_> = extra_registers.iter()
+            .filter_map(|(&id, names)| names.contains(&"st0").then_some(id)).collect();
         let wanted = |id| {
             let fixed = shared.contains(&id) || blocks.contains(&id) || failed.contains_key(&id);
+            if !fixed && let Some(spec) = supplied.get(&id) {
+                match spec.result.as_deref() {
+                    Some("f32") => return Some(true),
+                    // Let the ordinary x87 observer analysis decide whether
+                    // every consumer rounds this result immediately.
+                    Some("f64") if closed(id) && extended.contains(&id) => return Some(true),
+                    _ => {}
+                }
+            }
             match declared(&id) {
                 _ if fixed => None,
                 Some(Some(Scalar::Float)) => Some(true),
@@ -662,4 +691,45 @@ pub(super) fn run(
         externals_check: externals_check.clone(),
         dependencies,
     })
+}
+
+pub(super) const DECLARATION: &str = "provided by a typed implementation";
+
+/// Dependency IR only. Refuse an ABI we cannot describe, particularly x87
+/// stack values. A declaration has no executable body or replay reference.
+fn declaration(names: &[String]) -> Option<Function> {
+    use crate::ir::{Binary, Block, Exit, Type, Value};
+    let mut inputs = crate::binary::lift::INPUTS.map(|n| (n.to_owned(), Type::U32)).to_vec();
+    let mut slots = Vec::new();
+    let mut words = Vec::new();
+    for name in names {
+        if let Some(index) = inputs.iter().position(|(n, _)| n == name) {
+            slots.push(index);
+        } else if let Some(n) = name.strip_prefix("arg_") {
+            let word = n.parse::<u32>().ok()?;
+            if word == 0 { return None; }
+            words.push(word.checked_mul(4)?);
+        } else {
+            let (r,l) = name.strip_prefix("xmm")?.split_once('_')?;
+            if r.parse::<u8>().ok()? >= 8 || l.parse::<u8>().ok()? >= 4 { return None; }
+            slots.push(inputs.len());
+            inputs.push((name.clone(), Type::U32));
+        }
+    }
+    let mut ops = Vec::new();
+    let stack = Value::Slot(4);
+    for offset in words {
+        ops.push(Op::Binary(Binary::Add, stack, offset.into()));
+        let address = Value::Slot(inputs.len() + ops.len() - 1);
+        ops.push(Op::Load { address, ty: Type::U32 });
+        slots.push(inputs.len() + ops.len() - 1);
+    }
+    let mut values = slots.into_iter().map(Value::Slot);
+    let mut value = values.next().unwrap_or(0u32.into());
+    for v in values {
+        ops.push(Op::Binary(Binary::Or, value, v));
+        value = Value::Slot(inputs.len() + ops.len() - 1);
+    }
+    let exit = Exit::ReturnWithStack { value, pointer: stack };
+    Some(Function { inputs, body: Block { ops, exit } })
 }

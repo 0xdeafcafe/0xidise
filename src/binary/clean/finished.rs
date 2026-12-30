@@ -12,6 +12,7 @@ pub(super) struct Boundary {
     pub names: Vec<String>,
     pub pointers: BTreeMap<String, String>,
     pub changed: BTreeSet<String>,
+    pub scalars: BTreeMap<String, String>,
     pub answer: Answer,
     pub result: Option<String>,
     pub sizes: BTreeMap<String, u32>,
@@ -63,6 +64,7 @@ impl Boundary {
             ]
             .into(),
             changed: ["esi".into()].into(),
+            scalars: BTreeMap::new(),
             answer: Answer::Object {
                 ty: slice,
                 root: "esi".into(),
@@ -70,6 +72,16 @@ impl Boundary {
             },
             result: None,
             sizes,
+        }
+    }
+
+    fn scalar(&mut self, word: &str, ty: &Type) {
+        let t = text(ty);
+        if matches!(
+            t.as_str(),
+            "bool" | "u8" | "i8" | "u16" | "i16" | "i32" | "f32"
+        ) {
+            self.scalars.insert(word.to_owned(), t);
         }
     }
 
@@ -81,6 +93,7 @@ impl Boundary {
             names: vec![],
             pointers: BTreeMap::new(),
             changed: BTreeSet::new(),
+            scalars: BTreeMap::new(),
             sizes: BTreeMap::new(),
             answer: Answer::Unit,
             result: None,
@@ -94,6 +107,7 @@ impl Boundary {
             };
             let name = n.ident.to_string();
             b.names.push(name.clone());
+            b.scalar(&name, &p.ty);
             if let Some((ty, mutable)) = reference(&p.ty) {
                 b.pointers.insert(name.clone(), text(ty));
                 if mutable {
@@ -232,7 +246,7 @@ fn ledger(path: &Path, rows: std::str::Lines<'_>, out: &mut Boundaries) -> Resul
             let Some((word, role)) = pair.split_once('=') else {
                 return Err(format!("{id:08x}: bad binding {pair}"));
             };
-            if word.starts_with("0x") || role == "any" {
+            if word.starts_with("0x") || word == "stack" || role == "any" {
                 continue;
             }
             let word = word.trim().to_owned();
@@ -246,6 +260,7 @@ fn ledger(path: &Path, rows: std::str::Lines<'_>, out: &mut Boundaries) -> Resul
                         aliases.push(word.clone());
                     }
                     FnArg::Typed(p) if matches!(&*p.pat,Pat::Ident(n) if n.ident==role) => {
+                        b.scalar(&word, &p.ty);
                         reference_type =
                             reference(&p.ty).map(|(ty, m)| (text(ty).replace("Self", c[2]), m));
                     }
@@ -270,6 +285,7 @@ fn ledger(path: &Path, rows: std::str::Lines<'_>, out: &mut Boundaries) -> Resul
                 root: aliases[0].clone(),
                 nullable: false,
             },
+            "own" if result.is_none() => Answer::Unit,
             "own" if result.is_some_and(|t| text(t) == "bool") => Answer::Bool,
             "own"
                 if let Some(t) = result
@@ -294,6 +310,18 @@ fn ledger(path: &Path, rows: std::str::Lines<'_>, out: &mut Boundaries) -> Resul
                     ty: b.pointers[&root].clone(),
                     root,
                     nullable: false,
+                }
+            }
+            // A labelled bundle returns its first value normally, followed
+            // by the register outputs in the order of the lifted call.
+            _ if let Some(Type::Tuple(tuple)) = result
+                && tuple.elems.len() > 1
+                && !returned.is_empty() =>
+            {
+                match text(&tuple.elems[0]).as_str() {
+                    "bool" => Answer::Bool,
+                    "u32" | "i32" => Answer::Word,
+                    _ => return Err(format!("{id:08x}: unsupported primary result")),
                 }
             }
             "own" => {

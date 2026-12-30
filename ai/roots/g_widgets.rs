@@ -144,7 +144,7 @@ pub struct BitmapTags<'a> {
 }
 
 impl BitmapTags<'_> {
-    // original 0023625d: eax=tag -> own
+    // original 0023625d: eax=tag -> nothing
     pub fn precache_bitmaps(
         &self,
         tag: Option<BitmapTagId>,
@@ -217,7 +217,7 @@ pub struct ScreenWidget {
 }
 
 impl ScreenWidget {
-    // original 0022f8df: ecx=self, eax=layout -> own
+    // original 0022f8df: ecx=self, eax=layout -> nothing
     pub fn setup_from_tag<'d>(
         &mut self,
         layout: &mut ScreenLayoutMap<'_>,

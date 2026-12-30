@@ -148,7 +148,19 @@ impl LiftCache {
         format!("{:x}", hash.finalize())
     }
 
+    pub(super) fn with_declarations(&self, key: &str, specs: &super::finished::Boundaries) -> String {
+        let mut hash = Sha256::new();
+        part(&mut hash, "lift", key.as_bytes());
+        for (&id, spec) in specs {
+            part(&mut hash, "entry", &id.to_le_bytes());
+            part(&mut hash, "abi", spec.names.join(",").as_bytes());
+            part(&mut hash, "signature", spec.signature.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
+
     pub(super) fn load(
+
         &self,
         key: &str,
         entries: &BTreeSet<u32>,
