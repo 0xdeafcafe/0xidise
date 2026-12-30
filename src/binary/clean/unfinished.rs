@@ -438,6 +438,67 @@ fn lifted(entry: u32, raw: &syn::ItemFn, frame: &Frame) -> Result<syn::ItemFn, S
     Ok(f)
 }
 
+/// Declared signatures for functions whose symbol is only a decorated C
+/// name, such as the library's `_SetEvent@4`, `@D3DDevice_SetRenderState_Simple@8`
+/// or `_strncpy`, which the signature table cannot read. The decoration says
+/// the calling convention and, but for `__cdecl`, how many bytes of arguments
+/// it takes; for `__cdecl`, the stack words the lifted code reads say it. Each
+/// argument and the result is a word: nothing says more, and a word is what
+/// the lifted code takes and leaves in EAX. Only the bridge uses them: its
+/// callers call the function through this signature and its placeholder runs
+/// its lifted code.
+pub(super) fn decorated<'a>(
+    functions: impl IntoIterator<Item = (u32, &'a str, &'a Function)>,
+) -> std::collections::BTreeMap<u32, crate::signatures::Contract> {
+    let mut rows = String::new();
+    for (id, name, f) in functions {
+        if let Some(prototype) = prototype(name, f) {
+            rows.push_str(&format!("{id:08x}\tdecorated\t{name}\t{prototype}\n"));
+        }
+    }
+    crate::signatures::Table::from_tsv(&rows)
+        .map(|t| t.contracts)
+        .unwrap_or_default()
+}
+
+/// The C prototype that a decorated name stands for, if it is one.
+fn prototype(name: &str, f: &Function) -> Option<String> {
+    let (convention, plain, bytes) = if let Some(rest) = name.strip_prefix('@') {
+        let (plain, bytes) = rest.rsplit_once('@')?;
+        ("__fastcall", plain, Some(bytes.parse::<u32>().ok()?))
+    } else if let Some(rest) = name.strip_prefix('_') {
+        match rest.rsplit_once('@') {
+            Some((plain, bytes)) => ("__stdcall", plain, Some(bytes.parse::<u32>().ok()?)),
+            None => ("__cdecl", rest, None),
+        }
+    } else {
+        return None;
+    };
+    // `__CIacos` and its kind take and leave their value on the x87 stack.
+    let identifier = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !identifier(plain) || plain.starts_with("_CI") {
+        return None;
+    }
+    let words = match bytes {
+        Some(bytes) if bytes % 4 == 0 => bytes / 4,
+        Some(_) => return None,
+        None => (f.inputs.iter())
+            .filter_map(|(input, _)| input.strip_prefix("arg_")?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(0),
+    };
+    let parameters = match words {
+        0 => "void".to_owned(),
+        n => vec!["unsigned int"; n as usize].join(", "),
+    };
+    Some(format!("unsigned int {convention} {plain}({parameters})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +578,84 @@ mod tests {
             assert_eq!(result("w", ty, &handle).as_deref(), Ok(value), "{ty}");
         }
         assert!(result("w", "u64", &handle).is_err());
+    }
+
+    #[test]
+    fn a_decorated_name_gives_a_signature_of_words() {
+        let f = |inputs: &[&str]| Function {
+            inputs: inputs.iter().map(|n| (n.to_string(), Type::U32)).collect(),
+            body: crate::ir::Block {
+                ops: vec![],
+                exit: crate::ir::Exit::Return(crate::ir::Value::Literal(Type::U32, 0)),
+            },
+        };
+        for (name, inputs, want) in [
+            (
+                "_SetEvent@4",
+                &["arg_1"][..],
+                Some("unsigned int __stdcall SetEvent(unsigned int)"),
+            ),
+            (
+                "_SwitchToThread@0",
+                &[],
+                Some("unsigned int __stdcall SwitchToThread(void)"),
+            ),
+            (
+                "@D3DDevice_SetRenderState_Simple@8",
+                &["ecx", "edx"],
+                Some(
+                    "unsigned int __fastcall D3DDevice_SetRenderState_Simple(unsigned int, unsigned int)",
+                ),
+            ),
+            (
+                "_strncpy",
+                &["ebx", "arg_1", "arg_3"],
+                Some("unsigned int __cdecl strncpy(unsigned int, unsigned int, unsigned int)"),
+            ),
+            ("__time64", &[], Some("unsigned int __cdecl _time64(void)")),
+            ("__CIacos", &[], None),
+            ("_odd@6", &[], None),
+            ("?evaluate@c_function_definition@@QBEMMM@Z", &[], None),
+            ("plain", &[], None),
+        ] {
+            assert_eq!(prototype(name, &f(inputs)).as_deref(), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_decorated_signature_places_its_words() {
+        use crate::signatures::{Place, Shape};
+        let f = |inputs: &[&str]| Function {
+            inputs: inputs.iter().map(|n| (n.to_string(), Type::U32)).collect(),
+            body: crate::ir::Block {
+                ops: vec![],
+                exit: crate::ir::Exit::Return(crate::ir::Value::Literal(Type::U32, 0)),
+            },
+        };
+        let (a, b, c) = (f(&["arg_1", "arg_2"]), f(&["ecx", "edx", "arg_1"]), f(&[]));
+        let contracts = decorated([
+            (1, "_WaitForSingleObject@8", &a),
+            (2, "@OHCD_fQueueControlTransfer@12", &b),
+            (3, "__CIpow", &c),
+        ]);
+        assert_eq!(contracts.keys().copied().collect::<Vec<_>>(), [1, 2]);
+        let places = |id| {
+            (contracts[&id].parameters.iter())
+                .map(|p| p.place.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(places(1), [Place::Stack(0), Place::Stack(0)]);
+        assert_eq!(
+            places(2),
+            [Place::Register(1), Place::Register(2), Place::Stack(0)]
+        );
+        assert!(matches!(
+            contracts[&1].result,
+            Shape::Integer {
+                bits: 32,
+                signed: false
+            }
+        ));
+        assert!(!contracts[&1].variadic);
     }
 }

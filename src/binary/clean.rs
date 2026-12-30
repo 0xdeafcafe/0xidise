@@ -182,17 +182,33 @@ pub struct Bridge {
     changed: BTreeSet<(u32, String)>,
     /// How the placeholder of each reaches its lifted code.
     frames: BTreeMap<u32, unfinished::Frame>,
+    /// The signatures of those that the table has none for, read from their
+    /// decorated names.
+    decorated: BTreeMap<u32, Contract>,
 }
 
 impl Bridge {
-    /// Every function whose declared result a caller can take as a word.
-    fn new(table: &Table) -> Self {
+    /// Every function whose declared result a caller can take as a word: an
+    /// integer of up to 32 bits, or an `f32` that it returns as its one word
+    /// (`singles`). A function without a readable signature takes the one its
+    /// decorated name says.
+    fn new(
+        table: &Table,
+        singles: &BTreeSet<u32>,
+        functions: &BTreeMap<u32, Function>,
+        names: &BTreeMap<u32, String>,
+    ) -> Self {
+        let unread = (functions.iter())
+            .filter(|(id, _)| !table.contracts.contains_key(id))
+            .filter_map(|(&id, f)| Some((id, names.get(&id)?.as_str(), f)));
+        let decorated = unfinished::decorated(unread);
         let mut out = Self::default();
-        for (&id, contract) in &table.contracts {
+        for (&id, contract) in table.contracts.iter().chain(&decorated) {
             let answer = match Scalar::new(&contract.result) {
                 Some(Scalar::Unit) => own::Answer::Unit,
                 Some(Scalar::Bool) => own::Answer::Bool,
                 Some(Scalar::Integer { bits, .. }) if bits <= 32 => own::Answer::Word,
+                Some(Scalar::Float) if singles.contains(&id) => own::Answer::Word,
                 _ => continue,
             };
             if contract.variadic {
@@ -207,6 +223,7 @@ impl Bridge {
                 }
             }
         }
+        out.decorated = decorated;
         out
     }
 }
@@ -1237,7 +1254,12 @@ fn run(
     };
     let by_signature_on = binding.is_some() && survey.is_none() && callees_by_signature();
     let mut bridge = match (&signatures, by_signature_on) {
-        (Some(table), true) => Bridge::new(table),
+        (Some(table), true) => Bridge::new(
+            table,
+            &singles.keys().copied().collect(),
+            &batch.functions,
+            names,
+        ),
         _ => Bridge::default(),
     };
     let flags = |id| {
@@ -1338,7 +1360,13 @@ fn run(
         .into_iter()
         .map(|(id, c)| (id, c.map(|c| c.0)))
         .collect();
-    let contract_of = |id: u32| &signatures.as_ref().unwrap().contracts[&id];
+    let decorated = bridge.decorated.clone();
+    let contract_of = |id: u32| {
+        (signatures.as_ref())
+            .and_then(|t| t.contracts.get(&id))
+            .or_else(|| decorated.get(&id))
+            .expect("a function called through its signature has one")
+    };
     let mut keep: BTreeMap<_, _> = checks
         .iter()
         .filter_map(|(&id, result)| Some((id, result.as_ref().ok()?.clone())))
