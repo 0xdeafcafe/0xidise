@@ -44,10 +44,13 @@ pub(super) struct Recovery {
     pub contracts: BTreeMap<u32, (u8, u8)>,
     /// Lanes that a caller reads after calling each function.
     pub lanes: BTreeMap<u32, u32>,
-    refused: BTreeSet<u32>,
+    /// A direct request failed too. A speculative failure alone does
+    /// not preclude a later direct request through a host call.
+    refused: BTreeMap<u32, u32>,
     /// Lanes asked for only because unknown code may call the function.
     vouched: BTreeMap<u32, u32>,
-    /// Lanes of that kind that some return cannot supply.
+    /// Lanes that some return cannot supply. Other lanes of the same
+    /// register can still be results, even if requested later.
     pub unproven: BTreeMap<u32, u32>,
     /// Sites and x87 contracts from before the first such lane.
     before: BTreeMap<u32, Before>,
@@ -100,7 +103,7 @@ impl Recovery {
         let known = self.lanes.get(&id).copied().unwrap_or(0);
         let given_up = self.unproven.get(&id).copied().unwrap_or(0);
         let lanes = lanes & !known & !given_up;
-        if lanes == 0 || self.refused.contains(&id) {
+        if lanes == 0 {
             return false;
         }
         let states = self.states.get(&id).cloned();
@@ -113,22 +116,28 @@ impl Recovery {
     }
 
     fn give_up(&mut self, id: u32, lanes: u32) -> bool {
-        let Some(vouched) = self.vouched.get_mut(&id) else {
+        let Some(known) = self.lanes.get_mut(&id) else {
             return false;
         };
-        let lanes = lanes & *vouched;
-        *vouched &= !lanes;
-        if lanes != 0 {
-            *self.unproven.entry(id).or_default() |= lanes;
-            *self.lanes.entry(id).or_default() &= !lanes;
+        let lanes = lanes & *known;
+        if lanes == 0 {
+            return false;
         }
-        lanes != 0
+        *known &= !lanes;
+        let optional = self.vouched.get(&id).copied().unwrap_or(0);
+        *self.refused.entry(id).or_default() |= lanes & !optional;
+        if let Some(vouched) = self.vouched.get_mut(&id) {
+            *vouched &= !lanes;
+        }
+        *self.unproven.entry(id).or_default() |= lanes;
+        true
     }
 
     /// The function no longer converts. Go back to its form without the lanes
     /// that only unknown code could read.
     pub fn withdraw(&mut self, id: u32) -> bool {
-        if !self.give_up(id, u32::MAX) {
+        let optional = self.vouched.get(&id).copied().unwrap_or(0);
+        if !self.give_up(id, optional) {
             return false;
         }
         self.restart(id);
@@ -218,9 +227,17 @@ impl Recovery {
                         failed = true;
                         gone |= wanted;
                     }
-                } else if self.refused.contains(&target) || (self.frozen && lanes & !known != 0) {
+                } else if self.refused.get(&target).is_some_and(|mask| mask & lanes != 0)
+                    || (self.frozen && lanes & !known != 0)
+                {
                     host = Some((pc, target));
                 } else {
+                    if let Some(optional) = self.vouched.get_mut(&target) {
+                        *optional &= !lanes;
+                    }
+                    if let Some(unproven) = self.unproven.get_mut(&target) {
+                        *unproven &= !lanes;
+                    }
                     self.lanes.insert(target, known | lanes);
                     self.changed.insert(target);
                     pending = true;
@@ -246,14 +263,14 @@ impl Recovery {
                 None => Step::Stuck,
             };
         }
-        if self.give_up(id, gone & vouched) {
-            return if pending { Step::Later } else { Step::Retry };
-        }
-        if flow == Some(FlowControl::Return) && let Some(lanes) = self.lanes.remove(&id) {
-            // Some exit has no value to return. Keep the original signature.
-            *self.unproven.entry(id).or_default() |= lanes;
-            self.refused.insert(id);
-            return Step::Retry;
+        if flow == Some(FlowControl::Return) {
+            // A missing scratch lane must not discard a proven scalar or
+            // another caller's vector word. Retry the remaining contract.
+            // Without a loss location we cannot isolate the failed lanes.
+            let failed = if missing == 0 { u32::MAX } else { gone };
+            if self.give_up(id, failed) {
+                return if pending { Step::Later } else { Step::Retry };
+            }
         }
         if flow == Some(FlowControl::Call) && cx.linked_at(code, cx.pc).is_none() {
             let site = self.site(id, cx.pc);
@@ -395,5 +412,27 @@ impl Recovery {
         }
         contract.1 = cx.lost.depth;
         Step::Retry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_missing_lane_does_not_cancel_the_rest_of_a_result() {
+        let mut recovery = Recovery::default();
+        recovery.lanes.insert(1, 0b0011);
+        assert!(recovery.vouch(1, 0b0100));
+        assert!(recovery.give_up(1, 0b0010));
+        assert_eq!(recovery.lanes[&1], 0b0101);
+        assert_eq!(recovery.unproven[&1], 0b0010);
+        assert!(recovery.vouch(1, 0b1010));
+        assert_eq!(recovery.lanes[&1], 0b1101);
+        assert!(recovery.withdraw(1));
+        assert_eq!(recovery.lanes[&1], 1);
+        assert_eq!(recovery.unproven[&1], 0b1110);
+        assert_eq!(recovery.refused[&1], 0b0010);
+        assert!(!recovery.give_up(1, !1));
     }
 }
