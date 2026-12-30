@@ -593,6 +593,11 @@ fn typed(value: Expr, rust: &str) -> Expr {
 fn index(constant: i32, terms: &[(u32, Expr)]) -> Expr {
     let mut sum: Option<Expr> = None;
     for (n, e) in terms {
+        // A cast cannot take a method call without brackets.
+        let e: &Expr = &match e {
+            Expr::Cast(_) => parse_quote!((#e)),
+            _ => e.clone(),
+        };
         let part: Expr = if *n == 1 {
             e.clone()
         } else {
