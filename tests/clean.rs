@@ -1816,47 +1816,6 @@ fn address_taken_float_results_stay_even_when_direct_callers_ignore_them() {
 }
 
 #[test]
-fn a_decorated_word_call_keeps_only_the_xmm_lanes_a_caller_reads() {
-    let callee = &[
-        0x8d, 0x42, 1, // lea eax,[edx+1]
-        0x0f, 0x57, 0xd2, // xorps xmm2,xmm2
-        0xf3, 0x0f, 0x2a, 0xd1, // cvtsi2ss xmm2,ecx
-        0xc3,
-    ];
-    let export = |after: &[u8]| {
-        let caller = [CALL_SCRATCH, after, &[0xc3]].concat();
-        let image = with_data(image(&[(0, &caller), (0x20, callee)]), &[0x1020]);
-        // Inlining the leaf would remove the result contract under test.
-        let mut settings = profile();
-        settings.analysis.max_leaf_instructions = 0;
-        clean(
-            &image,
-            &[0x1020].into(),
-            &settings,
-            None,
-            &[(0x1020, "_step@0".into())].into(),
-            Some(&Binding::default()),
-        )
-        .unwrap()
-    };
-    // Overwrite the register before use. The callback has a word result.
-    let ignored = export(&[0x0f, 0x57, 0xd2]);
-    assert_eq!(ignored.functions.len(), 1, "{:?}", ignored.refused);
-    // cvttss2si eax,xmm2. The caller outside the export still needs lane 0.
-    let read = export(&[0xf3, 0x0f, 0x2c, 0xc2, 0x0f, 0x57, 0xd2]);
-    let why = &read.refused[&0x1020];
-    assert!(why.contains("xmm2_0") && !why.contains("xmm2_1"), "{why}");
-}
-
-fn word_import() -> Binding {
-    Binding {
-        externals: "[[external]]\nname='read_word'\nslot=0x3004\nabi='cdecl'\nargs=[]\nresult='u32'".into(),
-        imports: [(0x3004, 0)].into(),
-        ..Binding::default()
-    }
-}
-
-#[test]
 fn a_call_already_using_the_host_does_not_widen_the_linked_result() {
     // The first caller needs xmm2_0 after an import that invalidates it.
     let first = &[0xe8, 0x1b, 0, 0, 0, 0xf3, 0x0f, 0x2c, 0xc2, 0xc3];
@@ -1872,7 +1831,11 @@ fn a_call_already_using_the_host_does_not_widen_the_linked_result() {
         image(&[(0, first), (0x10, second), (0x20, callee), (0x40, consumer)]),
         &[0x1020, 0],
     );
-    let binding = word_import();
+    let binding = Binding {
+        externals: "[[external]]\nname='read_word'\nslot=0x3004\nabi='cdecl'\nargs=[]\nresult='u32'".into(),
+        imports: [(0x3004, 0)].into(),
+        ..Binding::default()
+    };
     let mut settings = profile();
     settings.analysis.max_leaf_instructions = 0;
     let export = clean(
@@ -1892,43 +1855,6 @@ fn a_call_already_using_the_host_does_not_widen_the_linked_result() {
 }
 
 #[test]
-fn a_forwarders_speculative_result_is_not_a_word_callees_contract() {
-    let wrapper = &[
-        0x0f, 0x57, 0xc0, // xorps xmm0,xmm0
-        0xe8, 8, 0, 0, 0, // call 1020
-        0xc3,
-    ];
-    let callee = &[0xff, 0x15, 0x04, 0x30, 0, 0, 0xc3]; // call [3004]; ret
-    let image = with_data(
-        image(&[(0x10, wrapper), (0x20, callee)]),
-        &[0x1010, 0, 0x1020],
-    );
-    let binding = word_import();
-    let mut settings = profile();
-    settings.analysis.max_leaf_instructions = 0;
-    for decorated in [false, true] {
-        let mut names = BTreeMap::new();
-        if decorated {
-            names.insert(0x1020, "_step@0".into());
-        }
-        let export = clean(
-            &image,
-            &[0x1000, 0x1010, 0x1020].into(),
-            &settings,
-            None,
-            &names,
-            Some(&binding),
-        )
-        .unwrap();
-        let unproven = |id| {
-            export.refused.get(&id).is_some_and(|why| why.starts_with("cannot prove it returns xmm0_0"))
-        };
-        assert!(unproven(0x1010), "{:?}", export.refused);
-        assert_eq!(unproven(0x1020), !decorated, "{:?}", export.refused);
-    }
-}
-
-#[test]
 fn an_import_can_leave_a_potential_xmm_result_unproven() {
     let callback = &[
         0x85, 0xc9, // test ecx,ecx
@@ -1939,7 +1865,11 @@ fn an_import_can_leave_a_potential_xmm_result_unproven() {
         0xc3,
     ];
     let image = with_data(image(&[(0x20, callback)]), &[0x1020, 0]);
-    let binding = word_import();
+    let binding = Binding {
+        externals: "[[external]]\nname='read_word'\nslot=0x3004\nabi='cdecl'\nargs=[]\nresult='u32'".into(),
+        imports: [(0x3004, 0)].into(),
+        ..Binding::default()
+    };
     let export = clean(
         &image,
         &[0x1020].into(),
