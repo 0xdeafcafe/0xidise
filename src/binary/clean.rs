@@ -1230,6 +1230,11 @@ fn run(
         _ if record(&id) => None,
         returns => returns,
     };
+    let by_signature_on = binding.is_some() && survey.is_none() && callees_by_signature();
+    let mut bridge = match (&signatures, by_signature_on) {
+        (Some(table), true) => Bridge::new(table),
+        _ => Bridge::default(),
+    };
     let flags = |id| {
         let extra = extra_of(id);
         let wide = helpers
@@ -1270,11 +1275,23 @@ fn run(
         // `word` as a number"). Giving those words too lost the function,
         // the refused callees it bridged and the types only they declare:
         // 651 clean functions fell to 127 (halo12 against halo13).
+        //
+        // Nor when a caller that reads it could be called through its
+        // declared signature. Refused for the register, this function refuses
+        // that caller before binding, and the bridge gives the caller a body
+        // that reads only its declared parameters. With the word this one
+        // may still be refused by binding (the word is an address), and the
+        // caller with it, but then its placeholder runs its lifted code and
+        // takes every register that code reads, which its own callers often
+        // cannot give (reg1 against halo16m: 003a0650 took 0006cd50 out of
+        // the bridge and 0006c7e0 and 0006f2b0 with it).
+        let bridged = |caller: &u32| bridge.answers.contains_key(caller);
         let word = |name: &'static str| {
+            let readers = batch.result_readers.get(&(id, name));
             wide.is_none()
                 && binding.is_some()
                 && !matches!(name, "st0" | "st1" | "esp")
-                && batch.result_readers.contains_key(&(id, name))
+                && readers.is_some_and(|callers| !callers.iter().any(bridged))
         };
         let fits = |name: &'static str| {
             name.starts_with("out_") || double && name == "edx" || word(name)
@@ -1316,11 +1333,6 @@ fn run(
         .into_iter()
         .map(|(id, c)| (id, c.map(|c| c.0)))
         .collect();
-    let by_signature_on = binding.is_some() && survey.is_none() && callees_by_signature();
-    let mut bridge = match (&signatures, by_signature_on) {
-        (Some(table), true) => Bridge::new(table),
-        _ => Bridge::default(),
-    };
     let contract_of = |id: u32| &signatures.as_ref().unwrap().contracts[&id];
     let mut keep: BTreeMap<_, _> = checks
         .iter()
