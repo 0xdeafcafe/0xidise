@@ -193,27 +193,26 @@ impl Recovery {
         let mut progress = false;
         let mut pending = false;
         let mut failed = missing == 0;
-        let mut host = None;
         let flow = cx.fetch(code, cx.pc).map(|i| i.flow_control());
         let vouched = match flow {
             Some(FlowControl::Return) => self.vouched.get(&id).copied().unwrap_or(0),
             _ => 0,
         };
+        // A host transfer supplies the entire register file. Check all
+        // required lanes before widening any linked result. A later register
+        // can force this same call through the host on every retry.
+        let mut requests = [None; 8];
         let mut gone = 0;
-        for reg in 0..8 {
+        for (reg, request) in requests.iter_mut().enumerate() {
             let Loss { pc, reg: from } = cx.lost.xmm[reg];
-            // Ask for the register that held the value at the call.
+            // Resolve a scalar before any speculative upper lanes.
             let wanted = missing & 0xf << (4 * reg);
-            // A low scalar and speculative high lanes may come from the
-            // same register. Resolve the real demand first. The relift
-            // asks for any remaining optional lanes separately.
             let required = wanted & !vouched;
             let wanted = if required != 0 { required } else { wanted };
             let lanes = (wanted >> (4 * reg)) << (4 * from);
             if lanes == 0 {
                 continue;
             }
-            let optional = required == 0;
             if pc == 0 || cx.is_external(code, pc) {
                 failed = true;
                 gone |= wanted;
@@ -222,34 +221,14 @@ impl Recovery {
                 if lanes & !cx.returned_lanes(target) == 0 {
                     failed = true;
                     gone |= wanted;
-                } else if optional {
-                    if self.vouch(target, lanes) {
-                        pending = true;
-                    }
-                    let known = self.lanes.get(&target).copied().unwrap_or(0);
-                    if lanes & !known != 0 {
-                        failed = true;
-                        // Only the refused lanes are lost. Map them back
-                        // to their positions at this return.
-                        gone |= ((lanes & !known) >> (4 * from)) << (4 * reg);
-                    }
-                } else if self
-                    .refused
-                    .get(&target)
-                    .is_some_and(|mask| mask & lanes != 0)
-                    || (self.frozen && lanes & !known != 0)
+                } else if required != 0
+                    && (self.refused.get(&target).is_some_and(|mask| mask & lanes != 0)
+                        || self.frozen && lanes & !known != 0)
                 {
-                    host = Some((pc, target));
+                    self.site(id, pc).xmm = true;
+                    return Step::Host { pc, target };
                 } else {
-                    if let Some(optional) = self.vouched.get_mut(&target) {
-                        *optional &= !lanes;
-                    }
-                    if let Some(unproven) = self.unproven.get_mut(&target) {
-                        *unproven &= !lanes;
-                    }
-                    self.lanes.insert(target, known | lanes);
-                    self.changed.insert(target);
-                    pending = true;
+                    *request = Some((target, from, lanes, required == 0));
                 }
             } else {
                 let site = self.site(id, pc);
@@ -261,15 +240,37 @@ impl Recovery {
                 progress = true;
             }
         }
-        if !failed {
-            return match host {
-                _ if pending => Step::Later,
-                Some((pc, target)) => {
-                    self.site(id, pc).xmm = true;
-                    Step::Host { pc, target }
+        for (reg, request) in requests.into_iter().enumerate() {
+            let Some((target, from, lanes, optional)) = request else {
+                continue;
+            };
+            if optional {
+                pending |= self.vouch(target, lanes);
+                let known = self.lanes.get(&target).copied().unwrap_or(0);
+                if lanes & !known != 0 {
+                    failed = true;
+                    // Map the refused lanes back to their positions at this return.
+                    gone |= ((lanes & !known) >> (4 * from)) << (4 * reg);
                 }
-                None if progress => Step::Retry,
-                None => Step::Stuck,
+            } else {
+                if let Some(optional) = self.vouched.get_mut(&target) {
+                    *optional &= !lanes;
+                }
+                if let Some(unproven) = self.unproven.get_mut(&target) {
+                    *unproven &= !lanes;
+                }
+                *self.lanes.entry(target).or_default() |= lanes;
+                self.changed.insert(target);
+                pending = true;
+            }
+        }
+        if !failed {
+            return if pending {
+                Step::Later
+            } else if progress {
+                Step::Retry
+            } else {
+                Step::Stuck
             };
         }
         if flow == Some(FlowControl::Return) {

@@ -1887,7 +1887,6 @@ fn a_call_already_using_the_host_does_not_widen_the_linked_result() {
     assert!(export.refused.contains_key(&0x1010));
 }
 
-
 #[test]
 fn an_import_can_leave_a_potential_xmm_result_unproven() {
     let callback = &[
