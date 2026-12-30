@@ -662,9 +662,15 @@ pub(super) fn run(
             failed,
             outside,
             address_taken,
+            external_readers,
             ..
         } = &mut batch;
-        singles = singles::settle(functions, extra_registers, |id| {
+        let closed = |id| {
+            !outside.contains(&id)
+                && !address_taken.contains(&id)
+                && !external_readers.contains_key(&(id, "st0"))
+        };
+        let wanted = |id| {
             let fixed = shared.contains(&id) || blocks.contains(&id) || failed.contains_key(&id);
             match declared(&id) {
                 _ if fixed => None,
@@ -672,7 +678,8 @@ pub(super) fn run(
                 None => (!outside.contains(&id) && !address_taken.contains(&id)).then_some(false),
                 Some(_) => None,
             }
-        });
+        };
+        singles = singles::settle(functions, extra_registers, wanted, closed);
     }
     let mut order = regions::callee_first(&batch.functions);
     order.retain(|id| tree.contains(id));
