@@ -406,6 +406,9 @@ impl Follow<'_> {
                     for (&v, &from) in initial.iter().zip(&from) {
                         self.push(from, self.ty(v), None);
                     }
+                    if let Some(bounds) = &mut self.bounds {
+                        bounds.counters(initial, body, &self.types);
+                    }
                     self.loops.push(from);
                     body
                 }
@@ -480,14 +483,14 @@ impl Follow<'_> {
         self.from.truncate(outer);
         self.types.truncate(outer);
         if let Some(bounds) = &mut self.bounds {
-            bounds.defs.truncate(outer);
+            bounds.truncate(outer);
         }
         self.loops.truncate(loops);
     }
 
     fn guarded(&mut self, b: &Block, condition: Value, yes: bool) {
         let old = self.bounds.as_mut().and_then(|bounds| {
-            let (i, max) = bounds.limit(condition, yes)?;
+            let (i, max) = bounds.limit(condition, yes, &self.types)?;
             Some((i, bounds.tighten(i, max)))
         });
         self.block(b);

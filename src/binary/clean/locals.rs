@@ -831,10 +831,13 @@ impl<'a> Walk<'a> {
                         false => self.get(*v),
                     };
                     entry.push((known, self.ty(*v)));
-                    *v = self.dead(*v);
                 }
                 for &(known, ty) in &entry {
                     self.push(known, ty, None);
+                }
+                self.bounds.counters(initial, body, &self.types);
+                for v in initial {
+                    *v = self.dead(*v);
                 }
                 let entry = entry.into_iter().map(|(known, _)| known).collect();
                 self.around.push((id, entry));
@@ -930,12 +933,12 @@ impl<'a> Walk<'a> {
         self.known.truncate(outer);
         self.types.truncate(outer);
         self.identities.truncate(outer);
-        self.bounds.defs.truncate(outer);
+        self.bounds.truncate(outer);
         Some(yields)
     }
 
     fn arm(&mut self, b: &mut Block, condition: Value, yes: bool) -> Option<Option<Yields>> {
-        let limit = self.bounds.limit(condition, yes);
+        let limit = self.bounds.limit(condition, yes, &self.types);
         let old = limit.map(|(i, max)| (i, self.bounds.tighten(i, max)));
         let result = self.block(b);
         if let Some((i, was)) = old {
@@ -1345,6 +1348,89 @@ mod tests {
         let done = BTreeMap::new();
         assert!(settle(&make(access.clone(), zero.clone()), &done, &mut 0).is_some());
         assert!(settle(&make(zero, access), &done, &mut 0).is_none());
+    }
+
+    #[test]
+    fn signed_bounds_need_a_nonnegative_index() {
+        let access = Block {
+            ops: vec![
+                Op::Binary(Binary::Add, EAX, 1u32.into()),
+                Op::Binary(Binary::Add, Value::Slot(8), Value::Slot(11)),
+                load(Value::Slot(12)),
+            ],
+            exit: Exit::Return(Value::Slot(13)),
+        };
+        let stop = Box::new(Block::returning(0u32.into()));
+        let guarded = Box::new(Block {
+            ops: vec![Op::Binary(Binary::Slt, EAX, 4u32.into())],
+            exit: Exit::Branch {
+                condition: Value::Slot(10),
+                yes: Box::new(access),
+                no: stop.clone(),
+            },
+        });
+        let make = |yes, no| {
+            function(
+                0,
+                vec![below(8), Op::Binary(Binary::Slt, EAX, 0u32.into())],
+                Exit::Branch {
+                    condition: Value::Slot(9),
+                    yes,
+                    no,
+                },
+            )
+        };
+        let done = BTreeMap::new();
+        let f = make(stop.clone(), guarded.clone());
+        assert_eq!(settle(&f, &done, &mut 0).unwrap().1[0].bytes, 8);
+        assert!(settle(&make(guarded, stop), &done, &mut 0).is_none());
+    }
+
+    #[test]
+    fn a_guarded_back_edge_bounds_the_whole_counter_loop() {
+        let make = |seed: u32, step: u32, other: Exit| {
+            let body = Block {
+                ops: vec![
+                    Op::Binary(Binary::Shl, Value::Slot(9), 2u32.into()),
+                    Op::Binary(Binary::Add, Value::Slot(8), Value::Slot(10)),
+                    Op::Store {
+                        address: Value::Slot(11),
+                        value: EAX,
+                    },
+                    Op::Binary(Binary::Add, Value::Slot(9), step.into()),
+                    Op::Binary(Binary::Slt, Value::Slot(12), 4u32.into()),
+                ],
+                exit: Exit::Branch {
+                    condition: Value::Slot(13),
+                    yes: Box::new(Block {
+                        ops: vec![],
+                        exit: Exit::Continue(vec![Value::Slot(12)]),
+                    }),
+                    no: Box::new(Block {
+                        ops: vec![],
+                        exit: other,
+                    }),
+                },
+            };
+            function(
+                0,
+                vec![below(16)],
+                Exit::Loop {
+                    initial: vec![seed.into()],
+                    body: Box::new(body),
+                },
+            )
+        };
+        let stop = Exit::Return(0u32.into());
+        let done = BTreeMap::new();
+        let f = make(0, 1, stop.clone());
+        let out = super::settle(&f, &done, &mut 0).unwrap();
+        assert_eq!(out.locals[0].bytes, 16);
+        assert_eq!(out.uninitialized, None);
+        assert!(settle(&make(4, 1, stop.clone()), &done, &mut 0).is_none());
+        assert!(settle(&make(0, u32::MAX, stop), &done, &mut 0).is_none());
+        let unguarded = Exit::Continue(vec![Value::Slot(12)]);
+        assert!(settle(&make(0, 1, unguarded), &done, &mut 0).is_none());
     }
 
     #[test]
