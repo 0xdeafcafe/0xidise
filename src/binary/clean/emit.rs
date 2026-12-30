@@ -1517,10 +1517,13 @@ impl Emit<'_> {
             _ = writeln!(out, "let link_at_{name} = a.take({}::SIZE);", link.ty);
         }
         let mut raw_args = Vec::new();
+        let mut takes_memory = false;
         for i in &raw.sig.inputs {
             let syn::FnArg::Typed(t) = i else { continue };
             let name = text(&t.pat);
-            if name != "memory" {
+            if name == "memory" {
+                takes_memory = true;
+            } else {
                 raw_args.push(format!("raw_{name}"));
             }
         }
@@ -1637,9 +1640,17 @@ impl Emit<'_> {
                 false => format!("(link_to_{name} != 0).then_some(link_{name})"),
             });
         }
-        let shared = self.lead(out, &links, &objects);
+        // The roots that the world has, by the name that a handle gives.
+        let world: BTreeSet<String> = match links.is_empty() {
+            true => BTreeSet::new(),
+            false => (self.roots().into_iter())
+                .filter(|ty| available(ty))
+                .map(|ty| snake(&ty))
+                .collect(),
+        };
+        let shared = self.lead(out, &links, &objects, &world);
         out.push_str(&stores);
-        out.push_str(&self.check(&links, &objects));
+        out.push_str(&self.check(&links, &objects, &world));
         // An index with the top bit of its half set is before the list.
         let high = high.iter().map(|raw| {
             format!(
@@ -1653,7 +1664,8 @@ impl Emit<'_> {
             true => ("", ".ok()"),
             false => ("Some(", ")"),
         };
-        if fallible {
+        // A function may fail without memory, as a division does.
+        if fallible && takes_memory {
             raw_args.push("a".into());
         }
         _ = writeln!(out, "r.value(); a.local_seed = u64::from(r.next()); LOCAL_SEED.with(|seed| seed.set(a.local_seed)); a.arm(strict);");
@@ -1848,7 +1860,13 @@ impl Emit<'_> {
     /// Set every handle that a function follows. Now and then one leads to an
     /// object that the function has already, if it writes neither. Returns the
     /// statement that notes such a case.
-    fn lead(&self, out: &mut String, links: &[Behind], objects: &[Object]) -> String {
+    fn lead(
+        &self,
+        out: &mut String,
+        links: &[Behind],
+        objects: &[Object],
+        world: &BTreeSet<String>,
+    ) -> String {
         if links.is_empty() {
             return String::new();
         }
@@ -1884,7 +1902,7 @@ impl Emit<'_> {
                 let root = links[..i].iter().position(|to| *to.key == l.link.root);
                 let root = match root {
                     Some(to) => Some(paths[to].clone()),
-                    None => objects_path(objects, &l.link.root),
+                    None => objects_path(objects, &l.link.root, world),
                 };
                 let place = match l.link.tail.is_empty() {
                     true => None,
@@ -1933,7 +1951,7 @@ impl Emit<'_> {
 
     /// Check that each handle comes with the object that it leads to, by where
     /// the objects are stored.
-    fn check(&self, links: &[Behind], objects: &[Object]) -> String {
+    fn check(&self, links: &[Behind], objects: &[Object], world: &BTreeSet<String>) -> String {
         if links.is_empty() {
             return String::new();
         }
@@ -1962,7 +1980,7 @@ impl Emit<'_> {
             let root = match root {
                 Some(to) if to.written => Some(to.name.clone()),
                 Some(to) => Some(format!("link_{}", to.name)),
-                None => objects_path(objects, &l.link.root),
+                None => objects_path(objects, &l.link.root, world),
             };
             let word = match root.filter(|_| !l.link.tail.is_empty()) {
                 Some(root) => format!("led_to(&{root}{})", l.link.tail),
@@ -2000,10 +2018,14 @@ struct Object {
     written: bool,
 }
 
-/// Where an input or owner is in a replay.
-fn objects_path(objects: &[Object], root: &str) -> Option<String> {
+/// Where an input or owner is in a replay: an input, or a root that the
+/// world keeps. A handle under any other root is set by its number alone.
+fn objects_path(objects: &[Object], root: &str, world: &BTreeSet<String>) -> Option<String> {
     let input = objects.iter().find(|o| o.root.as_deref() == Some(root));
-    Some(input.map_or_else(|| format!("w.{root}"), |o| o.path.clone()))
+    match input {
+        Some(o) => Some(o.path.clone()),
+        None => world.contains(root).then(|| format!("w.{root}")),
+    }
 }
 
 pub(super) fn camel_or_empty(name: &str) -> String {
@@ -2167,7 +2189,17 @@ pub trait Memory {
 
 /// [LIFTED] with what a body that stands alone asks its memory for.
 pub(super) fn lifted() -> String {
-    let calls = include_str!("guest_calls.rs.txt")
+    // The trait here has a store fence of its own: a second one on `dyn
+    // Memory` makes each call ambiguous.
+    const FENCE: &str = "    pub fn store_fence(&mut self) -> Result<(), ()> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+";
+    let calls = include_str!("guest_calls.rs.txt");
+    assert!(calls.contains(FENCE), "guest_calls.rs.txt has no store fence to drop");
+    let calls = calls
+        .replace(FENCE, "")
         .replace("dyn Memory + '_", "dyn Memory<Error = ()> + '_")
         .replace("width: u8", "width: u32");
     format!("{LIFTED}{calls}\n")

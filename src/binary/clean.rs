@@ -872,6 +872,7 @@ impl Export {
         mut references: BTreeMap<u32, Result<String, String>>,
         failed: &BTreeMap<u32, String>,
         external: &BTreeSet<u32>,
+        lifted_already: &BTreeSet<u32>,
     ) {
         let unread = asked.iter().filter(|id| {
             let why = self.refused.get(id);
@@ -884,8 +885,12 @@ impl Export {
         for id in &unlinked {
             let why = match references.remove(id) {
                 Some(Ok(source)) => {
-                    lifted.push_str(&source);
-                    lifted.push('\n');
+                    // The replay's lifted crate has the linked form of a
+                    // function it bridges already: a second would clash.
+                    if !lifted_already.contains(id) {
+                        lifted.push_str(&source);
+                        lifted.push('\n');
+                    }
                     alone += 1;
                     continue;
                 }
@@ -1711,7 +1716,7 @@ fn run(
         let image = Image::parse(bytes)?;
         let sources = (graph.functions.iter())
             .filter(|(id, _)| linked.contains(id) || bridge.forced.contains(id));
-        let sources = sources
+        let sources: BTreeMap<u32, (&str, &str)> = sources
             .map(|(&id, f)| (id, (f.symbol.as_str(), f.source.as_str())))
             .collect();
         let mut results: BTreeMap<u32, String> = (done.keys())
@@ -1761,6 +1766,7 @@ fn run(
             bridge: std::mem::take(&mut bridge),
             ..Export::default()
         };
+        let sourced: BTreeSet<u32> = sources.keys().copied().collect();
         let grouped = group::group(binding, &closed, &sources, &around, &mut written);
         crate::tick("after-group");
         for f in &written.functions {
@@ -1781,7 +1787,7 @@ fn run(
         let unlinked = (asked.iter().copied())
             .filter(|id| !linked.contains(id) || export.outside.contains_key(id))
             .collect();
-        export.refer(asked, unlinked, references, &batch.failed, &external);
+        export.refer(asked, unlinked, references, &batch.failed, &external, &sourced);
         // What nobody asked for and nothing here calls is no loss.
         let mentioned: BTreeSet<u32> = (export.refused.values())
             .flat_map(|why| group::words(why))

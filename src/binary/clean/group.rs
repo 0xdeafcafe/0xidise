@@ -786,7 +786,10 @@ pub(super) fn group(
                 None => function,
             };
             let hook = if bridged.contains(&id) { unfinished::USE } else { "" };
-            format!("use crate::owners::*;\n{uses}{hook}\n{function}\n")
+            // A placed call names a function of no owner by its final name,
+            // which the crate root brings in from its module.
+            let free = if placed.is_some() { "use crate::*;\n" } else { "" };
+            format!("use crate::owners::*;\n{free}{uses}{hook}\n{function}\n")
         });
         if stubs.contains(&id) {
             export.todo.insert(id, 0);

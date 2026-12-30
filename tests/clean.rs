@@ -1442,18 +1442,22 @@ fn overwritten_registers_are_left_out_of_clean_and_replay() {
     all_equal(&export, "unused-registers-replay");
 }
 
+/// With OXIDISE_EXTRA_REGISTERS off, the default, edx still comes back beside
+/// the result as the high word, but another register a caller reads is
+/// refused. The on path is not tested here: the switch is the process's
+/// environment, which the other tests share.
 #[test]
 fn a_register_that_a_caller_reads_comes_back_beside_the_result() {
     for (name, read, result) in [
         (
             "edx",
             &[0x01, 0xd0][..], // add eax,edx
-            "-> (u32, u32)",
+            Ok("-> (u32, u32)"),
         ),
         (
             "edx-ebp",
             &[0x01, 0xd0, 0x01, 0xe8], // add eax,edx; add eax,ebp
-            "-> (u32, u32, u32)",
+            Err("also returns edx, ebp, read by 00001000"),
         ),
     ] {
         let caller = [CALL_SCRATCH, read, CLEAR_SCRATCH, &[0xc3]].concat();
@@ -1462,6 +1466,15 @@ fn a_register_that_a_caller_reads_comes_back_beside_the_result() {
         let declared = [("door-returns.tsv", "00001000\teax\tt\n")];
         let export = bound(name, &image, &[0x1000, 0x1020], &declared);
         let callee = export.functions.iter().find(|f| f.entry == 0x1020);
+        let result = match result {
+            Ok(result) => result,
+            Err(why) => {
+                assert!(callee.is_none(), "{name}: {:?}", callee.map(|f| &f.signature));
+                assert_eq!(export.refused[&0x1020], why, "{name}");
+                assert_eq!(export.refused[&0x1000], "calls 00001020, which is refused");
+                continue;
+            }
+        };
         let Some(callee) = callee else {
             panic!("{name}: {:?}", export.refused);
         };
