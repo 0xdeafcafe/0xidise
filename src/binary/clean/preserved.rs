@@ -53,7 +53,10 @@ impl Preserved {
                     continue;
                 };
                 let proven = unchanged.get(n + 1) == Some(&Some(input));
-                let kept = !proven && CALLEE_SAVED.contains(&name) && known(id);
+                // OXIDISE_CONVENTION=no keeps only what the callee proves: the
+                // owner's check of the convention rule against the replay (30 Dec).
+                let by_convention = !std::env::var("OXIDISE_CONVENTION").is_ok_and(|v| v == "no");
+                let kept = by_convention && !proven && CALLEE_SAVED.contains(&name) && known(id);
                 if proven {
                     out.proven += 1;
                 } else if kept {
