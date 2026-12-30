@@ -936,6 +936,9 @@ impl Export {
                         &withheld,
                     )?;
                 }
+                if result.is_ok() && binding.is_some() {
+                    eprint!("{}", group::register_refusals(self));
+                }
                 // before-save
                 return result;
             }

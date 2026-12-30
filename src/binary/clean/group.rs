@@ -312,6 +312,41 @@ fn taken(binding: &Binding, ty: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Count callers, including multiple readers of the same callee. Use the
+/// final refusals so a caller can name a callee that failed later in binding.
+pub(super) fn register_refusals(export: &Export) -> String {
+    const PREFIX: &str = "reads another register from ";
+    let clean: BTreeSet<_> = export.functions.iter().map(|f| f.entry).collect();
+    let mut counts = BTreeMap::new();
+    let (mut total, mut refused, mut nested) = (0, 0, 0);
+    for why in export.refused.values() {
+        let Some(target) = why.strip_prefix(PREFIX) else { continue };
+        let Ok(id) = u32::from_str_radix(target, 16) else { continue };
+        total += 1;
+        let reason = if let Some(reason) = export.refused.get(&id) {
+            refused += 1;
+            nested += usize::from(reason.starts_with(PREFIX));
+            reason.as_str()
+        } else if let Some(reason) = export.outside.get(&id) {
+            reason.as_str()
+        } else if clean.contains(&id) && !export.todo.contains_key(&id) {
+            "clean callee"
+        } else {
+            "no recorded callee refusal"
+        };
+        *counts.entry(reason).or_insert(0usize) += 1;
+    }
+    let mut report = format!(
+        "reads another register: {total} callers, {refused} with a refused callee ({nested} also read another register)\n"
+    );
+    let mut rows: Vec<_> = counts.into_iter().collect();
+    rows.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    for (reason, count) in rows {
+        _ = writeln!(report, "  callee reason: {count:5}  {reason}");
+    }
+    report
+}
+
 /// Remove callers and functions that store a refused function in a field.
 pub(super) fn refuse_callers<T>(
     functions: &mut BTreeMap<u32, T>,
@@ -1025,6 +1060,23 @@ pub(super) fn group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn register_refusals_count_each_reader_against_its_direct_callee() {
+        let mut export = Export::default();
+        export.refused = [
+            (1, "reads another register from 0000000a".into()),
+            (2, "reads another register from 0000000a".into()),
+            (3, "reads another register from 00000001".into()),
+            (4, "reads another register from 000000ff".into()),
+            (10, "no typed base in a".into()),
+        ].into();
+        let report = register_refusals(&export);
+        assert!(report.contains("4 callers, 3 with a refused callee (1 also"));
+        assert!(report.contains("2  no typed base in a"));
+        assert!(report.contains("1  reads another register from 0000000a"));
+        assert!(report.contains("1  no recorded callee refusal"));
+    }
 
     #[test]
     fn replay_harness_packs_file_backed_image_bytes_around_globals() {
