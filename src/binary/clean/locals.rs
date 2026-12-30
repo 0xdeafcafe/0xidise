@@ -355,6 +355,9 @@ fn unused(b: &mut Block, done: &BTreeMap<u32, Callee>) {
 enum Known {
     /// Nothing.
     Other,
+    /// Opaque predecessor of an exception registration. The identity
+    /// belongs to the load of the old head, even in sibling arms.
+    Link(usize),
     /// A distance from the entry stack pointer (0) or from the one that was
     /// rounded down (1).
     At(usize, i32),
@@ -368,7 +371,16 @@ enum Known {
     /// Computed from an address in some other way.
     Lost,
 }
-use Known::{At, Indexed, Lost, Other};
+use Known::{At, Indexed, Link, Lost, Other};
+
+/// A compiler registration scoped to this frame. Its predecessor never
+/// becomes a guest address. The handler and unwind state remain ordinary
+/// locals. Only balanced normal paths with no observer of FS:[0] qualify.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Registration {
+    at: i32,
+    previous: usize,
+}
 
 /// Bytes from one end to the other, and the address they have now.
 struct Region {
@@ -396,6 +408,11 @@ struct Walk<'a> {
     callees: &'a BTreeMap<u32, Callee>,
     /// Inspect a bridge body without rewriting any of its calls.
     checking_inputs: bool,
+    fs: Option<Value>,
+    registration: Option<Registration>,
+    registered: bool,
+    /// Words replaced by SSA values. No remaining access may overlap one.
+    private: BTreeSet<i32>,
     regions: Vec<Region>,
     known: Vec<Known>,
     types: Vec<Type>,
@@ -408,7 +425,7 @@ struct Walk<'a> {
     rounding: Option<(i32, u32)>,
     /// Loops so far, and those around this place with what they start with.
     loops: usize,
-    around: Vec<(usize, Vec<Known>)>,
+    around: Vec<(usize, Vec<Known>, Option<Registration>)>,
     /// Loop parameters that do not keep their address.
     broken: BTreeSet<(usize, usize)>,
     again: bool,
@@ -437,6 +454,14 @@ impl<'a> Walk<'a> {
         Self {
             callees,
             checking_inputs: false,
+            fs: f
+                .inputs
+                .iter()
+                .position(|(name, ty)| name == "fs_base" && *ty == Type::U32)
+                .map(Value::Slot),
+            registration: None,
+            registered: false,
+            private: BTreeSet::new(),
             regions: Vec::new(),
             known,
             types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
@@ -512,7 +537,7 @@ impl<'a> Walk<'a> {
         let width = ty.bits().div_ceil(8);
         match self.get(*v) {
             Other => *v = self.dead(*v),
-            Lost => {
+            Lost | Link(_) => {
                 why(|| "reads or writes through a computed address".into());
                 return None;
             }
@@ -692,6 +717,15 @@ impl<'a> Walk<'a> {
 
     fn call(&mut self, target: Value, arguments: &mut [Value]) -> Option<()> {
         self.plain(target)?;
+        if let Some(record) = self.registration {
+            // The call must neither observe the installed head nor own
+            // the slot holding its predecessor.
+            if arguments.iter().any(|&v| Some(v) == self.fs)
+                || matches!(arguments.get(POINTER), Some(&sp) if matches!(self.get(sp), At(0, at) if at >= record.at))
+            {
+                return None;
+            }
+        }
         self.calls += 1;
         // As in frames::Walk::call, a host call consumes its return slot
         // and the words it pops. The extended form repeats ESP at word 13.
@@ -769,7 +803,7 @@ impl<'a> Walk<'a> {
                         *v = self.moved(part, at)?;
                     }
                 }
-                Lost | Indexed { .. } if callee.used[i] => {
+                Lost | Link(_) | Indexed { .. } if callee.used[i] => {
                     why(|| format!("passes a computed address to {id:08x}"));
                     return None;
                 }
@@ -781,14 +815,118 @@ impl<'a> Walk<'a> {
 
     fn block(&mut self, b: &mut Block) -> Option<Option<Yields>> {
         let outer = self.known.len();
-        for op in &mut b.ops {
+        let inherited = self.registration;
+        // A pushed address can be forwarded to an explicit argument in
+        // this block. Anything reading its bytes another way disqualifies
+        // the spill when all access ranges are known.
+        let mut saved = BTreeMap::new();
+        let mut handlers = BTreeSet::new();
+        let mut removed = BTreeSet::new();
+        let installs = self.fs.is_some()
+            && b.ops
+                .iter()
+                .any(|op| matches!(op, Op::Store { address, .. } if Some(*address) == self.fs))
+            && b.ops.iter().any(
+                |op| matches!(op, Op::Load { address, ty: Type::U32 } if Some(*address) == self.fs),
+            );
+        let mut installed = false;
+        for (n, op) in b.ops.iter_mut().enumerate() {
             let def = *op;
             let ty = ir::infer(*op, &self.types).ok().flatten();
-            let known = self.op(op)?;
+            let known = match def {
+                Op::Load {
+                    address,
+                    ty: Type::U32,
+                } if installs && Some(address) == self.fs => {
+                    if self.registration.is_some() {
+                        return None;
+                    }
+                    // Keep the slot number. Every use of this token must
+                    // disappear before the resulting function validates.
+                    *op = Op::Binary(Binary::Add, 0u32.into(), 0u32.into());
+                    Link(self.next_identity)
+                }
+                Op::Store { address, value }
+                    if Some(address) == self.fs && (installs || self.registration.is_some()) =>
+                {
+                    self.registration = match (self.registration, self.get(value)) {
+                        (None, At(0, at)) if handlers.contains(&at.checked_add(4)?) => {
+                            let Link(previous) = *saved.get(&at)? else {
+                                return None;
+                            };
+                            installed = true;
+                            self.registered = true;
+                            Some(Registration { at, previous })
+                        }
+                        (Some(record), Link(previous)) if record.previous == previous => None,
+                        _ => return None,
+                    };
+                    removed.insert(n);
+                    Other
+                }
+                Op::Store { address, value }
+                    if let At(0, at) = self.get(address)
+                        && matches!(self.get(value), At(..) | Link(_)) =>
+                {
+                    if self.checking_inputs || at > -4 || at % 4 != 0 || !self.private.insert(at) {
+                        return None;
+                    }
+                    saved.insert(at, self.get(value));
+                    removed.insert(n);
+                    Other
+                }
+                Op::Load {
+                    address,
+                    ty: Type::U32,
+                } if let At(0, at) = self.get(address)
+                    && let Some(value) = saved.get(&at).copied().or_else(|| {
+                        self.registration
+                            .filter(|r| r.at == at)
+                            .map(|r| Link(r.previous))
+                    }) =>
+                {
+                    *op = Op::Binary(Binary::Add, 0u32.into(), 0u32.into());
+                    value
+                }
+                _ => {
+                    if installs
+                        && let Op::Store {
+                            address,
+                            value: Value::Literal(Type::U32, 1..),
+                        } = def
+                        && let At(0, at) = self.get(address)
+                    {
+                        handlers.insert(at);
+                    }
+                    self.op(op)?
+                }
+            };
             if op.produces_value() {
                 self.push(known, ty.unwrap_or(Type::U32), Some(def));
             }
             self.effects.advance();
+        }
+        if installs && !installed {
+            return None;
+        }
+        if !removed.is_empty() {
+            let mut n = 0;
+            b.ops.retain(|_| {
+                let keep = !removed.contains(&n);
+                n += 1;
+                keep
+            });
+        }
+        if self.registration.is_some()
+            && matches!(
+                b.exit,
+                Exit::Return(_)
+                    | Exit::ReturnMany { .. }
+                    | Exit::ReturnWithStack { .. }
+                    | Exit::TailCall { .. }
+            )
+        {
+            return None;
         }
         if !matches!(b.exit, Exit::Call { .. } | Exit::CallMany { .. }) {
             self.effects.advance();
@@ -840,13 +978,16 @@ impl<'a> Walk<'a> {
                     *v = self.dead(*v);
                 }
                 let entry = entry.into_iter().map(|(known, _)| known).collect();
-                self.around.push((id, entry));
+                self.around.push((id, entry, self.registration));
                 let yields = self.block(body)?;
                 self.around.pop();
                 yields
             }
             Exit::Continue(values) => {
-                let (id, entry) = self.around.last().cloned()?;
+                let (id, entry, registration) = self.around.last().cloned()?;
+                if self.registration != registration {
+                    return None;
+                }
                 for (n, v) in values.iter_mut().enumerate() {
                     if matches!(self.get(*v), Indexed { .. }) {
                         why(|| "an indexed address goes round a loop".into());
@@ -861,6 +1002,9 @@ impl<'a> Walk<'a> {
                 None
             }
             Exit::Yield(values) => {
+                if self.registration != inherited {
+                    return None;
+                }
                 let mut yields = Yields::new();
                 for v in values {
                     if matches!(self.get(*v), Indexed { .. }) {
@@ -930,10 +1074,14 @@ impl<'a> Walk<'a> {
                 None
             }
         };
+        if yields.is_some() && self.registration != inherited {
+            return None;
+        }
         self.known.truncate(outer);
         self.types.truncate(outer);
         self.identities.truncate(outer);
         self.bounds.truncate(outer);
+        self.registration = inherited;
         Some(yields)
     }
 
@@ -1021,13 +1169,20 @@ pub(super) fn settle(
     let mut regions = regions(spans.collect());
     // The return address and the arguments are not this function's alone.
     let low = regions.iter().filter(|r| r.part == 0).map(|r| r.start);
-    let low = low.min().unwrap_or(0);
+    let low = low.chain(found.private.iter().copied()).min().unwrap_or(0);
     let mut taken = *next;
     for r in &mut regions {
         // Rounding only moves the pointer down, so this is as far up as its
         // part can be.
         let apart = match r.part {
-            0 => r.end <= 0,
+            0 => {
+                r.end <= 0
+                    && found
+                        .private
+                        .range(r.start.saturating_sub(3)..r.end)
+                        .next()
+                        .is_none()
+            }
             _ => r.end.checked_add(found.rounding?.0)? <= low.min(0),
         };
         let bytes = r.end.checked_sub(r.start)? as u32;
@@ -1102,7 +1257,14 @@ pub(super) fn settle(
         return None;
     }
     // Nothing is left of the frame.
-    if ir::checked_inputs(&out, None).ok()?[POINTER] != 0 {
+    let uses = ir::checked_inputs(&out, None).ok()?;
+    if walk.registered
+        && let Some(Value::Slot(fs)) = walk.fs
+        && uses[fs] != 0
+    {
+        return None;
+    }
+    if uses[POINTER] != 0 {
         why(|| "the stack pointer is left".into());
         return None;
     }
@@ -1717,6 +1879,113 @@ mod tests {
         };
         assert!(settled(fill(), &turn(0)).is_some());
         assert!(settled(fill(), &turn(8)).is_none());
+    }
+
+    #[test]
+    fn a_private_spilled_address_is_forwarded_without_publishing_a_pointer() {
+        let spill = |other: Vec<Op>| {
+            let mut ops = vec![
+                below(16),
+                below(20),
+                Op::Store {
+                    address: Value::Slot(9),
+                    value: Value::Slot(8),
+                },
+                load(Value::Slot(9)),
+            ];
+            ops.extend(other);
+            function(
+                0,
+                ops,
+                call(1, &[(0, Value::Slot(10))], Block::returning(0u32.into())),
+            )
+        };
+        let (out, locals) = settled(fill(), &spill(vec![])).unwrap();
+        assert_eq!(locals.len(), 1);
+        assert_eq!(locals[0].bytes, 8);
+        let Exit::Call { arguments, .. } = out.body.exit else {
+            panic!()
+        };
+        assert_eq!(arguments[0], LOCALS.into());
+        assert!(!out.body.ops.iter().any(|op| matches!(op, Op::Store { .. })));
+        assert!(settled(fill(), &spill(vec![below(19), load(Value::Slot(11))])).is_none());
+        let publish = Op::Store {
+            address: EAX,
+            value: Value::Slot(10),
+        };
+        assert!(settled(fill(), &spill(vec![publish])).is_none());
+    }
+
+    #[test]
+    fn a_registration_is_private_only_when_all_paths_restore_its_link() {
+        let fs = Value::Slot(8);
+        let link = Value::Slot(11);
+        let save = vec![
+            below(8),
+            Op::Store {
+                address: Value::Slot(9),
+                value: 0x1234u32.into(),
+            },
+            load(fs),
+            below(12),
+            Op::Store {
+                address: link,
+                value: Value::Slot(10),
+            },
+            Op::Store {
+                address: fs,
+                value: link,
+            },
+            Op::Binary(Binary::Eq, EAX, 0u32.into()),
+        ];
+        let restore = Block {
+            ops: vec![
+                load(link),
+                Op::Store {
+                    address: fs,
+                    value: Value::Slot(13),
+                },
+            ],
+            exit: Exit::Return(EAX),
+        };
+        let make = |no| {
+            let mut f = function(
+                0,
+                save.clone(),
+                Exit::Branch {
+                    condition: Value::Slot(12),
+                    yes: Box::new(restore.clone()),
+                    no: Box::new(no),
+                },
+            );
+            f.inputs.push(("fs_base".into(), Type::U32));
+            f
+        };
+        let run = |no| super::settle(&make(no), &BTreeMap::new(), &mut 0);
+        let out = run(restore.clone()).unwrap();
+        let uses = ir::checked_inputs(&out.function, None).unwrap();
+        assert_eq!((uses[POINTER], uses[8]), (0, 0));
+        assert_eq!(out.locals.len(), 1);
+        assert_eq!(out.uninitialized, None);
+        assert!(run(Block::returning(EAX)).is_none());
+        let mut wrong = restore.clone();
+        wrong.ops[1] = Op::Store {
+            address: fs,
+            value: EAX,
+        };
+        assert!(run(wrong).is_none());
+        let mut exposed = restore.clone();
+        exposed.exit = Exit::Return(Value::Slot(13));
+        assert!(run(exposed).is_none());
+        let mut overwritten = restore.clone();
+        overwritten.ops.insert(
+            0,
+            Op::Store {
+                address: link,
+                value: EAX,
+            },
+        );
+        assert!(run(overwritten).is_none());
     }
 
     #[test]
