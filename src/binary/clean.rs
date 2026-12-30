@@ -12,6 +12,7 @@ mod emit;
 mod fixed; // before-save module
 mod flags;
 mod floats;
+mod forward;
 mod flow;
 mod group;
 mod handles;
@@ -279,6 +280,10 @@ fn lifted_names(contract: &crate::signatures::Contract) -> Vec<Vec<String>> {
 /// the registers it writes for its callers.
 fn by_signature(f: &Function, contract: &crate::signatures::Contract, kept: &[bool]) -> Function {
     let declared: BTreeSet<String> = lifted_names(contract).into_iter().flatten().collect();
+    by_inputs(f, &declared, kept)
+}
+
+fn by_inputs(f: &Function, declared: &BTreeSet<String>, kept: &[bool]) -> Function {
     let count = f.inputs.len();
     let mut ops = Vec::new();
     let mut all: Option<Value> = None;
@@ -1281,11 +1286,27 @@ fn run(
         ..
     } = state?;
     drop((plain, dependencies));
+    let by_signature_on = binding.is_some() && survey.is_none() && callees_by_signature();
+    let forwarding = match (&signatures, by_signature_on) {
+        (Some(t), true) => forward::find(&Image::parse(bytes)?, t),
+        _ => BTreeMap::new(),
+    };
+    let mut verified = BTreeMap::new();
+    let mut generated = String::new();
+    for (&id, rule) in &forwarding {
+        if batch.functions.contains_key(&id) {
+            verified.insert(id, rule.inputs());
+            generated.push_str(&rule.source(id));
+        }
+    }
+    if !generated.is_empty() {
+        export.extra.push(("variadic.rs".into(), generated));
+    }
     // The code says which input each typed parameter is.
     let corrected;
     let binding = match binding {
         Some(b) => {
-            let derived = params::derive(
+            let mut derived = params::derive(
                 &batch.functions,
                 &batch.failed.keys().copied().collect(),
                 signatures.as_ref(),
@@ -1297,6 +1318,13 @@ fn run(
                 derived.assigned, derived.refused, derived.ignored, derived.read, derived.unread
             );
             export.extra.push(("params-derived.tsv".into(), derived.report));
+            derived.inputs.retain(|(id, _), _| !verified.contains_key(id));
+            for (&id, rule) in &forwarding {
+                if !verified.contains_key(&id) { continue }
+                let slice = format!("[{}]", rule.element());
+                derived.inputs.insert((id, "esi".into()), slice.clone());
+                derived.inputs.insert((id, "arg_1".into()), slice);
+            }
             export.inputs = Some(derived.inputs.clone());
             corrected = Binding {
                 inputs: derived.inputs,
@@ -1342,7 +1370,6 @@ fn run(
         _ if record(&id) => None,
         returns => returns,
     };
-    let by_signature_on = binding.is_some() && survey.is_none() && callees_by_signature();
     let mut bridge = match (&signatures, by_signature_on) {
         (Some(table), true) => Bridge::new(
             table,
@@ -1352,6 +1379,10 @@ fn run(
         ),
         _ => Bridge::default(),
     };
+    for &id in verified.keys() {
+        bridge.answers.insert(id, own::Answer::Word);
+        bridge.changed.insert((id, "esi".into()));
+    }
     // Registers each caller keeps across a call: no read of the callee.
     let preserved = match binding {
         Some(_) => preserved::Preserved::new(&batch.functions, &batch.extra_registers, |id| {
@@ -1389,7 +1420,7 @@ fn run(
     let flags = |id| {
         // A caller can precede its callee in a cycle. Give it the final
         // mask before shortening or renumbering any calls.
-        if late.contains_key(&id) {
+        if late.contains_key(&id) || verified.contains_key(&id) {
             return Ok((bridge_flags(id), false, Vec::new()));
         }
         let extra = extra_of(id);
@@ -1524,12 +1555,28 @@ fn run(
         .filter_map(|(&id, result)| Some((id, result.as_ref().ok()?.clone())))
         .collect();
     let mut available = tree.clone();
+    available.extend(verified.keys().copied());
     // What each finished function does behind its inputs, and the locals that
     // some pass to one.
     let mut callees = BTreeMap::<u32, locals::Callee>::new();
     let mut passed_locals = BTreeMap::<u32, Vec<locals::Local>>::new();
     let mut taken = 0;
+    // Install typed boundaries before the walk, including cycles. Keep the
+    // real body for frame reach and register provenance, never the linkage IR.
+    for (&id, inputs) in &verified {
+        let body = &batch.functions[&id];
+        let flags = bridge_flags(id);
+        let f = by_inputs(body, &inputs.iter().cloned().collect(), &flags);
+        if let Some(callee) = locals::Callee::declared(id, body, inputs, &callees, &batch.extents) {
+            callees.insert(id, callee);
+        }
+        reads.insert(id, machine::inputs(&f, &reads));
+        keep.insert(id, flags);
+        done.insert(id, f);
+        bridge.forced.insert(id);
+    }
     for id in order {
+        if verified.contains_key(&id) { continue }
         let mut f = batch.functions[&id].clone();
         preserved.apply(&mut f);
         let mut held = Vec::new();
