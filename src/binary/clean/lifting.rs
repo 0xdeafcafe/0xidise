@@ -174,6 +174,37 @@ fn direct(d: &Discovery, external: &BTreeSet<u32>) -> BTreeMap<u32, BTreeSet<u32
     d.entries.difference(external).map(calls).collect()
 }
 
+/// The bridge treats a C decoration as a word result. Use the same rule
+/// when deciding whether unknown callers need speculative vector results.
+/// The stack word count of a cdecl function comes from its body later.
+pub(super) fn word_abi(name: &str) -> Option<(&'static str, &str, Option<u32>)> {
+    let (convention, plain, bytes) = if let Some(rest) = name.strip_prefix('@') {
+        let (plain, bytes) = rest.rsplit_once('@')?;
+        ("__fastcall", plain, Some(bytes.parse::<u32>().ok()?))
+    } else if let Some(rest) = name.strip_prefix('_') {
+        match rest.rsplit_once('@') {
+            Some((plain, bytes)) => ("__stdcall", plain, Some(bytes.parse::<u32>().ok()?)),
+            None => ("__cdecl", rest, None),
+        }
+    } else {
+        return None;
+    };
+    // `__CIacos` and its kind take and leave their value on the x87 stack.
+    let identifier = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !identifier(plain) || plain.starts_with("_CI") {
+        return None;
+    }
+    if bytes.is_some_and(|n| n % 4 != 0) {
+        return None;
+    }
+    Some((convention, plain, bytes.map(|n| n / 4)))
+}
+
 /// Whether both halves of a possible EDX:EAX result can be written.
 pub(in crate::binary) fn writes_integer_pair(f: &Function) -> bool {
     use super::walk::{Graph, Root, Source, What};
@@ -304,6 +335,13 @@ pub(super) fn run(
             .iter()
             .copied()
             .filter(|id| declared(id) == Some(Some(Scalar::Float)))
+            .collect(),
+        word_abi: names
+            .iter()
+            .filter(|(id, name)| {
+                binding.is_some() && !declared_entries.contains(*id) && word_abi(name).is_some()
+            })
+            .map(|(&id, _)| id)
             .collect(),
         declared: declared_entries,
         trim_x87: binding.is_some(),

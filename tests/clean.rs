@@ -1816,6 +1816,32 @@ fn address_taken_float_results_stay_even_when_direct_callers_ignore_them() {
 }
 
 #[test]
+fn a_decorated_word_call_keeps_only_the_xmm_lanes_a_caller_reads() {
+    // lea eax,[edx+1]; xorps xmm2,xmm2; ret
+    let callee = &[0x8d, 0x42, 1, 0x0f, 0x57, 0xd2, 0xc3];
+    let export = |after: &[u8]| {
+        let caller = [CALL_SCRATCH, after, &[0xc3]].concat();
+        let image = with_data(image(&[(0, &caller), (0x20, callee)]), &[0x1020]);
+        clean(
+            &image,
+            &[0x1020].into(),
+            &profile(),
+            None,
+            &[(0x1020, "_step@0".into())].into(),
+            Some(&Binding::default()),
+        )
+        .unwrap()
+    };
+    // Overwrite the register before use. The callback has a word result.
+    let ignored = export(&[0x0f, 0x57, 0xd2]);
+    assert_eq!(ignored.functions.len(), 1, "{:?}", ignored.refused);
+    // cvttss2si eax,xmm2. The caller outside the export still needs lane 0.
+    let read = export(&[0xf3, 0x0f, 0x2c, 0xc2, 0x0f, 0x57, 0xd2]);
+    let why = &read.refused[&0x1020];
+    assert!(why.contains("xmm2_0") && !why.contains("xmm2_1"), "{why}");
+}
+
+#[test]
 fn an_import_can_leave_a_potential_xmm_result_unproven() {
     let callback = &[
         0x85, 0xc9, // test ecx,ecx
