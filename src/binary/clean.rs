@@ -194,7 +194,9 @@ const STAND_IN_WORDS: [&str; 6] = ["ecx", "edx", "ebx", "ebp", "esi", "edi"];
 pub struct Bridge {
     /// What each returns.
     answers: BTreeMap<u32, own::Answer>,
-    /// Those refused before binding.
+    /// Binding failures to relink through the declaration, with their original reason.
+    late: BTreeMap<u32, String>,
+    /// Those entering binding as placeholders.
     forced: BTreeSet<u32>,
     /// Their inputs that the signature declares as pointers to change.
     changed: BTreeSet<(u32, String)>,
@@ -919,6 +921,22 @@ impl Export {
                         withheld.len() + costly.len() * usize::from(pass == WIDENING_PASSES),
                     );
                 }
+                // end before-save
+                // Only commit to placeholders once narrowing has had its
+                // chance to save the real bodies. Rebuild from the lift:
+                // callers missing a word never reached the binder, and
+                // linked callers already have their result slots numbered.
+                if result.is_ok() && !self.bridge.late.is_empty() {
+                    let late = std::mem::take(&mut self.bridge.late);
+                    eprintln!("late bridges: relinking {} binding failures", late.len());
+                    *self = Self::default();
+                    self.bridge.late = late;
+                    run(
+                        bytes, entries, profile, signatures, names, binding, None, self, cache,
+                        &withheld,
+                    )?;
+                }
+                // before-save
                 return result;
             }
             withheld.extend(costly);
@@ -1345,7 +1363,32 @@ fn run(
             preserved.proven, preserved.convention
         );
     }
+    let can_bridge = |id: u32| {
+        bridge.answers.contains_key(&id)
+            && !binding.is_some_and(|b| b.outside.contains(&id))
+            && !shared.contains(&id)
+            && !blocks.contains(&id)
+    };
+    let mut late = std::mem::take(&mut export.bridge.late);
+    late.retain(|&id, _| can_bridge(id));
+    // Both early and late placeholders return EAX and only integer words
+    // that a caller reads and the caller does not preserve itself.
+    let bridge_flags = |id| {
+        std::iter::once(true)
+            .chain(extra_of(id).iter().map(|&name| {
+                bridge_words()
+                    && STAND_IN_WORDS.contains(&name)
+                    && !preserved.contains(id, name)
+                    && batch.result_readers.contains_key(&(id, name))
+            }))
+            .collect::<Vec<_>>()
+    };
     let flags = |id| {
+        // A caller can precede its callee in a cycle. Give it the final
+        // mask before shortening or renumbering any calls.
+        if late.contains_key(&id) {
+            return Ok((bridge_flags(id), false, Vec::new()));
+        }
         let extra = extra_of(id);
         let wide = helpers
             .get(&id)
@@ -1497,6 +1540,9 @@ fn run(
             if shared.contains(&id) || blocks.contains(&id) {
                 return Err("runs in its caller's frame".to_owned());
             }
+            if let Some(why) = late.get(&id) {
+                return Err(why.clone());
+            }
             if declared(&id).is_none()
                 && known.is_none()
                 && (batch.address_taken.contains(&id) || batch.outside.contains(&id))
@@ -1637,30 +1683,8 @@ fn run(
             Err(why) => {
                 let outside = binding.is_some_and(|b| b.outside.contains(&id));
                 // Its callers call it through its declared signature.
-                if bridge.answers.contains_key(&id)
-                    && !outside
-                    && !shared.contains(&id)
-                    && !blocks.contains(&id)
-                {
-                    // A function called through its signature gives back its
-                    // declared result and, as tuple words beside it, each
-                    // integer register that a caller here reads: its
-                    // placeholder runs the lifted code through the hook,
-                    // which returns those words too. Registers the callers
-                    // keep across the call are none of them. Only the
-                    // declared result came back before (registers lane, 30
-                    // December), and readers of another register were refused.
-                    // Earlier stand-ins with every kept word lost 606 -> 124
-                    // (halo10), when the words were those of declared clean
-                    // functions that callers read as addresses.
-                    let flags: Vec<bool> = std::iter::once(true)
-                        .chain(extra.iter().map(|&name| {
-                            bridge_words()
-                                && STAND_IN_WORDS.contains(&name)
-                                && !preserved.contains(id, name)
-                                && batch.result_readers.contains_key(&(id, name))
-                        }))
-                        .collect();
+                if can_bridge(id) {
+                    let flags = bridge_flags(id);
                     let f = by_signature(&batch.functions[&id], contract_of(id), &flags);
                     keep.insert(id, flags);
                     // A function called through its declared signature uses
@@ -1941,6 +1965,7 @@ fn run(
         let sourced: BTreeSet<u32> = sources.keys().copied().collect();
         let grouped = group::group(binding, &closed, &sources, &around, &mut written);
         crate::tick("after-group");
+        export.bridge.late = written.bridge.late;
         for f in &written.functions {
             if !written.todo.contains_key(&f.entry) {
                 export.refused.remove(&f.entry);

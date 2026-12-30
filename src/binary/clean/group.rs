@@ -401,6 +401,16 @@ pub(super) fn group(
     // Each stays refused and is written with its body left to do.
     let mut stubs: BTreeSet<u32> = BTreeSet::new();
     for (id, result) in bound {
+        // Even a stand-in made during binding has the inputs and return
+        // slots of its linked body. Relink it from the declaration so
+        // callers can pass just those inputs and read the hook's words.
+        if tables.bridge.contains_key(&id)
+            && !tables.forced.contains(&id)
+            && !binding.outside.contains(&id)
+            && let Some(why) = result.as_ref().err().or_else(|| known.stubbed.get(&id))
+        {
+            export.bridge.late.insert(id, binding.unnamed.original(why));
+        }
         match result {
             Ok(f) => {
                 if tables.forced.contains(&id) {
