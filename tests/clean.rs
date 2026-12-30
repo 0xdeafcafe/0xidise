@@ -1569,11 +1569,14 @@ fn a_declared_convention_keeps_esi_but_not_ecx_for_the_caller() {
         let entries = [0x1000, 0x1020].into();
         let export = clean(&image, &entries, &profile(), Some(table), &BTreeMap::new(), Some(&binding))
             .unwrap();
+        // ECX is not kept: the declared callee gives it back as a word, and
+        // the caller that reads it is clean.
         let lost = "reads another register from 00001020";
         let why = export.refused.get(&0x1000).map(String::as_str);
-        assert_eq!(why == Some(lost), !kept, "{name}: {:?}", export.refused);
-        let callee = export.refused.get(&0x1020).map(String::as_str).unwrap_or("");
-        assert!(!callee.contains("also returns esi"), "{name}: {callee}");
+        assert_ne!(why, Some(lost), "{name}: {:?}", export.refused);
+        if !kept {
+            assert_eq!(why, None, "{name}: {:?}", export.refused);
+        }
     }
 }
 

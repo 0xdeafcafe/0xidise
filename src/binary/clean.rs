@@ -162,6 +162,12 @@ pub struct Export {
     pub unfinished: BTreeMap<u32, String>,
     /// What a group may call through its declared signature.
     pub bridge: Bridge,
+    /// The extra-register words given beyond the old rule (to a function
+    /// with a declared result, or read by a function with a declared
+    /// signature), with the callers with a declared signature that read
+    /// each.
+    #[doc(hidden)]
+    pub widened: BTreeMap<(u32, &'static str), BTreeSet<u32>>,
 }
 
 /// Whether a clean caller may call a function that is not clean through its
@@ -883,12 +889,61 @@ impl Export {
         binding: Option<&Binding>,
         cache: Option<&LiftCache>,
     ) -> Result<(), String> {
-        *self = Self::default();
-        run(
-            bytes, entries, profile, signatures, names, binding, None, self, cache,
-        )
+        // Words are given to declared functions too, and read by declared
+        // callers. Where one costs a function that was clean without it, or
+        // a caller its stand-in (refused for the register before binding, a
+        // declared caller is called through its signature, e3763f3), the
+        // word is withheld and the group is made again: those functions are
+        // then as they were without words (registers lane, 30 Dec).
+        let mut withheld = BTreeSet::new();
+        for pass in 1..=WIDENING_PASSES {
+            *self = Self::default();
+            let result = run(
+                bytes,
+                entries,
+                profile,
+                signatures.clone(),
+                names,
+                binding,
+                None,
+                self,
+                cache,
+                &withheld,
+            );
+            let costly = self.costly_words();
+            if result.is_err() || costly.is_empty() || pass == WIDENING_PASSES {
+                if binding.is_some() {
+                    eprintln!(
+                        "extra-register words: {} kept beyond the old rule, {} withheld after {pass} passes",
+                        self.widened.len(),
+                        withheld.len() + costly.len() * usize::from(pass == WIDENING_PASSES),
+                    );
+                }
+                return result;
+            }
+            withheld.extend(costly);
+        }
+        unreachable!()
+    }
+
+    /// The widened words whose function, or a declared caller reading them,
+    /// is not clean.
+    fn costly_words(&self) -> BTreeSet<(u32, &'static str)> {
+        let clean: BTreeSet<u32> = (self.functions.iter())
+            .map(|f| f.entry)
+            .filter(|id| !self.todo.contains_key(id) && !self.refused.contains_key(id))
+            .collect();
+        (self.widened.iter())
+            .filter(|((id, _), readers)| {
+                !clean.contains(id) || readers.iter().any(|r| !clean.contains(r))
+            })
+            .map(|(&key, _)| key)
+            .collect()
     }
 }
+
+/// How many times a group is made while words cost functions.
+const WIDENING_PASSES: usize = 3;
 
 // end before-save
 impl Export {
@@ -1047,6 +1102,7 @@ pub fn survey_with_cache(
         all,
         &mut Export::default(),
         cache,
+        &BTreeSet::new(),
     )
 }
 
@@ -1164,6 +1220,7 @@ fn run(
     mut survey: Option<&mut survey::Survey>,
     export: &mut Export,
     cache: Option<&LiftCache>,
+    withheld: &BTreeSet<(u32, &'static str)>,
 ) -> Result<(), String> {
     let mut externals_check = None;
     let state = lift_state(
@@ -1338,13 +1395,23 @@ fn run(
         // takes every register that code reads, which its own callers often
         // cannot give (reg1 against halo16m: 003a0650 took 0006cd50 out of
         // the bridge and 0006c7e0 and 0006f2b0 with it).
+        //
+        // Both are given now, typed: binding gives a word that is an address
+        // the type of what it leads to, as it does a result. Where one still
+        // costs a function that was clean without it, or a caller its
+        // stand-in, the next pass withholds it (see `clean_with_cache`).
         let bridged = |caller: &u32| bridge.answers.contains_key(caller);
+        let readers = |name: &'static str| batch.result_readers.get(&(id, name));
         let word = |name: &'static str| {
-            let readers = batch.result_readers.get(&(id, name));
-            wide.is_none()
-                && binding.is_some()
+            binding.is_some()
                 && !matches!(name, "st0" | "st1" | "esp")
-                && readers.is_some_and(|callers| !callers.iter().any(bridged))
+                && !(wide == Some(2) && name == "edx")
+                && !withheld.contains(&(id, name))
+                && readers(name).is_some()
+        };
+        // What the rule before gave.
+        let narrow = |name: &'static str| {
+            wide.is_none() && readers(name).is_some_and(|callers| !callers.iter().any(bridged))
         };
         // A register every caller keeps is no result.
         let own = |name: &'static str| preserved.contains(id, name);
@@ -1376,7 +1443,11 @@ fn run(
         let flags: Vec<_> = std::iter::once(true)
             .chain(extra.iter().map(|name| fits(name)))
             .collect();
-        Ok((flags, double))
+        let widened: Vec<&'static str> = (extra.iter().copied())
+            .filter(|&name| fits(name) && word(name) && !narrow(name))
+            .filter(|&name| !name.starts_with("out_") && !(double && name == "edx"))
+            .collect();
+        Ok((flags, double, widened))
     };
     let checks: BTreeMap<_, _> = order.iter().map(|&id| (id, flags(id))).collect();
     // Those whose EDX is the high half of their result, not a word beside it.
@@ -1384,6 +1455,13 @@ fn run(
         .filter(|(_, c)| c.as_ref().is_ok_and(|c| c.1))
         .map(|(&id, _)| id)
         .collect();
+    for (&id, check) in &checks {
+        for &name in check.as_ref().map_or(&[][..], |c| c.2.as_slice()) {
+            let readers = batch.result_readers.get(&(id, name)).into_iter().flatten();
+            let declared = readers.filter(|r| bridge.answers.contains_key(r)).copied();
+            export.widened.insert((id, name), declared.collect());
+        }
+    }
     let checks: BTreeMap<_, _> = checks
         .into_iter()
         .map(|(id, c)| (id, c.map(|c| c.0)))
