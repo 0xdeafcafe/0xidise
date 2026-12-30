@@ -256,7 +256,8 @@ fn ledger(path: &Path, rows: std::str::Lines<'_>, out: &mut Boundaries) -> Resul
             for p in &sig.inputs {
                 match p {
                     FnArg::Receiver(r) if role == "self" => {
-                        reference_type = Some((c[2].to_owned(), r.mutability.is_some()));
+                        let mutable = matches!(r.kind, syn::ReceiverKind::Reference(_, _, Some(_)));
+                        reference_type = Some((c[2].to_owned(), mutable));
                         aliases.push(word.clone());
                     }
                     FnArg::Typed(p) if matches!(&*p.pat,Pat::Ident(n) if n.ident==role) => {

@@ -33,7 +33,11 @@ fn provided_body(id: u32, head: &str) -> Result<String, String> {
             }
             FnArg::Receiver(r) => {
                 args.push(syn::Ident::new("self", r.self_token.span));
-                let mut ty = *r.ty;
+                let mut ty: syn::Type = match r.kind {
+                    syn::ReceiverKind::Reference(_, life, mutable) => syn::parse_quote!(& #life #mutable Self),
+                    syn::ReceiverKind::Typed(_, ty) => *ty,
+                    _ => syn::parse_quote!(Self),
+                };
                 // The lifetime elision rule for a method does not apply
                 // to the free function pointer used by its adapter.
                 if let syn::Type::Reference(reference) = &mut ty
