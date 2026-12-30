@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The typed inputs after the code has had its say, and why.
 pub(super) struct Derived {
     pub inputs: BTreeMap<(u32, String), String>,
+    /// Words proved to be values despite a duplicate pointer annotation.
+    pub values: BTreeSet<(u32, String)>,
     pub report: String,
     pub assigned: usize,
     pub refused: usize,
@@ -44,6 +46,7 @@ pub(super) fn derive(
 ) -> Derived {
     let mut out = Derived {
         inputs: given.clone(),
+        values: BTreeSet::new(),
         report: HEADER.into(),
         assigned: 0,
         refused: 0,
@@ -84,7 +87,8 @@ pub(super) fn derive(
             .and_then(|t| t.contracts.get(&id))
             .map(|c| c.text.as_str());
         let carriers_of = text.and_then(|text| pointers(text, owners));
-        let (accesses, calls) = accesses(f);
+        let mut masked = BTreeSet::new();
+        let (accesses, calls) = accesses(f, &mut masked);
         forwards.insert(id, calls);
         for ((_, input), ty) in rows {
             if !taken(input) {
@@ -113,6 +117,23 @@ pub(super) fn derive(
         };
         let fit = |ty: &str, i: usize| fits(owners, ty, &accesses[i]);
         let chosen = choose(&params, &carriers, |name| name_of(f, name), &fit);
+        // A relocated receiver can be listed twice. When the only pointer
+        // was positively located, don't let an unused copy of that label
+        // turn a separately masked integer into a second receiver.
+        if let Some([Some(only)]) = carriers_of.as_deref()
+            && let [owner] = chosen.iter().filter_map(|c| c.as_ref().ok()).collect::<Vec<_>>()[..]
+            && given.get(&(id, name_of(f, *owner).to_owned())) == Some(only)
+        {
+            for i in masked {
+                let key = (id, name_of(f, i).to_owned());
+                if i != *owner && accesses[i].is_empty() && given.get(&key) == Some(only) {
+                    out.inputs.remove(&key);
+                    out.ignored += 1;
+                    out.row(id, &key.1, only, "", "ignored", "sole pointer located elsewhere, masked value");
+                    out.values.insert(key);
+                }
+            }
+        }
         for (k, choice) in chosen.into_iter().enumerate() {
             let Some(ty) = &params[k] else { continue };
             let parameter = format!("{}", k + 1);
@@ -412,7 +433,7 @@ fn fits(owners: &Owners, ty: &str, accesses: &[(u32, u32)]) -> bool {
 
 /// Offset and width of each read or write through each input, and each input
 /// passed unchanged to a direct callee as (input, callee, callee's input).
-fn accesses(f: &Function) -> (Vec<Vec<(u32, u32)>>, Vec<Passed>) {
+fn accesses(f: &Function, masked: &mut BTreeSet<usize>) -> (Vec<Vec<(u32, u32)>>, Vec<Passed>) {
     let mut out = vec![Vec::new(); f.inputs.len()];
     let mut calls = Vec::new();
     let mut types: Vec<Type> = f.inputs.iter().map(|(_, ty)| *ty).collect();
@@ -422,6 +443,7 @@ fn accesses(f: &Function) -> (Vec<Vec<(u32, u32)>>, Vec<Passed>) {
         &mut BTreeMap::new(),
         &mut out,
         &mut calls,
+        masked,
     );
     (out, calls)
 }
@@ -432,12 +454,16 @@ fn walk(
     defs: &mut BTreeMap<usize, Op>,
     out: &mut [Vec<(u32, u32)>],
     calls: &mut Vec<Passed>,
+    masked: &mut BTreeSet<usize>,
 ) {
     let width = |types: &[Type], v: Value| match v {
         Value::Slot(i) => types.get(i).map_or(4, |t| t.bits() / 8),
         Value::Literal(ty, _) => ty.bits() / 8,
     };
     for &op in &b.ops {
+        if let Op::Binary(ir::Binary::And, Value::Slot(a), Value::Slot(b)) = op {
+            masked.extend([a, b].into_iter().filter(|&i| i < out.len()));
+        }
         let access = match op {
             Op::Load { address, ty } => Some((address, ty.bits() / 8)),
             Op::Store { address, value } => Some((address, width(types, value))),
@@ -484,7 +510,7 @@ fn walk(
     let mut go = |b: &Block, extra: Vec<Type>, types: &mut Vec<Type>| {
         types.truncate(inner);
         types.extend(extra);
-        walk(b, types, defs, out, calls);
+        walk(b, types, defs, out, calls, masked);
         types.truncate(inner);
         defs.split_off(&inner);
     };

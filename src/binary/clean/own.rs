@@ -45,6 +45,7 @@ pub(super) struct Tables<'a> {
     pub parents: &'a BTreeMap<(String, String), Parent>,
     /// Number fields that hold the same in every object.
     pub constants: &'a BTreeMap<(String, String), u32>,
+    pub templates: &'a BTreeMap<String, String>,
     /// Objects whose tables of functions are all known.
     pub closed: &'a Closed,
     /// Fields that hold a function.
@@ -65,6 +66,9 @@ pub(super) struct Tables<'a> {
     pub bridge: BTreeMap<u32, Answer>,
     /// Of those, the ones refused before binding. Their bodies say nothing.
     pub forced: BTreeSet<u32>,
+    /// A provided adapter requires a borrow, even if the lift only has a
+    /// dependency expression. Resolve handles at the caller with a null check.
+    pub required: BTreeSet<(u32, String)>,
     pub scalars: BTreeMap<(u32,String), String>,
     /// Their inputs that the signature declares as pointers to change.
     pub changed: BTreeSet<(u32, String)>,
@@ -1019,6 +1023,9 @@ impl<'a> Walk<'a> {
     /// The number that an input points at by its signature alone. A `void *`
     /// does so only when every use of it reads or writes single bytes.
     fn signed(&self, key: &(u32, String)) -> Option<String> {
+        if self.tables.scalars.contains_key(key) {
+            return None;
+        }
         match self.tables.pointees.get(key)? {
             Pointee::Scalar(ty) => Some(ty.clone()),
             Pointee::Void => {
@@ -1939,6 +1946,20 @@ impl<'a> Walk<'a> {
         self.call_with(&c.func, id, given.collect())
     }
 
+    /// Keep a generated array's concrete element storage. A read-only
+    /// adapter can be instantiated for any header of the same template.
+    fn shared_header(&self, key: &(u32, String), p: &Pointer, ty: &str) -> Option<Expr> {
+        let To::One(actual) = &p.to else { return None };
+        if self.tables.templates.get(actual)?.as_str() != ty
+            || !self.tables.required.contains(key)
+            || self.tables.changed.contains(key)
+            || !matches!(self.tables.bridge.get(&key.0)?, Answer::Unit | Answer::Bool | Answer::Word)
+        {
+            return None;
+        }
+        Some(self.borrow(p, false))
+    }
+
     fn call_with(&mut self, f: &Expr, id: u32, given: Vec<Given>) -> Expr {
         let signatures = self.signatures;
         let Some(signature) = signatures.get(&id) else {
@@ -1967,12 +1988,19 @@ impl<'a> Walk<'a> {
                 }
                 Given::Word(a) => {
                     let sum = self.linear(&a);
+                    // A proved scalar cannot acquire an object type from
+                    // another caller. expr_at still rejects a real address.
+                    if self.tables.scalars.contains_key(&key) {
+                        args.push(self.expr_at(a, "argument"));
+                        continue;
+                    }
                     let follows = self.known.based.contains(&key) && self.led(&sum);
-                    let typed = follows || self.next.inputs.contains_key(&key);
-                    if let Some(to) = self.hand(&key, &sum, typed) {
+                    let required = self.tables.required.contains(&key);
+                    let typed = required || follows || self.next.inputs.contains_key(&key);
+                    if !required && let Some(to) = self.hand(&key, &sum, typed) {
                         handed.insert(name.clone(), to);
                         Err(a)
-                    } else if self.address(&sum) || self.next.inputs.contains_key(&key) || follows {
+                    } else if self.address(&sum) || typed {
                         Ok(self.pointer(sum))
                     } else {
                         Err(a)
@@ -2029,6 +2057,12 @@ impl<'a> Walk<'a> {
                             let other = old.is_some_and(|old| {
                                 element(old).unwrap_or(old) != element(&ty).unwrap_or(&ty)
                             });
+                            if other && let Some(view) = old.and_then(|t| self.shared_header(&key, &p, t)) {
+                                self.touch(&p.root, false);
+                                used.push((p.root.clone(), false));
+                                args.push(view);
+                                continue;
+                            }
                             // A disagreement can only update an inferred input.
                             // A local takes its type from its callees and can
                             // only replace another guess.
@@ -2300,6 +2334,31 @@ impl<'a> Walk<'a> {
             return vec![parse_quote!(let #x = #call;)];
         }
         let answer = self.known.answers.get(&id).cloned().unwrap_or_default();
+        match answer {
+            Answer::Unit => {
+                let var = self.vars.entry(name.into()).or_default();
+                var.sum = Some(Sum::default());
+                var.nothing = Some(id);
+                vec![parse_quote!(#call;)]
+            }
+            Answer::Bool => vec![parse_quote!(let #x = u32::from(#call);)],
+            Answer::Word => vec![parse_quote!(let #x = #call;)],
+            pointer => {
+                if self.bind_pointer_result(name, id, pointer, call) {
+                    let why = "the caller tested for this case";
+                    vec![parse_quote!(let #x = #call.expect(#why);)]
+                } else {
+                    vec![parse_quote!(let #x = #call;)]
+                }
+            }
+        }
+    }
+
+    /// Bind the primary return after destructuring the call exactly once.
+    /// Other result registers do not change its borrow or nullability.
+    /// Returns true if the caller still needs to prove presence.
+    fn bind_pointer_result(&mut self, name: &str, id: u32, answer: Answer, call: &Expr) -> bool {
+        let x = ident(name);
         let mut borrowed_from = None;
         let (pointer, nullable) = match answer {
             Answer::Index {
@@ -2344,33 +2403,20 @@ impl<'a> Walk<'a> {
                 };
                 (pointer, nullable)
             }
-            Answer::Unit => {
-                // The same number whatever happens, or nothing: the callee
-                // does not say which, so nothing may read it.
-                let zero = Sum::default();
-                let var = self.vars.entry(name.into()).or_default();
-                var.sum = Some(zero);
-                var.nothing = Some(id);
-                return vec![parse_quote!(#call;)];
-            }
-            Answer::Bool => {
-                return vec![parse_quote!(let #x = u32::from(#call);)];
-            }
-            Answer::Word => return vec![parse_quote!(let #x = #call;)],
+            _ => unreachable!("only a pointer or an index"),
         };
         let var = self.vars.entry(name.into()).or_default();
         var.borrowed_from = borrowed_from;
         if !nullable {
             var.pointer = Some(pointer);
-            return vec![parse_quote!(let #x = #call;)];
+            return false;
         }
         if self.tested.contains(name) {
             var.maybe = Some(pointer);
-            return vec![parse_quote!(let #x = #call;)];
+            return false;
         }
         var.pointer = Some(pointer);
-        let why = "the caller tested for this case";
-        vec![parse_quote!(let #x = #call.expect(#why);)]
+        true
     }
 
     /// The call that reads its result, where nothing uses that.
@@ -3133,7 +3179,13 @@ impl<'a> Walk<'a> {
                                     }
                                 }
                                 Answer::Word => {}
-                                _ => self.fail("returns a pointer and more".into()),
+                                pointer => {
+                                    if let Pat::Ident(p) = &parts[0]
+                                        && self.bind_pointer_result(&p.ident.to_string(), id, pointer, &call)
+                                    {
+                                        self.fail("uses an object that a call may not have found".into());
+                                    }
+                                }
                             }
                             // The words beside it that are objects it lends.
                             for (n, p) in t.elems.iter().enumerate().skip(1) {
@@ -3604,6 +3656,19 @@ impl VisitMut for Words<'_, '_> {
             };
             return;
         }
+        // A null test can survive as a boolean expression without an if.
+        if let Expr::Binary(b) = bare(e)
+            && number(&b.right) == Some(0)
+            && let Some(name) = path_name(&b.left)
+            && self.0.vars.get(&name).is_some_and(|v| v.maybe.is_some())
+        {
+            let x = ident(&name);
+            match b.op {
+                syn::BinOp::Eq(_) => { *e = parse_quote!(#x.is_none()); return; }
+                syn::BinOp::Ne(_) => { *e = parse_quote!(#x.is_some()); return; }
+                _ => {}
+            }
+        }
         if let Some(new) = self.0.compared(e) {
             *e = new;
             return;
@@ -3912,6 +3977,13 @@ fn walk_one(
         None if memory => Err("still uses memory".into()),
         None => Ok(bound),
     };
+    if result.is_err() {
+        walk.next.discard_specializations(|key| {
+            key.0 != id && tables.forced.contains(&key.0)
+                && !tables.inputs.contains_key(key)
+                && matches!(tables.pointees.get(key), Some(Pointee::Void))
+        });
+    }
     walk.next.stubbed.remove(&id);
     // What cannot be bound is called through its declared signature.
     let result = match result {

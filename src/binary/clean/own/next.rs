@@ -441,6 +441,15 @@ fields! {
     }
 }
 
+impl Next<'_> {
+    /// An unsuccessful caller cannot specialize an opaque argument of
+    /// a declaration. Keep the read set so the parallel walk can retry.
+    pub fn discard_specializations(&mut self, opaque: impl Fn(&Key) -> bool) {
+        self.inputs.local.retain(|key, _| !opaque(key));
+        self.handed.local.retain(|key, _| !opaque(key));
+    }
+}
+
 impl View<'_> {
     /// What an input leads to that is a handle: one that no caller gives an
     /// object.

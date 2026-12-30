@@ -15,11 +15,31 @@ use std::fmt::Write;
 
 /// A generated import calls its registered typed adapter. The comparison
 /// crate separately records the call, just like other cross-crate edges.
-fn provided_body(id: u32, head: &str) -> Result<String, String> {
+fn provided_body(id: u32, head: &mut String, templates: &BTreeMap<String, String>) -> Result<String, String> {
     use quote::quote;
     use syn::{FnArg, Pat};
-    let sig = syn::parse_str::<syn::Signature>(head.trim_start_matches("pub "))
+    let mut sig = syn::parse_str::<syn::Signature>(head.trim_start_matches("pub "))
         .map_err(|e| format!("provider {id:08x}: {e}: {head}"))?;
+    // The element field of a specialized array is a Vec<T>. Pass the
+    // original header by reference and dispatch on its concrete type.
+    let mut specialized = false;
+    for (n, arg) in sig.inputs.iter_mut().enumerate() {
+        if let FnArg::Typed(a) = arg
+            && let syn::Type::Reference(r) = &mut *a.ty
+            && r.mutability.is_none() && r.lifetime.is_none()
+            && let syn::Type::Path(p) = &*r.elem
+            && let Some(name) = p.path.get_ident()
+            && templates.values().any(|t| name == t.as_str())
+        {
+            let header = quote::format_ident!("Header{n}");
+            sig.generics.params.push(syn::parse_quote!(#header: 'static));
+            *r.elem = syn::parse_quote!(#header);
+            specialized = true;
+        }
+    }
+    if specialized {
+        *head = quote!(pub #sig).to_string();
+    }
     let mut args = Vec::new();
     let mut types = Vec::new();
     let mut lives: Vec<_> = sig.generics.lifetimes().map(|l| l.lifetime.clone()).collect();
@@ -213,6 +233,7 @@ pub(super) fn tables<'a>(
         buffers: &binding.buffers,
         positions: &binding.positions,
         constants: &binding.constants,
+        templates: &binding.templates,
         parents: &binding.parents,
         callbacks: &binding.callbacks,
         dispatch: &binding.held.tables,
@@ -222,6 +243,7 @@ pub(super) fn tables<'a>(
         stubs: BTreeSet::new(),
         bridge: BTreeMap::new(),
         forced: BTreeSet::new(),
+        required: BTreeSet::new(),
         scalars: BTreeMap::new(),
         changed: BTreeSet::new(),
         pointees: signatures.map(own::pointees).unwrap_or_default(),
@@ -484,6 +506,7 @@ pub(super) fn group(
         floats: floats.map(|(&id, _)| id).collect(),
         bridge: bridge.answers,
         forced: bridge.forced,
+        required: bridge.required,
         scalars: bridge.scalars,
         changed: bridge.changed,
         ..tables(binding, closed, around.signatures)?
@@ -848,12 +871,29 @@ pub(super) fn group(
             })
             .collect();
         let head = emit.signature(name, f);
-        let head = match &placed {
+        // A registered function pointer cannot return an unconstrained
+        // lifetime. With no lending input its provider owns the referent.
+        let head = if bridge.supplied.contains(&id)
+            && let own::Answer::Object { root, .. } = &f.answer
+            && root == super::closed::LENT
+        {
+            match head.split_once(" -> ") {
+                Some((inputs, result)) => format!("{inputs} -> {}", result.replacen("&'t ", "&'static ", 1)),
+                None => head,
+            }
+        } else {
+            head
+        };
+        let mut head = match &placed {
             Some(placed) => placed.signature(id, f, &head),
             None => closed.signature(&head, false),
         };
         let supplied = bridge.supplied.contains(&id);
-        let body = if supplied { provided_body(id, &head)? } else { flow::text(&plain) };
+        let body = if supplied {
+            provided_body(id, &mut head, &binding.templates)?
+        } else {
+            flow::text(&plain)
+        };
         let function = format!("{head} {body}");
         let owned = words(&function).iter().any(|word| declared.contains(word));
         let owned = if owned { "use crate::owners::*;\n" } else { "" };

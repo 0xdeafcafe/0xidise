@@ -103,6 +103,7 @@ pub struct Binding {
     pub positions: BTreeMap<(String, String), String>,
     /// Number fields that hold the same in every object.
     pub constants: BTreeMap<(String, String), u32>,
+    pub templates: BTreeMap<String, String>,
     /// Pointer fields that lead back to what owns the object.
     pub parents: BTreeMap<(String, String), bind::Parent>,
     /// Objects whose tables of functions are all known.
@@ -203,6 +204,7 @@ pub struct Bridge {
     /// Those entering binding as placeholders.
     forced: BTreeSet<u32>,
     supplied: BTreeSet<u32>,
+    required: BTreeSet<(u32, String)>,
     scalars: BTreeMap<(u32, String), String>,
     /// Their inputs that the signature declares as pointers to change.
     changed: BTreeSet<(u32, String)>,
@@ -1343,6 +1345,7 @@ fn run(
     }
     // The code says which input each typed parameter is.
     let corrected;
+    let mut values = BTreeSet::new();
     let binding = match binding {
         Some(b) => {
             let mut derived = params::derive(
@@ -1357,6 +1360,10 @@ fn run(
                 derived.assigned, derived.refused, derived.ignored, derived.read, derived.unread
             );
             export.extra.push(("params-derived.tsv".into(), derived.report));
+            values = derived.values;
+            for (&id, spec) in &mut verified {
+                spec.bind_owners(id, &derived.inputs, &b.owners);
+            }
             derived.inputs.retain(|(id, _), _| !verified.contains_key(id));
             for (&id, spec) in &mut verified {
                 for (name, ty) in &spec.pointers {
@@ -1422,12 +1429,18 @@ fn run(
     };
     for (&id, spec) in &verified {
         bridge.supplied.insert(id);
+        bridge.required.extend(spec.required.iter().map(|name| (id, name.clone())));
         for (word, ty) in &spec.scalars {
             bridge.scalars.insert((id,word.clone()),ty.clone());
         }
         bridge.answers.insert(id, spec.answer.clone());
         bridge.changed.retain(|(entry, _)| *entry != id);
         bridge.changed.extend(spec.changed.iter().map(|name| (id, name.clone())));
+    }
+    for key in values {
+        if !verified.contains_key(&key.0) {
+            bridge.scalars.insert(key, "u32".into());
+        }
     }
     // Registers each caller keeps across a call: no read of the callee.
     let preserved = match binding {

@@ -29,10 +29,15 @@ address	name	owner	file	status	replay	cases	first_pass	evidence
 EOF
 cat > method.rs <<'EOF'
 pub struct Math;
+pub struct Row(u32);
 impl Math {
     // original 000010c0: arg_1=x, arg_2=y -> own
-    pub fn plus(x: u32, y: u32) -> u32 { x.wrapping_add(y) }
+    pub fn plus(x: &Row, y: u32) -> u32 { x.0.wrapping_add(y) }
 }
+EOF
+cat > adapters.tsv <<'EOF'
+entry	adapter	evidence
+000010c0	fn lookup(arg_1: u32, arg_2: u32) -> u32	first word indexes the fixture rows
 EOF
 cat > sig.tsv <<'EOF'
 00001000	math	?first@@YGIXZ	unsigned int __stdcall first(void)
@@ -40,7 +45,14 @@ cat > sig.tsv <<'EOF'
 00001080	math	?second@@YGIXZ	unsigned int __stdcall second(void)
 000010c0	math	?plus@@YGIII@Z	unsigned int __stdcall plus(unsigned int, unsigned int)
 EOF
-OXIDISE_FINISHED="$t/decl.tsv:$t/ledger.tsv" OXIDISE_CALLEES_BY_SIGNATURE=yes "$exe" clean "$t/test.elf" --signatures "$t/sig.tsv" --entries "$t/entries" --out "$t/out" --profile "$K/inputs/max-blocks.toml" --owners "$K/halo1/tables42" --all yes
+convert() {
+    OXIDISE_FINISHED="$t/decl.tsv:$t/$1:$t/ledger.tsv" OXIDISE_CALLEES_BY_SIGNATURE=yes "$exe" clean "$t/test.elf" --signatures "$t/sig.tsv" --entries "$t/entries" --out "$t/out" --profile "$K/inputs/max-blocks.toml" --owners "$K/halo1/tables42" --all yes
+}
+sed 's/arg_1: u32/arg_3: u32/' adapters.tsv > wrong.tsv
+if convert wrong.tsv > wrong.log 2>&1; then exit 1; fi
+grep -q 'adapter must match the verified input words' wrong.log
+convert adapters.tsv
+grep -q ' via fn lookup' out/finished.tsv
 awk -F '\t' 'NR>1{n[$5]++} END{exit !(n["clean"]==2 && n["verified"]==1 && n["replaced"]==1)}' out/index.tsv
 test "$(wc -l <out/refused.tsv)" -eq 1
 test "$(wc -l <out/todo.tsv)" -eq 1
@@ -50,9 +62,16 @@ mod math;
 include!("../../method.rs");
 fn main() {
     guest_memory::Provided::install(0x1040, u32::wrapping_mul as fn(u32, u32) -> u32);
-    guest_memory::Provided::install(0x10c0, Math::plus as fn(u32, u32) -> u32);
+    fn lookup(index: u32, y: u32) -> u32 {
+        let rows = [Row(42), Row(13)];
+        Math::plus(&rows[index as usize - 6], y)
+    }
+    guest_memory::Provided::install(0x10c0, lookup as fn(u32, u32) -> u32);
+    guest_memory::Provided::install(0x10c0, Math::plus as fn(&Row, u32) -> u32);
+    let from_row = guest_memory::Provided::adapter::<fn(&Row, u32) -> u32>(0x10c0);
+    assert_eq!(from_row(&Row(7), 11), 18);
     assert_eq!(math::first(), 78);
-    assert_eq!(math::second(), 20);
+    assert_eq!(math::second(), 26);
 }
 EOF
 rustc --edition 2024 -Awarnings out/src/probe.rs -o probe

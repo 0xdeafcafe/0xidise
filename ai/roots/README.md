@@ -2,7 +2,7 @@
 
 Set `OXIDISE_FINISHED` to a platform path list of TSVs when running
 `oxidise clean` with owners. The order does not resolve duplicates.
-The two inputs are
+The files describe bodies and their guest interfaces.
 
 - `ledger.tsv` beside its Rust files. Only `written` and `equal` rows with a
   positive matching case count qualify. The method must have a matching
@@ -12,6 +12,26 @@ The two inputs are
 - `replacements.tsv` with an entry, a Rust signature in lifted ABI order
   and evidence for the replacement. Use register names or one-based
   `arg_N` stack slots. The platform supplies these bodies.
+- `adapters.tsv` with columns `entry`, `adapter` and `evidence` describes
+  guest types where a verified method takes a resolved value or uses a
+  generic result. Include the ledgers for those methods in the same path
+  list. An adapter must name the same input words in replay order and
+  cannot supply an implementation by itself.
+
+For example, load the roots and both external ledgers together.
+
+```sh
+export OXIDISE_FINISHED="ai/roots/replacements.tsv:ai/roots/ledger.tsv:$LEDGER:$LEDGER_B:ai/roots/adapters.tsv"
+```
+
+For a verified reference to a private view, a known guest owner on the
+same lifted input supplies the adapter layout. The implementation supplies
+mutability. A required reference obtained from a handle checks for null
+at the call. Read-only array adapters returning scalars take the concrete
+header by reference, preserving its element type. Explicit scalar arguments stay values
+even when another caller offers an address. A borrowed result and live
+registers travel together in a tuple. A provider returning a reference
+without a lending input must supply a static reference.
 
 The converter uses these contracts for register liveness, parameter
 binding, local borrows and results. The actual Rust signatures and roles
@@ -28,6 +48,8 @@ generated workspace. The port installs a function pointer with the
 generated adapter signature for each used entry using
 `guest_memory::Provided::install`. For example, a two-word addition adapter
 can register `Provided::install(entry, add as fn(u32, u32) -> u32)`.
+For a generic header parameter, install one function pointer per concrete
+signature. The registry keys each pointer by entry and Rust type.
 The call checks the pointer type and releases the registry lock before
 invoking it. Adapters are responsible for any additional live register
 results. Replay uses recorded calls where a word representation exists.
@@ -44,7 +66,8 @@ can still leave a caller refused.
 
 From this checkout use `sh ai/roots/check.sh` to compile the modules and
 reconcile source markers with the ledger. `sh ai/roots/test-imports.sh`
-exercises a small ELF through the converter. `sh ai/roots/replay.sh`
+checks a small ELF through the converter, including a row lookup, an
+invalid adapter declaration and two signatures for one entry. `sh ai/roots/replay.sh`
 takes space-separated entry IDs. It builds a scratch replay16m harness,
 runs at most two cases concurrently and writes one log per entry in
 `$RUSH_KEEP/replay`. Check the totals in the logs even on success.

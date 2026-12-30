@@ -440,6 +440,7 @@ pub(super) fn declared(
     }
     let mut calls = Calls { symbols, changes: BTreeMap::new() };
     for ((id, name), ty) in scalars {
+        if ty == "u32" { continue; }
         if let Some(f) = group.get_mut(id)
             && let Some(at) = f.inputs.iter().position(|(n, t)| n == name && t == "u32")
         {

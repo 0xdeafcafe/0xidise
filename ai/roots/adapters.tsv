@@ -1,0 +1,4 @@
+entry	adapter	evidence
+00192e60	fn configuration(eax: i32) -> Option<&HopperConfiguration>	sig-full.tsv c_hopper_configuration const * and Ghidra 00192e60 returns 0 or a validated row at 00551ae8 + eax * 0x614. H is the provider's generic parameter.
+00196960	fn statistic(ecx: i32, edx: i32, esi: u32) -> i32	sig-full.tsv long, long, enum. Ghidra 00196960 and lift compare both indices with -1 and scale by 0x1b5 and 0x2d. The adapter resolves ResultCounts rows.
+0022cb90	fn used_fraction(eax: &RuntimePool) -> f32	00146fd0 lift passes global 00479898 in eax. globals.tsv binds RuntimePool. Lift 0022cb90 starts at eax + 0xf0384. MemoryPoolUsage is the provider's view.

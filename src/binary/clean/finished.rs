@@ -11,6 +11,7 @@ pub(super) struct Boundary {
     pub signature: String,
     pub names: Vec<String>,
     pub pointers: BTreeMap<String, String>,
+    pub required: BTreeSet<String>,
     pub changed: BTreeSet<String>,
     pub scalars: BTreeMap<String, String>,
     pub answer: Answer,
@@ -41,6 +42,33 @@ fn text(ty: &Type) -> String {
 }
 
 impl Boundary {
+    /// Ledger methods often operate on a private view of a larger guest
+    /// object. Keep the guest layout at the adapter and the method's
+    /// mutability. Two actual guest owners are never interchangeable here.
+    pub fn bind_owners(
+        &mut self,
+        id: u32,
+        inputs: &BTreeMap<(u32, String), String>,
+        owners: &crate::owners::Table,
+    ) {
+        if self.kind != "verified" {
+            return;
+        }
+        for (word, ty) in &mut self.pointers {
+            let Some(guest) = inputs.get(&(id, word.clone())) else { continue };
+            let element = super::own::element(ty).unwrap_or(ty);
+            let private = element.starts_with(char::is_uppercase) || element.contains(';');
+            if private && !owners.types.contains_key(element) && owners.types.contains_key(guest) {
+                if let Answer::Object { ty: returned, root, .. } = &mut self.answer
+                    && root == word && returned == ty
+                {
+                    returned.clone_from(guest);
+                }
+                ty.clone_from(guest);
+            }
+        }
+    }
+
     pub fn forwarding(f: &Forward) -> Self {
         let slice = format!("[{}]", f.element());
         let mut sizes = BTreeMap::new();
@@ -64,6 +92,7 @@ impl Boundary {
             ]
             .into(),
             changed: ["esi".into()].into(),
+            required: ["esi".into(), "arg_1".into()].into(),
             scalars: BTreeMap::new(),
             answer: Answer::Object {
                 ty: slice,
@@ -79,7 +108,7 @@ impl Boundary {
         let t = text(ty);
         if matches!(
             t.as_str(),
-            "bool" | "u8" | "i8" | "u16" | "i16" | "i32" | "f32"
+            "bool" | "u8" | "i8" | "u16" | "i16" | "i32" | "u32" | "f32"
         ) {
             self.scalars.insert(word.to_owned(), t);
         }
@@ -92,6 +121,7 @@ impl Boundary {
             signature: signature.to_owned(),
             names: vec![],
             pointers: BTreeMap::new(),
+            required: BTreeSet::new(),
             changed: BTreeSet::new(),
             scalars: BTreeMap::new(),
             sizes: BTreeMap::new(),
@@ -110,6 +140,9 @@ impl Boundary {
             b.scalar(&name, &p.ty);
             if let Some((ty, mutable)) = reference(&p.ty) {
                 b.pointers.insert(name.clone(), text(ty));
+                if matches!(&*p.ty, Type::Reference(_)) {
+                    b.required.insert(name.clone());
+                }
                 if mutable {
                     b.changed.insert(name);
                 }
@@ -145,15 +178,27 @@ impl Boundary {
 
 pub(super) fn read() -> Result<Boundaries, String> {
     let mut out = Boundaries::new();
+    let mut adapters = Boundaries::new();
     if let Some(paths) = std::env::var_os("OXIDISE_FINISHED") {
         for path in std::env::split_paths(&paths) {
-            load(&path, &mut out).map_err(|e| format!("{}: {e}", path.display()))?;
+            load(&path, &mut out, &mut adapters).map_err(|e| format!("{}: {e}", path.display()))?;
         }
+    }
+    // A verified body can take a resolved row where the machine supplies
+    // an index. An adapter describes that boundary, never a new body.
+    for (id, mut adapter) in adapters {
+        let body = out.get_mut(&id).ok_or_else(|| format!("{id:08x}: adapter without body"))?;
+        if body.kind != "verified" || body.names != adapter.names {
+            return Err(format!("{id:08x}: adapter must match the verified input words"));
+        }
+        adapter.kind = body.kind;
+        adapter.signature = format!("{} via {}", body.signature, adapter.signature);
+        *body = adapter;
     }
     Ok(out)
 }
 
-fn load(path: &Path, out: &mut Boundaries) -> Result<(), String> {
+fn load(path: &Path, out: &mut Boundaries, adapters: &mut Boundaries) -> Result<(), String> {
     let contents = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut rows = contents.lines();
     let header = rows.next();
@@ -161,9 +206,11 @@ fn load(path: &Path, out: &mut Boundaries) -> Result<(), String> {
     {
         return ledger(path, rows, out);
     }
-    if header != Some("entry\tsignature\tevidence") {
-        return Err("unknown finished table header".into());
-    }
+    let out = match header {
+        Some("entry\tsignature\tevidence") => out,
+        Some("entry\tadapter\tevidence") => adapters,
+        _ => return Err("unknown finished table header".into()),
+    };
     for l in rows.filter(|l| !l.is_empty()) {
         let mut cols = l.split('\t');
         let id =
@@ -253,15 +300,18 @@ fn ledger(path: &Path, rows: std::str::Lines<'_>, out: &mut Boundaries) -> Resul
             roles.insert(role, word.clone());
             b.names.push(word.clone());
             let mut reference_type = None;
+            let mut required = false;
             for p in &sig.inputs {
                 match p {
                     FnArg::Receiver(r) if role == "self" => {
                         let mutable = matches!(r.kind, syn::ReceiverKind::Reference(_, _, Some(_)));
                         reference_type = Some((c[2].to_owned(), mutable));
+                        required = true;
                         aliases.push(word.clone());
                     }
                     FnArg::Typed(p) if matches!(&*p.pat,Pat::Ident(n) if n.ident==role) => {
                         b.scalar(&word, &p.ty);
+                        required = matches!(&*p.ty, Type::Reference(_));
                         reference_type =
                             reference(&p.ty).map(|(ty, m)| (text(ty).replace("Self", c[2]), m));
                     }
@@ -270,8 +320,13 @@ fn ledger(path: &Path, rows: std::str::Lines<'_>, out: &mut Boundaries) -> Resul
             }
             if returned.trim() == format!("*{word}=own") {
                 reference_type = result.map(|t| (text(t).replace("Self", c[2]), true));
+                required = true;
             }
             if let Some((ty, mutable)) = reference_type {
+                b.scalars.remove(&word);
+                if required {
+                    b.required.insert(word.clone());
+                }
                 b.pointers.insert(word.clone(), ty);
                 if mutable {
                     b.changed.insert(word);

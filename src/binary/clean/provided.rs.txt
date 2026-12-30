@@ -3,16 +3,18 @@
 /// pointer matching the generated signature. No guest addresses or casts
 /// pass between the caller and the implementation.
 pub struct Provided;
+type Adapters = std::collections::BTreeMap<(u32, std::any::TypeId), Box<dyn std::any::Any + Send + Sync>>;
 impl Provided {
-    fn entries() -> &'static std::sync::RwLock<std::collections::BTreeMap<u32, Box<dyn std::any::Any + Send + Sync>>> {
-        static ENTRIES: std::sync::RwLock<std::collections::BTreeMap<u32, Box<dyn std::any::Any + Send + Sync>>> =
+    fn entries() -> &'static std::sync::RwLock<Adapters> {
+        static ENTRIES: std::sync::RwLock<Adapters> =
             std::sync::RwLock::new(std::collections::BTreeMap::new());
         &ENTRIES
     }
 
     pub fn install<F: Copy + Send + Sync + 'static>(entry: u32, adapter: F) {
         let mut entries = Self::entries().write().unwrap();
-        if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(entry) {
+        let key = (entry, std::any::TypeId::of::<F>());
+        if let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(key) {
             slot.insert(Box::new(adapter));
             return;
         }
@@ -21,7 +23,7 @@ impl Provided {
     }
 
     pub fn adapter<F: Copy + 'static>(entry: u32) -> F {
-        Self::entries().read().unwrap().get(&entry)
+        Self::entries().read().unwrap().get(&(entry, std::any::TypeId::of::<F>()))
             .and_then(|f| f.downcast_ref::<F>()).copied()
             .unwrap_or_else(|| panic!("expected {} for {entry:08x}", std::any::type_name::<F>()))
     }

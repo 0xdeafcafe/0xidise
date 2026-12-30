@@ -118,6 +118,8 @@ pub fn buffers(text: &str) -> Result<BTreeMap<(String, String), Buffer>, String>
 /// Here every array gets a header of its own that knows its element.
 #[derive(Default, Debug)]
 struct Arrays {
+    /// Generated header type to the template whose fields it copies.
+    templates: BTreeMap<String, String>,
     owners: String,
     fields: String,
     globals: String,
@@ -165,6 +167,7 @@ impl Arrays {
                 named.insert(array.clone());
             }
             _ = writeln!(out.owners, "{array}\t{array}\t{size}\t\t\tarrays.tsv");
+            out.templates.insert(array.clone(), HEADER.to_owned());
             _ = writeln!(out.owners, "{array}Root\t{array}Root\t4\t\t\tarrays.tsv");
             let size_of_one = stride
                 .parse()
@@ -350,6 +353,7 @@ impl super::Binding {
             owners: table,
             globals,
             constants: arrays.constants,
+            templates: arrays.templates,
             methods,
             closed,
             callbacks,

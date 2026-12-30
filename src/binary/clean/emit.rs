@@ -428,6 +428,14 @@ impl Emit<'_> {
         let inputs = inputs.map(|ty| super::own::element(ty).unwrap_or(ty).to_owned());
         // A number needs no type of its own.
         work.extend(inputs.filter(|ty| ty.starts_with(|c: char| c.is_ascii_uppercase())));
+        // A provider can lend an object that no input in this group names.
+        for id in &self.tables.forced {
+            if let Some(Answer::Object { ty, root, .. }) = self.known.answers.get(id)
+                && root == LENT && self.tables.owners.types.contains_key(ty)
+            {
+                work.push(ty.clone());
+            }
+        }
         while let Some(ty) = work.pop() {
             if !seen.insert(ty.clone()) {
                 continue;
