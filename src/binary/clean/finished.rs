@@ -103,12 +103,27 @@ impl Boundary {
         }
         if let ReturnType::Type(_, ty) = &sig.output {
             let result = text(ty);
-            b.answer = match result.as_str() {
-                "()" => Answer::Unit,
-                "bool" => Answer::Bool,
-                _ => Answer::Word,
+            b.answer = if let Some((pointee, _)) = reference(ty) {
+                Answer::Object {
+                    ty: text(pointee),
+                    nullable: result.starts_with("Option<"),
+                    root: b
+                        .pointers
+                        .keys()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| super::closed::LENT.into()),
+                }
+            } else {
+                match result.as_str() {
+                    "()" => Answer::Unit,
+                    "bool" => Answer::Bool,
+                    _ => Answer::Word,
+                }
             };
-            b.result = Some(result);
+            if matches!(b.answer, Answer::Word) {
+                b.result = Some(result);
+            }
         }
         Ok(b)
     }
@@ -127,7 +142,12 @@ pub(super) fn read() -> Result<Boundaries, String> {
 fn load(path: &Path, out: &mut Boundaries) -> Result<(), String> {
     let contents = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut rows = contents.lines();
-    if rows.next() != Some("entry\tsignature\tevidence") {
+    let header = rows.next();
+    if header.is_some_and(|s| s.starts_with("address\tname\towner\tfile\tstatus\treplay\tcases\t"))
+    {
+        return ledger(path, rows, out);
+    }
+    if header != Some("entry\tsignature\tevidence") {
         return Err("unknown finished table header".into());
     }
     for l in rows.filter(|l| !l.is_empty()) {
@@ -138,6 +158,151 @@ fn load(path: &Path, out: &mut Boundaries) -> Result<(), String> {
         if cols.next().is_none_or(str::is_empty) {
             return Err("missing replacement evidence".into());
         }
+        if out.insert(id, b).is_some() {
+            return Err(format!("duplicate entry {id:08x}"));
+        }
+    }
+    Ok(())
+}
+fn ledger(path: &Path, rows: std::str::Lines<'_>, out: &mut Boundaries) -> Result<(), String> {
+    let mut files = BTreeMap::new();
+    for row in rows {
+        let c: Vec<_> = row.split('\t').collect();
+        if c.get(4..6) != Some(&["written", "equal"][..]) {
+            continue;
+        }
+        let count = c.get(6).and_then(|v| v.split_once('/'));
+        if !count.is_some_and(|(x, y)| x == y && x.parse::<usize>().is_ok_and(|n| n > 0)) {
+            return Err(format!("{}: equal without matching cases", c[0]));
+        }
+        let id = u32::from_str_radix(c[0], 16).map_err(|_| format!("bad entry {}", c[0]))?;
+        let file = path.with_file_name(c[3]);
+        if !files.contains_key(&file) {
+            let code =
+                std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            files.insert(file.clone(), code);
+        }
+        let code = &files[&file];
+        let marker = format!("// original {:08x}:", id);
+        let (prefix, tail) = code
+            .split_once(&marker)
+            .ok_or_else(|| format!("{id:08x}: no source marker in {}", c[3]))?;
+        let owner = prefix
+            .lines()
+            .rev()
+            .find_map(|s| {
+                s.strip_prefix("impl ")
+                    .or_else(|| s.strip_prefix("impl<")?.split_once("> ").map(|p| p.1))
+            })
+            .and_then(|s| s.split_whitespace().next());
+        if owner.map(|o| o.split('<').next().unwrap()) != Some(c[2]) {
+            return Err(format!(
+                "{id:08x}: {} expected impl {}, got {owner:?}",
+                c[3], c[2]
+            ));
+        }
+        let (comment, tail) = tail.split_once("pub fn ").ok_or("no method")?;
+        let roles = comment.replace("//", " ");
+        let (inputs, returned) = roles
+            .split_once("->")
+            .ok_or_else(|| format!("{id:08x}: missing replay roles"))?;
+        let (head, _) = tail.split_once('{').ok_or("missing method body")?;
+        let signature = format!(
+            "fn {}",
+            head.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+        let sig: Signature =
+            syn::parse_str(&signature).map_err(|e| format!("{id:08x}: {signature}: {e}"))?;
+        if sig.ident != c[1].split('<').next().unwrap() {
+            return Err(format!(
+                "{id:08x}: ledger names {} but source has {}",
+                c[1], sig.ident
+            ));
+        }
+        let mut b = Boundary::replacement("fn method()")?;
+        b.kind = "verified";
+        b.signature = format!("{}::{signature}", c[2]);
+        let result = match &sig.output {
+            ReturnType::Type(_, ty) => Some(&**ty),
+            _ => None,
+        };
+        let mut aliases = Vec::new();
+        let mut roles = BTreeMap::new();
+        for pair in inputs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((word, role)) = pair.split_once('=') else {
+                return Err(format!("{id:08x}: bad binding {pair}"));
+            };
+            if word.starts_with("0x") || role == "any" {
+                continue;
+            }
+            let word = word.trim().to_owned();
+            roles.insert(role, word.clone());
+            b.names.push(word.clone());
+            let mut reference_type = None;
+            for p in &sig.inputs {
+                match p {
+                    FnArg::Receiver(r) if role == "self" => {
+                        reference_type = Some((c[2].to_owned(), r.mutability.is_some()));
+                        aliases.push(word.clone());
+                    }
+                    FnArg::Typed(p) if matches!(&*p.pat,Pat::Ident(n) if n.ident==role) => {
+                        reference_type =
+                            reference(&p.ty).map(|(ty, m)| (text(ty).replace("Self", c[2]), m));
+                    }
+                    _ => {}
+                }
+            }
+            if returned.trim() == format!("*{word}=own") {
+                reference_type = result.map(|t| (text(t).replace("Self", c[2]), true));
+            }
+            if let Some((ty, mutable)) = reference_type {
+                b.pointers.insert(word.clone(), ty);
+                if mutable {
+                    b.changed.insert(word);
+                }
+            }
+        }
+        let returned = returned.trim();
+        b.answer = match returned {
+            "nothing" => Answer::Unit,
+            "self" if aliases.len() == 1 => Answer::Object {
+                ty: c[2].into(),
+                root: aliases[0].clone(),
+                nullable: false,
+            },
+            "own" if result.is_some_and(|t| text(t) == "bool") => Answer::Bool,
+            "own"
+                if let Some(t) = result
+                    && let Some((ty, _)) = reference(t) =>
+            {
+                let root = aliases
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| super::closed::LENT.into());
+                Answer::Object {
+                    ty: text(ty).replace("Self", c[2]),
+                    root,
+                    nullable: text(t).starts_with("Option<"),
+                }
+            }
+            key if roles
+                .get(key)
+                .is_some_and(|word| b.pointers.contains_key(word)) =>
+            {
+                let root = roles[key].clone();
+                Answer::Object {
+                    ty: b.pointers[&root].clone(),
+                    root,
+                    nullable: false,
+                }
+            }
+            "own" => {
+                b.result = result.map(text);
+                Answer::Word
+            }
+            out if out.starts_with('*') && out.ends_with("=own") => Answer::Unit,
+            _ => return Err(format!("{id:08x}: unrecognized result {returned}")),
+        };
         if out.insert(id, b).is_some() {
             return Err(format!("duplicate entry {id:08x}"));
         }

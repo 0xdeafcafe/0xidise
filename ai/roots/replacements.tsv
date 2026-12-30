@@ -1,3 +1,20 @@
 entry	signature	evidence
 00379c90	fn raise(ecx: &mut DirectSoundCIrql)	labels.tsv DSOUND and sig-full.tsv thiscall void. Ghidra, lift and tables42 DirectSoundCIrql show ECX owns 8 bytes. FS is platform state.
 00014bc0	fn rasterizer_set_target(arg_1: i16, arg_2: i16, eax: bool)	annotations.csv LIGHT_RESTORE_TARGET and both Ghidra headers identify the installed replacement. target_bind.rs:168-185 confirms AL, two stack words and ret 8. sig-full.tsv gives the source types.
+00379e9e	fn direct_sound_enter_critical_section() -> i32	labels.tsv DSOUND, sig-full.tsv and Ghidra 00379e9e. FS belongs to the platform.
+00322bd8	fn acos(st0: f64) -> f64	labels.tsv LIBCMT acos.obj, Ghidra and vt2 x87 input ST0.
+00372d48	fn pow(st1: f64, st0: f64) -> f64	labels.tsv LIBCMT pow.obj, Ghidra 00372d48 ST1 base and ST0 exponent.
+002d2488	fn set_file_pointer(arg_1: u32, arg_2: i32, arg_3: Option<&mut i32>, arg_4: u32) -> u32	labels.tsv xapilib filehops.obj, SetFilePointer@16 and vt2 four stack words.
+002d2750	fn create_file(arg_1: &[u8], arg_2: u32, arg_3: u32, arg_4: Option<&SecurityAttributes>, arg_5: u32, arg_6: u32, arg_7: u32) -> u32	labels.tsv xapilib fileopcr.obj, CreateFileA@28. vt2 does not consume optional security or template.
+00332019	fn wide_char_to_multi_byte(arg_1: u32, arg_2: u32, arg_3: &[u16], arg_4: i32, arg_5: &mut [u8], arg_6: i32, arg_7: Option<&u8>, arg_8: Option<&mut i32>) -> i32	labels.tsv xapilib widechar.obj, WideCharToMultiByte@32 and vt2.
+003c1133	fn xsnprintf(arg_1: &mut [u8], arg_2: u32, arg_3: &[u8], ...) -> i32	labels.tsv XONLINE xrlutil.obj and sig-full.tsv cdecl, Ghidra 003c1133.
+003c1f83	fn cleanup_handler(ecx: &mut CXo, arg_1: &mut XrlAsync)	labels.tsv XONLINE, sig-full.tsv CXo thiscall and Ghidra 003c1f83.
+003f5cf0	fn set_render_state_simple(ecx: u32, edx: u32)	labels.tsv D3D state.obj, fastcall @8 and Ghidra hardware writes.
+003f7330	fn set_vertex_shader_constant_not_inline_fast(ecx: u32, edx: &[u32], arg_1: u32)	labels.tsv D3D vshader.obj, fastcall @12, Ghidra ECX index EDX data and count on stack.
+00400fa0	fn lazy_set_state()	labels.tsv D3D lazy.obj, sig-full.tsv void and Ghidra host:d3d.
+000b9dd0	fn object_get_origin(eax: i32, esi: &mut RealPoint3d) -> &RealPoint3d	OBJECT_WORLD_POSITION annotations.csv, Ghidra 000b9dd0 and sim_transforms.rs:211 installed native transform.
+000b8d30	fn get_markers(ebx: &mut [ObjectMarker], arg_1: i32, arg_2: u32, arg_3: i16) -> i16	SIM_MARKER_TRANSFORMS annotations.csv, sim_native.rs:510 installed native animation. Lift has three stack slots.
+00142a60	fn matrix4x3_multiply(ecx: &RealMatrix4x3, edx: &RealMatrix4x3, arg_1: &mut RealMatrix4x3)	OBJECT_TRANSFORM_COMPOSE annotations.csv and sim_native.rs:105 installed transform_compose. sig-full.tsv void. Lift confirms parameter locations.
+001697c0	fn collision_test_vector(arg_1: u32, arg_2: &RealPoint3d, arg_3: &RealVector3d, arg_4: i32, arg_5: i32, arg_6: &mut CollisionResult) -> bool	SIM_COLLISION_QUERY annotations.csv and Ghidra 001697c0, installed native collision in sim_native.rs:745.
+0013b390	fn evaluate(edi: &FunctionDefinition, arg_1: f32, arg_2: f32) -> f32	FUNCTION_EVALUATE annotations.csv, sim_objects.rs:286 and functions/parity.rs:64-107 EDI and two stack words, XMM0 result.
+001daea0	fn get_animation(edx: &ModelAnimationGraph, arg_1: u32) -> Option<&ModelAnimation>	ANIMATION_GRAPH_ELEMENT annotations.csv, Ghidra 001daea0, sim_native.rs:241 installed native animation.
