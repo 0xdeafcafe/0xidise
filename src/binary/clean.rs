@@ -1261,10 +1261,17 @@ fn run(
         // comes back as one more word beside its result. The x87 stack and
         // the stack pointer do not fit a word, and what only an unknown caller
         // might read says nothing about what to return.
+        //
+        // Only for a function whose result nothing declares: those were
+        // refused for the register, so a word costs nothing. A declared one
+        // keeps its declared result alone and was clean without the word,
+        // which is often an address (ECX left on an object, a root loaded
+        // from a global) that a plain word refuses ("uses the address in
+        // `word` as a number"). Giving those words too lost the function,
+        // the refused callees it bridged and the types only they declare:
+        // 651 clean functions fell to 127 (halo12 against halo13).
         let word = |name: &'static str| {
-            // Off unless OXIDISE_EXTRA_REGISTERS=yes: with it the whole game
-            // fell from 618 clean functions to 124 (halo10, 29 Dec).
-            extra_registers()
+            wide.is_none()
                 && binding.is_some()
                 && !matches!(name, "st0" | "st1" | "esp")
                 && batch.result_readers.contains_key(&(id, name))
@@ -1422,9 +1429,7 @@ fn run(
                 // except EDX as the high half of the result.
                 let beside = |name: &str| {
                     name.starts_with("out_")
-                        || extra_registers()
-                            && binding.is_some()
-                            && !(name == "edx" && doubles.contains(&id))
+                        || binding.is_some() && !(name == "edx" && doubles.contains(&id))
                 };
                 let own: Vec<_> = extra
                     .iter()
@@ -2138,10 +2143,4 @@ fn calls_read(f: &Function, seen: &mut dyn FnMut(u32, usize)) {
     for (id, index) in reads {
         seen(id, index);
     }
-}
-
-/// Whether a function returns the registers its callers read beside its result
-/// (OXIDISE_EXTRA_REGISTERS=yes). Off by default: see where it is used.
-fn extra_registers() -> bool {
-    std::env::var("OXIDISE_EXTRA_REGISTERS").is_ok_and(|v| v == "yes")
 }
