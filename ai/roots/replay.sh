@@ -21,14 +21,22 @@ for file in g_*.rs; do
     echo "#[path=\"$PWD/$file\"] mod ${file%.rs};" >> "$t/src/list.rs"
 done
 for id in "$@"; do
-    echo "pub fn sub_$id (" >> "$t/matches"
+    if grep -q '^mod cache_reference {' "cases/$id.rs"; then
+        printf '\n[dependencies.unicorn-engine]\nversion = "=2.1.5"\ndefault-features = false\nfeatures = ["arch_x86"]\n' >> "$t/Cargo.toml"
+        touch "$t/oracle-$id"
+    else
+        echo "pub fn sub_$id (" >> "$t/matches"
+    fi
     echo "include!(\"$PWD/cases/$id.rs\");" >> "$t/src/list.rs"
     echo "run(&only,\"$id\",0x$id,0,case_$id);" >> "$t/main"
 done
 echo '}' >> "$t/main"
 cat "$t/main" >> "$t/src/main.rs"
-rg -Ff "$t/matches" "$K/vt2/out/lifted-all.txt" > "$t/lifts"
+if test -s "$t/matches"; then
+    rg -Ff "$t/matches" "$K/vt2/out/lifted-all.txt" > "$t/lifts"
+fi
 for id in "$@"; do
+    test ! -f "$t/oracle-$id" || continue
     code="$t/lifted/src/lib.rs"
     if test -f "imports/$id.rs"; then
         echo "mod bridge$id {" >> "$code"
