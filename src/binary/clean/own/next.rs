@@ -416,6 +416,7 @@ fields! {
         open: Key => Uses,
         inputs: Key => String,
         answers: u32 => Answer,
+        extras: (u32, usize) => Answer,
         roots: u32 => BTreeMap<String, bool>,
         strides: Key => u32,
         links: u32 => BTreeMap<String, Link>,

@@ -306,6 +306,9 @@ pub(super) struct Known {
     open: BTreeMap<(u32, String), BTreeSet<(Vec<u32>, u32, bool)>>,
     pub inputs: BTreeMap<(u32, String), String>,
     pub answers: BTreeMap<u32, Answer>,
+    /// What each word a function returns beside its result is, by its place
+    /// among the results (from 1): an object it lends, or a number.
+    pub extras: BTreeMap<(u32, usize), Answer>,
     /// Functions whose result some caller reads beyond the low byte.
     wide: BTreeSet<u32>,
     /// The owners each function needs, and whether it changes them.
@@ -506,6 +509,8 @@ pub(super) struct Walk<'a> {
     /// It returns more than EAX.
     several: bool,
     answers: Vec<Seen>,
+    /// What each word beside the result was where it is returned.
+    extra_seen: BTreeMap<usize, Vec<Seen>>,
     /// Every handle that this function could follow, by its parameter.
     links: BTreeMap<String, Link>,
     /// Variables with an address from a tag, which has no null, and the field.
@@ -534,6 +539,7 @@ enum Given {
     Object(Pointer),
 }
 
+#[derive(PartialEq)]
 enum Seen {
     Number(u64),
     Bool,
@@ -653,6 +659,7 @@ impl<'a> Walk<'a> {
             leftover: false,
             several: false,
             answers: Vec::new(),
+            extra_seen: BTreeMap::new(),
             links: BTreeMap::new(),
             nullable: Vec::new(),
             loose: BTreeSet::new(),
@@ -745,6 +752,23 @@ impl<'a> Walk<'a> {
         let stmts = self.block(block, true);
         let answer = self.answer();
         self.next.answers.insert(self.id, answer);
+        for (n, seen) in std::mem::take(&mut self.extra_seen) {
+            let answer = match &seen[..] {
+                [Seen::Object(ty, root), rest @ ..]
+                    if rest
+                        .iter()
+                        .all(|s| *s == Seen::Object(ty.clone(), root.clone())) =>
+                {
+                    Answer::Object {
+                        ty: ty.clone(),
+                        root: root.clone(),
+                        nullable: false,
+                    }
+                }
+                _ => Answer::Word,
+            };
+            self.next.extras.insert((self.id, n), answer);
+        }
         self.never_null(block);
         self.apart();
         let mut block: Block = parse_quote!({ #(#stmts)* });
@@ -2816,7 +2840,9 @@ impl<'a> Walk<'a> {
         let Some(first) = parts.next() else {
             return parse_quote!(());
         };
-        let outs: Vec<_> = parts.map(|e| self.expr_at(e, "extra result")).collect();
+        let outs: Vec<_> = (parts.enumerate())
+            .map(|(n, e)| self.extra_result(n + 1, e))
+            .collect();
         let sum = self.linear(&first);
         let mut pointer = None;
         let void = self.tables.closed.is_void(self.id);
@@ -2903,6 +2929,29 @@ impl<'a> Walk<'a> {
             [one] => one.clone(),
             _ => parse_quote!((#(#all),*)),
         }
+    }
+
+    /// A word returned beside the result, `n` from 1. An address of an
+    /// object that a global lends is returned as that object, as a result is;
+    /// anything else as a number.
+    fn extra_result(&mut self, n: usize, e: Expr) -> Expr {
+        let sum = self.linear(&e);
+        let number = self.known.extras.get(&(self.id, n)) == Some(&Answer::Word);
+        if !number
+            && self.address(&sum)
+            && let Ok(p) = self.pointer(sum)
+            && let To::One(ty) | To::Methods(ty) = &p.to
+            && (p.root == LENT || self.tables.closed.lends(&p.root))
+        {
+            let ty = ty.clone();
+            let seen = Seen::Object(ty.clone(), LENT.into());
+            self.extra_seen.entry(n).or_default().push(seen);
+            let mutable = self.lead(ty.clone()) == To::Methods(ty);
+            self.touch(&p.root, mutable);
+            return p.borrow(mutable);
+        }
+        self.extra_seen.entry(n).or_default().push(Seen::Word);
+        self.expr_at(e, "extra result")
     }
 
     fn classify(&self, e: &Expr) -> Seen {
@@ -3079,6 +3128,23 @@ impl<'a> Walk<'a> {
                                 }
                                 Answer::Word => {}
                                 _ => self.fail("returns a pointer and more".into()),
+                            }
+                            // The words beside it that are objects it lends.
+                            for (n, p) in t.elems.iter().enumerate().skip(1) {
+                                let Pat::Ident(p) = p else { continue };
+                                let lent = self.known.extras.get(&(id, n)).cloned();
+                                let Some(Answer::Object { ty, .. }) = lent else {
+                                    continue;
+                                };
+                                let x = &p.ident;
+                                let pointer = Pointer {
+                                    to: self.lead(ty),
+                                    path: parse_quote!(#x),
+                                    reference: true,
+                                    root: LENT.into(),
+                                    held: None,
+                                };
+                                self.vars.entry(x.to_string()).or_default().pointer = Some(pointer);
                             }
                             out.push(match &parts[..] {
                                 [one] => parse_quote!(let #one = #call;),
@@ -4018,7 +4084,10 @@ pub(super) fn group(
             }
             syn::ReturnType::Default => 0,
         };
-        let outs = std::iter::repeat_n("u32".to_owned(), words);
+        let outs = (1..=words).map(|n| match known.extras.get(&(id, n)) {
+            Some(Answer::Object { ty, .. }) => format!("&{LENT} {ty}"),
+            _ => "u32".to_owned(),
+        });
         let results: Vec<_> = answer.into_iter().chain(outs).collect();
         typed.insert(
             id,
