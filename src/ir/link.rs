@@ -131,12 +131,60 @@ pub(crate) struct ResultBodies(BTreeMap<u32, CachedBody>);
 struct CachedBody {
     layout: Option<StackLayout>,
     analysis: validate::BodyAnalysis,
+    /// The body with its zeroing idioms cleared, if it has any.
+    cleared: Option<Block>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResultBody<'a> {
     function: &'a Function,
     analysis: &'a validate::BodyAnalysis,
+    /// What result demand counts: the body without its zeroing idioms.
+    counted: &'a Block,
+}
+
+/// `x ^ x` and `x - x` are zero whatever `x` holds, and simplify folds them
+/// to zero, so a register cleared this way is written, not read. Counting
+/// them as reads made a caller that clears a callee's scratch registers
+/// (`xor ecx, ecx` after the call) demand all of them back. Each idiom
+/// keeps its slot, so the plan of the original body counts this one.
+fn cleared(body: &Block) -> Option<Block> {
+    fn idiom(op: &Op) -> bool {
+        matches!(op, Op::Binary(Binary::Xor | Binary::Sub, x @ Value::Slot(_), y) if x == y)
+    }
+    fn any(b: &Block) -> bool {
+        b.ops.iter().any(idiom)
+            || match &b.exit {
+                Exit::Join { yes, no, next, .. } => any(yes) || any(no) || any(next),
+                Exit::Branch { yes, no, .. } => any(yes) || any(no),
+                Exit::Loop { body: next, .. }
+                | Exit::Call { next, .. }
+                | Exit::CallMany { next, .. } => any(next),
+                _ => false,
+            }
+    }
+    if !any(body) {
+        return None;
+    }
+    let mut body = body.clone();
+    let mut work = vec![&mut body];
+    while let Some(b) = work.pop() {
+        for op in &mut b.ops {
+            if idiom(op) {
+                let zero = Value::Literal(Type::U32, 0);
+                *op = Op::Binary(Binary::Xor, zero, zero);
+            }
+        }
+        match &mut b.exit {
+            Exit::Join { yes, no, next, .. } => work.extend([&mut **yes, &mut **no, &mut **next]),
+            Exit::Branch { yes, no, .. } => work.extend([&mut **yes, &mut **no]),
+            Exit::Loop { body: next, .. }
+            | Exit::Call { next, .. }
+            | Exit::CallMany { next, .. } => work.push(next),
+            _ => {}
+        }
+    }
+    Some(body)
 }
 
 impl ResultBodies {
@@ -154,6 +202,7 @@ impl ResultBodies {
         let analyse = || CachedBody {
             layout,
             analysis: validate::BodyAnalysis::new(f, layout),
+            cleared: cleared(&f.body),
         };
         let cached = self.0.entry(id).or_insert_with(&analyse);
         if cached.layout != layout {
@@ -162,6 +211,7 @@ impl ResultBodies {
         ResultBody {
             function: f,
             analysis: &cached.analysis,
+            counted: cached.cleared.as_ref().unwrap_or(&f.body),
         }
     }
 
@@ -946,11 +996,12 @@ impl Linker {
         let mut signature = Signature::of(id, f, &plan, recursive)?;
         let mut demands = Vec::new();
         let mut demand = |target, index| demands.push((target, index));
+        let counted = body.counted;
         if settled_demands {
-            count(&f.body, &mut plan, outputs, &mut |_, _| {});
-            Self::result_demands(&f.body, &mut plan, &mut demand);
+            count(counted, &mut plan, outputs, &mut |_, _| {});
+            Self::result_demands(counted, &mut plan, &mut demand);
         } else {
-            count(&f.body, &mut plan, outputs, &mut |b, p| {
+            count(counted, &mut plan, outputs, &mut |b, p| {
                 Self::result_demand(b, p, &mut demand)
             });
         }
@@ -1242,6 +1293,77 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(seen.as_slice(), wanted);
+        }
+    }
+
+    #[test]
+    fn a_result_cleared_by_the_caller_is_not_read() {
+        // The callee returns three words; the caller returns them all after
+        // clearing the second with `x ^ x` and the third with `x - x`.
+        let leaf = Function {
+            inputs: vec![("word".into(), Type::U32)],
+            body: Block {
+                ops: vec![],
+                exit: Exit::ReturnMany {
+                    values: vec![Slot(0), 2u32.into(), 3u32.into()],
+                    pointer: None,
+                },
+            },
+        };
+        let make = |clear: Binary| Function {
+            inputs: vec![("word".into(), Type::U32)],
+            body: Block {
+                ops: vec![],
+                exit: Exit::CallMany {
+                    target: 2u32.into(),
+                    arguments: vec![Slot(0)],
+                    results: vec![Type::U32; 3],
+                    next: Box::new(Block {
+                        ops: vec![
+                            Op::Binary(Binary::Xor, Slot(2), Slot(2)),
+                            Op::Binary(clear, Slot(3), Slot(3)),
+                        ],
+                        exit: Exit::ReturnMany {
+                            values: vec![Slot(1), Slot(4), Slot(5)],
+                            pointer: None,
+                        },
+                    }),
+                },
+            },
+        };
+        for (clear, wanted) in [
+            (Binary::Sub, &[(2, 0)][..]),
+            (Binary::Add, &[(2, 0), (2, 2)][..]),
+        ] {
+            let caller = make(clear);
+            for settled in [false, true] {
+                let mut bodies = ResultBodies::default();
+                let mut links = Linker::default();
+                links
+                    .track_results(
+                        2,
+                        bodies.prepare(2, &leaf, None),
+                        &[true; 3],
+                        settled,
+                        |_| true,
+                        |_, _| {},
+                    )
+                    .unwrap();
+                let mut seen = Vec::new();
+                links
+                    .track_results(
+                        1,
+                        bodies.prepare(1, &caller, None),
+                        &[true; 3],
+                        settled,
+                        |_| true,
+                        |callee, index| seen.push((callee, index)),
+                    )
+                    .unwrap();
+                assert_eq!(seen.as_slice(), wanted, "{clear:?} settled={settled}");
+                // Kept unchanged for everything that is not result demand.
+                assert_eq!(caller.body, make(clear).body);
+            }
         }
     }
 
