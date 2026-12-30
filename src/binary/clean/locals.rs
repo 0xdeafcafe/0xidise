@@ -7,6 +7,11 @@
 //! it. An indexed access can do the same if its byte range is known. The replay
 //! starts these regions at zero and compares borrowed locals at frame exit.
 //!
+//! Slots that the frame pass left in memory, because some callee was not
+//! known then, get addresses the same way when no call reaches them now. A
+//! function called through its declared signature gets only the declared
+//! inputs, so the stack pointer handed to it is no use of the frame.
+//!
 //! Two calls of one function are never active at once, because a function
 //! that leads back to itself goes through the host and is refused. So one
 //! address for each local is enough.
@@ -30,6 +35,25 @@ const END: u32 = 0xf000_0000;
 const LONGEST: u32 = 0x1000;
 /// Position of ESP among the inputs.
 const POINTER: usize = 4;
+
+thread_local! {
+    static WHY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Note why [settle] gives up; the first reason of a walk stands.
+fn why(reason: impl FnOnce() -> String) {
+    WHY.with(|w| {
+        let mut w = w.borrow_mut();
+        if w.is_none() {
+            *w = Some(reason());
+        }
+    });
+}
+
+/// Why the last [settle] gave up, if it did and said.
+pub(super) fn why_not() -> Option<String> {
+    WHY.with(|w| w.borrow_mut().take())
+}
 
 /// A run of bytes in the frame that has an address of its own now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +214,52 @@ impl Callee {
             declared: declared.collect(),
             used: uses.into_iter().map(|n| n != 0).collect(),
         })
+    }
+}
+
+impl Callee {
+    /// What a caller has to know about a function that is called through its
+    /// declared signature. The call hands over the declared inputs, `names`,
+    /// and no other, so nothing of the caller's frame reaches the function
+    /// but through one of those, and only as far as its lifted body `f`
+    /// reaches. Without one of them among the inputs, an argument would stay
+    /// in the caller's frame, so there is none.
+    // For the bridge, which calls refused functions through their signature.
+    #[allow(dead_code)]
+    pub fn declared(
+        id: u32,
+        f: &Function,
+        names: &[String],
+        done: &BTreeMap<u32, Self>,
+        extents: &Extents,
+    ) -> Option<Self> {
+        let has = |name: &String| f.inputs.iter().any(|(n, _)| n == name);
+        if !names.iter().all(has) {
+            return None;
+        }
+        // A body that does not validate on its own reaches anywhere.
+        let mut callee = Self::new(id, f, done, extents).unwrap_or_else(|| {
+            let count = f.inputs.len();
+            let anywhere = Reach {
+                range: None,
+                moves: true,
+                width: 0,
+            };
+            let declared = f.inputs.iter();
+            let declared = declared.map(|(name, _)| extents.get(&(id, name.clone())).copied());
+            Self {
+                names: f.inputs.iter().map(|(name, _)| name.clone()).collect(),
+                types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
+                reach: vec![anywhere; count],
+                initialization: Initialization::default(),
+                declared: declared.collect(),
+                used: vec![true; count],
+            }
+        });
+        for (used, name) in callee.used.iter_mut().zip(&callee.names) {
+            *used &= names.contains(name);
+        }
+        Some(callee)
     }
 }
 
@@ -371,7 +441,11 @@ impl<'a> Walk<'a> {
 
     /// A value that must have nothing to do with the frame.
     fn plain(&self, v: Value) -> Option<()> {
-        (self.get(v) == Other).then_some(())
+        let plain = self.get(v) == Other;
+        if !plain {
+            why(|| "an address goes where it cannot be followed".into());
+        }
+        plain.then_some(())
     }
 
     /// A use that only leads to other addresses, or nowhere.
@@ -396,7 +470,10 @@ impl<'a> Walk<'a> {
         let width = ty.bits().div_ceil(8);
         match self.get(*v) {
             Other => *v = self.dead(*v),
-            Lost => return None,
+            Lost => {
+                why(|| "reads or writes through a computed address".into());
+                return None;
+            }
             At(part, at) => {
                 let end = at.checked_add(width as i32)?;
                 self.spans.push((part, at, end, width));
@@ -411,7 +488,10 @@ impl<'a> Walk<'a> {
                 index,
                 origin,
             } => {
-                let by = self.bounds.upper(index, &self.types)?;
+                let Some(by) = self.bounds.upper(index, &self.types) else {
+                    why(|| "indexes a local without a bound".into());
+                    return None;
+                };
                 let Value::Slot(slot) = index else {
                     return None;
                 };
@@ -479,6 +559,9 @@ impl<'a> Walk<'a> {
                 self.place(address, ty, false)?;
             }
             Op::Store { address, value } => {
+                if self.get(*value) != Other {
+                    why(|| "stores an address".into());
+                }
                 self.plain(*value)?;
                 let ty = self.ty(*value);
                 self.place(address, ty, true)?;
@@ -532,6 +615,7 @@ impl<'a> Walk<'a> {
             }
             op => {
                 if self.result(*op) != Other {
+                    why(|| "an address goes into another operation".into());
                     return None;
                 }
             }
@@ -573,7 +657,13 @@ impl<'a> Walk<'a> {
             }
             return Some(());
         }
-        let (id, callee) = direct(self.callees, target, arguments.len())?;
+        let Some((id, callee)) = direct(self.callees, target, arguments.len()) else {
+            why(|| match target {
+                Value::Literal(_, id) => format!("calls {:08x}, which has no summary", id as u32),
+                Value::Slot(_) => "calls through a pointer".into(),
+            });
+            return None;
+        };
         // Nothing below the stack pointer is this function's.
         let low = match self.get(arguments[POINTER]) {
             At(0, low) => low,
@@ -583,9 +673,18 @@ impl<'a> Walk<'a> {
             match self.get(*v) {
                 At(part, at) if callee.used[i] => {
                     let reach = callee.reach[i];
-                    let (start, end) = reach.range?;
+                    let Some((start, end)) = reach.range else {
+                        why(|| {
+                            format!(
+                                "{id:08x} reaches anywhere from input {i} moves {} declared {:?}",
+                                reach.moves, callee.declared[i]
+                            )
+                        });
+                        return None;
+                    };
                     // One that is only compared stays a number for others.
                     if start < 0 || end <= 0 || part == 0 && at < low {
+                        why(|| format!("{id:08x} reaches {start}..{end} from input {i}"));
                         return None;
                     }
                     let declared = callee.declared[i].unwrap_or(0);
@@ -611,7 +710,10 @@ impl<'a> Walk<'a> {
                         *v = self.moved(part, at)?;
                     }
                 }
-                Lost | Indexed { .. } if callee.used[i] => return None,
+                Lost | Indexed { .. } if callee.used[i] => {
+                    why(|| format!("passes a computed address to {id:08x}"));
+                    return None;
+                }
                 _ => *v = self.dead(*v),
             }
         }
@@ -662,6 +764,7 @@ impl<'a> Walk<'a> {
                 let mut entry = Vec::new();
                 for (n, v) in initial.iter_mut().enumerate() {
                     if matches!(self.get(*v), Indexed { .. }) {
+                        why(|| "an indexed address goes round a loop".into());
                         return None;
                     }
                     let known = match self.broken.contains(&(id, n)) {
@@ -684,6 +787,7 @@ impl<'a> Walk<'a> {
                 let (id, entry) = self.around.last().cloned()?;
                 for (n, v) in values.iter_mut().enumerate() {
                     if matches!(self.get(*v), Indexed { .. }) {
+                        why(|| "an indexed address goes round a loop".into());
                         return None;
                     }
                     if entry[n] != Lost && entry[n] != self.get(*v) {
@@ -698,6 +802,7 @@ impl<'a> Walk<'a> {
                 let mut yields = Yields::new();
                 for v in values {
                     if matches!(self.get(*v), Indexed { .. }) {
+                        why(|| "an indexed address leaves an arm".into());
                         return None;
                     }
                     yields.push((self.get(*v), self.ty(*v)));
@@ -828,21 +933,25 @@ pub(super) fn settle(
     callees: &BTreeMap<u32, Callee>,
     next: &mut u32,
 ) -> Option<Settled> {
+    why_not();
     if *ir::checked_inputs(f, None).ok()?.get(POINTER)? == 0 {
         return None;
     }
     let mut broken = BTreeSet::new();
     let found = loop {
         let mut walk = Walk::new(f, callees, broken);
-        walk.block(&mut f.body.clone())?;
+        if walk.block(&mut f.body.clone()).is_none() {
+            why(|| "the walk fails".into());
+            return None;
+        }
         if !walk.again {
             break walk;
         }
         broken = walk.broken;
     };
-    if found.passed.is_empty() && found.indexed_uses.is_empty() {
-        return None;
-    }
+    // Slots that the frame pass left in memory, though no call reaches them,
+    // get addresses as well, and a stack pointer that only goes where it is
+    // not used is dropped.
     let spans = found
         .spans
         .into_iter()
@@ -861,6 +970,7 @@ pub(super) fn settle(
         };
         let bytes = r.end.checked_sub(r.start)? as u32;
         if !apart || bytes > LONGEST {
+            why(|| format!("a local of {bytes:#x} bytes, apart {apart}"));
             return None;
         }
         loop {
@@ -883,6 +993,7 @@ pub(super) fn settle(
         // Two references to one object cannot both change it.
         let mut calls = BTreeSet::new();
         if !passed.iter().all(|p| calls.insert(p.call)) {
+            why(|| "passes one local twice to a call".into());
             return None;
         }
         let uses = passed.iter().map(|p| Use {
@@ -924,9 +1035,13 @@ pub(super) fn settle(
         walk.indexed_regions.insert(origin, i);
     }
     walk.regions = regions;
-    walk.block(&mut out.body)?;
+    if walk.block(&mut out.body).is_none() {
+        why(|| "the rewrite fails".into());
+        return None;
+    }
     // Nothing is left of the frame.
     if ir::checked_inputs(&out, None).ok()?[POINTER] != 0 {
+        why(|| "the stack pointer is left".into());
         return None;
     }
     *next = taken;
@@ -1457,6 +1572,71 @@ mod tests {
         };
         assert!(settled(fill(), &turn(0)).is_some());
         assert!(settled(fill(), &turn(8)).is_none());
+    }
+
+    #[test]
+    fn slots_left_in_memory_get_addresses_without_a_call() {
+        let ops = vec![
+            below(8),
+            Op::Store {
+                address: Value::Slot(8),
+                value: EAX,
+            },
+            load(Value::Slot(8)),
+        ];
+        let f = function(0, ops, Exit::Return(Value::Slot(9)));
+        let (out, locals) = settle(&f, &BTreeMap::new(), &mut 0).unwrap();
+        assert_eq!((locals.len(), locals[0].bytes), (1, 4));
+        assert!(locals[0].uses.is_empty());
+        assert_eq!(out.body.ops[2], load(LOCALS.into()));
+        // A frame address that goes nowhere still keeps the frame.
+        let f = function(0, vec![below(8)], Exit::Return(Value::Slot(8)));
+        assert!(settle(&f, &BTreeMap::new(), &mut 0).is_none());
+    }
+
+    #[test]
+    fn a_call_through_the_declared_signature_shares_no_frame() {
+        // It reads EAX and the first stack argument, as declared, and its
+        // lifted body also its stack pointer, which the declared call drops.
+        let declared = || {
+            let ops = vec![Op::Binary(Binary::Or, EAX, Value::Slot(8)), load(ESP)];
+            function(1, ops, Exit::Return(Value::Slot(9)))
+        };
+        let names = |more: &str| vec![INPUTS[0].to_owned(), more.to_owned()];
+        // The caller keeps a word in its frame and hands over its stack pointer.
+        let next = Block {
+            ops: vec![load(Value::Slot(8))],
+            exit: Exit::Return(Value::Slot(10)),
+        };
+        let ops = vec![
+            below(8),
+            Op::Store {
+                address: Value::Slot(8),
+                value: EAX,
+            },
+        ];
+        let mut f = function(0, ops, call(1, &[(4, ESP)], next));
+        let Exit::Call { arguments, .. } = &mut f.body.exit else {
+            unreachable!()
+        };
+        arguments.push(7u32.into());
+        let none = BTreeMap::new();
+        let callee = Callee::declared(1, &declared(), &names("arg_1"), &none, &Extents::new());
+        let (out, locals) = settle(&f, &[(1, callee.unwrap())].into(), &mut 0).unwrap();
+        assert_eq!(locals.len(), 1);
+        let Exit::Call { arguments, .. } = &out.body.exit else {
+            panic!("{out:?}");
+        };
+        assert_eq!(arguments[POINTER], Value::from(0u32));
+        // So does one whose body does not validate on its own.
+        let mut broken = declared();
+        broken.body.exit = Exit::Return(Value::Slot(99));
+        assert!(Callee::new(1, &broken, &none, &Extents::new()).is_none());
+        let callee = Callee::declared(1, &broken, &names("arg_1"), &none, &Extents::new());
+        assert!(settle(&f, &[(1, callee.unwrap())].into(), &mut 0).is_some());
+        // A declared argument that is no input would stay in the frame.
+        let callee = Callee::declared(1, &declared(), &names("arg_2"), &none, &Extents::new());
+        assert!(callee.is_none());
     }
 
     #[test]
