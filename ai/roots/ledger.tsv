@@ -1,0 +1,2 @@
+address	name	owner	file	status	replay	cases	first_pass	evidence
+00209d50	evaluate_arguments	ScriptThread	g_script.rs	written	equal	20000/20000	20000/20000	vt2 lift + Ghidra 00209d50, HS_EVALUATE_ARGUMENTS in annotations.csv, tables42 HsStackFrame.cursor. Calls recorded at 002099f0.
