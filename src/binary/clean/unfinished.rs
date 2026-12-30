@@ -463,9 +463,30 @@ pub(super) fn decorated<'a>(
 
 /// The C prototype that a decorated name stands for, if it is one.
 fn prototype(name: &str, f: &Function) -> Option<String> {
-    let (convention, plain, words) = super::lifting::word_abi(name)?;
-    let words = match words {
-        Some(words) => words,
+    let (convention, plain, bytes) = if let Some(rest) = name.strip_prefix('@') {
+        let (plain, bytes) = rest.rsplit_once('@')?;
+        ("__fastcall", plain, Some(bytes.parse::<u32>().ok()?))
+    } else if let Some(rest) = name.strip_prefix('_') {
+        match rest.rsplit_once('@') {
+            Some((plain, bytes)) => ("__stdcall", plain, Some(bytes.parse::<u32>().ok()?)),
+            None => ("__cdecl", rest, None),
+        }
+    } else {
+        return None;
+    };
+    // `__CIacos` and its kind take and leave their value on the x87 stack.
+    let identifier = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if !identifier(plain) || plain.starts_with("_CI") {
+        return None;
+    }
+    let words = match bytes {
+        Some(bytes) if bytes % 4 == 0 => bytes / 4,
+        Some(_) => return None,
         None => (f.inputs.iter())
             .filter_map(|(input, _)| input.strip_prefix("arg_")?.parse::<u32>().ok())
             .max()
