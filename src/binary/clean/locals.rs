@@ -189,6 +189,22 @@ pub(super) struct Callee {
 }
 
 impl Callee {
+    /// A fixed-size Rust borrow cannot outlive this call. Preserve the
+    /// body's initialization evidence: mutability alone proves no write.
+    pub fn typed_borrows(&mut self, sizes: &BTreeMap<String, u32>) {
+        for (i, name) in self.names.iter().enumerate() {
+            let Some(&size) = sizes.get(name) else { continue };
+            let Ok(end) = i32::try_from(size) else { continue };
+            let reach = &mut self.reach[i];
+            if end > 0 && reach.range.is_none_or(|(a, b)| a >= 0 && b <= end) {
+                reach.range = Some((0, end));
+                reach.moves = false;
+                reach.width = reach.width.max(1);
+                self.declared[i] = Some(size);
+            }
+        }
+    }
+
     pub fn new(
         id: u32,
         f: &Function,

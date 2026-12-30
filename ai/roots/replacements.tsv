@@ -1,0 +1,2 @@
+entry	signature	evidence
+00379c90	fn raise(ecx: &mut DirectSoundCIrql)	labels.tsv DSOUND and sig-full.tsv thiscall void. Ghidra, lift and tables42 DirectSoundCIrql show ECX owns 8 bytes. FS is platform state.

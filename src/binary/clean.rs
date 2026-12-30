@@ -13,6 +13,7 @@ mod fixed; // before-save module
 mod flags;
 mod floats;
 mod forward;
+mod finished;
 mod flow;
 mod group;
 mod handles;
@@ -1291,17 +1292,29 @@ fn run(
         (Some(t), true) => forward::find(&Image::parse(bytes)?, t),
         _ => BTreeMap::new(),
     };
-    let mut verified = BTreeMap::new();
+    let mut verified = if binding.is_some() && survey.is_none() {
+        finished::read()?
+    } else {
+        BTreeMap::new()
+    };
     let mut generated = String::new();
     for (&id, rule) in &forwarding {
         if batch.functions.contains_key(&id) {
-            verified.insert(id, rule.inputs());
+            verified.entry(id).or_insert_with(|| finished::Boundary::forwarding(rule));
             generated.push_str(&rule.source(id));
         }
     }
     if !generated.is_empty() {
         export.extra.push(("variadic.rs".into(), generated));
     }
+    let mut report = String::from("entry\tkind\tsignature\tinputs\n");
+    for (&id, spec) in &verified {
+        report.push_str(&format!("{id:08x}\t{}\t{}\t{}\n", spec.kind, spec.signature, spec.names.join(",")));
+    }
+    if !verified.is_empty() {
+        export.extra.push(("finished.tsv".into(), report));
+    }
+    verified.retain(|id, _| batch.functions.contains_key(id));
     // The code says which input each typed parameter is.
     let corrected;
     let binding = match binding {
@@ -1319,11 +1332,13 @@ fn run(
             );
             export.extra.push(("params-derived.tsv".into(), derived.report));
             derived.inputs.retain(|(id, _), _| !verified.contains_key(id));
-            for (&id, rule) in &forwarding {
-                if !verified.contains_key(&id) { continue }
-                let slice = format!("[{}]", rule.element());
-                derived.inputs.insert((id, "esi".into()), slice.clone());
-                derived.inputs.insert((id, "arg_1".into()), slice);
+            for (&id, spec) in &mut verified {
+                for (name, ty) in &spec.pointers {
+                    derived.inputs.insert((id, name.clone()), ty.clone());
+                    if let Some(size) = b.owners.types.get(ty).and_then(|o| o.size) {
+                        spec.sizes.insert(name.clone(), size);
+                    }
+                }
             }
             export.inputs = Some(derived.inputs.clone());
             corrected = Binding {
@@ -1379,15 +1394,16 @@ fn run(
         ),
         _ => Bridge::default(),
     };
-    for &id in verified.keys() {
-        bridge.answers.insert(id, own::Answer::Word);
-        bridge.changed.insert((id, "esi".into()));
+    for (&id, spec) in &verified {
+        bridge.answers.insert(id, spec.answer.clone());
+        bridge.changed.retain(|(entry, _)| *entry != id);
+        bridge.changed.extend(spec.changed.iter().map(|name| (id, name.clone())));
     }
     // Registers each caller keeps across a call: no read of the callee.
     let preserved = match binding {
         Some(_) => preserved::Preserved::new(&batch.functions, &batch.extra_registers, |id| {
             (signatures.as_ref()).is_some_and(|t| t.contracts.contains_key(&id))
-                || bridge.decorated.contains_key(&id)
+                || bridge.decorated.contains_key(&id) || verified.contains_key(&id)
         }),
         None => preserved::Preserved::default(),
     };
@@ -1563,11 +1579,13 @@ fn run(
     let mut taken = 0;
     // Install typed boundaries before the walk, including cycles. Keep the
     // real body for frame reach and register provenance, never the linkage IR.
-    for (&id, inputs) in &verified {
+    for (&id, spec) in &verified {
+        let inputs = &spec.names;
         let body = &batch.functions[&id];
         let flags = bridge_flags(id);
         let f = by_inputs(body, &inputs.iter().cloned().collect(), &flags);
-        if let Some(callee) = locals::Callee::declared(id, body, inputs, &callees, &batch.extents) {
+        if let Some(mut callee) = locals::Callee::declared(id, body, inputs, &callees, &batch.extents) {
+            callee.typed_borrows(&spec.sizes);
             callees.insert(id, callee);
         }
         reads.insert(id, machine::inputs(&f, &reads));
@@ -1971,6 +1989,12 @@ fn run(
             .map(|(id, result)| (id, result.rust()))
             .collect();
         results.extend(singles.keys().map(|&id| (id, Scalar::Float.rust())));
+        for (&id, spec) in &verified {
+            results.remove(&id);
+            if let Some(ty) = &spec.result {
+                results.insert(id, ty.clone());
+            }
+        }
         let edx_eax = batch
             .extra_registers
             .iter()
