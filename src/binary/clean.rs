@@ -32,6 +32,7 @@ pub mod pass;
 mod plain; // before-save module
 mod polish;
 mod prepare;
+mod preserved;
 mod read;
 mod runs;
 mod singles; // before-save module
@@ -169,6 +170,17 @@ pub struct Export {
 pub fn callees_by_signature() -> bool {
     std::env::var("OXIDISE_CALLEES_BY_SIGNATURE").is_ok_and(|v| v == "yes")
 }
+
+/// Whether a function called through its signature gives back the registers
+/// its callers read beside its declared result. On unless
+/// `OXIDISE_BRIDGE_WORDS=no`, to measure against the declared result alone.
+fn bridge_words() -> bool {
+    std::env::var("OXIDISE_BRIDGE_WORDS").map_or(true, |v| v != "no")
+}
+
+/// The registers that the stand-in of a function called through its signature
+/// may give back as words beside its result.
+const STAND_IN_WORDS: [&str; 6] = ["ecx", "edx", "ebx", "ebp", "esi", "edi"];
 
 /// The functions with a declared signature that clean callers may call
 /// through it.
@@ -1262,6 +1274,20 @@ fn run(
         ),
         _ => Bridge::default(),
     };
+    // Registers each caller keeps across a call: no read of the callee.
+    let preserved = match binding {
+        Some(_) => preserved::Preserved::new(&batch.functions, &batch.extra_registers, |id| {
+            (signatures.as_ref()).is_some_and(|t| t.contracts.contains_key(&id))
+                || bridge.decorated.contains_key(&id)
+        }),
+        None => preserved::Preserved::default(),
+    };
+    if binding.is_some() {
+        eprintln!(
+            "registers kept across calls: {} proven by the callee, {} by its convention",
+            preserved.proven, preserved.convention
+        );
+    }
     let flags = |id| {
         let extra = extra_of(id);
         let wide = helpers
@@ -1320,12 +1346,14 @@ fn run(
                 && !matches!(name, "st0" | "st1" | "esp")
                 && readers.is_some_and(|callers| !callers.iter().any(bridged))
         };
+        // A register every caller keeps is no result.
+        let own = |name: &'static str| preserved.contains(id, name);
         let fits = |name: &'static str| {
-            name.starts_with("out_") || double && name == "edx" || word(name)
+            !own(name) && (name.starts_with("out_") || double && name == "edx" || word(name))
         };
         let mut unsupported = BTreeMap::<_, Vec<_>>::new();
         if wide.is_none() {
-            for &name in extra.iter().filter(|name| !fits(name)) {
+            for &name in extra.iter().filter(|&&name| !fits(name) && !own(name)) {
                 unsupported.entry(reader(name)).or_default().push(name);
             }
         }
@@ -1379,6 +1407,7 @@ fn run(
     let mut taken = 0;
     for id in order {
         let mut f = batch.functions[&id].clone();
+        preserved.apply(&mut f);
         let mut held = Vec::new();
         let extra = extra_of(id);
         let known = helpers.remove(&id).filter(|_| extra.contains(&"edx"));
@@ -1535,13 +1564,24 @@ fn run(
                     && !shared.contains(&id)
                     && !blocks.contains(&id)
                 {
-                    // A function called through its signature gives back only
-                    // its declared result, as before the extra registers: its
-                    // callers that read another register stay refused, but
-                    // the bridge keeps every function it had (606 -> 124 when
-                    // stand-ins kept the extra words, halo10).
+                    // A function called through its signature gives back its
+                    // declared result and, as tuple words beside it, each
+                    // integer register that a caller here reads: its
+                    // placeholder runs the lifted code through the hook,
+                    // which returns those words too. Registers the callers
+                    // keep across the call are none of them. Only the
+                    // declared result came back before (registers lane, 30
+                    // December), and readers of another register were refused.
+                    // Earlier stand-ins with every kept word lost 606 -> 124
+                    // (halo10), when the words were those of declared clean
+                    // functions that callers read as addresses.
                     let flags: Vec<bool> = std::iter::once(true)
-                        .chain(extra.iter().map(|_| false))
+                        .chain(extra.iter().map(|&name| {
+                            bridge_words()
+                                && STAND_IN_WORDS.contains(&name)
+                                && !preserved.contains(id, name)
+                                && batch.result_readers.contains_key(&(id, name))
+                        }))
                         .collect();
                     let f = by_signature(&batch.functions[&id], contract_of(id), &flags);
                     keep.insert(id, flags);

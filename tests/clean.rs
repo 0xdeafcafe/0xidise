@@ -1516,6 +1516,66 @@ fn a_declared_word_keeps_the_callee_and_refuses_a_reader_of_ecx() {
     assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
 }
 
+/// A register that the callee saves and restores is the caller's own after
+/// the call, whatever the callee says about itself: no word comes back for it.
+#[test]
+fn a_register_the_callee_saves_and_restores_stays_the_callers() {
+    let callee: &[u8] = &[
+        0x56, // push esi
+        0x31, 0xf6, // xor esi,esi
+        0x8d, 0x42, 1, // lea eax,[edx+1]
+        0x5e, // pop esi
+        0xc3,
+    ];
+    let read: &[u8] = &[0x01, 0xf0]; // add eax,esi
+    let caller = [CALL_SCRATCH, read, CLEAR_SCRATCH, &[0xc3]].concat();
+    let image = image(&[(0, &caller), (0x20, callee)]);
+    let declared = [("door-returns.tsv", "00001000\teax\tt\n")];
+    let export = bound("saved-esi", &image, &[0x1000, 0x1020], &declared);
+    let callee = export.functions.iter().find(|f| f.entry == 0x1020);
+    let Some(callee) = callee else {
+        panic!("{:?}", export.refused);
+    };
+    assert!(callee.signature.ends_with("-> u32"), "{}", callee.signature);
+    assert!(
+        export.functions.iter().any(|f| f.entry == 0x1000),
+        "{:?}",
+        export.refused
+    );
+    all_equal(&export, "saved-esi");
+}
+
+/// With a declared calling convention, EBX, EBP, ESI and EDI are the caller's
+/// after the call even where the lifted code cannot show it. ECX is not.
+#[test]
+fn a_declared_convention_keeps_esi_but_not_ecx_for_the_caller() {
+    let callee: &[u8] = &[
+        0x83, 0xc6, 1, // add esi,1
+        0x83, 0xc1, 1, // add ecx,1
+        0xb8, 7, 0, 0, 0, // mov eax,7
+        0xc3,
+    ];
+    for (name, read, kept) in [
+        ("esi", &[0x01, 0xf0][..], true), // add eax,esi
+        ("ecx", &[0x01, 0xc8][..], false), // add eax,ecx
+    ] {
+        let caller = [CALL_SCRATCH, read, CLEAR_SCRATCH, &[0xc3]].concat();
+        let image = image(&[(0, &caller), (0x20, callee)]);
+        let head = "entry\tmodule\tmangled\tsignature";
+        let row = "00001020\tscratch\t?seven@@YGHXZ\tint __stdcall seven(void)";
+        let table = Table::from_tsv(&format!("{head}\n{row}\n")).unwrap();
+        let binding = Binding::default();
+        let entries = [0x1000, 0x1020].into();
+        let export = clean(&image, &entries, &profile(), Some(table), &BTreeMap::new(), Some(&binding))
+            .unwrap();
+        let lost = "reads another register from 00001020";
+        let why = export.refused.get(&0x1000).map(String::as_str);
+        assert_eq!(why == Some(lost), !kept, "{name}: {:?}", export.refused);
+        let callee = export.refused.get(&0x1020).map(String::as_str).unwrap_or("");
+        assert!(!callee.contains("also returns esi"), "{name}: {callee}");
+    }
+}
+
 #[test]
 fn a_function_in_a_pointer_slot_keeps_its_single_word_interface() {
     let code = &[
