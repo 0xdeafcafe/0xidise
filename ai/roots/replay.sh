@@ -27,7 +27,20 @@ for id in "$@"; do
 done
 echo '}' >> "$t/main"
 cat "$t/main" >> "$t/src/main.rs"
-rg -Ff "$t/matches" "$K/vt2/out/lifted-all.txt" >> "$t/lifted/src/lib.rs"
+rg -Ff "$t/matches" "$K/vt2/out/lifted-all.txt" > "$t/lifts"
+for id in "$@"; do
+    code="$t/lifted/src/lib.rs"
+    if test -f "imports/$id.rs"; then
+        echo "mod bridge$id {" >> "$code"
+        cat "imports/$id.rs" >> "$code"
+    fi
+    if ! grep "^pub fn sub_$id " "$t/lifts" >> "$code"; then
+        grep "^pub fn sub_$id " "$K/89b057d8/whole19/out/lifted-all.txt" >> "$code"
+    fi
+    if test -f "imports/$id.rs"; then
+        echo "} pub use bridge$id::sub_$id;" >> "$code"
+    fi
+done
 cd "$t"
 RUSTC_WRAPPER= cargo build --offline --release -j1
 export logdir="$RUSH_KEEP/replay"

@@ -1,2 +1,10 @@
 address	name	owner	file	status	replay	cases	first_pass	evidence
 00209d50	evaluate_arguments	ScriptThread	g_script.rs	written	equal	20000/20000	20000/20000	vt2 lift + Ghidra 00209d50, HS_EVALUATE_ARGUMENTS in annotations.csv, tables42 HsStackFrame.cursor. Calls recorded at 002099f0.
+00030bf0	normalize	RealVector3d	g_math.rs	written	equal	20000/20000	20000/20000	labels.tsv/sig-full.tsv normalize3d(real_vector3d*), tables42 params eax=RealVector3d, vt2 lift + Ghidra 00030bf0. 1.0 read from 0x45dbc0.
+000259d0	real_range	RandomStream	g_math.rs	written	equal	20000/20000	20000/20000	labels.tsv _real_random_range, tables42 params ecx=RandomStream, vt2 lift + Ghidra 000259d0. Returns f32; original leaves it in ST0.
+00210850	world_position	AiPoint3d	g_math.rs	written	equal	20000/20000	20000/20000	sig-full.tsv ai_point_get_position, tables42 params esi=AiPoint3d eax=RealPoint3d, vt2 lift + Ghidra 00210850. Calls ai_reference_frame_transform_point 002104b0.
+00163ba0	checksum_buffer	CrcTable	g_math.rs	written	equal	20000/20000	20000/20000	sig-full.tsv crc_checksum_buffer, annotations.csv (size@eax words@edi crc@stack), vt2 lift + Ghidra 00163ba0. tables42 eax=XboxVoiceEngine is wrong. Calls build_crc_table 00163c00.
+000baeb0	next	ObjectIterator	g_objects.rs	written	equal	20000/20000	20000/20000	vt2 lift + Ghidra 000baeb0, OBJECT_ITERATOR_NEXT in annotations.csv, tables42 ObjectIterator.
+0019f240	next	PlayerInGameIterator	g_objects.rs	written	equal	20000/20000	19161/20000	vt2 lift + Ghidra 0019f240, c_player_in_game_iterator::next in sig-full.tsv, tables42 DataArray and PlayerDatum. 0016bc00 recorded without arguments, as lifted.
+00272e20	next	AiIndexActorIterator	g_objects.rs	written	equal	20000/20000	18000/20000	vt2 lift + Ghidra 00272e20, 00204d30/00204d70/00204e10, ai_index_actor_iterator_next in sig-full.tsv. Callees recorded without arguments, as lifted.
+00192e60	configuration	MultiplayerGameHoppers	g_objects.rs	written	equal	20000/20000	20000/20000	vt2 lift + Ghidra 00192e60, sig-full.tsv, tables42 globals 0047d8f8/0047d8fc. 001934f0 recorded with the lift argument 0.
