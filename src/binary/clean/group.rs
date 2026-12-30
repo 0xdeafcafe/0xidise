@@ -1176,6 +1176,8 @@ mod tests {
         Lifted,
         /// The same, but refused before binding: its body is only its inputs.
         Forced,
+        /// A relinked signature keeping the first and third result words.
+        Words,
     }
 
     fn bridged_group(callee: Callee) -> Export {
@@ -1195,6 +1197,10 @@ mod tests {
             extra: &BTreeSet::new(),
         };
         let (peek, ask) = match callee {
+            Callee::Words => (
+                "pub fn peek(ecx: u32) -> (u32, u32) { (ecx, ecx) }",
+                "pub fn ask(ecx: u32) -> u32 { let (a, b) = peek(ecx); a.wrapping_add(b) }",
+            ),
             Callee::Forced => (
                 "pub fn peek(ecx: u32) -> u32 { ecx }",
                 "pub fn ask(ecx: u32) -> u32 { let v = peek(ecx); v.wrapping_add(1u32) }",
@@ -1209,16 +1215,20 @@ mod tests {
         if callee != Callee::Refused {
             export.bridge.answers.insert(1, own::Answer::Word);
         }
-        if matches!(callee, Callee::Lifted | Callee::Forced) {
+        if matches!(callee, Callee::Lifted | Callee::Forced | Callee::Words) {
             let frame = unfinished::Frame {
                 inputs: vec!["ecx".into()],
                 other: None,
                 passed: BTreeSet::new(),
-                kept: vec![true],
+                kept: if callee == Callee::Words {
+                    vec![true, false, true]
+                } else {
+                    vec![true]
+                },
             };
             export.bridge.frames.insert(1, frame);
         }
-        if callee == Callee::Forced {
+        if matches!(callee, Callee::Forced | Callee::Words) {
             export.bridge.forced.insert(1);
         }
         group(
@@ -1288,13 +1298,21 @@ mod tests {
 
     #[test]
     fn a_placeholder_runs_the_lifted_code_and_its_caller_replays_equal() {
-        for (callee, name) in [(Callee::Lifted, "lifted"), (Callee::Forced, "forced")] {
+        for (callee, name) in [
+            (Callee::Lifted, "lifted"),
+            (Callee::Forced, "forced"),
+            (Callee::Words, "words"),
+        ] {
             let export = bridged_group(callee);
             assert_eq!(export.todo, [(1, 1)].into(), "{name}");
             assert!(export.unfinished.is_empty(), "{name}: {:?}", export.unfinished);
             let peek = export.functions[0].source.replace(char::is_whitespace, "");
+            let count = if callee == Callee::Words { 3 } else { 1 };
+            if callee == Callee::Words {
+                assert!(peek.contains("(words[0],words[2])"), "{peek}");
+            }
             assert!(
-                peek.contains("Unfinished::call::<1>(0x00000001,&[a])")
+                peek.contains(&format!("Unfinished::call::<{count}>(0x00000001,&[a])"))
                     && peek.contains("usecrate::guest_memory::Unfinished;")
                     && !peek.contains("todo!")
                     && !peek.replace("guest_memory", "").contains("memory"),

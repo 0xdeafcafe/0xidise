@@ -1516,6 +1516,95 @@ fn a_declared_word_keeps_the_callee_and_refuses_a_reader_of_ecx() {
     assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
 }
 
+#[test]
+fn late_bridge_relinks_a_reader_of_ecx_after_binding_fails() {
+    // Keep the switches local to this test, even when the suite runs in parallel.
+    let Ok(words) = std::env::var("OXIDISE_TEST_LATE_WORDS") else {
+        for words in ["no", "yes"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "late_bridge_relinks_a_reader_of_ecx_after_binding_fails",
+                ])
+                .env("OXIDISE_TEST_LATE_WORDS", words)
+                .env("OXIDISE_CALLEES_BY_SIGNATURE", "yes")
+                .env("OXIDISE_BRIDGE_WORDS", words)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    let caller = [CALL_SCRATCH, &[0x01, 0xc8], CLEAR_SCRATCH, &[0xc3]].concat();
+    let callee = [
+        0xa1, 0, 0, 0x46, 0, // mov eax,[460000] (no owner)
+        0x8d, 0x48, 1, // lea ecx,[eax+1]
+        0xc3,
+    ];
+    let image = image(&[(0, &caller), (0x20, &callee)]);
+    let binding = Binding {
+        results: [(0x1000, 32), (0x1020, 32)].into(),
+        ..Binding::default()
+    };
+    for decorated in [false, true] {
+        let rows = if decorated {
+            ""
+        } else {
+            "00001020\tquery\t?peek@@YGIXZ\tunsigned int __stdcall peek(void)\n"
+        };
+        let names = if decorated {
+            [(0x1020, "_peek@0".into())].into()
+        } else {
+            BTreeMap::new()
+        };
+        let export = clean(
+            &image,
+            &[0x1000, 0x1020].into(),
+            &profile(),
+            Some(Table::from_tsv(rows).unwrap()),
+            &names,
+            Some(&binding),
+        )
+        .unwrap();
+        assert!(
+            export.refused[&0x1020].contains("no typed base"),
+            "{:?}",
+            export.refused
+        );
+        if words == "no" {
+            assert_eq!(
+                export.refused[&0x1000],
+                "reads another register from 00001020"
+            );
+            continue;
+        }
+        assert_eq!(export.todo, [(0x1020, 1)].into(), "{:?}", export.refused);
+        // The raw return still uses the stack. The hook must not invent
+        // that input, even when both result words are known.
+        assert_eq!(
+            export.unfinished[&0x1020],
+            "its lifted code reads `stack`, which no parameter holds"
+        );
+        let caller = export.functions.iter().find(|f| f.entry == 0x1000).unwrap();
+        assert!(
+            caller.source.contains("wrapping_add") && !caller.source.contains("memory"),
+            "{}",
+            caller.source
+        );
+        let callee = export.functions.iter().find(|f| f.entry == 0x1020).unwrap();
+        assert!(
+            callee.signature.ends_with("-> (u32, u32)"),
+            "{}",
+            callee.source
+        );
+    }
+}
+
 /// A register that the callee saves and restores is the caller's own after
 /// the call, whatever the callee says about itself: no word comes back for it.
 #[test]
