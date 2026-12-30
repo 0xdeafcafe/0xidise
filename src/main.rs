@@ -1186,7 +1186,14 @@ fn clean() -> Result<(), String> {
     let base = if crates { "" } else { "src/" };
     let started = std::time::Instant::now();
     let result = match count_only {
-        true => result,
+        // The report tables (blockers-all.tsv, todo.tsv, …) are still wanted.
+        true => result.and_then(|()| {
+            std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+            for (path, text) in export.extra.iter().filter(|(p, _)| p.ends_with(".tsv")) {
+                write_clean_file(&out.join(path), text)?;
+            }
+            Ok(())
+        }),
         false => result
             .and_then(|()| write_clean_sources(out, &export, binding.as_ref(), crates, all, base)),
     };
