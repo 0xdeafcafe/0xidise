@@ -32,6 +32,9 @@ pub(super) struct CleanResults {
     pub declared: BTreeSet<u32>,
     pub wide: BTreeSet<u32>,
     pub floats: BTreeSet<u32>,
+    /// C decorations give the bridge a word result. They say nothing
+    /// about which integer registers the body changes.
+    pub word_abi: BTreeSet<u32>,
     pub trim_x87: bool,
 }
 
@@ -790,10 +793,12 @@ fn lower_batch(
             let mut asked = false;
             for (&id, words) in &written {
                 let Some(abi) = abis.get(&id) else { continue };
+                // A decorated word result does not promise any XMM lanes.
+                // Direct reads already ask for their lanes through Recovery.
                 let declared = batch
                     .clean
                     .as_ref()
-                    .is_some_and(|c| c.declared.contains(&id));
+                    .is_some_and(|c| c.declared.contains(&id) || c.word_abi.contains(&id));
                 let float = batch.clean.as_ref().is_some_and(|c| c.floats.contains(&id));
                 let lanes = if float && abi.fp_contract.1 == 0 {
                     words.lanes & 1
@@ -1665,7 +1670,7 @@ pub(super) fn drop_results(
         };
         let same = restored.get(&id);
         let same = |name: &str| same.is_some_and(|r| r.contains(name));
-        let all = pinned.contains(&id) || !declared && batch.outside.contains(&id);
+        let outside = !declared && batch.outside.contains(&id);
         let address_taken = !declared && batch.address_taken.contains(&id);
         let odd = fixed.contains(&id) || super::frames::results(&f.body) != Some(names.len() + 1);
         let mut flags = vec![true];
@@ -1675,8 +1680,13 @@ pub(super) fn drop_results(
             "xmm0_0"
         };
         let keeps = |name: &'static str| {
-            all || !plain(name)
-                || address_taken && !matches!(name, "ecx" | "edx")
+            // A linked reader can still need a lane, including one in a
+            // different export tree. Only remove the speculative demand.
+            let speculative = !(contract.is_some_and(|c| c.word_abi.contains(&id))
+                && XMM_LANES.contains(&name));
+            pinned.contains(&id)
+                || !plain(name)
+                || speculative && (outside || address_taken && !matches!(name, "ecx" | "edx"))
                 || name == "edx" && batch.unproven_integer_pairs.contains(&id)
                 || name == float && contract.is_some_and(|c| c.floats.contains(&id))
                 || batch.external_readers.contains_key(&(id, name))

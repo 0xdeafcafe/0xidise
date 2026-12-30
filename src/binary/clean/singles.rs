@@ -4,12 +4,13 @@
 //! than its type. Mostly the last thing the function does is load an `f32`
 //! there, and then its bits say everything. Such a function returns them as
 //! its one word, and its callers go on with what loading them would give. If
-//! a value can come from arithmetic on the x87 stack, it stays refused.
+//! a value has extra precision, only move the rounding across the call
+//! when every observer already rounds it to a word before use.
 
 use super::super::frames;
 use super::walk::{Def, Graph, Out, Root, Rule, Source, What, direct, rewrite};
-use crate::ir::{Binary, Block, Exit, Function, Op, Type, Unary, Value};
-use std::collections::BTreeMap;
+use crate::ir::{Binary, Block, Exit, Extended, Function, Op, Type, Unary, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Which result of a function is its float.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -21,9 +22,22 @@ pub(super) struct Single {
 
 pub(super) type Singles = BTreeMap<u32, Single>;
 
-/// An integer that an `f32` holds exactly.
-fn small(n: u64) -> bool {
-    (n as u32).cast_signed().unsigned_abs() <= 1 << 24
+/// A literal must survive the very conversion the caller performs, including
+/// the sign of zero, the quiet bit and all the bits of a NaN payload.
+fn literal(op: Op) -> Option<u32> {
+    use Value::Literal;
+    let value = match op {
+        Op::Unary(Unary::I32ToF80, Literal(_, n)) => Extended::from_i32(n as u32),
+        Op::Unary(Unary::I64ToF80, Literal(_, n)) => Extended::from_i64(n),
+        Op::Unary(Unary::F64ToF80, Literal(_, n)) => Extended::from_f64(n),
+        Op::Unary(Unary::F32ToF80, Literal(_, n)) => Extended::from_f32(n as u32),
+        Op::Binary(Binary::F80FromParts, Literal(_, bits), Literal(_, sign)) => {
+            Extended::from_parts(bits, sign as u32)
+        }
+        _ => return None,
+    };
+    let bits = value.to_f32();
+    (Extended::from_f32(bits).quiet() == value).then_some(bits)
 }
 
 /// Whether every value of this result is a loaded `f32`: `quiet` of
@@ -41,8 +55,13 @@ fn loaded(graph: &Graph, at: usize, known: &Singles) -> bool {
                 };
                 raw(node.from[0]) || is(holds, node.from[0])
             }
+            What::Op(op) if literal(op).is_some() => true,
             What::Op(Op::Unary(Unary::I32ToF80, _)) => {
-                matches!(node.from[0], Source::Literal(_, n) if small(n))
+                // A masked unsigned integer through 2^24 is exact.
+                matches!(node.from[0], Source::Node(n)
+                    if matches!(graph.nodes[n].what, What::Op(Op::Binary(Binary::And, ..)))
+                        && graph.nodes[n].from.iter().any(|s| matches!(s,
+                            Source::Literal(_, mask) if *mask <= 1 << 24)))
             }
             What::Op(Op::Unary(Unary::F80Abs | Unary::F80Neg, _)) => is(holds, node.from[0]),
             What::Op(Op::Select { .. }) => node.from[1..].iter().all(|&s| is(holds, s)),
@@ -82,6 +101,28 @@ fn ends<'a>(b: &'a Block, seen: &mut dyn FnMut(&'a Exit)) {
     }
 }
 
+/// Which x87 results are observed only by storing to single precision?
+/// Any other use, including forwarding a value or merging it at a join,
+/// needs the original precision. Require an actual conversion as evidence.
+fn rounded(graph: &Graph, known: &Singles, narrow: &mut BTreeSet<u32>, wide: &mut BTreeSet<u32>) {
+    let result = |source| {
+        let Source::Node(n) = source else { return None };
+        let What::Result(Some(id), at) = graph.nodes[n].what else {
+            return None;
+        };
+        (known.get(&id) == Some(&Single { at, x87: true })).then_some(id)
+    };
+    wide.extend(graph.roots.iter().filter_map(|&(s, _)| result(s)));
+    for node in &graph.nodes {
+        let uses = node.from.iter().copied().filter_map(result);
+        if matches!(node.what, What::Op(Op::Unary(Unary::F80ToF32, _))) {
+            narrow.extend(uses);
+        } else {
+            wide.extend(uses);
+        }
+    }
+}
+
 /// Let functions that return a float return its bits as their one word.
 /// `wanted` tells whether the program's symbols say that a function does, or
 /// nothing if it is not to be touched.
@@ -89,6 +130,7 @@ pub(super) fn settle(
     functions: &mut BTreeMap<u32, Function>,
     names: &mut BTreeMap<u32, Vec<&'static str>>,
     wanted: impl Fn(u32) -> Option<bool>,
+    closed: impl Fn(u32) -> bool,
 ) -> Singles {
     let mut found = Singles::new();
     for (&id, list) in names.iter() {
@@ -107,6 +149,7 @@ pub(super) fn settle(
             found.insert(id, single);
         }
     }
+    let mut observers = BTreeSet::new();
     // Every call has to see the results that the function has.
     for (&caller, f) in functions.iter() {
         ends(&f.body, &mut |exit| match exit {
@@ -130,6 +173,8 @@ pub(super) fn settle(
                     let count = names[&id].len() + 1;
                     if results.len() != count || results[single.at] != ty {
                         found.remove(&id);
+                    } else if single.x87 && closed(id) {
+                        observers.insert(caller);
                     }
                 }
             }
@@ -142,8 +187,19 @@ pub(super) fn settle(
             _ => {}
         });
     }
+    let mut narrow = BTreeSet::new();
+    let mut wide = BTreeSet::new();
+    for caller in observers {
+        rounded(
+            &Graph::new(&functions[&caller]),
+            &found,
+            &mut narrow,
+            &mut wide,
+        );
+    }
+    narrow.retain(|&id| closed(id) && !wide.contains(&id));
     let graphs: BTreeMap<u32, Graph> = (found.iter())
-        .filter(|(_, single)| single.x87)
+        .filter(|(id, single)| single.x87 && !narrow.contains(*id))
         .map(|(&id, _)| (id, Graph::new(&functions[&id])))
         .collect();
     loop {
@@ -184,10 +240,7 @@ fn word(out: &Out, mut v: Value) -> Option<Value> {
         match out.def(v) {
             Def::Op(Op::Unary(Unary::F80Quiet, x)) => v = x,
             Def::Op(Op::Unary(Unary::F32ToF80, x)) => return Some(x),
-            Def::Op(Op::Unary(Unary::I32ToF80, Value::Literal(_, n))) if small(n) => {
-                let value = (n as u32).cast_signed() as f32;
-                return Some(value.to_bits().into());
-            }
+            Def::Op(op) => return literal(op).map(Value::from),
             _ => return None,
         }
     }
@@ -328,7 +381,7 @@ mod tests {
         );
         let mut functions = BTreeMap::from([(1, one), (2, two)]);
         let mut names = BTreeMap::from([(1, vec!["st0"])]);
-        let found = settle(&mut functions, &mut names, |_| Some(declared));
+        let found = settle(&mut functions, &mut names, |_| Some(declared), |_| false);
         assert_eq!(names[&1].is_empty(), !found.is_empty());
         (functions, found)
     }
@@ -381,6 +434,82 @@ mod tests {
     }
 
     #[test]
+    fn exact_literals_keep_all_their_bits() {
+        let single = |op| !settled(vec![op], 2, true).1.is_empty();
+        let wide = |x: f64| Op::Unary(Unary::F64ToF80, Value::Literal(Type::U64, x.to_bits()));
+        assert!(single(wide(-0.0)));
+        assert!(single(wide(f64::from(f32::from_bits(1)))));
+        assert!(!single(wide(1.0 + f64::EPSILON)));
+        assert!(!single(wide(f64::from_bits(0x7ff8_0000_0000_0001))));
+        assert!(!single(wide(f64::from_bits(0x7ff0_0000_2000_0000))));
+        assert!(single(Op::Unary(Unary::I32ToF80, 0x100_0002u32.into())));
+        assert!(single(Op::Unary(
+            Unary::I64ToF80,
+            Value::Literal(Type::U64, 1 << 60)
+        )));
+        let masked = |mask: u32| {
+            vec![
+                Op::Binary(Binary::And, Slot(1), mask.into()),
+                Op::Unary(Unary::I32ToF80, Slot(2)),
+            ]
+        };
+        assert_eq!(settled(masked(0xffff), 3, true).1.len(), 1);
+        assert!(settled(masked(0x100_0001), 3, true).1.is_empty());
+    }
+
+    #[test]
+    fn moving_a_round_requires_all_observers_to_round_first() {
+        let call = |ops: Vec<Op>, last| {
+            function(
+                vec![],
+                Exit::CallMany {
+                    target: 1u32.into(),
+                    arguments: vec![Slot(0), Slot(1)],
+                    results: vec![Type::U32, Type::F80],
+                    next: Box::new(Block {
+                        ops,
+                        exit: Exit::Return(last),
+                    }),
+                },
+            )
+        };
+        let narrow = call(vec![Op::Unary(Unary::F80ToF32, Slot(3))], Slot(4));
+        let wide = call(
+            vec![
+                Op::Unary(Unary::F80ToF32, Slot(3)),
+                Op::Unary(Unary::F80RoundToI32, Slot(3)),
+            ],
+            Slot(5),
+        );
+        for (closed, other, allow) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let mut ops = Vec::from(load(2));
+            ops.push(Op::Unary(Unary::F80Sqrt, Slot(3)));
+            let one = function(ops, many(vec![Slot(0), Slot(4)]));
+            let mut functions = BTreeMap::from([(1, one), (2, narrow.clone())]);
+            if other {
+                functions.insert(3, wide.clone());
+            }
+            let mut names = BTreeMap::from([(1, vec!["st0"])]);
+            let found = settle(&mut functions, &mut names, |_| Some(true), |_| closed);
+            assert_eq!(found.contains_key(&1), allow);
+            if allow {
+                assert_eq!(
+                    functions[&1].body.ops.last(),
+                    Some(&Op::Unary(Unary::F80ToF32, Slot(4)))
+                );
+                let Exit::Call { next, .. } = &functions[&2].body.exit else {
+                    panic!()
+                };
+                assert_eq!(next.exit, Exit::Return(Slot(2)));
+            }
+        }
+    }
+
+    #[test]
     fn a_result_of_sse_arithmetic_is_not_loaded_again() {
         let ops = vec![
             Op::Binary(Binary::F32QuietMul, Slot(1), Slot(1)),
@@ -406,7 +535,7 @@ mod tests {
                 },
             ]);
             let mut f = BTreeMap::from([(1, function(ops, Exit::Return(Slot(7))))]);
-            settle(&mut f, &mut BTreeMap::new(), |_| None);
+            settle(&mut f, &mut BTreeMap::new(), |_| None, |_| false);
             ir::checked_inputs(&f[&1], None).unwrap();
             f[&1].body.ops[4]
         };
@@ -425,7 +554,7 @@ mod tests {
         ];
         let before = function(ops, Exit::Return(Slot(5)));
         let mut f = BTreeMap::from([(1, before.clone())]);
-        settle(&mut f, &mut BTreeMap::new(), |_| None);
+        settle(&mut f, &mut BTreeMap::new(), |_| None, |_| false);
         assert_eq!(f[&1].body, before.body);
     }
 }
