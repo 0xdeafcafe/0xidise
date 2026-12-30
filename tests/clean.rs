@@ -1817,15 +1817,22 @@ fn address_taken_float_results_stay_even_when_direct_callers_ignore_them() {
 
 #[test]
 fn a_decorated_word_call_keeps_only_the_xmm_lanes_a_caller_reads() {
-    // lea eax,[edx+1]; xorps xmm2,xmm2; ret
-    let callee = &[0x8d, 0x42, 1, 0x0f, 0x57, 0xd2, 0xc3];
+    let callee = &[
+        0x8d, 0x42, 1, // lea eax,[edx+1]
+        0x0f, 0x57, 0xd2, // xorps xmm2,xmm2
+        0xf3, 0x0f, 0x2a, 0xd1, // cvtsi2ss xmm2,ecx
+        0xc3,
+    ];
     let export = |after: &[u8]| {
         let caller = [CALL_SCRATCH, after, &[0xc3]].concat();
         let image = with_data(image(&[(0, &caller), (0x20, callee)]), &[0x1020]);
+        // Inlining the leaf would remove the result contract under test.
+        let mut settings = profile();
+        settings.analysis.max_leaf_instructions = 0;
         clean(
             &image,
             &[0x1020].into(),
-            &profile(),
+            &settings,
             None,
             &[(0x1020, "_step@0".into())].into(),
             Some(&Binding::default()),
