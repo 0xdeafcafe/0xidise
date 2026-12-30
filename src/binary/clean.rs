@@ -1585,6 +1585,15 @@ fn run(
                         .collect();
                     let f = by_signature(&batch.functions[&id], contract_of(id), &flags);
                     keep.insert(id, flags);
+                    // A function called through its declared signature uses
+                    // its caller's frame only through its declared inputs, so
+                    // its callers' locals can settle (frames lane, 30 Dec).
+                    if binding.is_some() {
+                        let names = lifted_names(contract_of(id)).concat();
+                        let body = &batch.functions[&id];
+                        let callee = locals::Callee::declared(id, body, &names, &callees, &batch.extents);
+                        callees.extend(callee.map(|callee| (id, callee)));
+                    }
                     done.insert(id, f);
                     bridge.forced.insert(id);
                     export.refused.insert(id, why);

@@ -225,7 +225,6 @@ impl Callee {
     /// reaches. Without one of them among the inputs, an argument would stay
     /// in the caller's frame, so there is none.
     // For the bridge, which calls refused functions through their signature.
-    #[allow(dead_code)]
     pub fn declared(
         id: u32,
         f: &Function,
