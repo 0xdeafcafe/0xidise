@@ -1389,8 +1389,8 @@ fn lower_batch(
         }
     }
     batch.bridges.extend(bridges);
-    if batch.clean.is_some() {
-        batch.unproven_lanes = recovery.unproven;
+    if let Some(clean) = &batch.clean {
+        batch.unproven_lanes = recovery.unproven_results(clean);
     }
     let none = BTreeSet::new();
     let mut result_bodies = ResultBodies::default();

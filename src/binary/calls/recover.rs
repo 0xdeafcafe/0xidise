@@ -115,6 +115,19 @@ impl Recovery {
         true
     }
 
+    /// Forwarding may ask a callee for lanes beyond its own public result.
+    /// If that fails the forwarding caller still owes those lanes, but a
+    /// decorated word callee owes only the lanes a direct reader requested.
+    pub fn unproven_results(mut self, clean: &super::CleanResults) -> BTreeMap<u32, u32> {
+        self.unproven.retain(|id, mask| {
+            if clean.word_abi.contains(id) {
+                *mask &= self.refused.get(id).copied().unwrap_or(0);
+            }
+            *mask != 0
+        });
+        self.unproven
+    }
+
     fn give_up(&mut self, id: u32, lanes: u32) -> bool {
         let Some(known) = self.lanes.get_mut(&id) else {
             return false;
