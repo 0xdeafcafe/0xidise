@@ -1,2 +1,3 @@
 entry	signature	evidence
 00379c90	fn raise(ecx: &mut DirectSoundCIrql)	labels.tsv DSOUND and sig-full.tsv thiscall void. Ghidra, lift and tables42 DirectSoundCIrql show ECX owns 8 bytes. FS is platform state.
+00014bc0	fn rasterizer_set_target(arg_1: i16, arg_2: i16, eax: bool)	annotations.csv LIGHT_RESTORE_TARGET and both Ghidra headers identify the installed replacement. target_bind.rs:168-185 confirms AL, two stack words and ret 8. sig-full.tsv gives the source types.
