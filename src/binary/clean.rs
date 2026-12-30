@@ -1994,8 +1994,11 @@ fn run(
             .filter_map(|word| u32::from_str_radix(word, 16).ok())
             .collect();
         let todo = &export.todo;
+        // A whole-game export keeps them all: a function nothing here calls
+        // may still be reached through a vtable or a function pointer.
         export.refused.retain(|id, _| {
-            !extra.contains(id)
+            binding.all
+                || !extra.contains(id)
                 || entries.contains(id)
                 || mentioned.contains(id)
                 || todo.contains_key(id)
