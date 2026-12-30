@@ -198,7 +198,11 @@ impl Callee {
         // An argument that its callee leaves alone is no use of it.
         let mut f = f.clone();
         unused(&mut f.body, done);
-        let uses = ir::checked_inputs(&f, None).ok()?;
+        // A bridge still has the lifted stack return. Validate that form
+        // before measuring its pointer arguments, just as params::derive does.
+        let uses = ir::checked_inputs(&f, None)
+            .or_else(|_| ir::checked_inputs(&f, crate::binary::STACK))
+            .ok()?;
         let reach = |id: u32| done.get(&id).map(|c: &Self| &c.reach[..]);
         let initialized = |id: u32| done.get(&id).map(|c| &c.initialization);
         let (reach, initialization) = local_reaches(&f, &reach, &initialized);
@@ -222,8 +226,9 @@ impl Callee {
     /// declared signature. The call hands over the declared inputs, `names`,
     /// and no other, so nothing of the caller's frame reaches the function
     /// but through one of those, and only as far as its lifted body `f`
-    /// reaches. Without one of them among the inputs, an argument would stay
-    /// in the caller's frame, so there is none.
+    /// reaches. Whole-program optimisation can leave fewer stack words than
+    /// the declaration. Only trust that shorter list if the body proves the
+    /// missing words aren't accessed through ESP instead.
     // For the bridge, which calls refused functions through their signature.
     pub fn declared(
         id: u32,
@@ -234,7 +239,42 @@ impl Callee {
     ) -> Option<Self> {
         let has = |name: &String| f.inputs.iter().any(|(n, _)| n == name);
         if !names.iter().all(has) {
-            return None;
+            let stack_word = |name: &str| {
+                name.strip_prefix("arg_")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n != 0)
+            };
+            if names.iter().any(|name| !has(name) && !stack_word(name))
+                || f.inputs.get(POINTER)?.0 != "stack"
+            {
+                return None;
+            }
+            let mut callee = Self::new(id, f, done, extents)?;
+            if callee.used[POINTER] {
+                let mut body = f.body.clone();
+                super::forget_pointer(&mut body);
+                let mut walk = Walk::new(f, done, BTreeSet::new());
+                walk.checking_inputs = true;
+                walk.block(&mut body)?;
+                let mut spans = walk.spans.iter().chain(walk.indexed_uses.values());
+                if walk.again || spans.any(|&(part, _, end, _)| part != 0 || end > 0) {
+                    return None;
+                }
+            }
+            // A bridge cannot carry a newly discovered stack word, or a
+            // local through a register absent from the declaration. Keep
+            // such registers opaque to the caller's frame analysis.
+            callee.used[POINTER] = false;
+            for (i, name) in callee.names.iter().enumerate() {
+                if callee.used[i] && !names.contains(name) {
+                    if stack_word(name) {
+                        return None;
+                    }
+                    callee.reach[i].range = None;
+                    callee.reach[i].moves = true;
+                }
+            }
+            return Some(callee);
         }
         // A body that does not validate on its own reaches anywhere.
         let mut callee = Self::new(id, f, done, extents).unwrap_or_else(|| {
@@ -354,6 +394,8 @@ struct Passed {
 /// gets zeros, and with `regions` each use gets the new address.
 struct Walk<'a> {
     callees: &'a BTreeMap<u32, Callee>,
+    /// Inspect a bridge body without rewriting any of its calls.
+    checking_inputs: bool,
     regions: Vec<Region>,
     known: Vec<Known>,
     types: Vec<Type>,
@@ -394,6 +436,7 @@ impl<'a> Walk<'a> {
         known[POINTER] = At(0, 0);
         Self {
             callees,
+            checking_inputs: false,
             regions: Vec::new(),
             known,
             types: f.inputs.iter().map(|(_, ty)| *ty).collect(),
@@ -650,6 +693,23 @@ impl<'a> Walk<'a> {
     fn call(&mut self, target: Value, arguments: &mut [Value]) -> Option<()> {
         self.plain(target)?;
         self.calls += 1;
+        // As in frames::Walk::call, a host call consumes its return slot
+        // and the words it pops. The extended form repeats ESP at word 13.
+        // This only proves containment inside a bridge, never drops the
+        // host call's operands when rewriting a clean caller.
+        if self.checking_inputs
+            && ir::reserved_arity(arguments.len())
+            && let At(0, sp) = self.get(arguments[POINTER])
+            && let Value::Literal(Type::U32, bytes @ 1..=65534) = arguments[9]
+            && sp.checked_add(4 + bytes as i32)? <= 0
+        {
+            for (i, &v) in arguments.iter().enumerate() {
+                if i != POINTER && !(i == 13 && self.get(v) == At(0, sp)) {
+                    self.plain(v)?;
+                }
+            }
+            return Some(());
+        }
         if arguments.iter().all(|&v| self.get(v) == Other) {
             for v in arguments {
                 *v = self.dead(*v);
@@ -1633,9 +1693,85 @@ mod tests {
         assert!(Callee::new(1, &broken, &none, &Extents::new()).is_none());
         let callee = Callee::declared(1, &broken, &names("arg_1"), &none, &Extents::new());
         assert!(settle(&f, &[(1, callee.unwrap())].into(), &mut 0).is_some());
-        // A declared argument that is no input would stay in the frame.
+        // A missing argument cannot be excused when the body reads ESP.
         let callee = Callee::declared(1, &declared(), &names("arg_2"), &none, &Extents::new());
         assert!(callee.is_none());
+    }
+
+    #[test]
+    fn shorter_bridge_uses_only_proven_stack_words() {
+        let names = ["arg_1".to_owned(), "arg_2".to_owned()];
+        let bridge =
+            |f: &Function| Callee::declared(1, f, &names, &BTreeMap::new(), &Extents::new());
+        let make = |at| {
+            function(
+                1,
+                vec![
+                    at,
+                    Op::Store {
+                        address: Value::Slot(9),
+                        value: EAX,
+                    },
+                    load(Value::Slot(9)),
+                    Op::Binary(Binary::Add, Value::Slot(10), Value::Slot(8)),
+                ],
+                Exit::ReturnWithStack {
+                    value: Value::Slot(11),
+                    pointer: ESP,
+                },
+            )
+        };
+        let short = bridge(&make(below(4))).unwrap();
+        assert!(short.used[8] && !short.used[POINTER]);
+        let caller = |eax| {
+            let mut exit = call(1, &[(0, eax), (4, ESP)], Block::returning(0u32.into()));
+            let Exit::Call { arguments, .. } = &mut exit else {
+                unreachable!()
+            };
+            arguments.push(5u32.into());
+            function(0, vec![below(8)], exit)
+        };
+        let done = [(1, short)].into();
+        assert!(settle(&caller(EAX), &done, &mut 0).is_some());
+        assert!(settle(&caller(Value::Slot(8)), &done, &mut 0).is_none());
+        assert!(bridge(&make(below(3))).is_none());
+        assert!(bridge(&make(Op::Binary(Binary::Add, ESP, 8u32.into()))).is_none());
+        let incoming = function(
+            0,
+            vec![
+                Op::Binary(Binary::Add, ESP, 4u32.into()),
+                load(Value::Slot(8)),
+            ],
+            Exit::Return(Value::Slot(9)),
+        );
+        assert!(bridge(&incoming).is_none());
+        let broken = function(0, vec![], Exit::Return(Value::Slot(42)));
+        assert!(bridge(&broken).is_none());
+    }
+
+    #[test]
+    fn bridge_host_arguments_must_fit_below_entry() {
+        let bridge = |pop: u32, other| {
+            let mut arguments = vec![0u32.into(); 14];
+            arguments[0] = other;
+            arguments[POINTER] = Value::Slot(8);
+            arguments[9] = pop.into();
+            arguments[13] = Value::Slot(8);
+            let f = function(
+                0,
+                vec![below(8)],
+                Exit::Call {
+                    target: Value::Slot(1),
+                    arguments,
+                    next: Box::new(Block::returning(0u32.into())),
+                },
+            );
+            Callee::declared(1, &f, &["arg_1".into()], &BTreeMap::new(), &Extents::new())
+        };
+        assert!(bridge(4, EAX).is_some());
+        assert!(bridge(8, EAX).is_none());
+        assert!(bridge(4, ESP).is_none());
+        assert!(bridge(0, EAX).is_none());
     }
 
     #[test]
