@@ -1562,8 +1562,9 @@ fn a_declared_convention_keeps_esi_but_not_ecx_for_the_caller() {
         let caller = [CALL_SCRATCH, read, CLEAR_SCRATCH, &[0xc3]].concat();
         let image = image(&[(0, &caller), (0x20, callee)]);
         let head = "entry\tmodule\tmangled\tsignature";
+        let caller = "00001000\tscratch\t?eight@@YGHXZ\tint __stdcall eight(void)";
         let row = "00001020\tscratch\t?seven@@YGHXZ\tint __stdcall seven(void)";
-        let table = Table::from_tsv(&format!("{head}\n{row}\n")).unwrap();
+        let table = Table::from_tsv(&format!("{head}\n{caller}\n{row}\n")).unwrap();
         let binding = Binding::default();
         let entries = [0x1000, 0x1020].into();
         let export = clean(&image, &entries, &profile(), Some(table), &BTreeMap::new(), Some(&binding))
