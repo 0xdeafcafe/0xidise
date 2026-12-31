@@ -128,6 +128,10 @@ With `--owners`, a [local passed by address](src/binary/clean/locals.rs) is a va
 
 The local starts as zeros, where the original has whatever was left on the stack. In `replay/`, the lifted code keeps these locals at made-up addresses from `0xe9a50000`, zeroed whenever their function starts, so both sides begin alike. `lifted-all.txt` shows the same addresses. A difference that comes only from reading a local before anything sets it does not show.
 
+The independent bodies in `lifted-all.txt` can have different inputs and results from those used by linked callers. For targets exported separately or supplied by a declaration, `lifted-abi.tsv` gives the linked signature. Use that signature for a recorded call when the body is missing or incompatible. Never run a declaration as the original.
+
+`lifted-machine.txt` contains the processor portion of the replay prelude. Each side starts with a fresh clock, x87 status and control, and MXCSR in `replay_limit::run`. Processor answers follow the [reference model](src/binary/processor.rs), including binary64 approximations for transcendental functions. Replay checks use of that model. It cannot establish hardware rounding or exception parity.
+
 #### Calls through a pointer
 
 A function that calls through a pointer is refused unless a table says what the pointer is. `methods.tsv` does that for virtual calls. Two more optional files in the `--owners` directory cover a field that holds a function, and a table of functions that the program writes at run time. Both are tab-separated with a header line.

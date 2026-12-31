@@ -2195,6 +2195,22 @@ pub trait Memory {
     "\n"
 );
 
+const PROCESSOR: &str = include_str!("replay/processor.rs");
+
+/// Keep the replay model and the independently decoded reference in step.
+/// A packet judge using an older replay prelude can add this same fragment.
+pub(super) fn processor() -> String {
+    let (functions, _) = include_str!("../../ir/machine.rs")
+        .split_once("/// Processor operations")
+        .expect("machine.rs must declare the x87 functions first");
+    let model = include_str!("../processor.rs");
+    format!("{functions}\nmod model {{\n{model}}}\n{PROCESSOR}")
+}
+
+pub(super) fn models(name: &str) -> bool {
+    PROCESSOR.contains(&format!("pub fn {name}("))
+}
+
 /// [LIFTED] with what a body that stands alone asks its memory for.
 pub(super) fn lifted() -> String {
     // The trait here has a store fence of its own: a second one on `dyn
@@ -2210,7 +2226,7 @@ pub(super) fn lifted() -> String {
         .replace(FENCE, "")
         .replace("dyn Memory + '_", "dyn Memory<Error = ()> + '_")
         .replace("width: u8", "width: u32");
-    format!("{LIFTED}{calls}\n")
+    format!("{LIFTED}{calls}\n{}\n", processor())
 }
 
 /// A lifted function for one type of memory, so that its crate compiles it
@@ -2283,6 +2299,22 @@ pub(super) fn call_by_name(
 mod tests {
     use super::super::{Binding, closed::Closed, group};
     use super::*;
+
+    #[test]
+    fn standalone_replay_only_accepts_modelled_processor_calls() {
+        syn::parse_file(&lifted()).unwrap();
+        let body = |method: &str| {
+            let source = format!(
+                "pub fn example(host: &mut dyn Memory<Error=()>) -> Result<u32, ()> {{
+                    let _ = host.{method}()?;
+                    host.mxcsr()
+                }}"
+            );
+            group::alone(syn::parse_str(&source).unwrap())
+        };
+        assert!(body("timestamp").is_ok());
+        assert!(body("descriptor_table").unwrap_err().contains("descriptor_table"));
+    }
 
     #[test]
     fn replay_harness_instruments_original_branch_arms() {

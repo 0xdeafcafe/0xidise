@@ -2021,6 +2021,25 @@ fn run(
             })
             .collect();
         export.extra.push(("lifted-all.txt".into(), all));
+        // Direct calls use the linked ABI even when the only independent
+        // reference for their target is a stand-alone lift (or absent).
+        // Publish the declarations separately. A linkage body is never an
+        // executable reference, even if it happens to type-check.
+        let mut abi = String::from("entry\tsignature\n");
+        for (&id, linked) in finished {
+            if !refused.contains_key(&id) && !verified.contains_key(&id)
+                && batch.skipped.get(&id) != Some(&lifting::DECLARATION)
+            {
+                continue;
+            }
+            let mut f = syn::parse_str(&linked.source)
+                .map_err(|e| format!("linked signature {id:08x}: {e}"))?;
+            prepare::memory(&mut f);
+            let signature = flow::text(&emit::concrete(f).sig);
+            abi.push_str(&format!("{id:08x}\tpub {signature}\n"));
+        }
+        export.extra.push(("lifted-abi.tsv".into(), abi));
+        export.extra.push(("lifted-machine.txt".into(), emit::processor()));
         crate::tick("group-sources");
     }
     if let Some(binding) = binding {

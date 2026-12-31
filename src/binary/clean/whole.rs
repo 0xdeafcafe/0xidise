@@ -305,14 +305,14 @@ fn call_itself(f: &mut syn::ItemFn, id: u32, path: &str) {
     calls.visit_block_mut(&mut f.block);
 }
 
-/// The processor state that a lifted body asks its memory for, if any.
+/// A processor operation for which replay has no model, if any.
 pub(super) fn processor(f: &syn::ItemFn) -> Option<String> {
     struct Asks(Option<String>);
     impl<'a> Visit<'a> for Asks {
         fn visit_expr_method_call(&mut self, m: &'a syn::ExprMethodCall) {
             syn::visit::visit_expr_method_call(self, m);
             let name = m.method.to_string();
-            if MACHINE.contains(&format!("    fn {name}(")) {
+            if MACHINE.contains(&format!("    fn {name}(")) && !super::emit::models(&name) {
                 self.0 = Some(name);
             }
         }

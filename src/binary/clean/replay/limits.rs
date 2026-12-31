@@ -79,6 +79,7 @@ pub mod replay_limit {
 
     /// One side of a case starts with a fresh budget.
     pub fn run<T>(f: impl FnOnce() -> T) -> Result<T, Box<dyn Any + Send>> {
+        super::reset_processor();
         CALLS.with(|calls| calls.set(0));
         panic::catch_unwind(panic::AssertUnwindSafe(f))
     }

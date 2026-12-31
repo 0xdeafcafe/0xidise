@@ -1168,8 +1168,7 @@ fn clean() -> Result<(), String> {
         binding.inputs = inputs;
     }
     // A count-only run (OXIDISE_COUNT_ONLY=yes) writes the reports (index,
-    // refused, blockers, todo) but not the crates, replay or lifted sources:
-    // measuring a change needs the counts, not the code (owner, 30 Dec).
+    // refused, blockers, todo) and lift inputs, without the crate trees.
     let count_only = std::env::var("OXIDISE_COUNT_ONLY").is_ok_and(|v| v == "yes");
     let timed = std::env::var_os("OXIDISE_TIMES").is_some();
     let started = std::time::Instant::now();
@@ -1189,7 +1188,7 @@ fn clean() -> Result<(), String> {
         // The report tables (blockers-all.tsv, todo.tsv, …) are still wanted.
         true => result.and_then(|()| {
             std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-            for (path, text) in export.extra.iter().filter(|(p, _)| p.ends_with(".tsv")) {
+            for (path, text) in export.extra.iter().filter(|(p, _)| p.ends_with(".tsv") || p == "lifted-machine.txt") {
                 write_clean_file(&out.join(path), text)?;
             }
             Ok(())
