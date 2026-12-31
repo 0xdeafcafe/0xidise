@@ -37,6 +37,8 @@ pub(super) struct Tables<'a> {
     pub inputs: &'a BTreeMap<(u32, String), String>,
     /// What a pointer to one of several types may lead to.
     pub variants: &'a BTreeMap<String, Vec<String>>,
+    /// A function can belong to one of the payload types.
+    pub places: &'a BTreeMap<u32, super::tree::Place>,
     /// Pointer fields that own a run-time buffer, and what it holds.
     pub buffers: &'a BTreeMap<(String, String), super::bind::Buffer>,
     /// Pointer fields that lead into the buffer of a field beside them.
@@ -756,6 +758,11 @@ impl<'a> Walk<'a> {
         Whole(&mut self.whole).visit_block(block);
         let stmts = self.block(block, true);
         let answer = self.answer();
+        if matches!(answer, Answer::Word | Answer::Bool)
+            && self.answers.iter().any(|a| matches!(a, Seen::Object(..)))
+        {
+            self.fail("mixes a returned object with an incompatible result".into());
+        }
         self.next.answers.insert(self.id, answer);
         for (n, seen) in std::mem::take(&mut self.extra_seen) {
             let answer = match &seen[..] {
@@ -2558,7 +2565,9 @@ impl<'a> Walk<'a> {
         let key = (self.id, name.clone());
         let uses = self.next.open.entry(key.clone()).or_default();
         uses.insert((vec![sum.constant], width, false));
-        let uses = self.known.open.get(&key).cloned().unwrap_or_default();
+        let mut uses = self.known.open.get(&key).cloned().unwrap_or_default();
+        // Even the first pass must check the field that triggered this lookup.
+        uses.insert((vec![sum.constant], width, false));
         let owners = self.tables.owners;
         let field = |ty: &str, at: u32, width: u32| {
             let fields = owners.types.get(ty).map_or(&[][..], |o| &o.fields);
@@ -2600,9 +2609,13 @@ impl<'a> Walk<'a> {
             found.retain(|ty| fits_all(ty, shared));
         }
         let told = self.tables.closed.payloads.get(&(self.id, sum.constant));
+        // Several groups can put unrelated words at the same offset. Prefer
+        // the method's own group only when it satisfies every observed use.
+        let group = self.tables.places.get(&self.id).map(|p| &p.owner);
         let one = match found[..] {
             _ if told.is_some_and(|ty| variants.contains(ty)) => told.unwrap(),
             [one] => one,
+            _ if group.is_some_and(|ty| found.contains(&ty)) => group.unwrap(),
             [one, ..] if plain => one,
             _ => return Some(Err(format!("{} could be any of {found:?}", text(&p.path)))),
         };
@@ -2878,7 +2891,12 @@ impl<'a> Walk<'a> {
         }
         let class = match &pointer {
             Some(p) => match (&p.to, &p.path) {
-                (To::One(ty), Expr::Index(i)) if let Expr::Field(f) = &*i.expr => {
+                // An index alone identifies an object only in a list on
+                // the root. A list in a payload also needs the selected tag.
+                (To::One(ty), Expr::Index(i))
+                    if let Expr::Field(f) = &*i.expr
+                        && path_name(&f.base).as_deref() == Some(p.root.as_str()) =>
+                {
                     let field = match &f.member {
                         syn::Member::Named(n) => n.to_string(),
                         syn::Member::Unnamed(_) => String::new(),
@@ -2921,6 +2939,14 @@ impl<'a> Walk<'a> {
                 }
                 None => Some(parse_quote!(None)),
             },
+            // Until the result type settles, keep a borrowed object as
+            // such. Trying to read its address as a number here would
+            // replace the body with a signature stub on every pass.
+            _ if matches!(class, Seen::Object(..)) => {
+                let p = pointer.as_ref().unwrap();
+                self.touch(&p.root, false);
+                Some(p.borrow(false))
+            }
             Some(Answer::Bool) => {
                 let e = self.expr_at(first.clone(), "bool result");
                 Some(super::words::convert(&e, "bool"))
@@ -3567,6 +3593,13 @@ impl VisitMut for Words<'_, '_> {
         }
         if let Some((address, width)) = Walk::read(e) {
             let sum = self.0.linear(address);
+            // A read inside a comparison needs the same concrete payload
+            // as a read assigned to a temporary.
+            if let Some(Err(why)) = self.0.open(&sum, width) {
+                self.0.fail(why);
+                *e = parse_quote!(0u32);
+                return;
+            }
             *e = match self.0.place(sum, Some(width)) {
                 Ok(p) if p.function.is_some() => {
                     self.0.fail(format!(
@@ -4304,6 +4337,56 @@ Door\t12\tclose\t0\t
         let mut out = all.remove(&1).unwrap()?;
         super::super::virtuals::retain_called(&mut BTreeSet::new(), [&mut out.block]);
         Ok(text(&out.block).replace(char::is_whitespace, ""))
+    }
+
+    #[test]
+    fn inline_read_uses_the_matching_payload_group() {
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Door\tother\t4\t4\tu32\t\tt
+Hall\tcount\t4\t4\ti32\t\tt
+Door\tstate\t8\t4\tu32\t\tt
+";
+        let mut b = binding(fields, "", &[("x", "Bell")]);
+        b.variants
+            .insert("Bell".into(), vec!["Door".into(), "Hall".into()]);
+        let places = "entry\tfile\towner\tname\n00000001\thall\tHall\tcheck_count\n";
+        b.tree = Tree::from_tsv(places, "", "", "").unwrap();
+        let body = "if n == 0u32 || memory.read(x.wrapping_add(4u32), 4u32)? <= n {
+            return Ok(0u32);
+        } Ok(n)";
+        let out = bound(&b, body).unwrap();
+        assert!(out.contains(".hall().count"), "{out}");
+        let other = bound(&b, &body.replace("add(4u32)", "add(8u32)")).unwrap();
+        assert!(other.contains(".door().state"), "{other}");
+        assert!(bound(&b, &body.replace("add(4u32)", "add(12u32)")).is_err());
+    }
+
+    #[test]
+    fn a_result_in_a_payload_keeps_the_selected_group() {
+        let fields = "type\tfield\toffset\twidth\trust_type\tpointee\tsource
+Hall\tcount\t4\t4\ti32\t\tt
+Hall\tdoors\t8\t128\t[Door; 2]\t\tt
+";
+        let mut b = binding(fields, "", &[]);
+        b.variants.insert("Bell".into(), vec!["Hall".into()]);
+        let row = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource
+00460000\t4\tHouse\tvalue\tpointer\t\t\tBell\tt
+";
+        b.globals = globals(row).unwrap();
+        let f = parse_quote! {
+            fn f<M: Memory>(memory: &mut M, n: u32) -> Result<u32, M::Error> {
+                let p = memory.read(0x460000u32, 4u32)?;
+                if memory.read(p.wrapping_add(4u32), 4u32)? <= n { return Ok(0u32); }
+                Ok(p.wrapping_add(8u32).wrapping_add(n.wrapping_mul(64u32)))
+            }
+        };
+        let closed = Closed::default();
+        let mut tables = group::tables(&b, &closed, None).unwrap();
+        tables.bridge.insert(1, Answer::Word);
+        let (known, mut all) = bind(&tables, &BTreeMap::new(), &[(1, f)].into());
+        let out = text(&all.remove(&1).unwrap().unwrap().block).replace(' ', "");
+        assert!(known.stubbed.is_empty(), "{:?}", known.stubbed);
+        assert!(out.contains("Some(&house.value.hall().doors["), "{out}");
     }
 
     /// The mark of a word of a method, on an object at an offset from `x`.

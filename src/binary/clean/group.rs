@@ -157,6 +157,7 @@ pub(super) fn tables<'a>(
         opaque_external_args: &binding.opaque_external_args,
         inputs: &binding.inputs,
         variants: &binding.variants,
+        places: &binding.tree.places,
         buffers: &binding.buffers,
         positions: &binding.positions,
         constants: &binding.constants,
