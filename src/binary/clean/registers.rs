@@ -133,19 +133,48 @@ pub(super) fn placements(
     placed
 }
 
+fn supplies(flags: &[bool], index: usize) -> bool {
+    flags.get(index).copied().unwrap_or(false)
+}
+
 /// A recovered body can replace its declaration only when it still gives
 /// back every word required by its callers, in the same register positions.
 pub(super) fn covers(kept: &[bool], required: &[bool]) -> bool {
     required
         .iter()
         .enumerate()
-        .all(|(i, &need)| !need || kept.get(i) == Some(&true))
+        .all(|(i, &need)| !need || supplies(kept, i))
+}
+
+/// A declaration can still replace a provisional callee. If it supplies a
+/// missing result, defer the caller until relinking. Binding too early can
+/// pin a caller to a type error against an input that changes at relink.
+pub(super) fn refusal(
+    f: &Function,
+    keep: &BTreeMap<u32, Vec<bool>>,
+    reads: &BTreeMap<u32, Vec<u64>>,
+    can_recover: impl FnOnce() -> bool,
+    pending: impl Fn(u32, usize) -> bool,
+) -> Option<u32> {
+    let mut lost = None;
+    let mut defer = false;
+    super::calls_read(f, &mut |id, n| {
+        if keep.get(&id).is_some_and(|k| !supplies(k, n)) {
+            lost = Some(id);
+            defer |= pending(id, n);
+        }
+    });
+    if lost.is_some() && !defer && can_recover() {
+        missing(f, keep, reads)
+    } else {
+        lost
+    }
 }
 
 /// Check the actual consumers of a missing result after shortening returns.
 /// A forwarded register matters if either the destination's lifted body or
 /// its typed boundary reads that slot. Unresolved edges remain conservative.
-pub(super) fn missing(
+fn missing(
     f: &Function,
     keep: &BTreeMap<u32, Vec<bool>>,
     reads: &BTreeMap<u32, Vec<u64>>,
@@ -163,7 +192,7 @@ pub(super) fn missing(
             let What::Result(Some(id), n) = node.what else {
                 return None;
             };
-            (live && !keep.get(&id)?.get(n).copied().unwrap_or(false)).then_some(id)
+            (live && !supplies(keep.get(&id)?, n)).then_some(id)
         })
         .max()
 }
@@ -203,6 +232,48 @@ mod tests {
         assert!(covers(&[true, true, false], &[true, false, false]));
         assert!(!covers(&[true, true, false], &[true, false, true]));
         assert!(!covers(&[true], &[true, true]));
+    }
+
+    #[test]
+    fn a_provisional_result_waits_for_the_declared_callee() {
+        // The second result reaches a join but the continuation uses only
+        // the first. Binding before the declaration is final can reject
+        // the third register argument of the provisional call.
+        let arm = |v| {
+            Box::new(Block {
+                ops: vec![],
+                exit: Exit::Yield(vec![v]),
+            })
+        };
+        let f = body(
+            vec![],
+            Exit::CallMany {
+                target: 10u32.into(),
+                arguments: vec![Slot(0), Slot(1), Slot(2)],
+                results: vec![Type::U32; 2],
+                next: Box::new(Block {
+                    ops: vec![],
+                    exit: Exit::Join {
+                        condition: Slot(1),
+                        yes: arm(Slot(9)),
+                        no: arm(Slot(2)),
+                        next: Box::new(Block::returning(Slot(8))),
+                    },
+                }),
+            },
+        );
+        let check = |kept, declared: &[bool]| {
+            refusal(
+                &f,
+                &[(10, kept)].into(),
+                &BTreeMap::new(),
+                || true,
+                |callee, n| callee == 10 && supplies(declared, n),
+            )
+        };
+        assert_eq!(check(vec![true, false], &[true, true]), Some(10));
+        assert_eq!(check(vec![true, true], &[true, true]), None);
+        assert_eq!(check(vec![true, false], &[true, false]), None);
     }
 
     fn body(ops: Vec<Op>, exit: Exit) -> Function {

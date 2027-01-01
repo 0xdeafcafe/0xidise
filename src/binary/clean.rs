@@ -1409,7 +1409,6 @@ fn run(
         ),
         _ => BTreeSet::new(),
     };
-    let mut recovered = BTreeSet::new();
     let declared = |id: &u32| lifting::declared(binding, signatures.as_ref(), id);
     let record = |id: &u32| {
         let contract = signatures.as_ref().and_then(|t| t.contracts.get(id));
@@ -1477,15 +1476,16 @@ fn run(
     late.retain(|&id, _| can_bridge(id));
     // Both early and late placeholders return EAX and only integer words
     // that a caller reads and the caller does not preserve itself.
+    let bridge_word = |id, name: &'static str| {
+        bridge_words()
+            && (STAND_IN_WORDS.contains(&name)
+                || verified.contains_key(&id) && (name.starts_with("xmm") || name.starts_with("out_")))
+            && !preserved.contains(id, name)
+            && batch.result_readers.contains_key(&(id, name))
+    };
     let bridge_flags = |id| {
         std::iter::once(true)
-            .chain(extra_of(id).iter().map(|&name| {
-                bridge_words()
-                    && (STAND_IN_WORDS.contains(&name)
-                        || verified.contains_key(&id) && (name.starts_with("xmm") || name.starts_with("out_")))
-                    && !preserved.contains(id, name)
-                    && batch.result_readers.contains_key(&(id, name))
-            }))
+            .chain(extra_of(id).iter().map(|&name| bridge_word(id, name)))
             .collect::<Vec<_>>()
     };
     let flags = |id| {
@@ -1721,23 +1721,21 @@ fn run(
             let face = {
                 checks[&id].as_ref().map_err(Clone::clone)?;
                 frames::shorten_returns(&mut f.body, &keep[&id]);
-                let mut lost = None;
-                calls_read(&f, &mut |callee, index| {
-                    if keep
-                        .get(&callee)
-                        .is_some_and(|k| !k.get(index).copied().unwrap_or(false))
-                    {
-                        lost = Some(callee);
-                    }
-                });
-                if lost.is_some() && by_signature_on
-                    && (!can_bridge(id) || registers::covers(&keep[&id], &bridge_flags(id)))
-                {
-                    lost = registers::missing(&f, &keep, &reads);
-                    if lost.is_none() {
-                        recovered.insert(id);
-                    }
-                }
+                let lost = registers::refusal(
+                    &f,
+                    &keep,
+                    &reads,
+                    || {
+                        by_signature_on
+                            && (!can_bridge(id) || registers::covers(&keep[&id], &bridge_flags(id)))
+                    },
+                    |target, n| {
+                        // During the final relink the signatures are settled.
+                        late.is_empty() && can_bridge(target)
+                            && n.checked_sub(1).and_then(|i| extra_of(target).get(i))
+                                .is_some_and(|&name| bridge_word(target, name))
+                    },
+                );
                 if let Some(callee) = lost {
                     return Err(format!("reads another register from {callee:08x}"));
                 }
@@ -2130,8 +2128,7 @@ fn run(
                 }
             }
             eprintln!(
-                "register conventions: {placed} relocated declarations, {} callers with only dead register reads",
-                recovered.len(),
+                "register conventions: {placed} relocated declarations",
             );
         }
 
