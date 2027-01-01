@@ -4639,6 +4639,19 @@ Hall\tdoors\t8\t128\t[Door; 2]\t\tt
     }
 
     #[test]
+    fn an_out_of_range_projection_cannot_turn_every_handle_into_a_row() {
+        let fields = format!("{FIELDS}Door\tbell\t8\t4\tu32\tBell\tt\nBell\tvolume\t0\t4\tu32\t\tt\n");
+        let mut b = binding(&fields, METHODS.lines().next().unwrap(), &[]);
+        let row = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t256\tHouse\tdoors\tarray\t64\t4\tDoor\tt\n";
+        b.globals = globals(row).unwrap();
+        let body = "let slot = n & 3u32; let offset = slot.wrapping_mul(64u32);
+            let bell = memory.read(offset.wrapping_add(0x460008u32), 4u32)?;
+            let volume = memory.read(bell.wrapping_add(4u32), 4u32)?; Ok(volume)";
+        let why = bound(&b, body).unwrap_err();
+        assert!(why.contains("does not prove a row"), "{why}");
+    }
+
+    #[test]
     fn a_guarded_output_keeps_null_and_borrows_only_on_the_write_path() {
         let b = binding(FIELDS, METHODS.lines().next().unwrap(), &[("x", "Door")]);
         let body = "if x != 0u32 { memory.write(x.wrapping_add(4u32), 4u32, n)?; } Ok(n)";

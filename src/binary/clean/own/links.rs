@@ -846,6 +846,12 @@ impl Walk<'_> {
         if owner.is_empty() {
             return format!("`{field}` leads to a row");
         }
+        // An index proves where the handle is, not that the object it
+        // points to owns a row. Inferring that from a failed projection
+        // changes the field for *every* caller, including moving cursors.
+        if self.links.values().any(|link| link.held == *held && link.selection.is_some()) {
+            return format!("indexed {owner}.{field} does not prove a row of {ty}");
+        }
         let has = |owner: &str, f: &Field| {
             let key = (owner.to_owned(), f.name.clone());
             self.known.many.contains(&key) || self.tables.owned(owner, f).is_some()
