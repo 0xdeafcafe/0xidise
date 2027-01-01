@@ -87,8 +87,8 @@ pub(super) fn derive(
             .and_then(|t| t.contracts.get(&id))
             .map(|c| c.text.as_str());
         let carriers_of = text.and_then(|text| pointers(text, owners));
-        let mut masked = BTreeSet::new();
-        let (accesses, calls) = accesses(f, &mut masked);
+        let mut numeric = BTreeSet::new();
+        let (accesses, calls) = accesses(f, &mut numeric);
         forwards.insert(id, calls);
         for ((_, input), ty) in rows {
             if !taken(input) {
@@ -119,17 +119,18 @@ pub(super) fn derive(
         let chosen = choose(&params, &carriers, |name| name_of(f, name), &fit);
         // A relocated receiver can be listed twice. When the only pointer
         // was positively located, don't let an unused copy of that label
-        // turn a separately masked integer into a second receiver.
+        // turn a separately masked, narrowed or compared integer into
+        // a second receiver. A null check alone is not scalar evidence.
         if let Some([Some(only)]) = carriers_of.as_deref()
             && let [owner] = chosen.iter().filter_map(|c| c.as_ref().ok()).collect::<Vec<_>>()[..]
             && given.get(&(id, name_of(f, *owner).to_owned())) == Some(only)
         {
-            for i in masked {
+            for i in numeric {
                 let key = (id, name_of(f, i).to_owned());
                 if i != *owner && accesses[i].is_empty() && given.get(&key) == Some(only) {
                     out.inputs.remove(&key);
                     out.ignored += 1;
-                    out.row(id, &key.1, only, "", "ignored", "sole pointer located elsewhere, masked value");
+                    out.row(id, &key.1, only, "", "ignored", "sole pointer located elsewhere, numeric use");
                     out.values.insert(key);
                 }
             }
@@ -433,7 +434,7 @@ fn fits(owners: &Owners, ty: &str, accesses: &[(u32, u32)]) -> bool {
 
 /// Offset and width of each read or write through each input, and each input
 /// passed unchanged to a direct callee as (input, callee, callee's input).
-fn accesses(f: &Function, masked: &mut BTreeSet<usize>) -> (Vec<Vec<(u32, u32)>>, Vec<Passed>) {
+fn accesses(f: &Function, numeric: &mut BTreeSet<usize>) -> (Vec<Vec<(u32, u32)>>, Vec<Passed>) {
     let mut out = vec![Vec::new(); f.inputs.len()];
     let mut calls = Vec::new();
     let mut types: Vec<Type> = f.inputs.iter().map(|(_, ty)| *ty).collect();
@@ -443,7 +444,7 @@ fn accesses(f: &Function, masked: &mut BTreeSet<usize>) -> (Vec<Vec<(u32, u32)>>
         &mut BTreeMap::new(),
         &mut out,
         &mut calls,
-        masked,
+        numeric,
     );
     (out, calls)
 }
@@ -454,15 +455,27 @@ fn walk(
     defs: &mut BTreeMap<usize, Op>,
     out: &mut [Vec<(u32, u32)>],
     calls: &mut Vec<Passed>,
-    masked: &mut BTreeSet<usize>,
+    numeric: &mut BTreeSet<usize>,
 ) {
     let width = |types: &[Type], v: Value| match v {
         Value::Slot(i) => types.get(i).map_or(4, |t| t.bits() / 8),
         Value::Literal(ty, _) => ty.bits() / 8,
     };
     for &op in &b.ops {
-        if let Op::Binary(ir::Binary::And, Value::Slot(a), Value::Slot(b)) = op {
-            masked.extend([a, b].into_iter().filter(|&i| i < out.len()));
+        let mut record = |v| {
+            if let Value::Slot(i) = v && i < out.len() {
+                numeric.insert(i);
+            }
+        };
+        match op {
+            Op::Binary(ir::Binary::And, a, b) => {
+                record(a);
+                record(b);
+            }
+            Op::Binary(ir::Binary::Eq | ir::Binary::Ne, a, Value::Literal(_, 1..=0xffff))
+            | Op::Binary(ir::Binary::Eq | ir::Binary::Ne, Value::Literal(_, 1..=0xffff), a)
+            | Op::Cast(ir::Cast::Truncate, a, Type::U8 | Type::U16) => record(a),
+            _ => {}
         }
         let access = match op {
             Op::Load { address, ty } => Some((address, ty.bits() / 8)),
@@ -510,7 +523,7 @@ fn walk(
     let mut go = |b: &Block, extra: Vec<Type>, types: &mut Vec<Type>| {
         types.truncate(inner);
         types.extend(extra);
-        walk(b, types, defs, out, calls, masked);
+        walk(b, types, defs, out, calls, numeric);
         types.truncate(inner);
         defs.split_off(&inner);
     };
@@ -620,6 +633,27 @@ mod tests {
         list.iter()
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_relocated_pointer_does_not_override_a_numeric_input() {
+        let slot = Value::Slot(1);
+        let n = |n| Value::Literal(Type::U32, n);
+        for (op, scalar) in [
+            (Op::Binary(ir::Binary::And, slot, n(1023)), true),
+            (Op::Binary(ir::Binary::Eq, slot, n(3)), true),
+            (Op::Cast(ir::Cast::Truncate, slot, Type::U16), true),
+            (Op::Binary(ir::Binary::Ne, slot, n(0)), false),
+        ] {
+            let mut f = reads(&["eax", "ecx"], &[("eax", 4)]);
+            f.body.ops.push(op);
+            f.body.exit = Exit::Return(Value::Slot(4));
+            let given = [("eax", "Door"), ("ecx", "Door")];
+            let d = run(f, "void __cdecl f(struct door *, int)", &given);
+            let key = (1, "ecx".to_owned());
+            assert_eq!(d.values.contains(&key), scalar, "{op:?} {}", d.report);
+            assert_eq!(d.inputs.contains_key(&key), !scalar);
+        }
     }
 
     #[test]
