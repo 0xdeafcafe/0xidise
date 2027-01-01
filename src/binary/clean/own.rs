@@ -2013,6 +2013,7 @@ impl<'a> Walk<'a> {
         let mut objects = BTreeMap::new();
         let mut handed = BTreeMap::new();
         let mut used: Vec<_> = roots.into_iter().collect();
+        let first_input = args.len();
         for (name, a) in signature.iter().zip(given) {
             let key = (id, name.clone());
             let found = match a {
@@ -2129,7 +2130,8 @@ impl<'a> Walk<'a> {
             };
             args.push(self.expr_at(word, "argument"));
         }
-        args.extend(self.linked(id, &objects, &handed, used));
+        let links = self.linked(id, &args[first_input..], &objects, &handed, used);
+        args.extend(links);
         parse_quote!(#f(#(#args),*))
     }
 
@@ -4073,6 +4075,7 @@ fn walk_one(
         Err(why) if !forced && tables.bridge.contains_key(&id) => {
             let mut next = std::mem::replace(&mut walk.next, next::Next::over(base));
             next.roots.insert(id, BTreeMap::new());
+            next.discard_selections(id);
             next.stubbed.insert(id, why);
             walk = Walk::new(tables, symbols, signatures, &view, next, pairs, id);
             walk.several = pairs.contains(&id);
@@ -4636,6 +4639,68 @@ Hall\tdoors\t8\t128\t[Door; 2]\t\tt
         // A load is not an immutable input, even if its bits are masked.
         let loaded = body.replace("n &", "memory.read(0x460004u32, 4u32)? &");
         assert!(bound(&b, &loaded).is_err());
+    }
+
+    fn indexed_call(selector: Expr, result: Expr) -> (Known, Result<String, String>) {
+        let fields = format!("{FIELDS}Door\troom\t8\t4\tu32\tHall\tt\n");
+        let mut b = binding(&fields, NO_METHODS, &[]);
+        b.globals = globals("address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t256\tHouse\tdoors\tarray\t64\t4\tDoor\tt\n").unwrap();
+        let f = parse_quote! {
+            fn f<M: Memory>(memory: &mut M, x: u32, n: u32) -> Result<u32, M::Error> {
+                let slot = #selector;
+                let size = g(memory, n, slot)?;
+                Ok(size)
+            }
+        };
+        let g = parse_quote! {
+            fn g<M: Memory>(memory: &mut M, value: u32, n: u32) -> Result<u32, M::Error> {
+                let offset = (n & 3u32).wrapping_mul(64u32);
+                let room = memory.read(offset.wrapping_add(0x460008u32), 4u32)?;
+                memory.write(room, 4u32, value)?;
+                Ok(#result)
+            }
+        };
+        let closed = Closed::default();
+        let mut tables = group::tables(&b, &closed, None).unwrap();
+        tables.bridge.insert(2, Answer::Word);
+        let (known, mut all) = bind(&tables, &[("g".into(), 2)].into(), &[(1, f), (2, g)].into());
+        let caller = all.remove(&1).unwrap().map(|b| text(&b.block).replace(' ', ""));
+        (known, caller)
+    }
+
+    #[test]
+    fn indexed_calls_forward_the_actual_input_and_combine_masks() {
+        let (known, caller) = indexed_call(parse_quote!(x & 5u32), parse_quote!(value));
+        assert!(known.stubbed.is_empty(), "{:?}", known.stubbed);
+        let caller = caller.unwrap();
+        let link = &known.links[&1]["room"];
+        let selected = link.selection.as_ref().unwrap();
+        assert_eq!((&*selected.input, selected.mask), ("x", 1));
+        assert!(caller.contains("room.as_deref_mut()"), "{caller}");
+    }
+
+    #[test]
+    fn an_indexed_call_cannot_substitute_a_loaded_word() {
+        let (known, caller) = indexed_call(
+            parse_quote!(memory.read(0x460004u32, 4u32)?),
+            parse_quote!(value),
+        );
+        assert!(known.stubbed.is_empty(), "{:?}", known.stubbed);
+        assert!(caller.is_err());
+    }
+
+    #[test]
+    fn a_declared_callee_drops_the_failed_bodys_indexed_borrow() {
+        let (known, caller) = indexed_call(
+            parse_quote!(memory.read(0x460004u32, 4u32)?),
+            parse_quote!(memory.read(room.wrapping_add(136u32), 4u32)?),
+        );
+        assert!(known.stubbed.contains_key(&2));
+        assert!(!known.links.contains_key(&2));
+        assert!(!known.inputs.contains_key(&(2, "room".into())));
+        assert!(!known.written.contains(&(2, "room".into())));
+        let caller = caller.unwrap();
+        assert!(caller.contains("g(") && !caller.contains("room"), "{caller}");
     }
 
     #[test]

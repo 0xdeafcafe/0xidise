@@ -1174,6 +1174,7 @@ impl Walk<'_> {
     pub(super) fn linked(
         &mut self,
         id: u32,
+        inputs: &[Expr],
         objects: &BTreeMap<String, Pointer>,
         handed: &BTreeMap<String, Option<Pointer>>,
         mut used: Vec<(String, bool)>,
@@ -1183,12 +1184,6 @@ impl Walk<'_> {
         let mut own = BTreeMap::<String, Option<Pointer>>::new();
         let mut args = Vec::new();
         for (name, link) in known.links.get(&id).into_iter().flatten() {
-            if link.selection.is_some() {
-                // This caller must prove what it passes for the selector.
-                // Reusing a same-named input here would be unsound.
-                self.fail(format!("calls {id:08x}, which follows a handle by index"));
-                continue;
-            }
             let direct = match link.tail.is_empty() {
                 true => handed.get(&link.root),
                 false => None,
@@ -1205,8 +1200,23 @@ impl Walk<'_> {
                 None if self.is_owner(&link.root) => Some(link.root.clone()),
                 None => None,
             };
-            let path =
-                from.and_then(|from| syn::parse_str::<Expr>(&format!("{from}{}", link.tail)).ok());
+            let path = from.and_then(|from| {
+                let Some(s) = &link.selection else {
+                    return syn::parse_str::<Expr>(&format!("{from}{}", link.tail)).ok();
+                };
+                // Substitute the actual word, never a similarly named caller
+                // input. object_of proves it again in the caller's scope,
+                // composing masks and rejecting mutable or loaded selectors.
+                let signature = &self.signatures[&id];
+                if inputs.len() != signature.len() {
+                    return None;
+                }
+                let actual = &inputs[signature.iter().position(|n| n == &s.input)?];
+                let row: Expr = syn::parse_str(&format!("{from}{}", s.row)).ok()?;
+                let field: syn::Member = syn::parse_str(&s.field).ok()?;
+                let mask = s.mask;
+                Some(parse_quote!(#row[((#actual) & #mask) as usize].#field))
+            });
             let found = match (direct, path) {
                 (Some(Some(p)), _) => Ok(p.clone()),
                 (_, Some(path)) => self.object_of(&path, &link.held, &link.ty),
