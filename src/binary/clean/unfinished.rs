@@ -5,8 +5,8 @@
 //! parameters back into the words that the lifted code takes and hands them to
 //! the one hook that the host installs at start-up, `Unfinished::call`, which
 //! runs that code by its address (decision of 29 December: route from
-//! placeholders to lifted code). Only placeholders use the hook. It goes when
-//! no function is left to do.
+//! placeholders to lifted code). A typed clock read uses the same installed
+//! host without dispatching a guest call.
 //!
 //! The replay installs a hook of its own. The lifted side calls the same
 //! recorder in place of the function's lifted body, so both sides make the
@@ -78,6 +78,10 @@ const REPLAY: &str = r#"
 struct ReplayUnfinished;
 
 impl guest_memory::UnfinishedHost for ReplayUnfinished {
+    fn read_ticks(&self) -> u64 {
+        lifted::read_ticks()
+    }
+
     fn call(&self, entry: u32, arguments: &[u32], results: &mut [u32]) -> Result<(), ()> {
         lifted::unfinished(entry, arguments, results);
         Ok(())

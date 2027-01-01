@@ -164,7 +164,7 @@ pub(super) fn type_of(e: &Expr, types: &BTreeMap<String, String>) -> Option<Stri
             if text.starts_with("Float32::") {
                 return Some("u32".into());
             }
-            if text == "f64::to_bits" {
+            if text == "f64::to_bits" || text == "Unfinished::read_ticks" {
                 return Some("u64".into());
             }
             text.strip_suffix("::from").map(str::to_owned)

@@ -1,6 +1,8 @@
-/// What runs the lifted code of an unfinished function for its placeholder.
-/// The host installs one at start-up. It goes when no function is left to do.
+/// The host installs one at start-up for lifted calls and machine inputs.
 pub trait UnfinishedHost: Sync {
+    /// One RDTSC sample. Both halves must come from this same read.
+    fn read_ticks(&self) -> u64;
+
     /// Run the lifted code of the function at `entry` on the memory of the
     /// original program: push its frame, call it by its address and fill
     /// `results`. The arguments are the words that its lifted code takes, in
@@ -15,11 +17,14 @@ pub trait UnfinishedHost: Sync {
 
 static UNFINISHED_HOST: std::sync::OnceLock<&'static dyn UnfinishedHost> = std::sync::OnceLock::new();
 
-/// The way from the placeholder of an unfinished function to its lifted code.
-/// Only placeholders use it.
+/// The installed host, shared by placeholders and typed machine reads.
 pub struct Unfinished;
 
 impl Unfinished {
+    pub fn read_ticks() -> u64 {
+        Self::host().read_ticks()
+    }
+
     /// Called once, by the host, before any placeholder runs.
     pub fn install(host: &'static dyn UnfinishedHost) {
         if UNFINISHED_HOST.set(host).is_err() {

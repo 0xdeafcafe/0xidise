@@ -1353,16 +1353,16 @@ fn an_unlinked_function_gets_a_reference_that_records_its_calls() {
         0x83, 0xc4, 8, // add esp,8
         0x40, 0xc3, // inc eax; ret
     ];
-    // mov ecx,[esp+4]; mov ecx,[ecx]; rdtsc; add eax,ecx; ret
-    let clock = [0x8b, 0x4c, 0x24, 4, 0x8b, 0x09, 0x0f, 0x31, 0x03, 0xc1, 0xc3];
-    let image = image(&[(0, &caller), (0x40, &clock), (0x80, &[0xb8, 7, 0, 0, 0, 0xc3])]);
+    // mov ecx,[esp+4]; mov ecx,[ecx]; cpuid; add eax,ecx; ret
+    let cpu = [0x8b, 0x4c, 0x24, 4, 0x8b, 0x09, 0x0f, 0xa2, 0x03, 0xc1, 0xc3];
+    let image = image(&[(0, &caller), (0x40, &cpu), (0x80, &[0xb8, 7, 0, 0, 0, 0xc3])]);
     let mut export = bound("alone", &image, &[0x1000, 0x1040, 0x1080], &[]);
     let found = export.references.unwrap();
     assert_eq!((found.asked, found.linked, found.alone), (3, 1, 1));
     let text = |path: &str| &export.extra.iter().find(|(p, _)| p == path).unwrap().1;
     assert_eq!(
         text("not-linked.tsv"),
-        "entry\treason\n00001040\tneeds `timestamp` of the processor\n"
+        "entry\treason\n00001040\tneeds `cpuid` of the processor\n"
     );
     let lifted = syn::parse_file(text("replay/lifted/src/lib.rs")).unwrap();
     let reference = lifted.items.iter().find_map(|item| match item {
@@ -1920,31 +1920,48 @@ fn an_interior_decode_cannot_supply_a_caller_for_clean_results() {
 #[test]
 fn an_unread_xmm_lane_and_x87_value_are_left_out() {
     let callee = &[
+        0xeb, 0x00, // keep the x87 leaf in a separate block
         0x8d, 0x42, 1, // lea eax,[edx+1]
-        0x0f, 0x57, 0xc0, // xorps xmm0,xmm0
+        0xf3, 0x0f, 0x2a, 0xc2, // cvtsi2ss xmm0,edx
         0xd9, 0xe8, // fld1
         0xc3,
     ];
-    let export = |name, after: &[u8]| {
+    let export = |after: &[u8]| {
         let pop = &[0xdd, 0xd8, 0xc3]; // fstp st(0); ret
         let caller = [CALL_SCRATCH, after, pop].concat();
         let image = image(&[(0, &caller), (0x20, callee)]);
-        bound(name, &image, &[0x1020], &[])
+        // Keep the call visible to result recovery.
+        let mut settings = profile();
+        settings.analysis.max_leaf_instructions = 0;
+        let binding = Binding {
+            results: [(0x1000, 32)].into(),
+            ..Binding::default()
+        };
+        clean(
+            &image,
+            &[0x1000, 0x1020].into(),
+            &settings,
+            None,
+            &BTreeMap::new(),
+            Some(&binding),
+        )
+        .unwrap()
     };
     // Overwrite xmm0 before using it. Popping st(0) does not use its value.
     let unread = &[0x0f, 0x57, 0xc0, 0xf3, 0x0f, 0x2c, 0xc0];
-    let clean = export("unused-float-registers", unread);
-    let [f] = &clean.functions[..] else {
+    let clean = export(unread);
+    let Some(f) = clean.functions.iter().find(|f| f.entry == 0x1020) else {
         panic!("{:?}", clean.refused);
     };
     assert!(f.signature.ends_with("-> u32"), "{}", f.signature);
     all_equal(&clean, "unused-float-registers-replay");
     // cvttss2si eax,xmm0; xorps xmm0,xmm0
-    let read = export("read-xmm", &[0xf3, 0x0f, 0x2c, 0xc0, 0x0f, 0x57, 0xc0]);
-    assert_eq!(
-        read.refused[&0x1020],
-        "also returns xmm0_0, read by 00001000"
-    );
+    let read = export(&[0xf3, 0x0f, 0x2c, 0xc0, 0x0f, 0x57, 0xc0]);
+    let Some(single) = read.functions.iter().find(|f| f.entry == 0x1020) else {
+        panic!("{:?}", read.refused)
+    };
+    assert!(single.signature.ends_with("-> f32"), "{}", single.signature);
+    all_equal(&read, "read-xmm");
 }
 
 #[test]
@@ -2633,4 +2650,109 @@ fn an_address_is_no_handle() {
     assert!(export.functions.is_empty());
     let why = &export.refused[&0x1100];
     assert!(why.contains("does not tell which Leaf"), "{why}");
+}
+
+#[test]
+fn timestamp_returns_one_sample_through_the_typed_host() {
+    let ticks = machine(
+        &[0x0f, 0x31, 0xc3], // rdtsc; ret
+        Some("?ticks@@YG_KXZ\tunsigned __int64 __stdcall ticks(void)"),
+    );
+    let source = accepted(&ticks, "clock-pair");
+    assert!(source.contains("->u64"), "{source}");
+    assert_eq!(
+        source.matches("Unfinished::read_ticks()").count(),
+        1,
+        "{source}"
+    );
+    assert!(!source.contains("dynMemory"), "{source}");
+    let elapsed = machine(
+        // rdtsc; mov ecx,eax; rdtsc; sub eax,ecx; ret
+        &[0x0f, 0x31, 0x89, 0xc1, 0x0f, 0x31, 0x29, 0xc8, 0xc3],
+        Some("?elapsed@@YGKXZ\tunsigned long __stdcall elapsed(void)"),
+    );
+    let source = accepted(&elapsed, "clock-elapsed");
+    assert_eq!(
+        source.matches("Unfinished::read_ticks()").count(),
+        2,
+        "{source}"
+    );
+}
+
+#[test]
+fn an_observed_pair_survives_an_indirect_caller() {
+    // The caller adds EDX to EAX. A second call through the table may
+    // use either half, so keep both on the target.
+    let caller = [CALL_SCRATCH, &[0x01, 0xd0], CLEAR_SCRATCH, &[0xc3]].concat();
+    let callee = &[0x8d, 0x42, 1, 0x83, 0xc2, 2, 0xc3];
+    let bytes = with_data(image(&[(0, &caller), (0x20, callee)]), &[0x1020]);
+    let declared = [("door-returns.tsv", "00001000\teax\tt\n")];
+    let export = bound("pair-reader", &bytes, &[0x1000, 0x1020], &declared);
+    assert!(export.refused.is_empty(), "{:?}", export.refused);
+    let f = export
+        .functions
+        .iter()
+        .find(|f| f.entry == 0x1020)
+        .unwrap_or_else(|| panic!("{:?}", export.refused));
+    assert!(
+        f.signature.contains("(u32, u32)") || f.signature.ends_with("u64"),
+        "{}",
+        f.signature
+    );
+    all_equal(&export, "observed-pair");
+}
+
+#[test]
+fn a_float_reader_can_take_xmm0_only_when_eax_is_dead() {
+    // lea eax,[edx+1]; cvtsi2ss xmm0,edx; ret
+    let callee = &[0x8d, 0x42, 1, 0xf3, 0x0f, 0x2a, 0xc2, 0xc3];
+    let run = |after: &[u8]| {
+        let caller = [CALL_SCRATCH, after, &[0x0f, 0x57, 0xc0, 0xc3]].concat();
+        let image = image(&[(0, &caller), (0x20, callee)]);
+        let declared = Binding {
+            results: [(0x1000, 32)].into(),
+            ..Binding::default()
+        };
+        let mut settings = profile();
+        settings.analysis.max_leaf_instructions = 0;
+        clean(
+            &image,
+            &[0x1000, 0x1020].into(),
+            &settings,
+            None,
+            &BTreeMap::new(),
+            Some(&declared),
+        )
+        .unwrap()
+    };
+    // cvttss2si eax,xmm0
+    let single = run(&[0xf3, 0x0f, 0x2c, 0xc0]);
+    let target = |e: &Export| {
+        e.functions
+            .iter()
+            .find(|f| f.entry == 0x1020)
+            .map(|f| f.signature.clone())
+    };
+    assert!(
+        target(&single).is_some_and(|s| s.ends_with("-> f32")),
+        "{:?} {:?}",
+        target(&single),
+        single.refused
+    );
+    assert!(single.refused.is_empty(), "{:?}", single.refused);
+    all_equal(&single, "read-single");
+    // cvttss2si ecx,xmm0; add eax,ecx
+    let both = run(&[0xf3, 0x0f, 0x2c, 0xc8, 0x01, 0xc8]);
+    assert!(!target(&both).is_some_and(|s| s.ends_with("-> f32")));
+}
+
+#[test]
+fn a_double_is_not_a_pair_or_a_single() {
+    // fld1 leaves an exactly representable constant but the caller has
+    // declared double precision. Never substitute a float or EDX:EAX.
+    let export = machine(
+        &[0xd9, 0xe8, 0xc3],
+        Some("?wide@@YGNXZ\tdouble __stdcall wide(void)"),
+    );
+    refused(&export, "floating-point value of 64 bits");
 }

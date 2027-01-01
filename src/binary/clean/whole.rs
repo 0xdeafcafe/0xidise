@@ -345,7 +345,7 @@ fn guest(used: &BTreeSet<String>) -> Result<Vec<Item>, String> {
     };
     if methods.iter().any(named) {
         for item in &mut items {
-            if let Item::Trait(t) = item {
+            if let Item::Trait(t) = item && t.ident == "Memory" {
                 t.items.extend(methods.iter().cloned());
             }
         }
