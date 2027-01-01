@@ -36,6 +36,7 @@ mod polish;
 mod prepare;
 mod preserved;
 mod read;
+mod registers;
 mod runs;
 mod singles; // before-save module
 mod states; // before-save module
@@ -1399,6 +1400,16 @@ fn run(
             binding.unnamed.original(field)
         });
     }
+    let mut signatures = signatures;
+    let relocated = match (&mut signatures, binding) {
+        (Some(table), Some(b)) if by_signature_on => registers::placements(
+            table, &contracts, &batch.functions, &b.inputs,
+            |id| verified.contains_key(&id) || batch.failed.contains_key(&id)
+                || shared.contains(&id) || blocks.contains(&id) || b.outside.contains(&id),
+        ),
+        _ => BTreeSet::new(),
+    };
+    let mut recovered = BTreeSet::new();
     let declared = |id: &u32| lifting::declared(binding, signatures.as_ref(), id);
     let record = |id: &u32| {
         let contract = signatures.as_ref().and_then(|t| t.contracts.get(id));
@@ -1719,6 +1730,14 @@ fn run(
                         lost = Some(callee);
                     }
                 });
+                if lost.is_some() && by_signature_on
+                    && (!can_bridge(id) || registers::covers(&keep[&id], &bridge_flags(id)))
+                {
+                    lost = registers::missing(&f, &keep, &reads);
+                    if lost.is_none() {
+                        recovered.insert(id);
+                    }
+                }
                 if let Some(callee) = lost {
                     return Err(format!("reads another register from {callee:08x}"));
                 }
@@ -1798,6 +1817,12 @@ fn run(
                 if can_bridge(id) {
                     let flags = bridge_flags(id);
                     let f = by_signature(&batch.functions[&id], contract_of(id), &flags);
+                    if !batch.failed.contains_key(&id) {
+                        let needed = registers::bridge_reads(
+                            &batch.functions[&id], &f, &flags, &preserved, &reads,
+                        );
+                        reads.insert(id, needed);
+                    }
                     keep.insert(id, flags);
                     // A function called through its declared signature uses
                     // its caller's frame only through its declared inputs, so
@@ -2090,6 +2115,26 @@ fn run(
             extra: &extra,
         };
         crate::tick("group");
+        if by_signature_on {
+            let mut placed = 0;
+            for &id in relocated.intersection(&bridge.forced) {
+                placed += 1;
+                let c = contract_of(id);
+                for p in &c.parameters {
+                    if let Place::Register(n) = p.place
+                        && matches!(p.shape, Shape::Bool | Shape::Integer { .. })
+                        && let Some(kind) = Scalar::new(&p.shape)
+                    {
+                        bridge.scalars.insert((id, INPUTS[n].into()), kind.rust());
+                    }
+                }
+            }
+            eprintln!(
+                "register conventions: {placed} relocated declarations, {} callers with only dead register reads",
+                recovered.len(),
+            );
+        }
+
         // A placeholder runs the lifted code of its function with the words
         // that code takes, and keeps the results its signature keeps.
         let frames = (done.keys())
