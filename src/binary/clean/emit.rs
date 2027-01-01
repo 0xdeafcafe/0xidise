@@ -1912,8 +1912,10 @@ impl Emit<'_> {
                     Some(to) => Some(paths[to].clone()),
                     None => objects_path(objects, &l.link.root, world),
                 };
+                let selected = l.link.selection.as_ref().and_then(|s| Some(s.replay(root.as_ref()?)));
                 let place = match l.link.tail.is_empty() {
                     true => None,
+                    false if selected.is_some() => selected.as_ref().map(|(p, _)| p.clone()),
                     false => root.map(|root| format!("{root}{}", l.link.tail)),
                 };
                 let twin = place
@@ -1929,8 +1931,14 @@ impl Emit<'_> {
                         format!("if r.below(4) == 0 {{ 0 }} else {{ link_at_{} }}", l.name),
                     ),
                 };
-                _ = write!(sets, "let link_to_{}: u32 = {to}; ", l.name);
-                if let Some(place) = &place {
+                if let Some((place, valid)) = selected {
+                    // A missing row has no handle to initialize. Let both
+                    // implementations execute, including exits before lookup.
+                    _ = write!(sets, "let link_to_{}: u32 = if {valid} {{ let to = {to}; lead_to(&mut {place}, to); to }} else {{ 0 }}; ", l.name);
+                } else {
+                    _ = write!(sets, "let link_to_{}: u32 = {to}; ", l.name);
+                }
+                if l.link.selection.is_none() && let Some(place) = &place {
                     _ = write!(sets, "lead_to(&mut {place}, link_to_{}); ", l.name);
                 }
                 paths.push(path);
@@ -1990,9 +1998,13 @@ impl Emit<'_> {
                 Some(to) => Some(format!("link_{}", to.name)),
                 None => objects_path(objects, &l.link.root, world),
             };
-            let word = match root.filter(|_| !l.link.tail.is_empty()) {
-                Some(root) => format!("led_to(&{root}{})", l.link.tail),
-                None => format!("link_to_{name}"),
+            let word = match (root.filter(|_| !l.link.tail.is_empty()), &l.link.selection) {
+                (Some(root), Some(selection)) => {
+                    let (place, valid) = selection.replay(&root);
+                    format!("if {valid} {{ led_to(&{place}) }} else {{ 0 }}")
+                }
+                (Some(root), None) => format!("led_to(&{root}{})", l.link.tail),
+                (None, _) => format!("link_to_{name}"),
             };
             _ = writeln!(
                 out,

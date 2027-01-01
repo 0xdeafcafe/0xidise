@@ -442,6 +442,28 @@ fields! {
 }
 
 impl Next<'_> {
+    /// An indexed lookup belongs to the implementation that proved it.
+    /// A declaration has no such lookup. Remove its synthetic parameters,
+    /// including handles followed from the selected object. As in relearn,
+    /// parents sort before their children because their names prefix them.
+    pub fn discard_selections(&mut self, id: u32) {
+        let Some(links) = self.links.get_mut(&id) else { return };
+        let mut dropped = BTreeSet::new();
+        links.retain(|name, link| {
+            if link.selection.is_none() && !dropped.contains(&link.root) {
+                return true;
+            }
+            dropped.insert(name.clone());
+            let key = (id, name.clone());
+            self.inputs.remove(&key);
+            self.written.remove(&key);
+            false
+        });
+        if links.is_empty() {
+            self.links.remove(&id);
+        }
+    }
+
     /// An unsuccessful caller cannot specialize an opaque argument of
     /// a declaration. Keep the read set so the parallel walk can retry.
     pub fn discard_specializations(&mut self, opaque: impl Fn(&Key) -> bool) {

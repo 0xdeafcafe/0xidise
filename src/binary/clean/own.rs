@@ -23,6 +23,7 @@ use syn::{Block, Expr, Pat, Stmt, UnOp, parse_quote};
 mod held;
 mod links;
 mod next;
+mod packed;
 mod pointees;
 mod steps;
 pub(super) use links::{Link, contains, given, inner, parameter};
@@ -537,6 +538,8 @@ pub(super) struct Walk<'a> {
     site: &'static str,
     /// Variables whose pointer some address starts from.
     based: std::cell::RefCell<BTreeSet<String>>,
+    /// Direct inputs compared with null before binding them as handles.
+    null_tests: BTreeSet<String>,
 }
 
 /// An argument of a call.
@@ -682,6 +685,7 @@ impl<'a> Walk<'a> {
             stub: false,
             site: "",
             based: Default::default(),
+            null_tests: BTreeSet::new(),
         }
     }
 
@@ -786,7 +790,32 @@ impl<'a> Walk<'a> {
             };
             self.next.extras.insert((self.id, n), answer);
         }
+        // A tested input that also supplies a typed base needs the same
+        // nullable borrow as a handle passed in from a field. An actual
+        // reference supplied by any caller still rules out that interface.
+        for name in self.null_tests.intersection(self.based.get_mut()) {
+            let key = (self.id, name.clone());
+            if let Some(ty) = self.tables.inputs.get(&key)
+                && self.tables.owners.types.contains_key(ty)
+                && !self.tables.required.contains(&key)
+                && !self.tables.bridge.contains_key(&self.id)
+                && !self.known.rows.contains(&key)
+                && !self.known.raised.contains(&key)
+            {
+                self.next.handed.entry(key).or_insert(ty.clone());
+            }
+        }
         self.never_null(block);
+        if let Some(links) = self.next.links.get(&self.id)
+            && links.values().any(|l| l.selection.is_some())
+        {
+            let assigned = steps::assigned(block);
+            if links.values().any(|l| {
+                l.selection.as_ref().is_some_and(|s| assigned.contains(&s.input))
+            }) {
+                self.fail("changes the input selecting a handle".into());
+            }
+        }
         self.apart();
         let mut block: Block = parse_quote!({ #(#stmts)* });
         links::prune(&mut block, &self.loose);
@@ -1984,6 +2013,7 @@ impl<'a> Walk<'a> {
         let mut objects = BTreeMap::new();
         let mut handed = BTreeMap::new();
         let mut used: Vec<_> = roots.into_iter().collect();
+        let first_input = args.len();
         for (name, a) in signature.iter().zip(given) {
             let key = (id, name.clone());
             let found = match a {
@@ -2100,7 +2130,8 @@ impl<'a> Walk<'a> {
             };
             args.push(self.expr_at(word, "argument"));
         }
-        args.extend(self.linked(id, &objects, &handed, used));
+        let links = self.linked(id, &args[first_input..], &objects, &handed, used);
+        args.extend(links);
         parse_quote!(#f(#(#args),*))
     }
 
@@ -2200,7 +2231,19 @@ impl<'a> Walk<'a> {
                 self.vars.entry(name.into()).or_default().origin = Some((root, path));
                 return Vec::new();
             }
-            match self.place(sum, Some(width)) {
+            let place = self.place(sum.clone(), Some(width));
+            if place.is_err() && let Some(mut value) = self.packed_read(&sum, width) {
+                if let Expr::Cast(c) = bare(init) {
+                    let ty = &c.ty;
+                    value = parse_quote!((#value) as #ty);
+                }
+                return vec![if mutable {
+                    parse_quote!(let mut #x = #value;)
+                } else {
+                    parse_quote!(let #x = #value;)
+                }];
+            }
+            match place {
                 Ok(place) if place.function.is_some() => {
                     self.touch(&place.root, false);
                     let path = &place.path;
@@ -3066,7 +3109,7 @@ impl<'a> Walk<'a> {
     /// `p == 0` or `p != 0` for the object a global root holds through a
     /// pointer. The port builds those objects before any game code runs, so
     /// such a test never finds null (owner, 1b). Whether the test asks for null.
-    fn guaranteed(&self, e: &Expr) -> Option<bool> {
+    fn guaranteed(&mut self, e: &Expr) -> Option<bool> {
         let Expr::Binary(b) = bare(e) else {
             return None;
         };
@@ -3080,6 +3123,9 @@ impl<'a> Walk<'a> {
         }
         let name = path_name(bare(&b.left))?;
         let p = self.vars.get(&name)?.pointer.as_ref()?;
+        if p.held.is_none() && p.root == name && self.signatures[&self.id].contains(&name) {
+            self.null_tests.insert(name);
+        }
         let (owner, field) = p.held.as_ref()?;
         let rooted = |g: &Global| g.owner == *owner && g.field == *field && g.kind == "pointer";
         self.tables.globals.iter().any(rooted).then_some(null)
@@ -3522,6 +3568,9 @@ impl<'a> Walk<'a> {
         {
             return out;
         }
+        if whole.is_err() && let Some(out) = self.packed_write(&sum, width, value) {
+            return out;
+        }
         match whole {
             Ok(place) => {
                 if let Some(interface) = place.function.clone() {
@@ -3560,6 +3609,9 @@ impl<'a> Walk<'a> {
                         "i64" => parse_quote!(#path = (#new) as i64;),
                         _ => parse_quote!(#path = #new;),
                     }];
+                }
+                if let Some(store) = self.replace_bits(&place, value) {
+                    return vec![store];
                 }
                 if place.part.is_some() {
                     self.fail(format!("changes part of {}", text(&place.path)));
@@ -3653,7 +3705,7 @@ impl VisitMut for Words<'_, '_> {
                 *e = parse_quote!(0u32);
                 return;
             }
-            *e = match self.0.place(sum, Some(width)) {
+            *e = match self.0.place(sum.clone(), Some(width)) {
                 Ok(p) if p.function.is_some() => {
                     self.0.fail(format!(
                         "uses the function in {} as a number",
@@ -3674,10 +3726,10 @@ impl VisitMut for Words<'_, '_> {
                     self.0.fail(format!("uses the pointer {}", text(&p.path)));
                     parse_quote!(0u32)
                 }
-                Err(why) => {
+                Err(why) => self.0.packed_read(&sum, width).unwrap_or_else(|| {
                     self.0.fail(why);
                     parse_quote!(0u32)
-                }
+                }),
             };
             return;
         }
@@ -4023,6 +4075,7 @@ fn walk_one(
         Err(why) if !forced && tables.bridge.contains_key(&id) => {
             let mut next = std::mem::replace(&mut walk.next, next::Next::over(base));
             next.roots.insert(id, BTreeMap::new());
+            next.discard_selections(id);
             next.stubbed.insert(id, why);
             walk = Walk::new(tables, symbols, signatures, &view, next, pairs, id);
             walk.several = pairs.contains(&id);
@@ -4570,6 +4623,139 @@ Hall\tdoors\t8\t128\t[Door; 2]\t\tt
         let body = format!("let v = memory.read({}, 4u32)?; Ok(v)", mark(0, 12, 15));
         let why = bound(&b, &body).unwrap_err();
         assert!(why.contains("close, which has none"), "{why}");
+    }
+
+    #[test]
+    fn a_masked_input_selects_a_handle_in_a_global_row() {
+        let fields = format!("{FIELDS}Door\troom\t8\t4\tu32\tHall\tt\n");
+        let mut b = binding(&fields, METHODS.lines().next().unwrap(), &[]);
+        let row = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t256\tHouse\tdoors\tarray\t64\t4\tDoor\tt\n";
+        b.globals = globals(row).unwrap();
+        let body = "let slot = n & 3u32; let offset = slot.wrapping_mul(64u32);
+            let room = memory.read(offset.wrapping_add(0x460008u32), 4u32)?;
+            let size = memory.read(room, 4u32)?; Ok(size)";
+        let out = bound(&b, body).unwrap();
+        assert!(out.contains(".ok_or(Outside::Null)?.size"), "{out}");
+        // A load is not an immutable input, even if its bits are masked.
+        let loaded = body.replace("n &", "memory.read(0x460004u32, 4u32)? &");
+        assert!(bound(&b, &loaded).is_err());
+    }
+
+    fn indexed_call(selector: Expr, result: Expr) -> (Known, Result<String, String>) {
+        let fields = format!("{FIELDS}Door\troom\t8\t4\tu32\tHall\tt\n");
+        let mut b = binding(&fields, NO_METHODS, &[]);
+        b.globals = globals("address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t256\tHouse\tdoors\tarray\t64\t4\tDoor\tt\n").unwrap();
+        let f = parse_quote! {
+            fn f<M: Memory>(memory: &mut M, x: u32, n: u32) -> Result<u32, M::Error> {
+                let slot = #selector;
+                let size = g(memory, n, slot)?;
+                Ok(size)
+            }
+        };
+        let g = parse_quote! {
+            fn g<M: Memory>(memory: &mut M, value: u32, n: u32) -> Result<u32, M::Error> {
+                let offset = (n & 3u32).wrapping_mul(64u32);
+                let room = memory.read(offset.wrapping_add(0x460008u32), 4u32)?;
+                memory.write(room, 4u32, value)?;
+                Ok(#result)
+            }
+        };
+        let closed = Closed::default();
+        let mut tables = group::tables(&b, &closed, None).unwrap();
+        tables.bridge.insert(2, Answer::Word);
+        let (known, mut all) = bind(&tables, &[("g".into(), 2)].into(), &[(1, f), (2, g)].into());
+        let caller = all.remove(&1).unwrap().map(|b| text(&b.block).replace(' ', ""));
+        (known, caller)
+    }
+
+    #[test]
+    fn indexed_calls_forward_the_actual_input_and_combine_masks() {
+        let (known, caller) = indexed_call(parse_quote!(x & 5u32), parse_quote!(value));
+        assert!(known.stubbed.is_empty(), "{:?}", known.stubbed);
+        let caller = caller.unwrap();
+        let link = &known.links[&1]["room"];
+        let selected = link.selection.as_ref().unwrap();
+        assert_eq!((&*selected.input, selected.mask), ("x", 1));
+        assert!(caller.contains("room.as_deref_mut()"), "{caller}");
+    }
+
+    #[test]
+    fn an_indexed_call_cannot_substitute_a_loaded_word() {
+        let (known, caller) = indexed_call(
+            parse_quote!(memory.read(0x460004u32, 4u32)?),
+            parse_quote!(value),
+        );
+        assert!(known.stubbed.is_empty(), "{:?}", known.stubbed);
+        assert!(caller.is_err());
+    }
+
+    #[test]
+    fn a_declared_callee_drops_the_failed_bodys_indexed_borrow() {
+        let (known, caller) = indexed_call(
+            parse_quote!(memory.read(0x460004u32, 4u32)?),
+            parse_quote!(memory.read(room.wrapping_add(136u32), 4u32)?),
+        );
+        assert!(known.stubbed.contains_key(&2));
+        assert!(!known.links.contains_key(&2));
+        assert!(!known.inputs.contains_key(&(2, "room".into())));
+        assert!(!known.written.contains(&(2, "room".into())));
+        let caller = caller.unwrap();
+        assert!(caller.contains("g(") && !caller.contains("room"), "{caller}");
+    }
+
+    #[test]
+    fn an_out_of_range_projection_cannot_turn_every_handle_into_a_row() {
+        let fields = format!("{FIELDS}Door\tbell\t8\t4\tu32\tBell\tt\nBell\tvolume\t0\t4\tu32\t\tt\n");
+        let mut b = binding(&fields, METHODS.lines().next().unwrap(), &[]);
+        let row = "address\tbytes\towner\tfield\tkind\tstride\tcount\trust_type\tsource\n00460000\t256\tHouse\tdoors\tarray\t64\t4\tDoor\tt\n";
+        b.globals = globals(row).unwrap();
+        let body = "let slot = n & 3u32; let offset = slot.wrapping_mul(64u32);
+            let bell = memory.read(offset.wrapping_add(0x460008u32), 4u32)?;
+            let volume = memory.read(bell.wrapping_add(4u32), 4u32)?; Ok(volume)";
+        let why = bound(&b, body).unwrap_err();
+        assert!(why.contains("does not prove a row"), "{why}");
+    }
+
+    #[test]
+    fn a_guarded_output_keeps_null_and_borrows_only_on_the_write_path() {
+        let b = binding(FIELDS, METHODS.lines().next().unwrap(), &[("x", "Door")]);
+        let body = "if x != 0u32 { memory.write(x.wrapping_add(4u32), 4u32, n)?; } Ok(n)";
+        let out = bound(&b, body).unwrap();
+        assert!(out.contains("ifx!=0u32") && out.contains(".as_deref_mut().ok_or(Outside::Null)?.state=n"), "{out}");
+        assert!(bound(&b, &body.replace("0u32", "1u32")).is_err());
+    }
+
+    #[test]
+    fn packed_reads_join_whole_fields_in_little_endian_order() {
+        let fields = format!("{FIELDS}Door\tcode\t8\t2\ti16\t\tt\nDoor\tflags\t10\t2\t[u8; 2]\t\tt\n");
+        let b = binding(&fields, METHODS.lines().next().unwrap(), &[("x", "Door")]);
+        let read = "memory.read(x.wrapping_add(8u32), 4u32)?";
+        for body in [format!("let w = {read}; Ok(w)"), format!("Ok({read})")] {
+            let out = bound(&b, &body).unwrap();
+            assert!(out.contains("x.codeasu16asu32") && out.contains("x.flags[0])<<16") && out.contains("x.flags[1])<<24"), "{out}");
+        }
+        // The last byte has no declared field.
+        assert!(bound(&b, &format!("Ok({})", read.replace("8u32", "9u32"))).is_err());
+    }
+
+    #[test]
+    fn packed_writes_read_the_source_once_before_splitting() {
+        let fields = format!("{FIELDS}Door\tbytes\t8\t8\t[u8; 8]\t\tt\n");
+        let b = binding(&fields, METHODS.lines().next().unwrap(), &[("x", "Door")]);
+        let body = "memory.write(x.wrapping_add(9u32), 4u32, memory.read(x.wrapping_add(8u32), 4u32)?)?; Ok(n)";
+        let out = bound(&b, body).unwrap();
+        assert_eq!(out.matches("x.bytes[0]").count(), 1, "{out}");
+        assert!(out.contains("x.bytes[4]=(packed_word>>24u32)asu8"), "{out}");
+    }
+
+    #[test]
+    fn partial_store_preserves_the_other_bytes_and_rejects_handles() {
+        let fields = format!("{FIELDS}Door\tnext\t8\t4\tu32\tDoor\tt\n");
+        let b = binding(&fields, METHODS.lines().next().unwrap(), &[("x", "Door")]);
+        let body = "memory.write(x.wrapping_add(5u32), 2u32, n)?; Ok(n)";
+        let out = bound(&b, body).unwrap();
+        assert!(out.contains("x.state&!16776960u32") && out.contains("<<8u32)&16776960u32"), "{out}");
+        assert!(bound(&b, &body.replace("5u32", "9u32")).is_err());
     }
 
     #[test]

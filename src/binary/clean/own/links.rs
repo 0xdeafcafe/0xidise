@@ -29,7 +29,8 @@
 //! parameter hands it on, and one that has not gets it as well. In the end it
 //! is the caller outside the group that looks up which object the handle means.
 //! Every caller has to be able to say which one that is, so a [Link] is the way
-//! from an input or an owner to the field, over names and fixed places alone.
+//! from an input or an owner to the field. A global row can also be selected
+//! by an immutable integer input, optionally masked to its index bits.
 //!
 //! An input can be a handle too. If a caller hands on a handle and the callee
 //! does not follow it on every way ([surely]), null has to get there: the input
@@ -56,8 +57,8 @@
 //!
 //! Refused, each with its own reason:
 //!
-//! * a handle of an object that the function only finds itself: by an index
-//!   that is not fixed, as a result or as a local,
+//! * a handle of an object that the function only finds itself, for example
+//!   by an index from a call result or a changing local,
 //! * a variable that goes from one object to the next, which needs the
 //!   collection they are in,
 //! * a handle that is followed after the function changed it,
@@ -88,10 +89,37 @@ pub(in crate::binary::clean) struct Link {
     pub root: String,
     /// The fields from there, the handle last, as they follow the root.
     pub tail: String,
+    /// The replay must select the same row before it sets the handle.
+    pub selection: Option<Selection>,
     /// The type with the handle, and the field.
     pub held: (String, String),
     /// What the handle leads to.
     pub ty: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::binary::clean) struct Selection {
+    pub row: String,
+    pub input: String,
+    pub mask: u32,
+    pub field: String,
+}
+
+impl Selection {
+    pub fn index(&self, prefix: &str) -> String {
+        format!("({prefix}{} & {}u32) as usize", self.input, self.mask)
+    }
+
+    /// Path in the replay world, and the condition for that row to exist.
+    pub fn replay(&self, root: &str) -> (String, String) {
+        let index = self.index("raw_");
+        let row = format!("{root}{}", self.row);
+        let mut valid = format!("({index}) < {row}.len()");
+        if let Some((first, _)) = row.split_once("[0]") {
+            valid = format!("!{first}.is_empty() && {valid}");
+        }
+        (format!("{row}[{index}].{}", self.field), valid)
+    }
 }
 
 /// Something behind the payload of a tag that a function follows: what it
@@ -818,6 +846,12 @@ impl Walk<'_> {
         if owner.is_empty() {
             return format!("`{field}` leads to a row");
         }
+        // An index proves where the handle is, not that the object it
+        // points to owns a row. Inferring that from a failed projection
+        // changes the field for *every* caller, including moving cursors.
+        if self.links.values().any(|link| link.held == *held && link.selection.is_some()) {
+            return format!("indexed {owner}.{field} does not prove a row of {ty}");
+        }
         let has = |owner: &str, f: &Field| {
             let key = (owner.to_owned(), f.name.clone());
             self.known.many.contains(&key) || self.tables.owned(owner, f).is_some()
@@ -912,6 +946,68 @@ impl Walk<'_> {
         None
     }
 
+    /// A caller can project a handle from a global row using an unmodified
+    /// input. Follow only immutable aliases, never loads or loop variables.
+    fn selected(&self, path: &Expr) -> Option<(Trail, Selection)> {
+        let Expr::Field(field) = bare(path) else { return None };
+        let Expr::Index(at) = bare(&field.base) else { return None };
+        let mut t = trail(&at.expr)?;
+        self.tables.globals.of_root(&t.root)?;
+        // A global pointer may itself have become a row. Its first element
+        // is the only intermediate subscript the replay knows how to check.
+        if t.parts.iter().enumerate().any(|(i, part)| {
+            is_place(part) && !(i == 1 && part == "0")
+        }) {
+            return None;
+        }
+        let Expr::Cast(cast) = bare(&at.index) else { return None };
+        if text(&cast.ty) != "usize" {
+            return None;
+        }
+        let mut e = bare(&cast.expr);
+        let mut mask = u32::MAX;
+        let mut seen = BTreeSet::new();
+        let input = loop {
+            match e {
+                Expr::Binary(b) if matches!(b.op, syn::BinOp::BitAnd(_)) => {
+                    mask &= u32::try_from(number(&b.right)?).ok()?;
+                    e = bare(&b.left);
+                }
+                Expr::Cast(c) => {
+                    mask &= match text(&c.ty).as_str() {
+                        "u32" => u32::MAX,
+                        "u16" => u16::MAX as u32,
+                        "u8" => u8::MAX as u32,
+                        _ => return None,
+                    };
+                    e = bare(&c.expr);
+                }
+                _ => {
+                    let name = path_name(e)?;
+                    if !seen.insert(name.clone()) || self.stale.contains(&name) {
+                        return None;
+                    }
+                    if self.signatures[&self.id].contains(&name) {
+                        if self.vars.contains_key(&name) {
+                            return None;
+                        }
+                        break name;
+                    }
+                    e = bare(self.vars.get(&name)?.value.as_ref()?);
+                }
+            }
+        };
+        let selection = Selection {
+            row: t.tail.clone(),
+            input,
+            mask,
+            field: text(&field.member),
+        };
+        t.tail.push_str(&format!("[{}].{}", selection.index(""), selection.field));
+        t.parts.push(selection.field.clone());
+        Some((t, selection))
+    }
+
     /// The object that the handle at a path leads to. The caller passes it, so
     /// the path has to start at something that the caller knows.
     fn object_of(&mut self, path: &Expr, held: &(String, String), ty: &str) -> Outcome<Pointer> {
@@ -925,7 +1021,11 @@ impl Walk<'_> {
             let root = owner(&t.root) || input(&t.root) || self.links.contains_key(&t.root);
             root && !t.tail.starts_with('[') && !self.in_a_row(&t.parts)
         };
-        let Some(t) = trail(path).filter(known) else {
+        let (t, selection) = if let Some(t) = trail(path).filter(known) {
+            (t, None)
+        } else if let Some((t, selection)) = self.selected(path) {
+            (t, Some(selection))
+        } else {
             return Err(format!(
                 "follows {what} of an object that no caller can tell, so none can pass the {ty}"
             ));
@@ -944,6 +1044,7 @@ impl Walk<'_> {
         let link = Link {
             root: t.root,
             tail: t.tail,
+            selection,
             held: held.clone(),
             ty: ty.to_owned(),
         };
@@ -1073,6 +1174,7 @@ impl Walk<'_> {
     pub(super) fn linked(
         &mut self,
         id: u32,
+        inputs: &[Expr],
         objects: &BTreeMap<String, Pointer>,
         handed: &BTreeMap<String, Option<Pointer>>,
         mut used: Vec<(String, bool)>,
@@ -1098,8 +1200,23 @@ impl Walk<'_> {
                 None if self.is_owner(&link.root) => Some(link.root.clone()),
                 None => None,
             };
-            let path =
-                from.and_then(|from| syn::parse_str::<Expr>(&format!("{from}{}", link.tail)).ok());
+            let path = from.and_then(|from| {
+                let Some(s) = &link.selection else {
+                    return syn::parse_str::<Expr>(&format!("{from}{}", link.tail)).ok();
+                };
+                // Substitute the actual word, never a similarly named caller
+                // input. object_of proves it again in the caller's scope,
+                // composing masks and rejecting mutable or loaded selectors.
+                let signature = &self.signatures[&id];
+                if inputs.len() != signature.len() {
+                    return None;
+                }
+                let actual = &inputs[signature.iter().position(|n| n == &s.input)?];
+                let row: Expr = syn::parse_str(&format!("{from}{}", s.row)).ok()?;
+                let field: syn::Member = syn::parse_str(&s.field).ok()?;
+                let mask = s.mask;
+                Some(parse_quote!(#row[((#actual) & #mask) as usize].#field))
+            });
             let found = match (direct, path) {
                 (Some(Some(p)), _) => Ok(p.clone()),
                 (_, Some(path)) => self.object_of(&path, &link.held, &link.ty),
