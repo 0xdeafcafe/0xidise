@@ -10,6 +10,14 @@ fn reset_processor() {
     STATUS.set(0);
 }
 
+pub fn read_ticks() -> u64 {
+    CPU.with_borrow_mut(|cpu| {
+        let time = model::timestamp(cpu.clock);
+        cpu.clock += 1;
+        time
+    })
+}
+
 impl dyn Memory<Error = ()> + '_ {
     // Machine services outside the numerical model are observable calls.
     // Use a reserved target for each service, with the full request as words.
@@ -36,11 +44,7 @@ impl dyn Memory<Error = ()> + '_ {
     }
 
     pub fn timestamp(&mut self) -> Result<u64, ()> {
-        CPU.with_borrow_mut(|cpu| {
-            let time = model::timestamp(cpu.clock);
-            cpu.clock += 1;
-            Ok(time)
-        })
+        Ok(read_ticks())
     }
 
     pub fn breakpoint(&mut self, _address: u32) -> Result<(), ()> {

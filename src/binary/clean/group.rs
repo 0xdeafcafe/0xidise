@@ -194,6 +194,7 @@ pub(super) fn reasons(
             }
         };
         super::prepare::memory(&mut f);
+        super::returns::clock(&mut f);
         symbols.insert(f.sig.ident.to_string(), id);
         flow::simplify(&mut f);
         functions.insert(id, f);
@@ -494,6 +495,7 @@ pub(super) fn group(
         let mut start = started(start, locals.get(&id).map_or(&[][..], Vec::as_slice));
         enter(&mut start);
         lifted_parts.insert(id, flow::text(&emit::concrete(start)));
+        super::returns::clock(&mut f);
         raw.insert(id, f);
     }
     crate::tick("simplify");
@@ -898,8 +900,9 @@ pub(super) fn group(
         let function = format!("{head} {body}");
         let owned = words(&function).iter().any(|word| declared.contains(word));
         let owned = if owned { "use crate::owners::*;\n" } else { "" };
+        let needs_host = bridged.contains(&id) || words(&body).contains(&"Unfinished");
         let hook = if supplied { "use crate::guest_memory::Provided;\n" }
-            else if bridged.contains(&id) { unfinished::USE } else { "" };
+            else if needs_host { unfinished::USE } else { "" };
         let source = format!("{owned}{uses}{hook}\n{head} {body}\n");
         functions.insert(id, function);
         // The replay has to know which function a field holds.
@@ -933,7 +936,7 @@ pub(super) fn group(
                 Some(placed) => placed.wrap(id, &function),
                 None => function,
             };
-            let hook = if bridged.contains(&id) { unfinished::USE } else { "" };
+            let hook = if needs_host { unfinished::USE } else { "" };
             // A placed call names a function of no owner by its final name,
             // which the crate root brings in from its module.
             let free = if placed.is_some() { "use crate::*;\n" } else { "" };
@@ -1129,7 +1132,8 @@ pub(super) fn group(
         lifted.push('\n');
     }
     // Without the lifted bodies nothing else declares the hook.
-    if (!bridged.is_empty() || !bridge.supplied.is_empty()) && !binding.all {
+    let clock = functions.values().any(|body| body.contains("read_ticks"));
+    if (!bridged.is_empty() || !bridge.supplied.is_empty() || clock) && !binding.all {
         let path = "src/guest_memory.rs";
         if !export.extra.iter().any(|(p, _)| p == path) {
             let mut source = unfinished::DECLARED.to_owned();

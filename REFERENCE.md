@@ -114,11 +114,15 @@ With `--owners`, some instructions get a plain form because a finished function 
 | A locked add, exchange, compare and exchange, and, or, xor | A read and a write. |
 | `FNSTSW` after a comparison | C0, C2 and C3 of that comparison, if nothing reads another bit of the word. |
 | A read of the clock or of a control word whose value nothing uses | Nothing. |
-| A result in ST(0) that was loaded from an `f32`, in every path | An `f32`. |
+| A used `RDTSC` | One `UnfinishedHost::read_ticks` call returning a `u64`. EAX and EDX take the low and high halves of that sample. |
+| ST(0) that fits an `f32` exactly, or that every possible caller immediately rounds to one | An `f32`. |
+| Low XMM0 with a float declaration, or the sole observed result of a closed function with a binary32 consumer and no EAX reader | An `f32`. |
 | Other x87 arithmetic | Calls to `Extended`, which rounds as the x87 does at full precision. |
 | SSE conversions and square roots | Calls to `Float32`. |
 
-`src/owners.rs` declares `Extended` and `Float32` if a function uses them. A record returned by value appears as the pointer that the original takes for it. These stay refused: a clock, control word or status word whose value is used, `FSIN`, `FCOS`, `FPATAN`, `FPTAN`, `FYL2X` and `FRNDINT`, the approximate reciprocals, breakpoints, interrupts and ports, a `double` result, a `float` result that arithmetic on the x87 stack leaves in ST(0), and a float that is passed in on that stack.
+`src/owners.rs` declares `Extended` and `Float32` if a function uses them. A record can use a hidden result pointer. An EDX reader can also establish a second result word. A `double` declaration alone cannot justify rounding to single precision or reading EDX:EAX. Unsupported cases include a control or status word whose unknown bits are used, `FSIN`, `FCOS`, `FPATAN`, `FPTAN`, `FYL2X` and `FRNDINT`, the approximate reciprocals, breakpoints, interrupts and ports, a `double` result, an x87 result that requires extra precision and a float passed on the x87 stack.
+
+With owners, `return-proofs.tsv` records the [return rules](src/binary/clean/returns.rs) by callee and the caller for each recovered host edge. The proofs apply before object binding. Check `index.tsv` for the final clean set. An address-taken integer pair keeps both words when every exit defines them and a caller reads EDX or a decorated C symbol establishes the convention. A decorated function with no XMM write can discard a speculative mask of all 32 lanes only when no reader needs one. A host exchange can become a direct call only when the recovered interface supplies every input and every observed result.
 
 Without a symbol, a parameter is a register or stack word that the code reads, and the result is what some caller reads back. `binds` holds an adapter for each of those, for `oxidise replay --bind`. Known 64-bit helpers such as `_allmul` get their documented types. `refused.tsv` gives the reason for everything left out.
 

@@ -36,6 +36,7 @@ mod polish;
 mod prepare;
 mod preserved;
 mod read;
+mod returns;
 mod runs;
 mod singles; // before-save module
 mod states; // before-save module
@@ -373,6 +374,7 @@ impl Obstacles<'_> {
                 Op::Load { .. } | Op::Store { .. } | Op::Wide { .. } => {
                     return Some("reads or writes memory".into());
                 }
+                Op::Intrinsic(ir::Intrinsic::Timestamp, _) if self.bound => {}
                 Op::Intrinsic(kind, _) => return Some(format!("needs the machine: {kind:?}")),
                 _ => {}
             }
@@ -1392,6 +1394,58 @@ fn run(
     }
     crate::tick("done");
     // end before-save
+    let (mut batch, mut singles) = (batch, singles);
+    let mut proofs = String::from("entry\trule\tcaller\n");
+    let mut note = |id: u32, rule: &str, caller: Option<u32>| {
+        let caller = caller.map(|n| format!("{n:08x}")).unwrap_or_default();
+        proofs.push_str(&format!("{id:08x}\t{rule}\t{caller}\n"));
+    };
+    if binding.is_some() {
+        let mut candidates: BTreeSet<_> = order
+            .iter()
+            .copied()
+            .filter(|id| {
+                !shared.contains(id)
+                    && !blocks.contains(id)
+                    && !verified.contains_key(id)
+                    && !batch.failed.contains_key(id)
+                    && !singles.contains_key(id)
+                    && lifting::declared(binding, signatures.as_ref(), id).is_none()
+                    && returns::observed(&batch, *id)
+            })
+            .collect();
+        if !candidates.is_empty() {
+            for f in batch.functions.values() {
+                calls_read(f, &mut |id, n| {
+                    if n == 0 {
+                        candidates.remove(&id);
+                    }
+                });
+            }
+        }
+        if !candidates.is_empty() {
+            let more = singles::settle(
+                &mut batch.functions,
+                &mut batch.extra_registers,
+                |id| candidates.contains(&id).then_some(true),
+                |_| true,
+            );
+            singles.extend(more);
+        }
+        for (&id, single) in &singles {
+            if verified.contains_key(&id) {
+                continue;
+            }
+            let rule = if candidates.contains(&id) {
+                "xmm0-f32-reader"
+            } else if single.x87 {
+                "st0-f32"
+            } else {
+                "xmm0-f32"
+            };
+            note(id, rule, None);
+        }
+    }
     let mut closed = binding.map(|b| b.closed.clone()).unwrap_or_default();
     closed.objects = closed_objects;
     if let Some(binding) = binding {
@@ -1477,6 +1531,35 @@ fn run(
             }))
             .collect::<Vec<_>>()
     };
+    let mut pairs = BTreeSet::new();
+    let mut speculative = BTreeSet::new();
+    if binding.is_some() {
+        let image = Image::parse(bytes)?;
+        for &id in &order {
+            if verified.contains_key(&id) || batch.failed.contains_key(&id) {
+                continue;
+            }
+            let decorated = bridge.decorated.contains_key(&id);
+            if decorated && returns::speculative(&batch, &image, id) {
+                speculative.insert(id);
+                note(id, "c-abi-no-xmm-write", None);
+            }
+            if returns::pair(&batch, id, decorated) {
+                pairs.insert(id);
+                note(id, if decorated { "c-abi-both-words" } else { "edx-reader" }, None);
+            }
+            if let Some(contract) = signatures.as_ref().and_then(|t| t.contracts.get(&id)) {
+                match contract.result {
+                    Shape::Integer { bits: 64, .. } if extra_of(id).contains(&"edx") =>
+                        note(id, "int64-pair", None),
+                    Shape::Record(_) if extra_of(id).contains(&"edx")
+                        && batch.result_readers.contains_key(&(id, "edx")) =>
+                        note(id, "record-edx-reader", None),
+                    _ => {}
+                }
+            }
+        }
+    }
     let flags = |id| {
         // A caller can precede its callee in a cycle. Give it the final
         // mask before shortening or renumbering any calls.
@@ -1500,7 +1583,7 @@ fn run(
         let double = match wide {
             Some(words) => words == 2,
             None => {
-                (reader("edx").is_some()
+                (pairs.contains(&id) || reader("edx").is_some()
                     || profile.target.result == super::profile::ResultRegisters::EaxEdx)
                     && extra
                         .iter()
@@ -1553,7 +1636,10 @@ fn run(
         // A register every caller keeps is no result.
         let own = |name: &'static str| preserved.contains(id, name);
         let fits = |name: &'static str| {
-            !own(name) && (name.starts_with("out_") || double && name == "edx" || word(name))
+            !own(name)
+                && (name.starts_with("out_")
+                    || (double || pairs.contains(&id)) && name == "edx"
+                    || word(name))
         };
         let mut unsupported = BTreeMap::<_, Vec<_>>::new();
         if wide.is_none() {
@@ -1657,6 +1743,7 @@ fn run(
             }
             if declared(&id).is_none()
                 && known.is_none()
+                && !speculative.contains(&id)
                 && (batch.address_taken.contains(&id) || batch.outside.contains(&id))
             {
                 let lanes: Vec<_> = batch.unproven_lanes(id).collect();
@@ -1683,10 +1770,41 @@ fn run(
                 let kept = keep.get(&id).map_or(&[][..], Vec::as_slice);
                 machine::settle(&mut f, &read_of(returns.flatten(), kept), &reads);
             }
+            // A host exchange includes all 32 XMM lanes. Remove only
+            // outputs the caller's own interface has already dropped
+            // before asking which host results it actually consumes.
+            if let Some(flags) = keep.get(&id) {
+                frames::shorten_returns(&mut f.body, flags);
+            }
+            if binding.is_some()
+                && keep.contains_key(&id)
+                && batch.host_reasons.range((id, 0)..=(id, u32::MAX))
+                    .any(|(_, &why)| why == "unavailable XMM result")
+            {
+                let linked = returns::relink(id, &mut f, &batch, &done, &singles, |to, eax| {
+                    let Some(c) = signatures.as_ref().and_then(|t| t.contracts.get(&to)) else {
+                        return bridge.decorated.contains_key(&to);
+                    };
+                    match c.result {
+                        Shape::Unit => !eax,
+                        Shape::Float => singles.contains_key(&to),
+                        Shape::Double => false,
+                        Shape::Record(None | Some(2)) => batch.result_readers.contains_key(&(to, "edx")),
+                        Shape::Record(_) => false,
+                        _ => true,
+                    }
+                });
+                for to in linked {
+                    note(to, "host-xmm-checked", Some(id));
+                }
+            }
             if let Some(why) = obstacle(&f, &available, &export.refused, binding.is_some()) {
                 return Err(why);
             }
-            if batch.unproven_integer_pairs.contains(&id) && extra.contains(&"edx") {
+            if batch.unproven_integer_pairs.contains(&id)
+                && extra.contains(&"edx")
+                && !pairs.contains(&id)
+            {
                 return Err("returns edx:eax, and its callers through a pointer are unknown".into());
             }
             if returns.is_none()
@@ -1709,7 +1827,6 @@ fn run(
             // Results the interface leaves out must not matter to a caller.
             let face = {
                 checks[&id].as_ref().map_err(Clone::clone)?;
-                frames::shorten_returns(&mut f.body, &keep[&id]);
                 let mut lost = None;
                 calls_read(&f, &mut |callee, index| {
                     if keep
@@ -1904,6 +2021,9 @@ fn run(
         graph
     };
     for (&id, f) in &graph.functions {
+        if f.source.contains(".timestamp(") {
+            note(id, "timestamp-u64", None);
+        }
         if f.source.contains(&format!("{:#x}", methods::CLOBBERED)) {
             let why = "reads a register that a call left undefined";
             export.refused.insert(id, why.into());
@@ -1911,6 +2031,9 @@ fn run(
                 bridge.forced.insert(id);
             }
         }
+    }
+    if binding.is_some() {
+        export.extra.push(("return-proofs.tsv".into(), proofs));
     }
     if let (Some(survey), Some(binding)) = (survey, binding) {
         let sources = graph.functions.iter();
@@ -2423,6 +2546,10 @@ fn missing(refused: &mut BTreeMap<u32, String>, entries: &BTreeSet<u32>, batch: 
 
 /// Every call result that some later operation reads.
 fn calls_read(f: &Function, seen: &mut dyn FnMut(u32, usize)) {
+    call_reads(f, false, seen)
+}
+
+fn call_reads(f: &Function, host: bool, seen: &mut dyn FnMut(u32, usize)) {
     let mut work = vec![(&f.body, vec![None; f.inputs.len()])];
     let mut reads = BTreeSet::new();
     let mut read = |v, from: &[Option<(u32, usize)>]| {
@@ -2477,7 +2604,7 @@ fn calls_read(f: &Function, seen: &mut dyn FnMut(u32, usize)) {
                 read(*target, &from);
                 arguments.iter().for_each(|&v| read(v, &from));
                 let callee = match target {
-                    Value::Literal(_, id) if !ir::reserved_arity(arguments.len()) => {
+                    Value::Literal(_, id) if ir::reserved_arity(arguments.len()) == host => {
                         Some(*id as u32)
                     }
                     _ => None,
